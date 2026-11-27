@@ -55,6 +55,10 @@ int send_frame(int fd, unsigned char type, const char *payload, size_t len);
 int send_line(int fd, const char *s);
 void send_oom(int fd, const char *idj, const char *op);
 int read_full(int fd, unsigned char *buf, size_t n);
+// Only for a connection whose entire lifetime has one writer on this thread.
+// Local control results must not queue behind a backpressured Host capture fd.
+void adh_frame_single_writer_begin(int fd, size_t max_out, int timeout_ms);
+int adh_frame_single_writer_end(void);
 
 // ---- mem.c ----
 char *build_maps_json(int limit, int *total, int *truncated);

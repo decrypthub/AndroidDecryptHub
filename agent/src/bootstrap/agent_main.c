@@ -53,6 +53,9 @@
 // Shared bootstrap helpers live in agent_internal.h.
 #include "agent_internal.h"
 #include "process_identity.h"
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+#include "runtime_local.h"
+#endif
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
  char g_entry[16] = "start";
@@ -71,9 +74,13 @@ static void *agent_thread(void *arg) {
             if (failed) LOGI("reconnected to host daemon %s:%d after %d failed attempts", ADH_HOST, ADH_PORT, failed);
             else LOGI("connected to host daemon %s:%d", ADH_HOST, ADH_PORT);
             failed = 0;
+            adh_commands_lock();
             report(fd);
+            adh_commands_unlock();
             command_loop(fd);
+            adh_commands_lock();
             adh_capture_sender_stop(1);
+            adh_commands_unlock();
             close(fd);
             LOGI("host daemon connection closed; reconnecting");
             usleep(1000 * 1000);   // give a restarting daemon time to bind before re-dialling
@@ -88,6 +95,11 @@ static void *agent_thread(void *arg) {
 }
 
 static void do_start(void) {
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+    // Independent of Host availability, but only present in an explicit build.
+    // The listener only admits root peers and cannot consume capture/trace data.
+    if (adh_runtime_local_start() != 0) LOGE("local read-only runtime failed closed");
+#endif
     // Optional bootstrap hook: registrations that happen before the host's first command are the
     // interesting ones on a hardened target (they name the VM's native entry points). Off by
     // default; `setprop adh.jni_early 1` (root) arms it for the NEXT process start.

@@ -1,0 +1,351 @@
+// Explicitly opted-in, trusted-root, read-only Agent control transport.
+// The legacy Host keeps its existing command schemas and capture consumer.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "runtime_local.h"
+#include "agent_internal.h"
+#include "agent_cmds_internal.h"
+#include "process_identity.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+static const char *const READ_OPS[] = {
+    "ping", "maps", "read", "list_dir", "read_file", "got_enum", "search", "scan_magic", "art_dexfiles"
+};
+static struct {
+    pid_t pid;
+    uid_t uid;
+    char ticks[24], instance[33], package[512], process[512], socket_name[108];
+} g_identity;
+static pthread_mutex_t g_start_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_started;
+static int g_active;
+
+// A small strict structural validator, NOT the legacy substring extractor.
+// It rejects duplicate keys, non-literal keys, malformed JSON and depth >16.
+// Reserved fields are rebuilt FIRST before invoking the existing dispatcher:
+// a nested {"op":"write"} cannot trick its substring-based op extraction.
+struct value { const char *begin, *end; };
+struct member { char key[64]; struct value value; };
+struct parser { const char *p, *end; int depth; };
+static void space(struct parser *p) {
+    while (p->p < p->end && (*p->p == ' ' || *p->p == '\t' || *p->p == '\r' || *p->p == '\n')) p->p++;
+}
+static int string_end(struct parser *p) {
+    if (p->p == p->end || *p->p++ != '"') return 0;
+    while (p->p < p->end) {
+        unsigned char c = (unsigned char)*p->p++;
+        if (c == '"') return 1;
+        if (c < 32) return 0;
+        if (c == '\\') {
+            if (p->p == p->end) return 0;
+            c = (unsigned char)*p->p++;
+            if (c == 'u') {
+                for (int i = 0; i < 4; i++) {
+                    if (p->p == p->end) return 0;
+                    c = (unsigned char)*p->p++;
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+                }
+            } else if (!strchr("\"\\/bfnrt", c)) return 0;
+        }
+    }
+    return 0;
+}
+static int key(struct parser *p, char out[64]) {
+    if (p->p == p->end || *p->p++ != '"') return 0;
+    size_t n = 0;
+    while (p->p < p->end && *p->p != '"') {
+        unsigned char c = (unsigned char)*p->p++;
+        if (n == 63 || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_')) return 0;
+        out[n++] = (char)c;
+    }
+    if (!n || p->p == p->end) return 0;
+    p->p++; out[n] = 0;
+    return 1;
+}
+static int value_end(struct parser *p);
+static int object(struct parser *p, struct member *members, size_t cap, size_t *count) {
+    if (p->p == p->end || *p->p++ != '{' || ++p->depth > 16) return 0;
+    // Each level has a bounded key set; 64KiB input cannot create an unbounded
+    // parse table or an unbounded stack. Current read commands need <=8 args.
+    struct member scratch[32];
+    if (!members) { members = scratch; cap = 32; }
+    size_t n = 0;
+    space(p);
+    if (p->p < p->end && *p->p == '}') { p->p++; p->depth--; if (count) *count = 0; return 1; }
+    for (;;) {
+        if (n == cap || !key(p, members[n].key)) return 0;
+        for (size_t i = 0; i < n; i++) if (!strcmp(members[i].key, members[n].key)) return 0;
+        space(p);
+        if (p->p == p->end || *p->p++ != ':') return 0;
+        space(p); members[n].value.begin = p->p;
+        if (!value_end(p)) return 0;
+        members[n++].value.end = p->p;
+        space(p);
+        if (p->p == p->end) return 0;
+        char c = *p->p++;
+        if (c == '}') break;
+        if (c != ',') return 0;
+        space(p);
+    }
+    p->depth--;
+    if (count) *count = n;
+    return 1;
+}
+static int value_end(struct parser *p) {
+    if (p->p == p->end) return 0;
+    char c = *p->p;
+    if (c == '"') return string_end(p);
+    if (c == '{') return object(p, NULL, 0, NULL);
+    if (c == '[') {
+        if (++p->depth > 16) return 0;
+        p->p++; space(p);
+        if (p->p < p->end && *p->p == ']') { p->p++; p->depth--; return 1; }
+        for (;;) {
+            if (!value_end(p)) return 0;
+            space(p);
+            if (p->p == p->end) return 0;
+            c = *p->p++;
+            if (c == ']') break;
+            if (c != ',') return 0;
+            space(p);
+        }
+        p->depth--; return 1;
+    }
+    const char *literal = c == 't' ? "true" : c == 'f' ? "false" : c == 'n' ? "null" : NULL;
+    if (literal) {
+        size_t n = strlen(literal);
+        if ((size_t)(p->end - p->p) < n || memcmp(p->p, literal, n)) return 0;
+        p->p += n; return 1;
+    }
+    if (c == '-') { if (++p->p == p->end) return 0; }
+    if (*p->p == '0') p->p++;
+    else {
+        if (*p->p < '1' || *p->p > '9') return 0;
+        do { p->p++; } while (p->p < p->end && *p->p >= '0' && *p->p <= '9');
+    }
+    if (p->p < p->end && *p->p == '.') {
+        p->p++;
+        if (p->p == p->end || *p->p < '0' || *p->p > '9') return 0;
+        do { p->p++; } while (p->p < p->end && *p->p >= '0' && *p->p <= '9');
+    }
+    if (p->p < p->end && (*p->p == 'e' || *p->p == 'E')) {
+        p->p++;
+        if (p->p < p->end && (*p->p == '+' || *p->p == '-')) p->p++;
+        if (p->p == p->end || *p->p < '0' || *p->p > '9') return 0;
+        do { p->p++; } while (p->p < p->end && *p->p >= '0' && *p->p <= '9');
+    }
+    return 1;
+}
+static struct value find(struct member *members, size_t n, const char *name) {
+    for (size_t i = 0; i < n; i++) if (!strcmp(members[i].key, name)) return members[i].value;
+    return (struct value){NULL, NULL};
+}
+// Identity and routing strings are literal printable ASCII, without escapes or
+// NUL truncation. These names are emitted from the Agent's actual process data.
+static int text(struct value v, char *out, size_t cap) {
+    if (!v.begin || v.end - v.begin < 2 || *v.begin != '"' || v.end[-1] != '"') return 0;
+    size_t n = (size_t)(v.end - v.begin - 2);
+    if (n >= cap) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)v.begin[i + 1];
+        if (c < 32 || c > 126 || c == '\\' || c == '"') return 0;
+        out[i] = (char)c;
+    }
+    out[n] = 0; return 1;
+}
+static int same_text(struct value v, const char *expected) {
+    char s[512]; return text(v, s, sizeof(s)) && !strcmp(s, expected);
+}
+static int same_number(struct value v, unsigned long expected) {
+    char s[32]; int n = snprintf(s, sizeof(s), "%lu", expected);
+    return v.begin && v.end - v.begin == n && !memcmp(v.begin, s, (size_t)n);
+}
+static int target_matches(struct value v) {
+    if (!v.begin) return 0;
+    struct parser p = {v.begin, v.end, 0};
+    struct member m[6]; size_t n;
+    if (!object(&p, m, 6, &n) || p.p != p.end || n != 6) return 0;
+    char ticks[24];
+    if (getpid() != g_identity.pid || getuid() != g_identity.uid ||
+        !adh_self_starttime_ticks(ticks, sizeof(ticks)) || strcmp(ticks, g_identity.ticks)) return 0;
+    return same_text(find(m,n,"package"), g_identity.package) &&
+           same_text(find(m,n,"process"), g_identity.process) &&
+           same_text(find(m,n,"starttimeTicks"), g_identity.ticks) &&
+           same_text(find(m,n,"agentInstanceId"), g_identity.instance) &&
+           same_number(find(m,n,"pid"), (unsigned long)g_identity.pid) &&
+           same_number(find(m,n,"uid"), (unsigned long)g_identity.uid);
+}
+static int allowed(const char *op) {
+    for (size_t i = 0; i < sizeof(READ_OPS)/sizeof(READ_OPS[0]); i++) if (!strcmp(op, READ_OPS[i])) return 1;
+    return 0;
+}
+static void error_reply(int fd, const char *id, const char *op, const char *error) {
+    char ij[128], oj[128], out[512];
+    json_escape(id, ij, sizeof(ij)); json_escape(op, oj, sizeof(oj));
+    snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"%s\",\"ok\":false,\"error\":\"%s\"}", ij, oj, error);
+    send_line(fd, out);
+}
+// Compact whitespace outside strings, preserving parameter bytes and escapes.
+static size_t compact(char *out, const char *begin, const char *end) {
+    size_t n = 0; int quoted = 0, escaped = 0;
+    for (const char *p = begin; p < end; p++) {
+        char c = *p;
+        if (!quoted && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) continue;
+        out[n++] = c;
+        if (escaped) escaped = 0;
+        else if (quoted && c == '\\') escaped = 1;
+        else if (c == '"') quoted = !quoted;
+    }
+    return n;
+}
+static int dispatch_local(int fd, const char *line, size_t size) {
+    struct parser p = {line, line + size, 0};
+    struct member m[32]; size_t n;
+    char id[64] = "", op[32] = "";
+    space(&p);
+    if (!object(&p, m, 32, &n)) { error_reply(fd,id,op,"INVALID_REQUEST"); return -1; }
+    space(&p);
+    if (p.p != p.end || !same_text(find(m,n,"t"), "cmd") ||
+        !text(find(m,n,"id"),id,sizeof(id)) || !id[0] ||
+        !text(find(m,n,"op"),op,sizeof(op)) || !op[0]) {
+        error_reply(fd,id,op,"INVALID_REQUEST"); return -1;
+    }
+    if (!target_matches(find(m,n,"target"))) { error_reply(fd,id,op,"TARGET_MISMATCH"); return -1; }
+    if (!allowed(op)) { error_reply(fd,id,op,"READ_ONLY"); return 0; }
+    // Bounded expansion: output removes target and whitespace and adds <=200
+    // bytes of fixed reserved fields. Never passes unvalidated raw routing data.
+    char *canonical = malloc(size + 256);
+    if (!canonical) { error_reply(fd,id,op,"OOM"); return -1; }
+    char ij[128]; json_escape(id, ij, sizeof(ij));
+    size_t used = (size_t)snprintf(canonical, size + 256, "{\"t\":\"cmd\",\"id\":\"%s\",\"op\":\"%s\"", ij, op);
+    for (size_t i = 0; i < n; i++) {
+        if (!strcmp(m[i].key,"t") || !strcmp(m[i].key,"id") || !strcmp(m[i].key,"op") || !strcmp(m[i].key,"target")) continue;
+        used += (size_t)sprintf(canonical + used, ",\"%s\":", m[i].key);
+        used += compact(canonical + used, m[i].value.begin, m[i].value.end);
+    }
+    canonical[used++] = '}'; canonical[used] = 0;
+    int rc = adh_command_dispatch(fd, canonical, 1);
+    free(canonical);
+    if (rc == ADH_COMMAND_BUSY) { error_reply(fd,id,op,"BUSY"); return 0; }
+    return rc;
+}
+static int read_deadline(int fd, unsigned char *out, size_t n, long long deadline) {
+    size_t off = 0;
+    while (off < n) {
+        long long left = deadline - now_ns();
+        if (left <= 0) return -1;
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int rc = poll(&p, 1, (int)((left + 999999) / 1000000));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0 || !(p.revents & POLLIN)) return -1;
+        ssize_t r = recv(fd, out + off, n - off, MSG_DONTWAIT);
+        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+static int hello(int fd) {
+    char pj[1024], processj[1024], ops[256] = "", out[3072];
+    json_escape(g_identity.package,pj,sizeof(pj)); json_escape(g_identity.process,processj,sizeof(processj));
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(READ_OPS)/sizeof(READ_OPS[0]); i++)
+        used += (size_t)snprintf(ops + used, sizeof(ops) - used, "%s\"%s\"", i ? "," : "", READ_OPS[i]);
+    int n = snprintf(out,sizeof(out),
+        "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
+        "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u}}",
+        pj,processj,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,ops,
+        ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT);
+    return n > 0 && (size_t)n < sizeof(out) ? send_line(fd,out) : -1;
+}
+static void *serve(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    adh_frame_single_writer_begin(fd,ADH_RUNTIME_LOCAL_MAX_OUT,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
+    if (hello(fd) == 0) for (;;) {
+        long long deadline = now_ns() + (long long)ADH_RUNTIME_LOCAL_TIMEOUT_MS * 1000000;
+        unsigned char header[5];
+        if (read_deadline(fd,header,sizeof(header),deadline)) break;
+        size_t n = ((size_t)header[0]<<24)|((size_t)header[1]<<16)|((size_t)header[2]<<8)|header[3];
+        if (header[4] != FRAME_JSON || !n || n > ADH_RUNTIME_LOCAL_MAX_IN) break;
+        char *line = malloc(n + 1);
+        if (!line) break;
+        if (read_deadline(fd,(unsigned char *)line,n,deadline)) { free(line); break; }
+        line[n] = 0;
+        int rc = memchr(line,0,n) ? -1 : dispatch_local(fd,line,n);
+        free(line);
+        if (rc < 0) break;
+    }
+    adh_frame_single_writer_end();
+    shutdown(fd,SHUT_RDWR); close(fd);
+    __atomic_store_n(&g_active,0,__ATOMIC_RELEASE);
+    return NULL;
+}
+static void *accept_connections(void *arg) {
+    int listener = (int)(intptr_t)arg;
+    for (;;) {
+        int fd = accept4(listener,NULL,NULL,SOCK_CLOEXEC);
+        if (fd < 0) { if (errno == EINTR) continue; break; }
+        struct ucred peer; socklen_t size = sizeof(peer);
+        int expected = 0;
+        if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
+            peer.uid != 0 || peer.pid <= 0 ||
+            !__atomic_compare_exchange_n(&g_active,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            close(fd); continue;
+        }
+        pthread_t thread;
+        if (pthread_create(&thread,NULL,serve,(void *)(intptr_t)fd)) {
+            close(fd); __atomic_store_n(&g_active,0,__ATOMIC_RELEASE);
+        } else pthread_detach(thread);
+    }
+    close(listener);
+    return NULL;
+}
+int adh_runtime_local_socket_name(char *out, size_t cap) {
+    if (!out || !cap) return -1;
+    char ticks[24];
+    if (!adh_self_starttime_ticks(ticks,sizeof(ticks))) return -1;
+    int n = snprintf(out,cap,"adh.runtime.%d.%s",(int)getpid(),ticks);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+int adh_runtime_local_start(void) {
+    pthread_mutex_lock(&g_start_lock);
+    if (g_started) { pthread_mutex_unlock(&g_start_lock); return 0; }
+    int listener = -1, random_fd = -1, rc = -1;
+    unsigned char random[16];
+    g_identity.pid = getpid(); g_identity.uid = getuid();
+    if (!adh_self_starttime_ticks(g_identity.ticks,sizeof(g_identity.ticks)) ||
+        adh_runtime_local_socket_name(g_identity.socket_name,sizeof(g_identity.socket_name))) goto done;
+    random_fd = open("/dev/urandom",O_RDONLY|O_CLOEXEC);
+    if (random_fd < 0 || read_full(random_fd,random,sizeof(random))) goto done;
+    for (size_t i = 0; i < sizeof(random); i++) snprintf(g_identity.instance+i*2,3,"%02x",random[i]);
+    if (g_package[0]) snprintf(g_identity.process,sizeof(g_identity.process),"%s",g_package);
+    else read_cmdline(g_identity.process,sizeof(g_identity.process));
+    if (!g_identity.process[0]) goto done;
+    snprintf(g_identity.package,sizeof(g_identity.package),"%s",g_identity.process);
+    char *colon = strchr(g_identity.package,':'); if (colon) *colon = 0;
+    struct sockaddr_un address; memset(&address,0,sizeof(address));
+    address.sun_family = AF_UNIX;
+    size_t length = strlen(g_identity.socket_name);
+    if (length + 1 > sizeof(address.sun_path)) goto done;
+    memcpy(address.sun_path+1,g_identity.socket_name,length);
+    listener = socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if (listener < 0 || bind(listener,(struct sockaddr *)&address,
+        (socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+length)) || listen(listener,1)) goto done;
+    pthread_t thread;
+    if (pthread_create(&thread,NULL,accept_connections,(void *)(intptr_t)listener)) goto done;
+    pthread_detach(thread); listener = -1; g_started = 1; rc = 0;
+done:
+    if (listener >= 0) close(listener);
+    if (random_fd >= 0) close(random_fd);
+    pthread_mutex_unlock(&g_start_lock);
+    return rc;
+}

@@ -10,5 +10,11 @@ extern char g_package[512];
 extern char g_policy[64];
 void report(int fd);
 void command_loop(int fd);
+// nonblocking=1 returns BUSY without executing when another command is active.
+// A serialization guard is NOT a controller/Hook ownership lease.
+#define ADH_COMMAND_BUSY 1
+int adh_command_dispatch(int fd, const char *line, int nonblocking);
+void adh_commands_lock(void);
+void adh_commands_unlock(void);
 
 #endif

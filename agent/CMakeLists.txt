@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 project(adh_agent C CXX ASM)
 
+# M1 controlled local read channel: never enabled by default or by a target-side
+# property. Use a distinct build dir/Host port for an owned Demo fixture.
+option(ADH_AGENT_LOCAL_RUNTIME "Enable trusted-root local read-only Agent UDS" OFF)
+
 # Explicit sandbox builds may select an owned port, never dial the active analysis Host.
 set(ADH_AGENT_CONNECT_PORT "8761" CACHE STRING "Agent loopback RPC port")
 if(NOT ADH_AGENT_CONNECT_PORT MATCHES "^[0-9]+$" OR ADH_AGENT_CONNECT_PORT LESS 1 OR ADH_AGENT_CONNECT_PORT GREATER 65535)
@@ -53,6 +57,10 @@ set(AGENT_SOURCES
     src/trace/commands.c
     src/trace/qbdi_trace.c
 )
+if(ADH_AGENT_LOCAL_RUNTIME)
+    list(APPEND AGENT_SOURCES src/bootstrap/runtime_local.c)
+    add_compile_definitions(ADH_AGENT_LOCAL_RUNTIME=1)
+endif()
 
 # QBDI headers (loaded at runtime via dlopen — NOT linked, keeps agent independent).
 # Present only if tools/fetch_qbdi.sh has run; guard so the build works without it.

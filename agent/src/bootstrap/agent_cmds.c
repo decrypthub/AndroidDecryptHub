@@ -552,8 +552,385 @@ static void cmd_got_enum(int fd, const char *id, const char *module, const char 
         if (json) free(json);
     }
 }
-// Read framed commands from the Host ADH Daemon and dispatch.
- void command_loop(int fd) {
+// ONE production command dispatcher serves both the legacy Host stream and the
+// opt-in local read channel. The lock protects static command scratch buffers and
+// process-global command state; it is not a cross-client Hook ownership lease.
+static pthread_mutex_t g_command_lock = PTHREAD_MUTEX_INITIALIZER;
+void adh_commands_lock(void) { pthread_mutex_lock(&g_command_lock); }
+void adh_commands_unlock(void) { pthread_mutex_unlock(&g_command_lock); }
+
+static int dispatch_unlocked(int fd, const char *line) {
+    if (strstr(line, "\"t\":\"cmd\"")) {
+        char id[64] = "", op[32] = "";
+        json_get_str(line, "id", id, sizeof(id));
+        json_get_str(line, "op", op, sizeof(op));
+        if (strcmp(op, "maps") == 0) {
+            cmd_maps(fd, id);
+        } else if (strcmp(op, "read") == 0) {
+            char addr[40] = "", via[16] = "";
+            json_get_str(line, "addr", addr, sizeof(addr));
+            json_get_str(line, "via", via, sizeof(via));
+            long long size = json_get_num(line, "size");
+            cmd_read(fd, id, addr, size, via);
+        } else if (strcmp(op, "write") == 0) {
+            // 4096-byte payload cap (advertised as limits.writeMax) = 8192 hex chars.
+            static char waddr[40] = "", whex[9216] = "", wforce[8] = "";
+            json_get_str(line, "addr", waddr, sizeof(waddr));
+            json_get_str(line, "hex", whex, sizeof(whex));
+            json_get_str(line, "force", wforce, sizeof(wforce));
+            cmd_write(fd, id, waddr, whex,
+                      strcmp(wforce, "true") == 0 || strcmp(wforce, "1") == 0);
+        } else if (strcmp(op, "jni_hook") == 0) {
+            char jaction[16] = "";
+            json_get_str(line, "action", jaction, sizeof(jaction));
+            adh_cmd_jni_hook(fd, id, jaction);
+        } else if (strcmp(op, "jni_onload") == 0) {
+            char oaction[16] = "", omodule[160] = "", oskip[8] = "", oreturn[32] = "";
+            json_get_str(line, "action", oaction, sizeof(oaction));
+            json_get_str(line, "module", omodule, sizeof(omodule));
+            json_get_str(line, "skipOriginal", oskip, sizeof(oskip));
+            json_get_str(line, "returnValue", oreturn, sizeof(oreturn));
+            int oskip_original = (strcmp(oskip, "true") == 0 || strcmp(oskip, "1") == 0);
+            int oreturn_value = oreturn[0] ? (int)strtol(oreturn, NULL, 0) : 0;
+            adh_cmd_jni_onload(fd, id, oaction, omodule, oskip_original, oreturn_value);
+        } else if (strcmp(op, "jni_env_hook") == 0) {
+            char eaction[16] = "", efunction[64] = "", esetval[48] = "";
+            json_get_str(line, "action", eaction, sizeof(eaction));
+            json_get_str(line, "function", efunction, sizeof(efunction));
+            json_get_str(line, "setValue", esetval, sizeof(esetval));
+            // setValue rewrites what a Set<Type>Field hook stores. Parsed into both an integer
+            // and a double so the slot wrapper can use the one its field type needs.
+            int eov_active = 0; long long eov_i = 0; double eov_d = 0;
+            if (esetval[0]) {
+                // Strict: the WHOLE string must be a number. strtoll/strtod with a NULL endptr
+                // would turn a typo into 0 and silently rewrite the field (the same bug class
+                // the v4.53 review caught in object_set). A value that only the float parser
+                // accepts (like 1e3) is also mirrored into the integer slot so an int field
+                // does not get a truncated 1.
+                char *end_i = NULL, *end_d = NULL;
+                errno = 0;
+                eov_i = strtoll(esetval, &end_i, 0);
+                int int_ok = (errno == 0 && end_i != esetval && *end_i == '\0');
+                errno = 0;
+                eov_d = strtod(esetval, &end_d);
+                int dbl_ok = (errno == 0 && end_d != esetval && *end_d == '\0');
+                if (!int_ok && !dbl_ok) {
+                    char idj[64]; json_escape(id, idj, sizeof(idj));
+                    char ej[128]; json_escape(esetval, ej, sizeof(ej));
+                    char e[256];
+                    snprintf(e, sizeof(e),
+                             "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_env_hook\",\"ok\":false,"
+                             "\"error\":\"setValue must be a number, got '%s'\"}\n", idj, ej);
+                    send_line(fd, e);
+                    return -1;
+                }
+                if (int_ok) eov_d = (double)eov_i;
+                else eov_i = (long long)eov_d;
+                eov_active = 1;
+            }
+            adh_cmd_jni_env_hook(fd, id, eaction, efunction, eov_active, eov_i, eov_d);
+        } else if (strcmp(op, "java_hook") == 0) {
+            char jaction[16] = "", jcls[256] = "", jmethod[128] = "", jparams[512] = "";
+            char jskip[8] = "", jreturn[512] = "", jargvalue[512] = "", jstack[8] = "";
+            json_get_str(line, "action", jaction, sizeof(jaction));
+            long long jmax_hooks = json_get_num(line, "limit");
+            json_get_str(line, "className", jcls, sizeof(jcls));
+            json_get_str(line, "method", jmethod, sizeof(jmethod));
+            json_get_str(line, "params", jparams, sizeof(jparams));
+            json_get_str(line, "skipOriginal", jskip, sizeof(jskip));
+            json_get_str(line, "returnValue", jreturn, sizeof(jreturn));
+            json_get_str(line, "argValue", jargvalue, sizeof(jargvalue));
+            json_get_str(line, "stack", jstack, sizeof(jstack));
+            long long jhook_id = json_get_num(line, "hookId");
+            int skip_original = (strcmp(jskip, "true") == 0 || strcmp(jskip, "1") == 0);
+            long long jarg_index = json_get_num(line, "argIndex");
+            // Opt-in per-hook caller chain (the Java analogue of the native backtrace).
+            int jcapture_stack = (strcmp(jstack, "true") == 0 || strcmp(jstack, "1") == 0) ? 1 : 0;
+            if (strstr(line, "\"stack\":true") != NULL) jcapture_stack = 1;
+            cmd_java_hook(fd, id, jaction, jcls, jmethod, jparams, skip_original, jreturn, jarg_index, jargvalue, jhook_id, jcapture_stack, jmax_hooks);
+        } else if (strcmp(op, "java_enum") == 0) {
+            char jcls[256] = "";
+            json_get_str(line, "className", jcls, sizeof(jcls));
+            cmd_java_enum(fd, id, jcls);
+        } else if (strcmp(op, "java_call") == 0) {
+            // 16 KiB of args JSON, not 2 KiB: replaying a protocol dispatcher means handing it
+            // the payload the target itself used (Bridge.entry's signing input is ~1.5 KB, and
+            // as {"$bytesHex":…} it doubles). A 2 KiB buffer truncated it mid-string and the
+            // reply was "unterminated JSON string" — a parser error that reads like bad input.
+            static char jargs[16384];
+            char jcls[256] = "", jmethod[128] = "", jparams[512] = "", jfield[128] = "";
+            char jdetach[8] = "";
+            json_get_str(line, "className", jcls, sizeof(jcls));
+            json_get_str(line, "method", jmethod, sizeof(jmethod));
+            json_get_str(line, "params", jparams, sizeof(jparams));
+            json_get_str(line, "field", jfield, sizeof(jfield));
+            json_get_str(line, "args", jargs, sizeof(jargs));
+            json_get_str(line, "detach", jdetach, sizeof(jdetach));
+            int jdet = (strcmp(jdetach, "true") == 0 || strcmp(jdetach, "1") == 0);
+            cmd_java_call(fd, id, jcls, jmethod, jparams, jfield, jargs, jdet);
+        } else if (strcmp(op, "java_call_result") == 0) {
+            cmd_java_call_result(fd, id, (int)json_get_num(line, "callId"));
+        } else if (strcmp(op, "hw_watch") == 0) {
+            // Hardware watchpoint: either an absolute address now, or "arm when native hook
+            // N returns" (the only moment a function's output buffer is both known and
+            // live). One shot per arm; the hit is served by action:"status".
+            char hact[16] = "", haddr[32] = "", hmode[8] = "", hbody[4096] = "", hspec[32] = "";
+            json_get_str(line, "action", hact, sizeof(hact));
+            json_get_str(line, "addr", haddr, sizeof(haddr));
+            json_get_str(line, "mode", hmode, sizeof(hmode));
+            json_get_str(line, "spec", hspec, sizeof(hspec));
+            long long hlen = json_get_num(line, "len");
+            long long hslot = json_get_num(line, "slot");
+            long long hhook = json_get_num(line, "hookId");
+            char hidj[64];
+            json_escape(id, hidj, sizeof(hidj));
+            if (strcmp(hact, "after") == 0) {
+                adh_hw_watch_config_after((int)hhook, hspec, hbody, sizeof(hbody));
+            } else {
+                adh_hw_watch_cmd(hact, haddr, (int)(hlen > 0 ? hlen : 8), hmode, (int)hslot,
+                                 hbody, sizeof(hbody));
+            }
+            char hresp[4300];
+            snprintf(hresp, sizeof(hresp),
+                     "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"hw_watch\",\"result\":%s}\n",
+                     hidj, hbody);
+            send_line(fd, hresp);
+        } else if (strcmp(op, "native_hook") == 0) {
+            char naction[16] = "", nmode[16] = "", nmodule[128] = "", nsymbol[160] = "", naddr[32] = "";
+            char nskip[8] = "", nreturn[64] = "", nargvalue[64] = "";
+            json_get_str(line, "action", naction, sizeof(naction));
+            json_get_str(line, "mode", nmode, sizeof(nmode));
+            json_get_str(line, "module", nmodule, sizeof(nmodule));
+            json_get_str(line, "symbol", nsymbol, sizeof(nsymbol));
+            json_get_str(line, "addr", naddr, sizeof(naddr));
+            json_get_str(line, "skipOriginal", nskip, sizeof(nskip));
+            json_get_str(line, "returnValue", nreturn, sizeof(nreturn));
+            json_get_str(line, "argValue", nargvalue, sizeof(nargvalue));
+            long long nid = json_get_num(line, "hookId");
+            long long nargindex = json_get_num(line, "argIndex");
+            int nskip_original = (strcmp(nskip, "true") == 0 || strcmp(nskip, "1") == 0);
+            char nhard[8] = "";
+            json_get_str(line, "hard", nhard, sizeof(nhard));
+            int nhard_flag = (strcmp(nhard, "true") == 0 || strcmp(nhard, "1") == 0);
+            char nscope[96] = "", nslotsrw[8] = "";
+            json_get_str(line, "scope", nscope, sizeof(nscope));
+            json_get_str(line, "slotsWritable", nslotsrw, sizeof(nslotsrw));
+            long long nsites = json_get_num(line, "sites");
+            // Clamp instead of dropping a too-large request back to the default: silently
+            // installing a different number than asked for is exactly what this tool must not do.
+            int nsites_flag = nsites > 64 ? 64 : (nsites > 0 ? (int)nsites : 0);
+            // Accept a JSON boolean too: the daemon sends the string "true"/"false", but a
+            // direct HTTP caller may send a real boolean, and silently treating that as
+            // false would install less than the caller asked for.
+            int slots_writable_flag = (strcmp(nslotsrw, "true") == 0 || strcmp(nslotsrw, "1") == 0) ? 1 : 0;
+            if (strstr(line, "\"slotsWritable\":true") != NULL) slots_writable_flag = 1;
+            // Opt-in per-hook caller chain (x30 + x29 walk) for the host backtrace tool.
+            char nbt[8] = "";
+            json_get_str(line, "backtrace", nbt, sizeof(nbt));
+            int backtrace_flag = (strcmp(nbt, "true") == 0 || strcmp(nbt, "1") == 0) ? 1 : 0;
+            if (strstr(line, "\"backtrace\":true") != NULL) backtrace_flag = 1;
+            // Per-hook event throttle (v4.48): at most one event per window, so a hot site
+            // (read/write/futex) cannot flood the ring. Absent or negative means off
+            // (json_get_num answers -1 for a missing key); a too-large window is clamped to
+            // the same ceiling the agent applies, and status echoes the effective value.
+            long long nthrottle = json_get_num(line, "throttleMs");
+            int nthrottle_ms = nthrottle > ADH_NATIVE_THROTTLE_MAX_MS ? ADH_NATIVE_THROTTLE_MAX_MS
+                               : (nthrottle > 0 ? (int)nthrottle : 0);
+            // Hit-time windows (mem before the call, memAfter after it), the pointer write
+            // and the errno neutralization: parsed here, validated again by the install.
+            char nmem[256] = "", nafter[64] = "", nwritehex[600] = "", nfilter[48] = "";
+            json_get_str(line, "mem", nmem, sizeof(nmem));
+            json_get_str(line, "memAfter", nafter, sizeof(nafter));
+            json_get_str(line, "writeHex", nwritehex, sizeof(nwritehex));
+            json_get_str(line, "filter", nfilter, sizeof(nfilter));
+            long long nwreg = json_get_num(line, "writeReg");
+            long long nwoff = json_get_num(line, "writeOff");
+            long long nerrno = json_get_num(line, "errno");
+            // In-hook trace (v117): 0/absent = off, so an old daemon's payload installs
+            // exactly as before. The install validates the range and the register name.
+            long long ntrinsns = json_get_num(line, "traceInsns");
+            char ntrfrom[8] = "";
+            json_get_str(line, "traceFrom", ntrfrom, sizeof(ntrfrom));
+            char ntrwatch[48] = "";
+            json_get_str(line, "traceWatch", ntrwatch, sizeof(ntrwatch));
+            long long nmaxevents = json_get_num(line, "maxEvents");
+            long long nsample = json_get_num(line, "sampleEvery");
+            long long ntid = json_get_num(line, "tid");
+            char ncaller[32] = "";
+            json_get_str(line, "returnAddress", ncaller, sizeof(ncaller));
+            // Keep wide values invalid instead of wrapping them into a different valid
+            // setting. Missing numeric keys answer -1; defaults preserve old callers.
+            int max_events = nmaxevents == -1 ? 0 :
+                             (nmaxevents >= 0 && nmaxevents <= ADH_NATIVE_EVENT_LIMIT_MAX ? (int)nmaxevents : -1);
+            int sample_every = nsample == -1 ? 1 :
+                               (nsample >= 1 && nsample <= ADH_NATIVE_EVENT_LIMIT_MAX ? (int)nsample : -1);
+            int tid_filter = ntid == -1 ? 0 : (ntid >= 0 && ntid <= 2147483647 ? (int)ntid : -1);
+            cmd_native_hook(fd, id, naction, nmode, nmodule, nsymbol, naddr, nskip_original,
+                            nreturn, nargindex, nargvalue, nid, nhard_flag, nsites_flag,
+                            nscope, slots_writable_flag, backtrace_flag, nthrottle_ms,
+                            nmem, (int)nwreg, (int)(nwoff > 0 ? nwoff : 0), nwritehex,
+                            (int)(nerrno > 0 ? nerrno : 0), nafter, nfilter,
+                            (int)(ntrinsns > 0 ? ntrinsns : 0), ntrfrom, ntrwatch,
+                            max_events, sample_every, tid_filter, ncaller);
+        } else if (strcmp(op, "native_call") == 0) {
+            char cmodule[128] = "", csymbol[160] = "", caddr[32] = "", cargs[256] = "";
+            json_get_str(line, "module", cmodule, sizeof(cmodule));
+            json_get_str(line, "symbol", csymbol, sizeof(csymbol));
+            json_get_str(line, "addr", caddr, sizeof(caddr));
+            json_get_str(line, "args", cargs, sizeof(cargs));
+            adh_cmd_native_call(fd, id, cmodule, csymbol, caddr, cargs);
+        } else if (strcmp(op, "got_enum") == 0) {
+            char gmodule[128] = "", gfilter[160] = "";
+            json_get_str(line, "module", gmodule, sizeof(gmodule));
+            json_get_str(line, "filter", gfilter, sizeof(gfilter));
+            cmd_got_enum(fd, id, gmodule, gfilter);
+        } else if (strcmp(op, "stealth") == 0) {
+            char saction[16] = "";
+            json_get_str(line, "action", saction, sizeof(saction));
+            adh_cmd_stealth(fd, id, saction);
+        } else if (strcmp(op, "javahook_probe") == 0) {
+            cmd_javahook_probe(fd, id);
+        } else if (strcmp(op, "gothook_selftest") == 0) {
+            adh_cmd_gothook_selftest(fd, id);
+        } else if (strcmp(op, "module_watch") == 0) {
+            // The dlopen watch was implemented and documented but never WIRED: the daemon's
+            // module_watch tool called this op and got "unknown op" back, so the MCP tool was
+            // dead while docs/mcp-tools.md advertised it (v87 caught it). Both directions of the
+            // manifest (this branch and ADH_AGENT_OPS) are asserted by agent_caps.test.ts.
+            char waction[16] = "";
+            json_get_str(line, "action", waction, sizeof(waction));
+            adh_cmd_module_watch(fd, id, waction);
+        } else if (strcmp(op, "java_capture") == 0) {
+    #ifdef ADH_HAVE_LSPLANT
+            adh_cmd_java_capture(fd, id, line);
+    #else
+            char idj[128], out[256]; json_escape(id,idj,sizeof(idj));
+            snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"java_capture\",\"ok\":false,\"error\":\"JAVA_BACKEND_UNAVAILABLE\"}",idj);send_line(fd,out);
+    #endif
+        } else if (strcmp(op, "capture_methods") == 0) {
+            adh_cmd_capture_methods(fd, id, line);
+        } else if (strcmp(op, "capture_policy") == 0) {
+            char flags[64]="",action[16]="",idj[128];json_get_str(line,"families",flags,sizeof(flags));json_get_str(line,"action",action,sizeof(action));json_escape(id,idj,sizeof(idj));
+            int valid=strlen(flags)==27;
+            const char *keys="dhsatey";for(int i=0;i<7&&valid;i++)if(flags[i*4]!=keys[i]||flags[i*4+1]!='='||(flags[i*4+2]!='0'&&flags[i*4+2]!='1')||(i<6&&flags[i*4+3]!=','))valid=0;
+            if(strcmp(action,"status")==0)valid=1;else if(valid){extern void adh_agent_set_policy(const char*);adh_agent_set_policy(flags);}
+            char reply[256];snprintf(reply,sizeof(reply),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_policy\",\"ok\":%s,\"policy\":\"%s\"}",idj,valid?"true":"false",g_policy[0]?g_policy:"d=1,h=1,s=1,a=1,t=1,e=1,y=0");send_line(fd,reply);
+        } else if (strcmp(op, "capture_start") == 0) {
+            char cmod[64] = "", fmod[64] = "", smod[512] = "";
+            json_get_str(line, "cryptoModule", cmod, sizeof(cmod));
+            json_get_str(line, "fileModule", fmod, sizeof(fmod));
+            json_get_str(line, "sysModule", smod, sizeof(smod));
+            adh_cmd_capture_start(fd, id, cmod, fmod, smod);
+        } else if (strcmp(op, "capture_drain") == 0) {
+            adh_cmd_capture_drain(fd, id);
+        } else if (strcmp(op, "capture_stop") == 0) {
+            adh_cmd_capture_stop(fd, id);
+        } else if (strcmp(op, "trigger") == 0) {
+            char tcls[200] = "", tm[80] = "";
+            json_get_str(line, "className", tcls, sizeof(tcls));
+            json_get_str(line, "method", tm, sizeof(tm));
+            long long lv = json_get_num(line, "level");
+            adh_cmd_trigger(fd, id, tcls, tm, lv > 0 ? (int)lv : 1);
+        } else if (strcmp(op, "load_so") == 0) {
+            char lpath[400] = "", lsym[96] = "";
+            json_get_str(line, "path", lpath, sizeof(lpath));
+            json_get_str(line, "symbol", lsym, sizeof(lsym));
+            adh_cmd_load_so(fd, id, lpath, lsym);
+        } else if (strcmp(op, "file_probe") == 0) {
+            adh_cmd_file_probe(fd, id);
+        } else if (strcmp(op, "qbdi_trace") == 0) {
+            char sl[64] = "", sy[80] = "", targs[256] = "", taddr[40] = "";
+            json_get_str(line, "symLib", sl, sizeof(sl));
+            json_get_str(line, "symbol", sy, sizeof(sy));
+            json_get_str(line, "args", targs, sizeof(targs));
+            json_get_str(line, "addr", taddr, sizeof(taddr));
+            char paged[8] = ""; json_get_str(line, "paged", paged, sizeof(paged));
+            adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
+                strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
+                (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"));
+        } else if (strcmp(op, "qbdi_read") == 0) {
+            char release[8] = ""; json_get_str(line, "release", release, sizeof(release));
+            adh_cmd_qbdi_read(fd, id, (unsigned long long)json_get_num(line, "traceId"),
+                (int)json_get_num(line, "offset"), (int)json_get_num(line, "limit"), strcmp(release, "true") == 0);
+        } else if (strcmp(op, "compat_probe") == 0) {
+            adh_cmd_compat_probe(fd, id);
+        } else if (strcmp(op, "object_inspect") == 0) {
+            char cls[160] = "", fld[64] = "";
+            json_get_str(line, "className", cls, sizeof(cls));
+            json_get_str(line, "field", fld, sizeof(fld));
+            adh_cmd_object_inspect(fd, id, cls, fld);
+        } else if (strcmp(op, "object_set") == 0) {
+            char scls[256] = "", sholder[128] = "", sfield[128] = "", svalue[512] = "";
+            json_get_str(line, "className", scls, sizeof(scls));
+            json_get_str(line, "field", sholder, sizeof(sholder));
+            json_get_str(line, "targetField", sfield, sizeof(sfield));
+            json_get_str(line, "value", svalue, sizeof(svalue));
+            // json_get_str truncates silently, and writing a TRUNCATED value into a live
+            // target while reporting ok:true is worse than refusing: a full buffer means the
+            // parser had to cut it, so fail loud instead.
+            if (strlen(scls) >= sizeof(scls) - 1 || strlen(sholder) >= sizeof(sholder) - 1 ||
+                strlen(sfield) >= sizeof(sfield) - 1 || strlen(svalue) >= sizeof(svalue) - 1) {
+                char idj[64]; json_escape(id, idj, sizeof(idj));
+                char e[192];
+                snprintf(e, sizeof(e),
+                         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_set\",\"ok\":false,"
+                         "\"error\":\"argument too long (the parser would have truncated it)\"}\n", idj);
+                send_line(fd, e);
+            } else {
+                adh_cmd_object_set(fd, id, scls, sholder, sfield, svalue);
+            }
+        } else if (strcmp(op, "object_invoke") == 0) {
+            char cls[160] = "", fld[64] = "", mth[64] = "";
+            json_get_str(line, "className", cls, sizeof(cls));
+            json_get_str(line, "field", fld, sizeof(fld));
+            json_get_str(line, "method", mth, sizeof(mth));
+            adh_cmd_object_invoke(fd, id, cls, fld, mth);
+        } else if (strcmp(op, "art_dexfiles") == 0) {
+            adh_cmd_art_dexfiles(fd, id);
+        } else if (strcmp(op, "list_dir") == 0) {
+            char path[2048] = ""; json_get_str(line, "path", path, sizeof(path));
+            cmd_list_dir(fd, id, path);
+        } else if (strcmp(op, "read_file") == 0) {
+            char path[2048] = ""; json_get_str(line, "path", path, sizeof(path));
+            cmd_read_file(fd, id, path);
+        } else if (strcmp(op, "scan_magic") == 0) {
+            char lo[24] = "", hi[24] = "";
+            json_get_str(line, "minAddr", lo, sizeof(lo));
+            json_get_str(line, "maxAddr", hi, sizeof(hi));
+            cmd_scan_magic(fd, id, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
+        } else if (strcmp(op, "mem_backend") == 0) {
+            char mb[32] = ""; json_get_str(line, "backend", mb, sizeof(mb));
+            cmd_mem_backend(fd, id, mb);
+        } else if (strcmp(op, "search") == 0) {
+            char pat[520] = "", lo[24] = "", hi[24] = "";
+            json_get_str(line, "pat", pat, sizeof(pat));
+            json_get_str(line, "minAddr", lo, sizeof(lo));
+            json_get_str(line, "maxAddr", hi, sizeof(hi));
+            long long lim = json_get_num(line, "limit");
+            cmd_search(fd, id, pat, (int)lim, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
+        } else if (strcmp(op, "frame_echo") == 0) {
+            cmd_frame_echo(fd, id, line);
+        } else if (strcmp(op, "ping") == 0) {
+            char idj[64]; json_escape(id, idj, sizeof(idj));
+            char pong[128];
+            snprintf(pong, sizeof(pong), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"ping\",\"ok\":true}\n", idj);
+            send_line(fd, pong);
+        }
+    }
+    return 0;
+}
+
+int adh_command_dispatch(int fd, const char *line, int nonblocking) {
+    if (nonblocking) {
+        if (pthread_mutex_trylock(&g_command_lock) != 0) return ADH_COMMAND_BUSY;
+    } else adh_commands_lock();
+    int rc = dispatch_unlocked(fd, line);
+    adh_commands_unlock();
+    return rc;
+}
+
+// The legacy Host framing and stream termination behavior stay unchanged.
+void command_loop(int fd) {
     for (;;) {
         unsigned char hdr[5];
         if (read_full(fd, hdr, 5) != 0) break;
@@ -566,366 +943,9 @@ static void cmd_got_enum(int fd, const char *id, const char *module, const char 
         if (len && read_full(fd, (unsigned char *)line, len) != 0) { free(line); break; }
         line[len] = 0;
         if (ftype != FRAME_JSON) { LOGE("unknown inbound frame type %u — skipping", ftype); free(line); continue; }
-        {
-            if (strstr(line, "\"t\":\"cmd\"")) {
-                char id[64] = "", op[32] = "";
-                json_get_str(line, "id", id, sizeof(id));
-                json_get_str(line, "op", op, sizeof(op));
-                if (strcmp(op, "maps") == 0) {
-                    cmd_maps(fd, id);
-                } else if (strcmp(op, "read") == 0) {
-                    char addr[40] = "", via[16] = "";
-                    json_get_str(line, "addr", addr, sizeof(addr));
-                    json_get_str(line, "via", via, sizeof(via));
-                    long long size = json_get_num(line, "size");
-                    cmd_read(fd, id, addr, size, via);
-                } else if (strcmp(op, "write") == 0) {
-                    // 4096-byte payload cap (advertised as limits.writeMax) = 8192 hex chars.
-                    static char waddr[40] = "", whex[9216] = "", wforce[8] = "";
-                    json_get_str(line, "addr", waddr, sizeof(waddr));
-                    json_get_str(line, "hex", whex, sizeof(whex));
-                    json_get_str(line, "force", wforce, sizeof(wforce));
-                    cmd_write(fd, id, waddr, whex,
-                              strcmp(wforce, "true") == 0 || strcmp(wforce, "1") == 0);
-                } else if (strcmp(op, "jni_hook") == 0) {
-                    char jaction[16] = "";
-                    json_get_str(line, "action", jaction, sizeof(jaction));
-                    adh_cmd_jni_hook(fd, id, jaction);
-                } else if (strcmp(op, "jni_onload") == 0) {
-                    char oaction[16] = "", omodule[160] = "", oskip[8] = "", oreturn[32] = "";
-                    json_get_str(line, "action", oaction, sizeof(oaction));
-                    json_get_str(line, "module", omodule, sizeof(omodule));
-                    json_get_str(line, "skipOriginal", oskip, sizeof(oskip));
-                    json_get_str(line, "returnValue", oreturn, sizeof(oreturn));
-                    int oskip_original = (strcmp(oskip, "true") == 0 || strcmp(oskip, "1") == 0);
-                    int oreturn_value = oreturn[0] ? (int)strtol(oreturn, NULL, 0) : 0;
-                    adh_cmd_jni_onload(fd, id, oaction, omodule, oskip_original, oreturn_value);
-                } else if (strcmp(op, "jni_env_hook") == 0) {
-                    char eaction[16] = "", efunction[64] = "", esetval[48] = "";
-                    json_get_str(line, "action", eaction, sizeof(eaction));
-                    json_get_str(line, "function", efunction, sizeof(efunction));
-                    json_get_str(line, "setValue", esetval, sizeof(esetval));
-                    // setValue rewrites what a Set<Type>Field hook stores. Parsed into both an integer
-                    // and a double so the slot wrapper can use the one its field type needs.
-                    int eov_active = 0; long long eov_i = 0; double eov_d = 0;
-                    if (esetval[0]) {
-                        // Strict: the WHOLE string must be a number. strtoll/strtod with a NULL endptr
-                        // would turn a typo into 0 and silently rewrite the field (the same bug class
-                        // the v4.53 review caught in object_set). A value that only the float parser
-                        // accepts (like 1e3) is also mirrored into the integer slot so an int field
-                        // does not get a truncated 1.
-                        char *end_i = NULL, *end_d = NULL;
-                        errno = 0;
-                        eov_i = strtoll(esetval, &end_i, 0);
-                        int int_ok = (errno == 0 && end_i != esetval && *end_i == '\0');
-                        errno = 0;
-                        eov_d = strtod(esetval, &end_d);
-                        int dbl_ok = (errno == 0 && end_d != esetval && *end_d == '\0');
-                        if (!int_ok && !dbl_ok) {
-                            char idj[64]; json_escape(id, idj, sizeof(idj));
-                            char ej[128]; json_escape(esetval, ej, sizeof(ej));
-                            char e[256];
-                            snprintf(e, sizeof(e),
-                                     "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_env_hook\",\"ok\":false,"
-                                     "\"error\":\"setValue must be a number, got '%s'\"}\n", idj, ej);
-                            send_line(fd, e);
-                            return;
-                        }
-                        if (int_ok) eov_d = (double)eov_i;
-                        else eov_i = (long long)eov_d;
-                        eov_active = 1;
-                    }
-                    adh_cmd_jni_env_hook(fd, id, eaction, efunction, eov_active, eov_i, eov_d);
-                } else if (strcmp(op, "java_hook") == 0) {
-                    char jaction[16] = "", jcls[256] = "", jmethod[128] = "", jparams[512] = "";
-                    char jskip[8] = "", jreturn[512] = "", jargvalue[512] = "", jstack[8] = "";
-                    json_get_str(line, "action", jaction, sizeof(jaction));
-                    long long jmax_hooks = json_get_num(line, "limit");
-                    json_get_str(line, "className", jcls, sizeof(jcls));
-                    json_get_str(line, "method", jmethod, sizeof(jmethod));
-                    json_get_str(line, "params", jparams, sizeof(jparams));
-                    json_get_str(line, "skipOriginal", jskip, sizeof(jskip));
-                    json_get_str(line, "returnValue", jreturn, sizeof(jreturn));
-                    json_get_str(line, "argValue", jargvalue, sizeof(jargvalue));
-                    json_get_str(line, "stack", jstack, sizeof(jstack));
-                    long long jhook_id = json_get_num(line, "hookId");
-                    int skip_original = (strcmp(jskip, "true") == 0 || strcmp(jskip, "1") == 0);
-                    long long jarg_index = json_get_num(line, "argIndex");
-                    // Opt-in per-hook caller chain (the Java analogue of the native backtrace).
-                    int jcapture_stack = (strcmp(jstack, "true") == 0 || strcmp(jstack, "1") == 0) ? 1 : 0;
-                    if (strstr(line, "\"stack\":true") != NULL) jcapture_stack = 1;
-                    cmd_java_hook(fd, id, jaction, jcls, jmethod, jparams, skip_original, jreturn, jarg_index, jargvalue, jhook_id, jcapture_stack, jmax_hooks);
-                } else if (strcmp(op, "java_enum") == 0) {
-                    char jcls[256] = "";
-                    json_get_str(line, "className", jcls, sizeof(jcls));
-                    cmd_java_enum(fd, id, jcls);
-                } else if (strcmp(op, "java_call") == 0) {
-                    // 16 KiB of args JSON, not 2 KiB: replaying a protocol dispatcher means handing it
-                    // the payload the target itself used (Bridge.entry's signing input is ~1.5 KB, and
-                    // as {"$bytesHex":…} it doubles). A 2 KiB buffer truncated it mid-string and the
-                    // reply was "unterminated JSON string" — a parser error that reads like bad input.
-                    static char jargs[16384];
-                    char jcls[256] = "", jmethod[128] = "", jparams[512] = "", jfield[128] = "";
-                    char jdetach[8] = "";
-                    json_get_str(line, "className", jcls, sizeof(jcls));
-                    json_get_str(line, "method", jmethod, sizeof(jmethod));
-                    json_get_str(line, "params", jparams, sizeof(jparams));
-                    json_get_str(line, "field", jfield, sizeof(jfield));
-                    json_get_str(line, "args", jargs, sizeof(jargs));
-                    json_get_str(line, "detach", jdetach, sizeof(jdetach));
-                    int jdet = (strcmp(jdetach, "true") == 0 || strcmp(jdetach, "1") == 0);
-                    cmd_java_call(fd, id, jcls, jmethod, jparams, jfield, jargs, jdet);
-                } else if (strcmp(op, "java_call_result") == 0) {
-                    cmd_java_call_result(fd, id, (int)json_get_num(line, "callId"));
-                } else if (strcmp(op, "hw_watch") == 0) {
-                    // Hardware watchpoint: either an absolute address now, or "arm when native hook
-                    // N returns" (the only moment a function's output buffer is both known and
-                    // live). One shot per arm; the hit is served by action:"status".
-                    char hact[16] = "", haddr[32] = "", hmode[8] = "", hbody[4096] = "", hspec[32] = "";
-                    json_get_str(line, "action", hact, sizeof(hact));
-                    json_get_str(line, "addr", haddr, sizeof(haddr));
-                    json_get_str(line, "mode", hmode, sizeof(hmode));
-                    json_get_str(line, "spec", hspec, sizeof(hspec));
-                    long long hlen = json_get_num(line, "len");
-                    long long hslot = json_get_num(line, "slot");
-                    long long hhook = json_get_num(line, "hookId");
-                    char hidj[64];
-                    json_escape(id, hidj, sizeof(hidj));
-                    if (strcmp(hact, "after") == 0) {
-                        adh_hw_watch_config_after((int)hhook, hspec, hbody, sizeof(hbody));
-                    } else {
-                        adh_hw_watch_cmd(hact, haddr, (int)(hlen > 0 ? hlen : 8), hmode, (int)hslot,
-                                         hbody, sizeof(hbody));
-                    }
-                    char hresp[4300];
-                    snprintf(hresp, sizeof(hresp),
-                             "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"hw_watch\",\"result\":%s}\n",
-                             hidj, hbody);
-                    send_line(fd, hresp);
-                } else if (strcmp(op, "native_hook") == 0) {
-                    char naction[16] = "", nmode[16] = "", nmodule[128] = "", nsymbol[160] = "", naddr[32] = "";
-                    char nskip[8] = "", nreturn[64] = "", nargvalue[64] = "";
-                    json_get_str(line, "action", naction, sizeof(naction));
-                    json_get_str(line, "mode", nmode, sizeof(nmode));
-                    json_get_str(line, "module", nmodule, sizeof(nmodule));
-                    json_get_str(line, "symbol", nsymbol, sizeof(nsymbol));
-                    json_get_str(line, "addr", naddr, sizeof(naddr));
-                    json_get_str(line, "skipOriginal", nskip, sizeof(nskip));
-                    json_get_str(line, "returnValue", nreturn, sizeof(nreturn));
-                    json_get_str(line, "argValue", nargvalue, sizeof(nargvalue));
-                    long long nid = json_get_num(line, "hookId");
-                    long long nargindex = json_get_num(line, "argIndex");
-                    int nskip_original = (strcmp(nskip, "true") == 0 || strcmp(nskip, "1") == 0);
-                    char nhard[8] = "";
-                    json_get_str(line, "hard", nhard, sizeof(nhard));
-                    int nhard_flag = (strcmp(nhard, "true") == 0 || strcmp(nhard, "1") == 0);
-                    char nscope[96] = "", nslotsrw[8] = "";
-                    json_get_str(line, "scope", nscope, sizeof(nscope));
-                    json_get_str(line, "slotsWritable", nslotsrw, sizeof(nslotsrw));
-                    long long nsites = json_get_num(line, "sites");
-                    // Clamp instead of dropping a too-large request back to the default: silently
-                    // installing a different number than asked for is exactly what this tool must not do.
-                    int nsites_flag = nsites > 64 ? 64 : (nsites > 0 ? (int)nsites : 0);
-                    // Accept a JSON boolean too: the daemon sends the string "true"/"false", but a
-                    // direct HTTP caller may send a real boolean, and silently treating that as
-                    // false would install less than the caller asked for.
-                    int slots_writable_flag = (strcmp(nslotsrw, "true") == 0 || strcmp(nslotsrw, "1") == 0) ? 1 : 0;
-                    if (strstr(line, "\"slotsWritable\":true") != NULL) slots_writable_flag = 1;
-                    // Opt-in per-hook caller chain (x30 + x29 walk) for the host backtrace tool.
-                    char nbt[8] = "";
-                    json_get_str(line, "backtrace", nbt, sizeof(nbt));
-                    int backtrace_flag = (strcmp(nbt, "true") == 0 || strcmp(nbt, "1") == 0) ? 1 : 0;
-                    if (strstr(line, "\"backtrace\":true") != NULL) backtrace_flag = 1;
-                    // Per-hook event throttle (v4.48): at most one event per window, so a hot site
-                    // (read/write/futex) cannot flood the ring. Absent or negative means off
-                    // (json_get_num answers -1 for a missing key); a too-large window is clamped to
-                    // the same ceiling the agent applies, and status echoes the effective value.
-                    long long nthrottle = json_get_num(line, "throttleMs");
-                    int nthrottle_ms = nthrottle > ADH_NATIVE_THROTTLE_MAX_MS ? ADH_NATIVE_THROTTLE_MAX_MS
-                                       : (nthrottle > 0 ? (int)nthrottle : 0);
-                    // Hit-time windows (mem before the call, memAfter after it), the pointer write
-                    // and the errno neutralization: parsed here, validated again by the install.
-                    char nmem[256] = "", nafter[64] = "", nwritehex[600] = "", nfilter[48] = "";
-                    json_get_str(line, "mem", nmem, sizeof(nmem));
-                    json_get_str(line, "memAfter", nafter, sizeof(nafter));
-                    json_get_str(line, "writeHex", nwritehex, sizeof(nwritehex));
-                    json_get_str(line, "filter", nfilter, sizeof(nfilter));
-                    long long nwreg = json_get_num(line, "writeReg");
-                    long long nwoff = json_get_num(line, "writeOff");
-                    long long nerrno = json_get_num(line, "errno");
-                    // In-hook trace (v117): 0/absent = off, so an old daemon's payload installs
-                    // exactly as before. The install validates the range and the register name.
-                    long long ntrinsns = json_get_num(line, "traceInsns");
-                    char ntrfrom[8] = "";
-                    json_get_str(line, "traceFrom", ntrfrom, sizeof(ntrfrom));
-                    char ntrwatch[48] = "";
-                    json_get_str(line, "traceWatch", ntrwatch, sizeof(ntrwatch));
-                    long long nmaxevents = json_get_num(line, "maxEvents");
-                    long long nsample = json_get_num(line, "sampleEvery");
-                    long long ntid = json_get_num(line, "tid");
-                    char ncaller[32] = "";
-                    json_get_str(line, "returnAddress", ncaller, sizeof(ncaller));
-                    // Keep wide values invalid instead of wrapping them into a different valid
-                    // setting. Missing numeric keys answer -1; defaults preserve old callers.
-                    int max_events = nmaxevents == -1 ? 0 :
-                                     (nmaxevents >= 0 && nmaxevents <= ADH_NATIVE_EVENT_LIMIT_MAX ? (int)nmaxevents : -1);
-                    int sample_every = nsample == -1 ? 1 :
-                                       (nsample >= 1 && nsample <= ADH_NATIVE_EVENT_LIMIT_MAX ? (int)nsample : -1);
-                    int tid_filter = ntid == -1 ? 0 : (ntid >= 0 && ntid <= 2147483647 ? (int)ntid : -1);
-                    cmd_native_hook(fd, id, naction, nmode, nmodule, nsymbol, naddr, nskip_original,
-                                    nreturn, nargindex, nargvalue, nid, nhard_flag, nsites_flag,
-                                    nscope, slots_writable_flag, backtrace_flag, nthrottle_ms,
-                                    nmem, (int)nwreg, (int)(nwoff > 0 ? nwoff : 0), nwritehex,
-                                    (int)(nerrno > 0 ? nerrno : 0), nafter, nfilter,
-                                    (int)(ntrinsns > 0 ? ntrinsns : 0), ntrfrom, ntrwatch,
-                                    max_events, sample_every, tid_filter, ncaller);
-                } else if (strcmp(op, "native_call") == 0) {
-                    char cmodule[128] = "", csymbol[160] = "", caddr[32] = "", cargs[256] = "";
-                    json_get_str(line, "module", cmodule, sizeof(cmodule));
-                    json_get_str(line, "symbol", csymbol, sizeof(csymbol));
-                    json_get_str(line, "addr", caddr, sizeof(caddr));
-                    json_get_str(line, "args", cargs, sizeof(cargs));
-                    adh_cmd_native_call(fd, id, cmodule, csymbol, caddr, cargs);
-                } else if (strcmp(op, "got_enum") == 0) {
-                    char gmodule[128] = "", gfilter[160] = "";
-                    json_get_str(line, "module", gmodule, sizeof(gmodule));
-                    json_get_str(line, "filter", gfilter, sizeof(gfilter));
-                    cmd_got_enum(fd, id, gmodule, gfilter);
-                } else if (strcmp(op, "stealth") == 0) {
-                    char saction[16] = "";
-                    json_get_str(line, "action", saction, sizeof(saction));
-                    adh_cmd_stealth(fd, id, saction);
-                } else if (strcmp(op, "javahook_probe") == 0) {
-                    cmd_javahook_probe(fd, id);
-                } else if (strcmp(op, "gothook_selftest") == 0) {
-                    adh_cmd_gothook_selftest(fd, id);
-                } else if (strcmp(op, "module_watch") == 0) {
-                    // The dlopen watch was implemented and documented but never WIRED: the daemon's
-                    // module_watch tool called this op and got "unknown op" back, so the MCP tool was
-                    // dead while docs/mcp-tools.md advertised it (v87 caught it). Both directions of the
-                    // manifest (this branch and ADH_AGENT_OPS) are asserted by agent_caps.test.ts.
-                    char waction[16] = "";
-                    json_get_str(line, "action", waction, sizeof(waction));
-                    adh_cmd_module_watch(fd, id, waction);
-                } else if (strcmp(op, "java_capture") == 0) {
-#ifdef ADH_HAVE_LSPLANT
-                    adh_cmd_java_capture(fd, id, line);
-#else
-                    char idj[128], out[256]; json_escape(id,idj,sizeof(idj));
-                    snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"java_capture\",\"ok\":false,\"error\":\"JAVA_BACKEND_UNAVAILABLE\"}",idj);send_line(fd,out);
-#endif
-                } else if (strcmp(op, "capture_methods") == 0) {
-                    adh_cmd_capture_methods(fd, id, line);
-                } else if (strcmp(op, "capture_policy") == 0) {
-                    char flags[64]="",action[16]="",idj[128];json_get_str(line,"families",flags,sizeof(flags));json_get_str(line,"action",action,sizeof(action));json_escape(id,idj,sizeof(idj));
-                    int valid=strlen(flags)==27;
-                    const char *keys="dhsatey";for(int i=0;i<7&&valid;i++)if(flags[i*4]!=keys[i]||flags[i*4+1]!='='||(flags[i*4+2]!='0'&&flags[i*4+2]!='1')||(i<6&&flags[i*4+3]!=','))valid=0;
-                    if(strcmp(action,"status")==0)valid=1;else if(valid){extern void adh_agent_set_policy(const char*);adh_agent_set_policy(flags);}
-                    char reply[256];snprintf(reply,sizeof(reply),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_policy\",\"ok\":%s,\"policy\":\"%s\"}",idj,valid?"true":"false",g_policy[0]?g_policy:"d=1,h=1,s=1,a=1,t=1,e=1,y=0");send_line(fd,reply);
-                } else if (strcmp(op, "capture_start") == 0) {
-                    char cmod[64] = "", fmod[64] = "", smod[512] = "";
-                    json_get_str(line, "cryptoModule", cmod, sizeof(cmod));
-                    json_get_str(line, "fileModule", fmod, sizeof(fmod));
-                    json_get_str(line, "sysModule", smod, sizeof(smod));
-                    adh_cmd_capture_start(fd, id, cmod, fmod, smod);
-                } else if (strcmp(op, "capture_drain") == 0) {
-                    adh_cmd_capture_drain(fd, id);
-                } else if (strcmp(op, "capture_stop") == 0) {
-                    adh_cmd_capture_stop(fd, id);
-                } else if (strcmp(op, "trigger") == 0) {
-                    char tcls[200] = "", tm[80] = "";
-                    json_get_str(line, "className", tcls, sizeof(tcls));
-                    json_get_str(line, "method", tm, sizeof(tm));
-                    long long lv = json_get_num(line, "level");
-                    adh_cmd_trigger(fd, id, tcls, tm, lv > 0 ? (int)lv : 1);
-                } else if (strcmp(op, "load_so") == 0) {
-                    char lpath[400] = "", lsym[96] = "";
-                    json_get_str(line, "path", lpath, sizeof(lpath));
-                    json_get_str(line, "symbol", lsym, sizeof(lsym));
-                    adh_cmd_load_so(fd, id, lpath, lsym);
-                } else if (strcmp(op, "file_probe") == 0) {
-                    adh_cmd_file_probe(fd, id);
-                } else if (strcmp(op, "qbdi_trace") == 0) {
-                    char sl[64] = "", sy[80] = "", targs[256] = "", taddr[40] = "";
-                    json_get_str(line, "symLib", sl, sizeof(sl));
-                    json_get_str(line, "symbol", sy, sizeof(sy));
-                    json_get_str(line, "args", targs, sizeof(targs));
-                    json_get_str(line, "addr", taddr, sizeof(taddr));
-                    char paged[8] = ""; json_get_str(line, "paged", paged, sizeof(paged));
-                    adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
-                        strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
-                        (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"));
-                } else if (strcmp(op, "qbdi_read") == 0) {
-                    char release[8] = ""; json_get_str(line, "release", release, sizeof(release));
-                    adh_cmd_qbdi_read(fd, id, (unsigned long long)json_get_num(line, "traceId"),
-                        (int)json_get_num(line, "offset"), (int)json_get_num(line, "limit"), strcmp(release, "true") == 0);
-                } else if (strcmp(op, "compat_probe") == 0) {
-                    adh_cmd_compat_probe(fd, id);
-                } else if (strcmp(op, "object_inspect") == 0) {
-                    char cls[160] = "", fld[64] = "";
-                    json_get_str(line, "className", cls, sizeof(cls));
-                    json_get_str(line, "field", fld, sizeof(fld));
-                    adh_cmd_object_inspect(fd, id, cls, fld);
-                } else if (strcmp(op, "object_set") == 0) {
-                    char scls[256] = "", sholder[128] = "", sfield[128] = "", svalue[512] = "";
-                    json_get_str(line, "className", scls, sizeof(scls));
-                    json_get_str(line, "field", sholder, sizeof(sholder));
-                    json_get_str(line, "targetField", sfield, sizeof(sfield));
-                    json_get_str(line, "value", svalue, sizeof(svalue));
-                    // json_get_str truncates silently, and writing a TRUNCATED value into a live
-                    // target while reporting ok:true is worse than refusing: a full buffer means the
-                    // parser had to cut it, so fail loud instead.
-                    if (strlen(scls) >= sizeof(scls) - 1 || strlen(sholder) >= sizeof(sholder) - 1 ||
-                        strlen(sfield) >= sizeof(sfield) - 1 || strlen(svalue) >= sizeof(svalue) - 1) {
-                        char idj[64]; json_escape(id, idj, sizeof(idj));
-                        char e[192];
-                        snprintf(e, sizeof(e),
-                                 "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_set\",\"ok\":false,"
-                                 "\"error\":\"argument too long (the parser would have truncated it)\"}\n", idj);
-                        send_line(fd, e);
-                    } else {
-                        adh_cmd_object_set(fd, id, scls, sholder, sfield, svalue);
-                    }
-                } else if (strcmp(op, "object_invoke") == 0) {
-                    char cls[160] = "", fld[64] = "", mth[64] = "";
-                    json_get_str(line, "className", cls, sizeof(cls));
-                    json_get_str(line, "field", fld, sizeof(fld));
-                    json_get_str(line, "method", mth, sizeof(mth));
-                    adh_cmd_object_invoke(fd, id, cls, fld, mth);
-                } else if (strcmp(op, "art_dexfiles") == 0) {
-                    adh_cmd_art_dexfiles(fd, id);
-                } else if (strcmp(op, "list_dir") == 0) {
-                    char path[2048] = ""; json_get_str(line, "path", path, sizeof(path));
-                    cmd_list_dir(fd, id, path);
-                } else if (strcmp(op, "read_file") == 0) {
-                    char path[2048] = ""; json_get_str(line, "path", path, sizeof(path));
-                    cmd_read_file(fd, id, path);
-                } else if (strcmp(op, "scan_magic") == 0) {
-                    char lo[24] = "", hi[24] = "";
-                    json_get_str(line, "minAddr", lo, sizeof(lo));
-                    json_get_str(line, "maxAddr", hi, sizeof(hi));
-                    cmd_scan_magic(fd, id, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
-                } else if (strcmp(op, "mem_backend") == 0) {
-                    char mb[32] = ""; json_get_str(line, "backend", mb, sizeof(mb));
-                    cmd_mem_backend(fd, id, mb);
-                } else if (strcmp(op, "search") == 0) {
-                    char pat[520] = "", lo[24] = "", hi[24] = "";
-                    json_get_str(line, "pat", pat, sizeof(pat));
-                    json_get_str(line, "minAddr", lo, sizeof(lo));
-                    json_get_str(line, "maxAddr", hi, sizeof(hi));
-                    long long lim = json_get_num(line, "limit");
-                    cmd_search(fd, id, pat, (int)lim, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
-                } else if (strcmp(op, "frame_echo") == 0) {
-                    cmd_frame_echo(fd, id, line);
-                } else if (strcmp(op, "ping") == 0) {
-                    char idj[64]; json_escape(id, idj, sizeof(idj));
-                    char pong[128];
-                    snprintf(pong, sizeof(pong), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"ping\",\"ok\":true}\n", idj);
-                    send_line(fd, pong);
-                }
-            }
-        }
+        int rc = adh_command_dispatch(fd, line, 0);
         free(line);
+        if (rc < 0) break;
     }
 }
 

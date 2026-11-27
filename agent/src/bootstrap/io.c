@@ -111,11 +111,60 @@ int send_all(int fd, const char *s, size_t len) {
 // (WS-C capture batch, chunked dump).
 static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// The opt-in local control stream has exactly one writer, never a capture
+// producer. Its bounds and error state are scoped to that connection/thread,
+// NOT to all sockets: a stalled legacy Host must not starve local results.
+static __thread int g_single_fd = -1;
+static __thread size_t g_single_max;
+static __thread int g_single_timeout_ms;
+static __thread int g_single_failed;
+
+void adh_frame_single_writer_begin(int fd, size_t max_out, int timeout_ms) {
+    g_single_fd = fd;
+    g_single_max = max_out;
+    g_single_timeout_ms = timeout_ms;
+    g_single_failed = 0;
+}
+int adh_frame_single_writer_end(void) {
+    int failed = g_single_failed;
+    g_single_fd = -1;
+    return failed ? -1 : 0;
+}
+static int send_single(int fd, const char *data, size_t size, long long deadline) {
+    size_t off = 0;
+    while (off < size) {
+        long long left = deadline - now_ns();
+        if (left <= 0) return -1;
+        struct pollfd p = { .fd = fd, .events = POLLOUT };
+        int rc = poll(&p, 1, (int)((left + 999999) / 1000000));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0 || !(p.revents & POLLOUT)) return -1;
+        ssize_t n = send(fd, data + off, size - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
 int send_frame(int fd, unsigned char type, const char *payload, size_t len) {
+    if (fd == g_single_fd &&
+        (g_single_failed || type != FRAME_JSON || len > g_single_max)) {
+        g_single_failed = 1;
+        shutdown(fd, SHUT_RDWR);
+        return -1;
+    }
     unsigned char hdr[5];
     hdr[0] = (unsigned char)(len >> 24); hdr[1] = (unsigned char)(len >> 16);
     hdr[2] = (unsigned char)(len >> 8);  hdr[3] = (unsigned char)(len & 0xff);
     hdr[4] = type;
+    if (fd == g_single_fd) {
+        long long deadline = now_ns() + (long long)g_single_timeout_ms * 1000000;
+        int rc = send_single(fd, (const char *)hdr, sizeof(hdr), deadline);
+        if (rc == 0 && len) rc = send_single(fd, payload, len, deadline);
+        if (rc != 0) { g_single_failed = 1; shutdown(fd, SHUT_RDWR); }
+        return rc;
+    }
     pthread_mutex_lock(&g_send_lock);
     int rc = send_all(fd, (const char *)hdr, 5);
     if (rc == 0 && len) rc = send_all(fd, payload, len);
