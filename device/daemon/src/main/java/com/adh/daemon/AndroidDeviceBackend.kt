@@ -25,8 +25,8 @@ import java.security.MessageDigest
 internal class AndroidDeviceBackend(
     private val context: Context,
     private val files: DeviceFiles,
+    private val scopes: ScopeDocuments = ScopeDocuments(File(AdhPaths.SCOPE_PATH), files),
 ) : DeviceBackend {
-    private val scopes = ScopeDocuments(File(AdhPaths.SCOPE_PATH), files)
     private val processes = ProcessCatalog()
     override fun validate(method: String, params: JSONObject) {
         DeviceArguments.validate(method, params)

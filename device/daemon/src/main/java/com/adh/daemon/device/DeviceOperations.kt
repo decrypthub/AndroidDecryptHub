@@ -12,7 +12,7 @@ internal fun interface DeviceBackend {
 }
 
 /** Single writer shared by authenticated Binder and RPC; device coordination, never analysis. */
-internal class DeviceOperations(val identity: DeviceIdentity, private val files: DeviceFiles, private val backend: DeviceBackend) {
+internal class DeviceOperations(val identity: DeviceIdentity, private val files: DeviceFiles, private val backend: DeviceBackend, private val allowedMethods: Set<String>? = null) {
     private val stateFile = File(files.directory, "operations.json")
     private val lock = Any()
     private var state: JSONObject
@@ -39,17 +39,23 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         .put("methods", JSONObject().also { methods -> DeviceRpc.READ_METHODS.filter { available(it) }.forEach { methods.put(it, "read") }; DeviceRpc.WRITE_METHODS.filter { available(it) }.forEach { methods.put(it, "write") } })
         .put("transports", JSONObject().put("usb", true).put("lanTls", network != null))
         .put("unsupported", JSONObject().put("agent.request.write", "M1 is read-only; controller lease is not implemented").put("agent.events", "no independent consumer; POP/drain operations are not exposed").put("agent.hook", "controller ownership not implemented").put("agent.trace", "controller ownership not implemented").put("diagnostics", "legacy ADB-only; no LAN fallback").put("fs", "root filesystem not migrated; Agent reads are app-privileged only").put("root.helper", "not migrated").put("shell", "no arbitrary remote root shell").put("reboot", "Manager-only").put("bulk", "not implemented"))
-    private fun available(method: String) = if (method.startsWith("agent.")) agents != null else if(method.startsWith("early.")||method.startsWith("hooks.migration."))hookCache!=null else method !in setOf("lan.status", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke") || network != null
+    private fun enabled(method: String) { if (allowedMethods != null && method !in allowedMethods) throw DeviceFault("UNSUPPORTED_METHOD", "method is not enabled in this device domain; nothing dispatched") }
+    private fun available(method: String): Boolean {
+        if (allowedMethods != null && method !in allowedMethods) return false
+        return if (method.startsWith("agent.")) agents != null else if(method.startsWith("early.")||method.startsWith("hooks.migration."))hookCache!=null else method !in setOf("lan.status", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke") || network != null
+    }
     private fun execute(method: String, params: JSONObject,sourceGrant:String?=null): JSONObject = if (method.startsWith("agent.")) (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent local routing is not configured")).execute(method, params) else if(method in(hookCache?.methods?:emptySet()))hookCache!!.execute(method,params,sourceGrant)else if (method in (network?.methods ?: emptySet())) network!!.execute(method, params) else backend.execute(method, params)
     fun read(method: String, params: JSONObject = JSONObject(), authorize: () -> Unit = {}): JSONObject {
         // Bulk package metadata does not touch the operation ledger. Keep it out
         // of the writer lock so icon/catalog traffic cannot block scope or control.
         if (method in setOf("legacy.icon", "applications.icon", "applications.list")) {
             authorize()
+            enabled(method)
             return execute(method, params).put("stateRevision", revision())
         }
         return synchronized(lock) {
             authorize()
+            enabled(method)
             when (method) {
                 "device.info" -> identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
                 "device.capabilities" -> capabilities().put("stateRevision", revision())
@@ -73,6 +79,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     }
     fun write(method: String, params: JSONObject, operationId: String, expectedRevision: Long, actor: String, budgetMs: Long, receivedAt: Long = System.nanoTime(), authorize: () -> Unit = {},sourceGrant:String?=null): JSONObject = synchronized(lock) {
         authorize()
+        enabled(method)
         if (method.startsWith("agent.")) throw DeviceFault("UNSUPPORTED_METHOD", "M1 does not expose Agent writes; nothing dispatched")
         require(Regex("[A-Za-z0-9_-]{1,128}").matches(operationId))
         if (storageUnavailable) throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "ledger persistence failed; writes disabled until inspected restart")

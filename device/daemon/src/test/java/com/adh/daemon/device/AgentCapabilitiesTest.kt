@@ -214,4 +214,17 @@ class AgentCapabilitiesTest {
         assertEquals(1, calls.get())
         assertEquals("succeeded", operations.read("operations.get", JSONObject().put("operationId", "sdk-timeout-1")).getString("state"))
     }
+
+    @Test fun isolatedMethodRestrictionRejectsReadsAndWritesBeforeBackendOrJournalReservation() {
+        val dir = Files.createTempDirectory("adh-runtime-restricted-").toFile()
+        val identity = DeviceIdentity(DeviceFiles(dir), boot)
+        var calls = 0
+        val operations = DeviceOperations(identity, DeviceFiles(dir), DeviceBackend { _, _ -> calls++; JSONObject() }, setOf("device.info", "device.capabilities", "device.state"))
+        val methods = operations.capabilities().getJSONObject("methods")
+        assertEquals(setOf("device.info", "device.capabilities", "device.state"), methods.keys().asSequence().toSet())
+        val read = runCatching { operations.read("applications.list") }.exceptionOrNull() as DeviceFault
+        val write = runCatching { operations.write("scope.patch", JSONObject(), "never-dispatched", 0, "operator", 1000) }.exceptionOrNull() as DeviceFault
+        assertEquals("UNSUPPORTED_METHOD", read.code); assertEquals("UNSUPPORTED_METHOD", write.code)
+        assertEquals(0, calls); assertEquals(0L, operations.revision())
+    }
 }
