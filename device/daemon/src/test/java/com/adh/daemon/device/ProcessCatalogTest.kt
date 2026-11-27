@@ -34,6 +34,21 @@ class ProcessCatalogTest {
     }
 
     @Test
+    fun `exact Agent identity includes UID and kernel starttime and supports secondary process`() {
+        val root = proc()
+        liveProcess(root, 100, comm = "$pkg:worker", start = 9003)
+        val row = ProcessCatalog(root).identity(100)
+        assertEquals(100, row.getInt("pid"))
+        assertEquals(10210, row.getInt("uid"))
+        assertEquals("9003", row.getString("starttimeTicks"))
+        assertEquals(pkg, row.getString("package"))
+        assertEquals("$pkg:worker", row.getString("process"))
+        File(root, "100/status").writeText(status(null))
+        assertEquals("IDENTITY_UNVERIFIED", (runCatching { ProcessCatalog(root).identity(100) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("TARGET_NOT_FOUND", (runCatching { ProcessCatalog(root).identity(101) }.exceptionOrNull() as DeviceFault).code)
+    }
+
+    @Test
     fun `a process that exits during the scan is skipped, not counted as unknown`() {
         val root = proc()
         liveProcess(root, 100)

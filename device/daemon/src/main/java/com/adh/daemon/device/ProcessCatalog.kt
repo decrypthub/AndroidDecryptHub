@@ -19,6 +19,35 @@ internal fun processVanished(error: Exception): Boolean {
 }
 
 internal class ProcessCatalog(private val proc: File = File("/proc")) {
+    /** Exact, bounded generation check for a single Agent; never infer identity from a PID. */
+    fun identity(pid: Int): JSONObject {
+        require(pid > 0)
+        val dir = File(proc, pid.toString())
+        return try {
+            val command = File(dir, "cmdline").inputStream().use { input ->
+                val bytes = ByteArray(4096)
+                val count = input.read(bytes)
+                require(count in 1 until bytes.size) { "process command is missing or truncated" }
+                String(bytes, 0, count, Charsets.UTF_8).substringBefore('\u0000')
+            }
+            require(command.isNotBlank())
+            val stat = File(dir, "stat").readText()
+            require(stat.length <= 64 * 1024 && stat.startsWith("$pid ("))
+            val fields = stat.substring(stat.lastIndexOf(')') + 2).trim().split(Regex("\\s+"))
+            val start = fields[19]
+            require(Regex("[0-9]{1,24}").matches(start))
+            val status = File(dir, "status").readText()
+            require(status.length <= 64 * 1024)
+            val uid = status.lineSequence().first { it.startsWith("Uid:") }.substringAfter(':').trim().split(Regex("\\s+"))[0].toInt()
+            require(uid >= 0)
+            JSONObject().put("pid", pid).put("uid", uid).put("starttimeTicks", start)
+                .put("process", command).put("package", command.substringBefore(':'))
+        } catch (error: Exception) {
+            if (processVanished(error)) throw DeviceFault("TARGET_NOT_FOUND", "Agent process exited before dispatch")
+            throw DeviceFault("IDENTITY_UNVERIFIED", "cannot verify exact Agent process generation")
+        }
+    }
+
     fun list(packageName: String, offset: Int = 0, limit: Int = 200): JSONObject {
         val rows = mutableListOf<JSONObject>()
         var inaccessible = 0

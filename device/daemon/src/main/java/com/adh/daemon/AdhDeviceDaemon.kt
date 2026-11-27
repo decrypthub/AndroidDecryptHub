@@ -15,6 +15,10 @@ import com.adh.daemon.device.DeviceNetwork
 import com.adh.daemon.device.HookPlanCache
 import com.adh.daemon.device.ScopeDocuments
 import com.adh.daemon.device.EarlyPlanBroker
+import com.adh.daemon.device.AgentCapabilities
+import com.adh.daemon.device.AndroidAgentConnector
+import com.adh.daemon.device.AndroidAgentPackageVerifier
+import com.adh.daemon.device.ProcessCatalog
 import android.system.Os
 
 object AdhDeviceDaemon {
@@ -48,6 +52,7 @@ object AdhDeviceDaemon {
         domainLock = checkNotNull(lockChannel.tryLock()) { "another device domain instance owns this installation" }
         val identity = DeviceIdentity(files, File("/proc/sys/kernel/random/boot_id").readText().trim())
         val operations = DeviceOperations(identity, files, AndroidDeviceBackend(context, files))
+        AgentCapabilities(operations, ScopeDocuments(File(AdhPaths.SCOPE_PATH), files), ProcessCatalog(), AndroidAgentConnector(), AndroidAgentPackageVerifier(context))
         network = DeviceNetwork(operations, files) // default disabled; restore only explicitly saved TLS configuration
         val cache=HookPlanCache(operations,files,ScopeDocuments(File(AdhPaths.SCOPE_PATH),files),AndroidHookBinding(context))
         runCatching{earlyBroker=EarlyPlanBroker(cache)}.onFailure{Log.e(TAG,"early broker unavailable; cache delivery disabled",it)}

@@ -1,0 +1,45 @@
+package com.adh.daemon.device
+
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.os.Process
+import com.adh.core.AgentFrame
+import com.adh.core.AgentRuntime
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** Direct phone-local Agent transport. Never opens a Host connection or runs a shell. */
+internal class AndroidAgentConnector : AgentConnector {
+    override fun connect(process: JSONObject, timeoutMs: Int): AgentConnection {
+        check(Process.myUid() == Process.ROOT_UID) { "Agent local transport requires root" }
+        require(timeoutMs in 1..AgentRuntime.REQUEST_BUDGET_MS)
+        val socket = LocalSocket()
+        // LocalSocket connect and writes do not have a portable Android per-operation timeout.
+        // Close the entire connection at the wall-clock deadline; never reconnect or replay.
+        val deadline = deadlines.schedule({ runCatching { socket.close() } }, timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        try {
+            val name = AgentRuntime.socketName(process.getInt("pid"), process.getString("starttimeTicks"))
+            socket.connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
+            val peer = socket.peerCredentials
+            if (peer.pid != process.getInt("pid") || peer.uid != process.getInt("uid")) throw DeviceFault("TARGET_CHANGED", "Agent socket kernel peer identity differs")
+            socket.soTimeout = timeoutMs
+            val hello = AgentFrame.read(socket.inputStream, AgentFrame.MAX_REQUEST_BYTES)
+            return object : AgentConnection {
+                override val hello = hello
+                override fun request(command: JSONObject): JSONObject {
+                    val limit = hello.getJSONObject("limits").getInt("maxRequestBytes")
+                    AgentFrame.write(socket.outputStream, command, minOf(limit, AgentFrame.MAX_REQUEST_BYTES))
+                    return AgentFrame.read(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), AgentFrame.MAX_RESPONSE_BYTES))
+                }
+                override fun close() { deadline.cancel(false); socket.close() }
+            }
+        } catch (error: Exception) {
+            deadline.cancel(false); runCatching { socket.close() }; throw error
+        }
+    }
+
+    companion object {
+        private val deadlines = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "adh-agent-deadlines").apply { isDaemon = true } }
+    }
+}

@@ -40,6 +40,37 @@ object DeviceRpcFixture {
             }
         }
         val operations = DeviceOperations(identity, files, backend)
+        // Synthetic runtime endpoints only for Host/SDK contract tests. Android transport
+        // and peer credentials remain a separate real-device gate.
+        val runtimePackage = "com.adh.runtime.fixture"
+        val runtimeProc = File(root, "runtime-proc").apply { mkdirs() }
+        for (pid in listOf(42001, 42002)) {
+            val directory = File(runtimeProc, pid.toString()).apply { mkdirs() }
+            val name = if (pid == 42001) runtimePackage else "$runtimePackage:worker"
+            File(directory, "cmdline").writeText("$name\u0000")
+            File(directory, "stat").writeText("$pid (runtime fixture) S 1 $pid $pid 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 ${123456789L + pid - 42001} 0 0\n")
+            File(directory, "status").writeText("Uid:\t10101\t10101\t10101\t10101\n")
+        }
+        AgentCapabilities(operations, scopes, ProcessCatalog(runtimeProc), AgentConnector { process, _ ->
+            val hello = JSONObject(process.toString()).put("t", "runtimeHello").put("protocol", com.adh.core.AgentRuntime.PROTOCOL)
+                .put("agentInstanceId", if (process.getInt("pid") == 42001) "a".repeat(32) else "b".repeat(32))
+                .put("readOps", org.json.JSONArray(com.adh.core.AgentRuntime.READ_OPS.sorted()))
+                .put("limits", JSONObject().put("maxRequestBytes", com.adh.core.AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", com.adh.core.AgentFrame.MAX_RESPONSE_BYTES))
+            object : AgentConnection {
+                override val hello = hello
+                override fun request(command: JSONObject): JSONObject {
+                    val reply = JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", command.getString("op")).put("ok", true).put("synthetic", true)
+                    when (command.getString("op")) {
+                        "maps" -> reply.put("maps", org.json.JSONArray().put(JSONObject().put("start", "0x1000").put("end", "0x2000").put("perms", "r--p").put("path", "synthetic-fixture")))
+                        "read" -> reply.put("base64", java.util.Base64.getEncoder().encodeToString("synthetic runtime memory".toByteArray())).put("addr", command.getString("addr"))
+                        "list_dir" -> reply.put("entries", org.json.JSONArray())
+                        "read_file" -> reply.put("base64", java.util.Base64.getEncoder().encodeToString("synthetic fixture file".toByteArray()))
+                    }
+                    return reply
+                }
+                override fun close() {}
+            }
+        }, AgentPackageVerifier { name, uid -> if (name != runtimePackage || uid != 10101) throw DeviceFault("TARGET_DENIED", "synthetic UID is not attributed") })
         cache=HookPlanCache(operations,files,scopes,HookBindingProbe { name ->
             val bindingFile=File(root,"hook-binding.json")
             if(bindingFile.exists())JSONObject(bindingFile.readText()) else JSONObject().put("package",name).put("uid",10001).put("versionCode","1").put("signers",org.json.JSONArray().put("b".repeat(64))).put("source",org.json.JSONArray().put(JSONObject().put("path","fixture.apk").put("size",100).put("inode",1).put("mtime",1))).put("agentSha256","a".repeat(64)).put("earlySupported",true)
