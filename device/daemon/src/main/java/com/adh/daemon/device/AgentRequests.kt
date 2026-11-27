@@ -1,6 +1,7 @@
 package com.adh.daemon.device
 
 import com.adh.core.AgentRuntime
+import com.adh.core.AgentEvents
 import com.adh.core.PackageControl
 import org.json.JSONObject
 
@@ -20,16 +21,22 @@ internal object AgentRequests {
                 require(params.keys().asSequence().toSet() == setOf("package") && PackageControl.mayControl(params.getString("package")))
                 return
             }
-            require(method == "agent.request.read")
-            require(params.keys().asSequence().toSet() == setOf("target", "op", "args"))
+            val events = method == "agent.events.read"
+            require(method == "agent.request.read" || events)
+            require(params.keys().asSequence().toSet() == if (events) setOf("target", "afterSeq", "limit") else setOf("target", "op", "args"))
             val target = params.getJSONObject("target")
             require(target.keys().asSequence().toSet() == targetFields)
             for (key in targetFields - setOf("pid", "uid")) require(target.get(key) is String)
             java.util.UUID.fromString(target.getString("deviceId")); java.util.UUID.fromString(target.getString("bootId"))
             val pkg = target.getString("package"); val process = target.getString("process")
-            require(PackageControl.mayControl(pkg) && process.length <= 512 && (process == pkg || process.startsWith("$pkg:") && process.length > pkg.length + 1))
+            require(PackageControl.mayControl(pkg) && process.length <= 511 && (process == pkg || process.startsWith("$pkg:") && process.length > pkg.length + 1))
             require(integer(target.get("pid"), 1, Int.MAX_VALUE.toLong()) && integer(target.get("uid"), 0, Int.MAX_VALUE.toLong()))
             require(Regex("[0-9]{1,24}").matches(target.getString("starttimeTicks")) && Regex("[a-f0-9]{32}").matches(target.getString("agentInstanceId")))
+            if (events) {
+                AgentEvents.sequence(params.get("afterSeq"))
+                require(integer(params.get("limit"), 1, AgentEvents.MAX_PAGE.toLong()))
+                return
+            }
             val op = params.getString("op")
             if (op !in AgentRuntime.READ_OPS) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "operation is not part of the read-only runtime capability")
             val args = params.getJSONObject("args")

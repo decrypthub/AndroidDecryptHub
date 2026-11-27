@@ -56,9 +56,11 @@ object DeviceRpcFixture {
                 .put("agentInstanceId", if (process.getInt("pid") == 42001) "a".repeat(32) else "b".repeat(32))
                 .put("readOps", org.json.JSONArray(com.adh.core.AgentRuntime.READ_OPS.sorted()))
                 .put("limits", JSONObject().put("maxRequestBytes", com.adh.core.AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", com.adh.core.AgentFrame.MAX_RESPONSE_BYTES))
+            if (process.getInt("pid") == 42001) hello.put("events", com.adh.core.AgentEvents.descriptor())
             object : AgentConnection {
                 override val hello = hello
                 override fun request(command: JSONObject): JSONObject {
+                    if (command.getString("op") == com.adh.core.AgentEvents.OP) return SyntheticAgentEvents.reply(command)
                     val reply = JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", command.getString("op")).put("ok", true).put("synthetic", true)
                     when (command.getString("op")) {
                         "maps" -> reply.put("maps", org.json.JSONArray().put(JSONObject().put("start", "0x1000").put("end", "0x2000").put("perms", "r--p").put("path", "synthetic-fixture")))

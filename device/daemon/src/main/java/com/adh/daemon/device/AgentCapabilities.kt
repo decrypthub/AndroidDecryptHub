@@ -1,6 +1,7 @@
 package com.adh.daemon.device
 
 import com.adh.core.AgentFrame
+import com.adh.core.AgentEvents
 import com.adh.core.AgentRuntime
 import com.adh.core.ScopeJson
 import org.json.JSONArray
@@ -30,7 +31,7 @@ internal class AgentCapabilities(
     private val connector: AgentConnector,
     private val packages: AgentPackageVerifier,
 ) {
-    val methods = setOf("agent.routes", "agent.request.read")
+    val methods = setOf("agent.routes", "agent.request.read", "agent.events.read")
     init { operations.agents = this }
 
     fun execute(method: String, params: JSONObject): JSONObject {
@@ -38,6 +39,7 @@ internal class AgentCapabilities(
         return when (method) {
             "agent.routes" -> routes(params.getString("package"))
             "agent.request.read" -> request(params)
+            "agent.events.read" -> request(params, events = true)
             else -> throw DeviceFault("UNSUPPORTED_METHOD", "Agent write capability requires controller ownership and is not implemented")
         }
     }
@@ -47,7 +49,7 @@ internal class AgentCapabilities(
     }
 
     private fun metadata(): JSONObject = JSONObject().put("protocol", AgentRuntime.PROTOCOL).put("readOnly", true).put("writeSupported", false)
-        .put("unsupportedMethod", "agent.request.write").put("unsupportedReason", "controller lease and independent event delivery are not implemented; writes and POP queues are unavailable")
+        .put("unsupportedMethod", "agent.request.write").put("unsupportedReason", "controller lease is not implemented; writes and destructive POP queues are unavailable; events use a bounded stateless mirror")
         .put("maxRoutes", AgentRuntime.MAX_ROUTES).put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES)
 
     private fun verifyProcess(target: JSONObject): JSONObject {
@@ -81,8 +83,10 @@ internal class AgentCapabilities(
             limits.optLong("maxRequestBytes") !in 1..AgentFrame.MAX_REQUEST_BYTES.toLong() || limits.optLong("maxResponseBytes") !in 1..AgentFrame.MAX_RESPONSE_BYTES.toLong())
             throw DeviceFault("UNSUPPORTED_AGENT_PROTOCOL", "Agent frame limits are incompatible")
         val allowed = (0 until readOps.length()).map { readOps.getString(it) }.toSet().intersect(AgentRuntime.READ_OPS)
-        return JSONObject().put("target", JSONObject(actual.toString()).put("deviceId", operations.identity.deviceId).put("bootId", operations.identity.bootId).put("agentInstanceId", instance))
+        val route = JSONObject().put("target", JSONObject(actual.toString()).put("deviceId", operations.identity.deviceId).put("bootId", operations.identity.bootId).put("agentInstanceId", instance))
             .put("protocol", AgentRuntime.PROTOCOL).put("readOps", JSONArray(allowed.sorted())).put("limits", JSONObject(limits.toString())).put("writeSupported", false)
+        hello.optJSONObject("events")?.takeIf { AgentEvents.negotiated(it) }?.let { route.put("events", JSONObject(it.toString())) }
+        return route
     }
 
     private fun routes(pkg: String): JSONObject {
@@ -112,26 +116,39 @@ internal class AgentCapabilities(
             .put("totalProcesses", snapshot.getInt("total"))
     }
 
-    private fun request(params: JSONObject): JSONObject {
-        val target = params.getJSONObject("target"); val op = params.getString("op")
+    private fun request(params: JSONObject, events: Boolean = false): JSONObject {
+        val target = params.getJSONObject("target"); val op = if (events) AgentEvents.OP else params.getString("op")
         val actual = verifyProcess(target)
         try {
             connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
                 val route = hello(connection, actual, target.getString("agentInstanceId"))
-                val advertised = route.getJSONArray("readOps")
-                if ((0 until advertised.length()).none { advertised.getString(it) == op }) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Agent does not advertise this read capability")
+                if (events) {
+                    if (!route.has("events")) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Agent does not negotiate the stateless events extension")
+                } else {
+                    val advertised = route.getJSONArray("readOps")
+                    if ((0 until advertised.length()).none { advertised.getString(it) == op }) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Agent does not advertise this read capability")
+                }
                 verifyProcess(target) // after authenticated connection, immediately before command send
                 val id = UUID.randomUUID().toString()
                 val command = JSONObject().put("t", "cmd").put("id", id).put("op", op)
-                val args = params.getJSONObject("args")
+                val args = if (events) JSONObject().put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit")) else params.getJSONObject("args")
                 for (key in args.keys()) command.put(key, args.get(key))
                 command.put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") })
                 val reply = connection.request(command)
                 if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean)
                     throw DeviceFault("AGENT_INVALID_REPLY", "Agent reply does not match the dispatched read")
+                if (events) AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
                 verifyProcess(target) // never attribute a reply to a reused PID or revoked scope
-                return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentRuntime.PROTOCOL)
+                val result = JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentRuntime.PROTOCOL)
                     .put("response", reply).put("readOnly", true).put("writeSupported", false)
+                if (events) {
+                    result.put("ok", reply.getBoolean("ok"))
+                    if (!reply.getBoolean("ok")) {
+                        val code = (reply.opt("error") as? String)?.takeIf { Regex("[A-Z][A-Z0-9_]{0,63}").matches(it) } ?: "AGENT_REJECTED"
+                        result.put("code", code).put("error", "Agent event read rejected ($code)")
+                    }
+                }
+                return result
             }
         } catch (error: DeviceFault) { throw error }
         catch (_: java.net.SocketTimeoutException) { throw DeviceFault("AGENT_TIMEOUT", "Agent read exceeded budget; no retry or fallback") }

@@ -2,6 +2,7 @@ package com.adh.daemon.device
 
 import com.adh.core.AgentFrame
 import com.adh.core.AgentRuntime
+import com.adh.core.AgentEvents
 import com.adh.core.DeviceClient
 import com.adh.core.DeviceClientFault
 import com.adh.core.DeviceRpc
@@ -21,7 +22,7 @@ class AgentCapabilitiesTest {
     private val pkg = "com.adh.runtime.fixture"
     private val instance = "a".repeat(32)
     private val boot = "00000000-0000-4000-8000-000000000001"
-    private inner class Fixture {
+    private inner class Fixture(private val withEvents: Boolean = false) {
         val dir = Files.createTempDirectory("adh-runtime-unit-").toFile()
         val proc = File(dir, "proc").apply { mkdirs() }
         val processDir = File(proc, "42001").apply { mkdirs() }
@@ -36,6 +37,7 @@ class AgentCapabilitiesTest {
         var mutateHello: (JSONObject) -> Unit = {}
         var beforeReply: () -> Unit = {}
         var afterConnect: () -> Unit = {}
+        var mutateReply: (JSONObject) -> Unit = {}
         var packageAllowed = true
         val service: AgentCapabilities
         init {
@@ -46,6 +48,7 @@ class AgentCapabilitiesTest {
                 val hello = JSONObject(process.toString()).put("t", "runtimeHello").put("protocol", AgentRuntime.PROTOCOL)
                     .put("agentInstanceId", instance).put("readOps", JSONArray(AgentRuntime.READ_OPS.sorted()))
                     .put("limits", JSONObject().put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES))
+                if (withEvents) hello.put("events", AgentEvents.descriptor())
                 mutateHello(hello)
                 afterConnect()
                 object : AgentConnection {
@@ -56,7 +59,10 @@ class AgentCapabilitiesTest {
                         assertEquals(6, command.getJSONObject("target").length())
                         assertEquals(instance, command.getJSONObject("target").getString("agentInstanceId"))
                         beforeReply()
-                        return JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", command.getString("op")).put("ok", true).put("synthetic", true)
+                        val reply = if (command.getString("op") == AgentEvents.OP) SyntheticAgentEvents.reply(command) else
+                            JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", command.getString("op")).put("ok", true).put("synthetic", true)
+                        mutateReply(reply)
+                        return reply
                     }
                     override fun close() {}
                 }
@@ -70,6 +76,7 @@ class AgentCapabilitiesTest {
         fun allow(yes: Boolean = true) { File(dir, "scope.json").writeText(JSONObject().put("version", 2).put("mode", "allowlist").put("packages", JSONArray(if (yes) listOf(pkg) else emptyList<String>())).toString()) }
         fun routes() = operations.read("agent.routes", JSONObject().put("package", pkg))
         fun params() = JSONObject().put("target", routes().getJSONArray("routes").getJSONObject(0).getJSONObject("target")).put("op", "ping").put("args", JSONObject())
+        fun eventParams(afterSeq: String = "0", limit: Int = 1) = JSONObject().put("target", params().getJSONObject("target")).put("afterSeq", afterSeq).put("limit", limit)
         fun fault(code: String, action: () -> Unit) {
             val error = runCatching(action).exceptionOrNull()
             assertTrue("expected $code, got $error", error is DeviceFault)
@@ -243,5 +250,116 @@ class AgentCapabilitiesTest {
         val write = runCatching { operations.write("scope.patch", JSONObject(), "never-dispatched", 0, "operator", 1000) }.exceptionOrNull() as DeviceFault
         assertEquals("UNSUPPORTED_METHOD", read.code); assertEquals("UNSUPPORTED_METHOD", write.code)
         assertEquals(0, calls); assertEquals(0L, operations.revision())
+    }
+
+    @Test fun eventReadsAreRepeatableDedicatedAndDoNotConsumeOrChangeTheOperationLedger() {
+        val f = Fixture(withEvents = true)
+        val route = f.routes().getJSONArray("routes").getJSONObject(0)
+        assertTrue(AgentEvents.negotiated(route.getJSONObject("events")))
+        assertEquals("read", f.operations.capabilities().getJSONObject("methods").getString("agent.events.read"))
+        val args = f.eventParams()
+        val first = f.operations.read("agent.events.read", args)
+        val again = f.operations.read("agent.events.read", args)
+        assertTrue(first.getBoolean("ok")); assertTrue(first.getJSONObject("response").getBoolean("more"))
+        assertEquals(first.getJSONObject("response").getJSONArray("records").toString(), again.getJSONObject("response").getJSONArray("records").toString())
+        val next = f.operations.read("agent.events.read", f.eventParams("1"))
+        assertEquals("2", next.getJSONObject("response").getString("nextSeq")); assertFalse(next.getJSONObject("response").getBoolean("more"))
+        val empty = f.operations.read("agent.events.read", f.eventParams("2", 8))
+        assertEquals(0, empty.getJSONObject("response").getJSONArray("records").length())
+        assertEquals(4, f.dispatches); assertEquals(0L, f.operations.revision())
+    }
+
+    @Test fun invalidEventCursorsLimitsAndEnvelopeExtrasAreRejectedBeforeAnyConnection() {
+        val f = Fixture(withEvents = true); val base = f.eventParams(); f.connects = 0
+        for (after in listOf<Any>(0, 1.0, "00", "-1", "+1", "18446744073709551616", " 1"))
+            f.fault("INVALID_ARGUMENT") { f.operations.read("agent.events.read", JSONObject(base.toString()).put("afterSeq", after)) }
+        for (limit in listOf<Any>(0, 9, -1, 1.0, "1"))
+            f.fault("INVALID_ARGUMENT") { f.operations.read("agent.events.read", JSONObject(base.toString()).put("limit", limit)) }
+        for (key in listOf("target", "afterSeq", "limit")) {
+            val changed = JSONObject(base.toString()); changed.remove(key)
+            f.fault("INVALID_ARGUMENT") { f.operations.read("agent.events.read", changed) }
+        }
+        for (key in listOf("op", "args", "t", "id", "release"))
+            f.fault("INVALID_ARGUMENT") { f.operations.read("agent.events.read", JSONObject(base.toString()).put(key, "forbidden")) }
+        f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.request.read", JSONObject().put("target", base.getJSONObject("target")).put("op", AgentEvents.OP).put("args", JSONObject().put("afterSeq", "0").put("limit", 1))) }
+        assertEquals(0, f.connects); assertEquals(0, f.dispatches)
+    }
+
+    @Test fun absentOrMalformedEventsExtensionCannotBeInferredFromGenericReadOps() {
+        val old = Fixture(); val args = old.eventParams()
+        old.fault("UNSUPPORTED_AGENT_OPERATION") { old.operations.read("agent.events.read", args) }
+        assertEquals(0, old.dispatches)
+        val f = Fixture(withEvents = true); val params = f.eventParams()
+        for ((key, value) in listOf("protocol" to "adh.events/999", "mode" to "pop", "capacity" to 17, "maxPage" to 9, "op" to "capture_drain")) {
+            f.mutateHello = { it.getJSONObject("events").put(key, value) }
+            f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.events.read", params) }
+        }
+        assertEquals(0, f.dispatches)
+    }
+
+    @Test fun newRuntimeTargetProcessBoundaryIs511CharactersAcrossBothReadSurfaces() {
+        val f = Fixture(withEvents = true)
+        for ((method, params) in listOf("agent.request.read" to f.params(), "agent.events.read" to f.eventParams())) {
+            val target = params.getJSONObject("target")
+            target.put("process", "$pkg:" + "x".repeat(511 - pkg.length - 1))
+            AgentRequests.validate(method, params)
+            target.put("process", target.getString("process") + "x")
+            f.fault("INVALID_ARGUMENT") { AgentRequests.validate(method, params) }
+        }
+    }
+
+    @Test fun eventReadsKeepEveryTargetScopePackageAndGenerationFenceAndReplyCorrelation() {
+        val f = Fixture(withEvents = true); val params = f.eventParams(); f.connects = 0
+        val wrong = JSONObject(params.toString()); wrong.getJSONObject("target").put("uid", 10102)
+        f.fault("TARGET_CHANGED") { f.operations.read("agent.events.read", wrong) }; assertEquals(0, f.connects)
+        f.allow(false); f.fault("TARGET_DENIED") { f.operations.read("agent.events.read", params) }
+        f.allow(); f.packageAllowed = false; f.fault("TARGET_DENIED") { f.operations.read("agent.events.read", params) }
+        f.packageAllowed = true; f.mutateHello = { it.put("agentInstanceId", "b".repeat(32)) }
+        f.fault("TARGET_CHANGED") { f.operations.read("agent.events.read", params) }; assertEquals(0, f.dispatches)
+        f.mutateHello = {}
+        for (key in listOf("t", "id", "op")) {
+            f.mutateReply = { it.put(key, "impostor") }
+            f.fault("AGENT_INVALID_REPLY") { f.operations.read("agent.events.read", params) }
+        }
+        f.mutateReply = {}; f.beforeReply = { f.generation(start = 123456790) }
+        f.fault("TARGET_CHANGED") { f.operations.read("agent.events.read", params) }
+    }
+
+    @Test fun futureAndBusyEventFailuresAreTruthfulAtTheDedicatedDeviceWrapperOnly() {
+        val f = Fixture(withEvents = true)
+        val future = f.operations.read("agent.events.read", f.eventParams("18446744073709551615"))
+        assertFalse(future.getBoolean("ok")); assertEquals("FUTURE_CURSOR", future.getString("code")); assertFalse(future.getJSONObject("response").has("schema"))
+        f.mutateReply = { it.put("ok", false).put("error", "BUSY") }
+        val busy = f.operations.read("agent.events.read", f.eventParams())
+        assertFalse(busy.getBoolean("ok")); assertEquals("BUSY", busy.getString("code"))
+        f.mutateReply = { it.put("ok", false).put("error", "unbounded or non-code " + "x".repeat(300)) }
+        val unknown = f.operations.read("agent.events.read", f.eventParams())
+        assertEquals("AGENT_REJECTED", unknown.getString("code")); assertTrue(unknown.getString("error").length < 100)
+        f.mutateReply = { it.put("ok", false).put("error", JSONObject().put("untrusted", true)) }
+        assertEquals("AGENT_REJECTED", f.operations.read("agent.events.read", f.eventParams()).getString("code"))
+        f.mutateReply = { it.put("ok", false); it.remove("error") }
+        assertEquals("AGENT_REJECTED", f.operations.read("agent.events.read", f.eventParams()).getString("code"))
+        f.mutateReply = {}
+        val oldShape = f.operations.read("agent.request.read", f.params())
+        assertFalse(oldShape.has("ok")) // D08 must not change the existing five-op wrapper contract.
+    }
+
+    @Test fun trustedSdkReadsEventsThroughTheSameAuthenticationAndDedicatedDeviceDispatcher() {
+        val f = Fixture(withEvents = true)
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val worker = Executors.newSingleThreadExecutor()
+            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations).serve(it.getInputStream(), it.getOutputStream()) } }
+            Socket("127.0.0.1", server.localPort).use { socket ->
+                DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, f.identity.token, f.identity.fingerprint).use { client ->
+                    val target = client.read("agent.routes", JSONObject().put("package", pkg)).getJSONArray("routes").getJSONObject(0).getJSONObject("target")
+                    val params = JSONObject().put("target", target).put("afterSeq", "0").put("limit", 1)
+                    val one = client.read("agent.events.read", params); val two = client.read("agent.events.read", params)
+                    assertTrue(one.getBoolean("ok")); assertEquals(one.getJSONObject("response").getJSONArray("records").toString(), two.getJSONObject("response").getJSONArray("records").toString())
+                    assertFalse(client.read("agent.events.read", JSONObject(params.toString()).put("afterSeq", "3")).getBoolean("ok"))
+                }
+            }
+            done.get(2, TimeUnit.SECONDS); worker.shutdownNow()
+        }
+        assertEquals(3, f.dispatches); assertEquals(0L, f.operations.revision())
     }
 }

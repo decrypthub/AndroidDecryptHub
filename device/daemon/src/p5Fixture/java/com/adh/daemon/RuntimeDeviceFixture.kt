@@ -24,7 +24,7 @@ import java.io.RandomAccessFile
  */
 object RuntimeDeviceFixture {
     private const val PACKAGE = "com.adh.p5sandbox"
-    private val methods = setOf("device.info", "device.state", "device.capabilities", "scope.get", "operations.get", "operations.reconcile", "agent.routes", "agent.request.read")
+    private val methods = setOf("device.info", "device.state", "device.capabilities", "scope.get", "operations.get", "operations.reconcile", "agent.routes", "agent.request.read", "agent.events.read")
 
     internal fun root(args: Array<String>): Pair<File, String> {
         require(args.size == 2)
@@ -102,9 +102,11 @@ object RuntimeLocalProbe {
                     require(requestFile.length() in 1..65536)
                     val request = JSONObject(requestFile.readText())
                     val params = request.getJSONObject("params")
-                    if (request.getString("method") == "agent.request.read" && !params.has("target")) params.put("target", target)
+                    if (request.getString("method") in setOf("agent.request.read", "agent.events.read") && !params.has("target")) params.put("target", target)
                     val response = client.read(request.getString("method"), params)
-                    if (request.getString("method") == "agent.request.read") check(response.getJSONObject("response").getBoolean("ok")) { "Agent read rejected: " + response.getJSONObject("response").toString() }
+                    if (request.getString("method") == "agent.events.read" && !response.getBoolean("ok"))
+                        throw com.adh.core.DeviceClientFault(response.optString("code", "AGENT_REJECTED"), response.optString("error", "Agent event read rejected"))
+                    if (request.getString("method") in setOf("agent.request.read", "agent.events.read")) check(response.getJSONObject("response").getBoolean("ok")) { "Agent read rejected: " + response.getJSONObject("response").toString() }
                     calls.put(response)
                 }
                 JSONObject().put("ok", true).put("sdk", "TrustedLocalDeviceClient").put("routes", routes).put("calls", calls).put("computerHostUsed", false)

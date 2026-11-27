@@ -11,7 +11,7 @@ internal object DeviceArguments {
     fun validate(method: String, params: JSONObject) {
         try {
             when (method) {
-                "agent.routes", "agent.request.read" -> AgentRequests.validate(method, params)
+                "agent.routes", "agent.request.read", "agent.events.read" -> AgentRequests.validate(method, params)
                 "scope.patch", "scope.replace" -> {
                     if (method == "scope.replace") packages(params.getJSONObject("document"), "packages")
                     else for (key in listOf("set", "add", "remove")) if (params.has(key)) packages(params, key)
