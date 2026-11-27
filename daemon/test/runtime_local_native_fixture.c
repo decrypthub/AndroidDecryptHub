@@ -3,6 +3,7 @@
 #endif
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -12,6 +13,7 @@
 #include <signal.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -94,6 +96,9 @@ static int session(void) {
     assert(strstr(h,"\"t\":\"runtimeHello\"") && strstr(h,"\"protocol\":\"adh.runtime/1\""));
     assert(strstr(h,"\"maxRequestBytes\":65536") && strstr(h,"\"maxResponseBytes\":786432"));
     assert(!strstr(h,"compat_probe") && !strstr(h,"capture_") && !strstr(h,"native_hook"));
+#ifdef ADH_LOCAL_FS_MAX_BYTES
+    assert(strstr(h,"\"readOps\":[\"ping\",\"maps\",\"read\",\"list_dir\",\"read_file\"]"));
+#endif
     assert(json_get_num(h,"pid") == getpid() && json_get_num(h,"uid") == getuid());
     assert(json_get_str(h,"starttimeTicks",ticks,sizeof(ticks)));
     assert(json_get_str(h,"agentInstanceId",instance,sizeof(instance)) && strlen(instance) == 32);
@@ -128,6 +133,10 @@ static void denied(void) {
     int fd=session();
     const char *ops[]={"write","native_hook","qbdi_trace","qbdi_read","capture_start","capture_stop","capture_drain","capture_policy","capture_methods","java_capture","java_hook","mem_backend","compat_probe","unknown"};
     for(size_t i=0;i<sizeof(ops)/sizeof(ops[0]);i++) local_exchange(fd,ops[i],"","\"error\":\"READ_ONLY\"");
+#ifdef ADH_LOCAL_FS_MAX_BYTES
+    const char *unsupported[]={"got_enum","search","scan_magic","art_dexfiles"};
+    for(size_t i=0;i<4;i++) local_exchange(fd,unsupported[i],"","\"error\":\"UNSUPPORTED_OPERATION\"");
+#endif
     // The old production dispatcher searches substrings. A nested op placed
     // BEFORE the top-level ping may not turn this authorized read into a write.
     char line[4096]; snprintf(line,sizeof(line),"{\"nested\":{\"op\":\"write\"},\"t\":\"cmd\",\"id\":\"smuggle\",\"op\":\"ping\",\"target\":%s}",target);
@@ -217,6 +226,112 @@ static void host_stall(void) {
     shutdown(s[1],SHUT_RDWR); close(s[0]); pthread_join(t,NULL); close(s[1]);
     puts("PASS production local send remains live while legacy Host send lock is backpressured");
 }
+#ifdef ADH_LOCAL_FS_MAX_BYTES
+static void legacy_ping(void) {
+    int s[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);
+    pthread_t t; assert(pthread_create(&t,NULL,run_commands,&s[1])==0);
+    exchange(s[0],"{\"t\":\"cmd\",\"id\":\"legacy\",\"op\":\"ping\"}","\"ok\":true");
+    close(s[0]); pthread_join(t,NULL);
+}
+static void persist_json(const char *response) {
+    static int index; char file[2048];
+    const char *out=getenv("ADH_NATIVE_EVIDENCE_DIR"); assert(out);
+    snprintf(file,sizeof(file),"%s/parsed-%d-%d.json",out,getpid(),index++);
+    FILE *f=fopen(file,"w"); assert(f && fputs(response,f)>=0 && fclose(f)==0);
+    printf("JSON_FILE=%s\n",file);
+}
+static char *file_response(int fd, int local, const char *op, const char *path) {
+    char pj[4096], line[8192]; json_escape(path,pj,sizeof(pj));
+    snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"fs\",\"op\":\"%s\",\"path\":\"%s\"%s%s}",op,pj,local?",\"target\":":"",local?target:"");
+    request_frame(fd,FRAME_JSON,line,strlen(line));
+    char *response=malloc(ADH_RUNTIME_LOCAL_MAX_OUT+1); assert(response);
+    receive_json(fd,response,ADH_RUNTIME_LOCAL_MAX_OUT+1);
+    return response;
+}
+static void fs_safety(void) {
+    const char *tmp=getenv("TMPDIR"); assert(tmp);
+    char fifo[1024], args[2048]; snprintf(fifo,sizeof(fifo),"%s/blocked.fifo",tmp);
+    assert(mkfifo(fifo,0600)==0);
+    int fd=session(); long long start=now_ns();
+    snprintf(args,sizeof(args),",\"path\":\"%s\"",fifo);
+    local_exchange(fd,"read_file",args,"LOCAL_FS_UNSUPPORTED_TYPE");
+    assert(now_ns()-start<1500000000LL);
+    // The former FIFO-open hang and the separate FIFO-read hang are both real
+    // production requests. No timeout/cancel wrapper is used to fake completion.
+    int writer=open(fifo,O_RDWR|O_NONBLOCK); assert(writer>=0);
+    local_exchange(fd,"read_file",args,"LOCAL_FS_UNSUPPORTED_TYPE"); close(writer);
+    local_exchange(fd,"list_dir",args,"LOCAL_FS_UNSUPPORTED_TYPE");
+    for (int i=0;i<3;i++) {
+        const char *devices[]={"/dev/zero","/dev/random","/dev/null"};
+        snprintf(args,sizeof(args),",\"path\":\"%s\"",devices[i]);
+        local_exchange(fd,"read_file",args,"LOCAL_FS_UNSUPPORTED_TYPE");
+    }
+    local_exchange(fd,"read_file",",\"path\":\"/proc/self/stat\"","LOCAL_FS_UNSUPPORTED_FILESYSTEM");
+    local_exchange(fd,"list_dir",",\"path\":\"/sys\"","LOCAL_FS_UNSUPPORTED_FILESYSTEM");
+    // The FS handlers are stateless. Holding another command's global lock must
+    // not prevent ordinary local file/directory replies; TLS stays per-thread.
+    char file[1024]; snprintf(file,sizeof(file),"%s/ordinary",tmp);
+    int f=open(file,O_CREAT|O_TRUNC|O_WRONLY,0600); assert(f>=0 && write(f,"ordinary",8)==8); close(f);
+    snprintf(args,sizeof(args),",\"path\":\"%s\"",file);
+    adh_commands_lock();
+    for(int i=0;i<4;i++) local_exchange(fd,"read_file",args,"b3JkaW5hcnk=");
+    snprintf(args,sizeof(args),",\"path\":\"%s\"",tmp);
+    local_exchange(fd,"list_dir",args,"\"ok\":true");
+    local_exchange(fd,"ping","","\"error\":\"BUSY\"");
+    adh_commands_unlock();
+    local_exchange(fd,"ping","","\"ok\":true"); close(fd);
+    legacy_ping(); unlink(file); unlink(fifo);
+    fd=session(); local_exchange(fd,"ping","","\"ok\":true"); close(fd);
+    puts("PASS production FIFO/device/pseudo-FS rejection preserves subsequent local and legacy Host ping");
+}
+static void fs_limits(void) {
+    const char *tmp=getenv("TMPDIR"); assert(tmp);
+    char file[1024], dir[1024], entry[1200];
+    snprintf(file,sizeof(file),"%s/large",tmp);
+    int f=open(file,O_CREAT|O_TRUNC|O_WRONLY,0600); assert(f>=0);
+    assert(ftruncate(f,ADH_LOCAL_FS_MAX_BYTES+1000)==0); close(f);
+    int fd=session(); char *r=file_response(fd,1,"read_file",file);
+    assert(json_get_num(r,"size")==ADH_LOCAL_FS_MAX_BYTES && strstr(r,"\"truncated\":true")); persist_json(r); free(r);
+    snprintf(dir,sizeof(dir),"%s/many",tmp); assert(mkdir(dir,0700)==0);
+    for(int i=0;i<260;i++) { snprintf(entry,sizeof(entry),"%s/e%03d",dir,i); f=open(entry,O_CREAT|O_WRONLY,0600); assert(f>=0); close(f); }
+    r=file_response(fd,1,"list_dir",dir);
+    assert(json_get_num(r,"count")==ADH_LOCAL_FS_MAX_ENTRIES && strstr(r,"\"truncated\":true")); persist_json(r); free(r);
+    local_exchange(fd,"ping","","\"ok\":true"); close(fd);
+    int s[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0); pthread_t t; assert(pthread_create(&t,NULL,run_commands,&s[1])==0);
+    r=file_response(s[0],0,"read_file",file);
+    assert(json_get_num(r,"size")==ADH_LOCAL_FS_MAX_BYTES+1000 && strstr(r,"\"truncated\":false")); free(r);
+    r=file_response(s[0],0,"list_dir",dir);
+    assert(json_get_num(r,"count")==260 && strstr(r,"\"truncated\":false")); free(r);
+    close(s[0]); pthread_join(t,NULL);
+    // A scope whose cooperative budget already expired refuses before lookup.
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);
+    adh_fs_local_scope_begin(); usleep(275000);
+    char line[2048]; snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"expired\",\"op\":\"read_file\",\"path\":\"%s\"}",file);
+    assert(adh_command_dispatch(s[1],line,1)==0); adh_fs_local_scope_end();
+    char response[4096]; receive_json(s[0],response,sizeof(response)); assert(strstr(response,"LOCAL_FS_BUDGET_EXCEEDED")); close(s[0]); close(s[1]);
+    legacy_ping();
+    for(int i=0;i<260;i++) { snprintf(entry,sizeof(entry),"%s/e%03d",dir,i); unlink(entry); }
+    rmdir(dir); unlink(file);
+    puts("PASS production local byte/entry/cooperative-time limits keep legacy FS limits unchanged");
+}
+static void long_path(void) {
+    const char *tmp=getenv("TMPDIR"); assert(tmp);
+    char dir[2048], file[2048]; snprintf(dir,sizeof(dir),"%s/deep",tmp); assert(mkdir(dir,0700)==0);
+    for(int i=0;i<7;i++) { strcat(dir,"/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"); assert(mkdir(dir,0700)==0); }
+    assert(strlen(dir)>400);
+    snprintf(file,sizeof(file),"%s/payload.bin",dir);
+    int f=open(file,O_CREAT|O_TRUNC|O_WRONLY,0600); assert(f>=0 && write(f,"fixture-read",12)==12); close(f);
+    int fd=session(); char *r=file_response(fd,1,"list_dir",dir); assert(strstr(r,"\"ok\":true") && strstr(r,dir)); persist_json(r); free(r);
+    r=file_response(fd,1,"read_file",file); assert(strstr(r,"Zml4dHVyZS1yZWFk") && strstr(r,file)); persist_json(r); free(r);
+    local_exchange(fd,"ping","","\"ok\":true"); close(fd);
+    int s[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0); pthread_t t; assert(pthread_create(&t,NULL,run_commands,&s[1])==0);
+    r=file_response(s[0],0,"list_dir",dir); assert(strstr(r,"\"ok\":true") && strstr(r,dir)); persist_json(r); free(r);
+    r=file_response(s[0],0,"read_file",file); assert(strstr(r,"Zml4dHVyZS1yZWFk") && strstr(r,file)); persist_json(r); free(r);
+    exchange(s[0],"{\"t\":\"cmd\",\"id\":\"after-long\",\"op\":\"ping\"}","\"ok\":true"); close(s[0]); pthread_join(t,NULL);
+    unlink(file); for(int i=0;i<8;i++) { assert(rmdir(dir)==0); *strrchr(dir,'/')=0; }
+    puts("PASS production long-path local and legacy directory/file results parse as complete bounded JSON");
+}
+#endif
 #endif
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -236,6 +351,11 @@ int main(int argc, char **argv) {
     else if(!strcmp(argv[1],"peer"))peer();
     else if(!strcmp(argv[1],"output-limit"))output_limit();
     else if(!strcmp(argv[1],"host-stall"))host_stall();
+#ifdef ADH_LOCAL_FS_MAX_BYTES
+    else if(!strcmp(argv[1],"fs-safety"))fs_safety();
+    else if(!strcmp(argv[1],"fs-limits"))fs_limits();
+    else if(!strcmp(argv[1],"long-path"))long_path();
+#endif
     else {fprintf(stderr,"unknown fixture mode: %s\n",argv[1]);return 2;}
     return 0;
 #endif

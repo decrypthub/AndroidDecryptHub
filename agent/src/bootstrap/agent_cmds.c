@@ -921,6 +921,13 @@ static int dispatch_unlocked(int fd, const char *line) {
 }
 
 int adh_command_dispatch(int fd, const char *line, int nonblocking) {
+    // These two production handlers have per-call buffers/DIR/fds and no shared
+    // command state. Never hold the global command lock across local FS syscalls:
+    // even O_NONBLOCK cannot cancel a stalled regular-file/page-cache lookup.
+    if (nonblocking && adh_fs_local_scope_active()) {
+        char op[32] = ""; json_get_str(line,"op",op,sizeof(op));
+        if (!strcmp(op,"read_file") || !strcmp(op,"list_dir")) return dispatch_unlocked(fd,line);
+    }
     if (nonblocking) {
         if (pthread_mutex_trylock(&g_command_lock) != 0) return ADH_COMMAND_BUSY;
     } else adh_commands_lock();

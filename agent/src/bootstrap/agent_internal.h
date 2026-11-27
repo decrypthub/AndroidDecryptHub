@@ -112,5 +112,13 @@ void cmd_mem_backend(int fd, const char *id, const char *backend);
 // ---- fs.c ----
 void cmd_list_dir(int fd, const char *id, const char *path);
 void cmd_read_file(int fd, const char *id, const char *path);
+// Local-only filesystem policy. The legacy Host does not enter this TLS scope.
+// Cooperative checks bound work between syscalls, NOT uninterruptible kernel I/O.
+#define ADH_LOCAL_FS_MAX_BYTES (256u << 10)
+#define ADH_LOCAL_FS_MAX_ENTRIES 256
+#define ADH_LOCAL_FS_BUDGET_NS 250000000LL
+void adh_fs_local_scope_begin(void);
+void adh_fs_local_scope_end(void);
+int adh_fs_local_scope_active(void);
 
 #endif

@@ -17,7 +17,7 @@
 #include <sys/un.h>
 
 static const char *const READ_OPS[] = {
-    "ping", "maps", "read", "list_dir", "read_file", "got_enum", "search", "scan_magic", "art_dexfiles"
+    "ping", "maps", "read", "list_dir", "read_file"
 };
 static struct {
     pid_t pid;
@@ -220,7 +220,13 @@ static int dispatch_local(int fd, const char *line, size_t size) {
         error_reply(fd,id,op,"INVALID_REQUEST"); return -1;
     }
     if (!target_matches(find(m,n,"target"))) { error_reply(fd,id,op,"TARGET_MISMATCH"); return -1; }
-    if (!allowed(op)) { error_reply(fd,id,op,"READ_ONLY"); return 0; }
+    if (!allowed(op)) {
+        // D06: complex ELF/JNI/full-memory inspection remains on the legacy
+        // Host only. Do not advertise or dispatch unbounded local engines.
+        int unsupported = !strcmp(op,"got_enum") || !strcmp(op,"search") ||
+                          !strcmp(op,"scan_magic") || !strcmp(op,"art_dexfiles");
+        error_reply(fd,id,op,unsupported?"UNSUPPORTED_OPERATION":"READ_ONLY"); return 0;
+    }
     // Bounded expansion: output removes target and whitespace and adds <=200
     // bytes of fixed reserved fields. Never passes unvalidated raw routing data.
     char *canonical = malloc(size + 256);
@@ -233,7 +239,10 @@ static int dispatch_local(int fd, const char *line, size_t size) {
         used += compact(canonical + used, m[i].value.begin, m[i].value.end);
     }
     canonical[used++] = '}'; canonical[used] = 0;
+    int local_fs = !strcmp(op,"read_file") || !strcmp(op,"list_dir");
+    if (local_fs) adh_fs_local_scope_begin();
     int rc = adh_command_dispatch(fd, canonical, 1);
+    if (local_fs) adh_fs_local_scope_end();
     free(canonical);
     if (rc == ADH_COMMAND_BUSY) { error_reply(fd,id,op,"BUSY"); return 0; }
     return rc;

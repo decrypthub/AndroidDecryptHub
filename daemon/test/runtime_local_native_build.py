@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 root, out, fixture = map(Path, sys.argv[1:4])
 out.mkdir(parents=True, exist_ok=True)
@@ -68,14 +69,25 @@ for name in sorted(missing):
 (out/'unexercised.c').write_text(stub)
 exe = out/'fixture'
 run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),str(fixture),str(out/'unexercised.c'),*objects,'-pthread','-ldl','-o',str(exe)],timeout=30)
-modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall']
+modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path']
 cases = {}
-for mode in modes:
-    command = [str(exe),mode]
-    r = subprocess.run(command,capture_output=True,text=True,timeout=20,env={**os.environ,'TMPDIR':str(out)})
-    cases[mode] = {'command':command,'stdout':r.stdout,'stderr':r.stderr,'exit':r.returncode}
-    print(r.stdout,end='')
-    if r.stderr:
-        print(r.stderr,file=sys.stderr,end='')
+with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as data:
+    for mode in modes:
+        command = [str(exe),mode]
+        r = subprocess.run(command,capture_output=True,text=True,timeout=20,env={**os.environ,'TMPDIR':data,'ADH_NATIVE_EVIDENCE_DIR':str(out)})
+        case = {'command':command,'TMPDIR':data,'stdout':r.stdout,'stderr':r.stderr,'exit':r.returncode}
+        cases[mode] = case
+        parsed=[]
+        for line in r.stdout.splitlines():
+            if line.startswith('JSON_FILE='):
+                p=Path(line[len('JSON_FILE='):])
+                raw=p.read_bytes()
+                value=json.loads(raw)
+                assert len(raw)<=786432 and isinstance(value,dict) and value['t']=='cmdResult' and isinstance(value['ok'],bool)
+                parsed.append({'file':str(p),'bytes':len(raw),'jsonValid':True,'op':value['op'],'ok':value['ok'],'size':value.get('size'),'truncated':value.get('truncated'),'path':value.get('path')})
+        case['validatedJson']=parsed
+        print(r.stdout,end='')
+        if r.stderr:
+            print(r.stderr,file=sys.stderr,end='')
 (out/'results.json').write_text(json.dumps({'build':build,'cases':cases},ensure_ascii=False,indent=2))
 sys.exit(0 if all(r['exit']==0 for r in cases.values()) else 1)
