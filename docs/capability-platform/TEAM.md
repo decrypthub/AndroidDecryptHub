@@ -5,10 +5,10 @@
 | 负责人 | 任务/限定范围 | 隔离分支 | 状态 |
 |---|---|---|---|
 | root | 架构裁决、契约/计划、主线集成、安全审查、隔离部署与真实验收、进度和回滚证据 | main | 进行中 |
-| /root/capability_runtime | agent/、CMake、新runtime_local_native生产夹具；统一dispatcher、本地入口 | feat/adh-runtime-core-20261128 | M1进行中 |
-| /root/capability_device | device/core、device/daemon及测试；本地/远程共用能力服务、SDK与验证 | feat/adh-device-capabilities-20261128 | M1进行中 |
-| /root/capability_host | daemon/src、相关daemon/test（不含runtime_local_native）；MCP/CLI协议接入 | feat/adh-host-capabilities-20261128 | M1进行中 |
-| 独立冷审Agent（待空出槽位） | 只给契约/消费入口，不继承实现上下文；尝试调用并报告问题 | 集成候选只读审查 | 待M1候选 |
+| /root/capability_runtime | agent/、CMake、新runtime_local_native生产夹具；统一dispatcher、本地入口 | feat/adh-runtime-core-20261128 | M1＋M1E已完成 |
+| /root/capability_device | device/core、device/daemon及测试；本地/远程共用能力服务、SDK与验证 | feat/adh-device-capabilities-20261128 | M1＋M1E已完成 |
+| /root/capability_host | daemon/src、相关daemon/test（不含runtime_local_native）；MCP/CLI协议接入 | feat/adh-host-capabilities-20261128 | M1＋M1E已完成 |
+| 两轮独立冷审Agent | 只给契约/消费入口，不继承实现上下文；尝试调用并报告问题 | 集成候选只读审查 | 已执行并闭环 |
 
 ## 工作规则
 
@@ -27,4 +27,26 @@
 - D04：compat_probe会主动dlopen，三方同步移出只读集合，不改旧PC语义。
 - D05：标准index即使换端口仍可能扫描设备/改reverse，不能把“换端口”当真实隔离。验收需不启动这些副作用的隔离入口。
 
-提交与验收记录：开发中，逐项完成后更新，不提前填通过数。
+提交与验收记录：下表和ACCEPTANCE.md；所有代码均以独立提交进入主仓。
+
+- D06：独立冷审真实复现FIFO占锁与长路径JSON截断；修复文件通道类型／本地FS／有界读取和JSON容量，并将四个复杂读取退出新通道（五op）。不删旧PC引擎，不以socket timeout声称硬取消。
+- D07：本地hello从真实cmdline绑定process；显式package/nice_name只作为需核对的交付参数，不覆盖进程事实。
+
+- D08：仅agent.events.read的Device wrapper诚实提升Native业务失败的ok/code，保留完整response；Host仅透传明确code，不推测执行结果。旧五op返回不混改。
+- D09：当前兼容方向是新Host→旧Device；旧Host严格方法表校验不能连接新Device，升级顺序Host先／Device后。CLI不变，旧Agent TCP独立保留；不冒称任意版本双向兼容。
+- D10：第一阶段事件能力采用EVENTS.md的独立16槽producer镜像、8项有界页和stateless cursor，不开放写、不偷共享POP。M2控制权与M3完整bulk／持久通道不因此关闭。
+
+
+## 已交付追溯（原分支 → 主仓集成）
+
+| 负责人 | 原提交 | 主仓提交 | 实际责任 |
+|---|---|---|---|
+| capability_runtime | be082dd / 2fdd2e2 / b924ef2 / 8a8a612 / 8571a44 | 82a808c / b4fd770 / efe7618 / adf49d4 / 5f0f424 | dispatcher、UDS、文件安全、真实进程、mirror、Unicode与握手交接 |
+| capability_device | 6772524 / 1f1a632 / 4de516f / 18a3b52 / 98e582a | d7ef26d / f9ed9dd / 226398d / 115a69f / 17d3ee8 | SDK／认证、scope／proc／peer、协议／分页、fixture、严格UTF8 |
+| capability_host | 6a26121 / 2f1d188 | 7862d0a / 488d3db | devices统一入口、目标／cursor验证、原CLI、错误透传、兼容方向 |
+| root | 首次计划67e46c9，随后集成与收尾提交 | main | 契约裁决、前后基线、审查、真实单机SDK／CLI、数据保护、回滚与文档 |
+| platform_cold_acceptance | 无实现提交 | 独立只读报告 | FIFO／长路径／进程身份与可执行文档复验 |
+| platform_events_cold | 无实现提交 | 独立只读报告 | 自建消费者、54页／145坏页、Unicode8场景、交叉层及物理账本复核 |
+
+- D11：非法UTF8不可由Decoder替换后当成功；源端按码点保留，JNI MUTF8正确转码并报告截断／非法字段；Device再做严格帧防线。
+- D12：单本地执行连接保留；连续调用握手只短等真实旧serve收尾（250ms），不是加固定sleep、扩并发执行或重放。

@@ -5724,3 +5724,12 @@ Host **561/561**、JVM **73/73** 无skip，类型、默认/隔离构建、94项M
 - 用户授权正式目标／计划／责任落盘和隔离子Agent团队开发。入口docs/capability-platform/PLAN.md，契约CONTRACT.md，责任TEAM.md，验收VALIDATION.md。当前手机不提供MCP；电脑Host仍为共享常驻核心，CLI提供MCP入口；未来手机UI/AI也可调用同一底座，不把编排永久绑定到电脑。
 - 三个工作树从1e133d0分派Runtime、Device、Host负责人，开工status为空；原主目录生成页与两个旧脏worktree保留。
 - 初审确认共享capture sender/POP与slot ownership不能支持直接多客户端写。先做显式opt-in只读M1；M2 Agent级controller lease和M3事件消费者另设完成门禁，不拿M1冒充完整Hook/事件解耦。compat_probe因主动dlopen从M1读集合移除。代码开发中，尚无本轮真机通过声明。
+
+
+## 2026-11-28：能力底座第一阶段M0／M1／M1E验收完成
+
+- 三个独立工作树的Runtime／Device／Host实现已逐提交集成；计划、契约、可执行SDK／CLI样例、责任追溯与完成／未迁移范围见docs/capability-platform/PLAN.md、TEAM.md、ACCEPTANCE.md。
+- 主仓相关62项Node／Native与86项JVM均零失败／跳过，类型与默认／显式Android、NDK ON／OFF构建通过。两轮无实现上下文冷验真实发现并复验关闭FIFO占锁、长路径JSON、Unicode损坏；真实process绑定与单连接即时交接也已补强。非法UTF8在Device严格拒绝，不替换成成功，不重放。
+- 单台真实手机自有fixture：生产EarlyPlanWire＋GOT getpid产生启动前观察，3个纯手机SDK session、2个MCP消费者及原Python CLI重读同target／seq／payload。26项实际检查通过，映射ELF匹配最终APK；旧Demo PID／boot／scope／reverse保留，8088未重启、数据未清。测试APP原先不存在，验收后已卸载，隔离socket确认消失。手机Java-rich源仅由生产C夹具验证，未冒称双机或全应用验收。
+- 复用已有四角色，源码基线／修改／独立回滚实跑：原版与回滚不支持三个新读接口，修改版均为read，write始终不支持；原始哈希恢复、GOAL重施、累计patch逐字节重建均通过（包括故意非法UTF8的测试二进制）。私有原始证据ADH/_live/decoupling-20261128/。
+- 当前默认OFF、受控只读＋16槽非POP镜像；CLI无源码改动，手机无MCP／AI／新分析UI。M2真正controller lease与写fence、M3完整bulk／持久恢复及大日志回放、M4功能迁移／旧逻辑／Manager简化仍未交付。版本兼容为新Host连旧Device方向，升级须Host先／Device后，不能把本阶段称为整个架构已完成。

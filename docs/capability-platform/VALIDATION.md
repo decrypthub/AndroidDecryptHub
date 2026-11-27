@@ -29,3 +29,12 @@
 ## M2/M3不得省略的后续门禁
 
 Agent controller lease、旧Host写隔离、跨调用者句柄不可互删、断开后持有/撤销策略、未知写不重放、独立消费者游标/积压/丢失说明、控制/数据通道流量隔离、长期资源预算。没有这些证据，不开放本地Hook写，不将M1称为完整平台交付。
+
+
+## M1E追加验收（与原M1不替换）
+
+- E01：native capture_keyed与Java-rich真实生产源，在旧ring满／POP／reset／stop后仍独立留存；producer忙锁不等待。
+- E02：两个stateless cursor可重复读同一保留事件；序号字符串uint64、分页、future／overflow、覆盖gap与busy gap真实，响应JSON／字节界限有效。
+- E03：SDK／Device／Host／CLI同契约；缺扩展、错代际、越权、伪通用事件op、坏页／计数明确拒绝；CLI业务失败非零。
+- E04：真实手机自有fixture通过现有EarlyPlanWire＋GOT getpid生成事件，先无电脑Host本地SDK看见，再电脑CLI看见同target／seq／payload。不增加测试导出、MCP手机服务或Native crypto旧预设。
+- E05：最终实际映射SO哈希等于最终打包ELF；生产8088 uptime／旧Demo PID／scope／reverse／boot不变。按实际物理在线数量报告，不用JVM合成端点替代真机。
