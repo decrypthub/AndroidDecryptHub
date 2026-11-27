@@ -8,10 +8,8 @@ import org.json.JSONObject
 internal object AgentRequests {
     val targetFields = setOf("deviceId", "bootId", "package", "process", "pid", "uid", "starttimeTicks", "agentInstanceId")
     private val arguments = mapOf(
-        "ping" to emptySet(), "maps" to emptySet(), "art_dexfiles" to emptySet(),
+        "ping" to emptySet(), "maps" to emptySet(),
         "read" to setOf("addr", "size", "via"), "list_dir" to setOf("path"), "read_file" to setOf("path"),
-        "got_enum" to setOf("module", "filter"), "search" to setOf("pat", "limit", "minAddr", "maxAddr"),
-        "scan_magic" to setOf("minAddr", "maxAddr"),
     )
     private fun integer(value: Any, minimum: Long, maximum: Long) =
         value is Number && value !is Double && value !is Float && value.toLong() in minimum..maximum
@@ -37,13 +35,11 @@ internal object AgentRequests {
             val args = params.getJSONObject("args")
             require(args.keys().asSequence().all { it in arguments.getValue(op) })
             // No nested JSON: the existing Agent parser reads scalar command arguments.
-            for (key in args.keys()) require(if (key in setOf("size", "limit")) args.get(key) is Number else args.get(key) is String)
-            for (key in listOf("addr", "minAddr", "maxAddr")) if (args.has(key)) require(Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(args.getString(key)))
+            for (key in args.keys()) require(if (key == "size") args.get(key) is Number else args.get(key) is String)
+            if (args.has("addr")) require(Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(args.getString("addr")))
             when (op) {
                 "read" -> { require(args.has("addr") && integer(args.get("size"), 1, 256 * 1024)); if (args.has("via")) require(args.getString("via") in setOf("auto", "proc", "direct")) }
                 "list_dir", "read_file" -> { val path = args.getString("path"); require(path.length in 1..2047 && !path.contains('\u0000')) }
-                "got_enum" -> { for (key in listOf("module", "filter")) if (args.has(key)) require(args.getString(key).length <= 127 && !args.getString(key).contains('\u0000')) }
-                "search" -> { require(args.getString("pat").length in 1..512); if (args.has("limit")) require(integer(args.get("limit"), 1, 256)) }
             }
         } catch (error: DeviceFault) { throw error }
         catch (_: Exception) { throw DeviceFault("INVALID_ARGUMENT", "explicit bounded Agent target/op/args required; nothing dispatched") }

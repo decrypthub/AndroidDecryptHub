@@ -83,6 +83,8 @@ class AgentCapabilitiesTest {
         assertEquals("read", methods.getString("agent.routes")); assertEquals("read", methods.getString("agent.request.read"))
         assertFalse(methods.has("agent.request.write"))
         val routes = f.routes(); assertEquals(1, routes.getJSONArray("routes").length()); assertTrue(routes.getBoolean("complete")); assertFalse(routes.getBoolean("writeSupported"))
+        val advertised = routes.getJSONArray("routes").getJSONObject(0).getJSONArray("readOps")
+        assertEquals(setOf("ping", "maps", "read", "list_dir", "read_file"), (0 until advertised.length()).map { advertised.getString(it) }.toSet())
         val response = f.operations.read("agent.request.read", f.params())
         assertTrue(response.getJSONObject("response").getBoolean("ok")); assertEquals(1, f.dispatches)
         assertEquals(0L, f.operations.revision())
@@ -116,7 +118,7 @@ class AgentCapabilitiesTest {
             val changed = JSONObject(original.toString()); changed.getJSONObject("args").put(field, "not-allowed")
             f.fault("INVALID_ARGUMENT") { f.operations.read("agent.request.read", changed) }
         }
-        val nested = JSONObject(original.toString()).put("op", "got_enum").put("args", JSONObject().put("module", JSONObject().put("op", "write")))
+        val nested = JSONObject(original.toString()).put("op", "read_file").put("args", JSONObject().put("path", JSONObject().put("op", "write")))
         f.fault("INVALID_ARGUMENT") { f.operations.read("agent.request.read", nested) }
         assertEquals(0, f.connects); assertEquals(0, f.dispatches)
     }
@@ -127,6 +129,21 @@ class AgentCapabilitiesTest {
             f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.request.read", JSONObject(params.toString()).put("op", op)) }
         }
         f.fault("UNSUPPORTED_METHOD") { f.operations.write("agent.request.write", params, "never-reserved", 0, "ai", 1000) }
+        assertEquals(0, f.connects); assertEquals(0, f.dispatches); assertEquals(0L, f.operations.revision())
+    }
+
+    @Test fun d06RemovedUnboundedOperationsAreFilteredAndRejectedBeforeAnyAgentConnectionOrRequest() {
+        val f = Fixture(); val params = f.params()
+        val removed = listOf("got_enum", "search", "scan_magic", "art_dexfiles")
+        // Even a stale Agent advertising the old manifest cannot expand Device permissions.
+        f.mutateHello = { it.put("readOps", JSONArray(AgentRuntime.READ_OPS.sorted() + removed)) }
+        val advertised = f.routes().getJSONArray("routes").getJSONObject(0).getJSONArray("readOps")
+        assertEquals(5, advertised.length())
+        assertTrue((0 until advertised.length()).none { advertised.getString(it) in removed })
+        f.connects = 0
+        for (op in removed) {
+            f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.request.read", JSONObject(params.toString()).put("op", op)) }
+        }
         assertEquals(0, f.connects); assertEquals(0, f.dispatches); assertEquals(0L, f.operations.revision())
     }
 

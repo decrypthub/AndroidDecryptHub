@@ -1,9 +1,9 @@
 package com.adh.core
 
-/** M1 is deliberately read-only. Mutations and destructive event queues require M2 ownership. */
+/** M1 D06 allows only bounded local reads; scans/JNI/ELF traversal stay on the existing PC path. */
 object AgentRuntime {
     const val PROTOCOL = "adh.runtime/1"
-    val READ_OPS = setOf("ping", "maps", "read", "list_dir", "read_file", "got_enum", "search", "scan_magic", "art_dexfiles")
+    val READ_OPS = setOf("ping", "maps", "read", "list_dir", "read_file")
     const val MAX_ROUTES = 16
     const val REQUEST_BUDGET_MS = 10_000
 

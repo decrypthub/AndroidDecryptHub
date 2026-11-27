@@ -8,6 +8,11 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 
 class AgentFrameTest {
+    @Test fun m1D06ManifestContainsOnlyTheFiveBoundedLocalReads() {
+        assertEquals(setOf("ping", "maps", "read", "list_dir", "read_file"), AgentRuntime.READ_OPS)
+        assertTrue(setOf("got_enum", "search", "scan_magic", "art_dexfiles").none { it in AgentRuntime.READ_OPS })
+    }
+
     @Test fun usesExistingFiveByteAgentHeaderAndUtf8Length() {
         val value = JSONObject().put("t", "cmd").put("id", "one").put("op", "ping").put("text", "设备")
         val bytes = ByteArrayOutputStream().apply { AgentFrame.write(this, value) }.toByteArray()
