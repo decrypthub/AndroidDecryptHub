@@ -101,8 +101,6 @@ static void closed(int fd) {
     assert(n == 0 || (n < 0 && errno == ECONNRESET)); close(fd);
 }
 static int session(void) {
-    // Give the prior worker time to release the one-connection claim.
-    usleep(15000);
     int fd = connect_local();
     char h[4096], ticks[24], instance[64], process[512], package[512], actual[512]; receive_json(fd,h,sizeof(h));
     assert(strstr(h,"\"t\":\"runtimeHello\"") && strstr(h,"\"protocol\":\"adh.runtime/1\""));
@@ -230,6 +228,19 @@ static void one_connection(void) {
     int fd=session(); int extra=connect_local(); closed(extra);
     local_exchange(fd,"ping","","\"ok\":true"); close(fd);
     puts("PASS production listener refuses second concurrent local connection");
+}
+static void handoff_fast(void) {
+    int fd=session();close(fd);
+    for(int i=0;i<300;i++) {
+        fd=connect_local();char hello[4096];receive_json(fd,hello,sizeof(hello));assert(strstr(hello,"runtimeHello"));
+        if(i%17==0)local_exchange(fd,"ping","","\"ok\":true");
+        close(fd);
+    }
+    fd=connect_local();char hello[4096];receive_json(fd,hello,sizeof(hello));
+    long long start=now_ns();int extra=connect_local();closed(extra);assert(now_ns()-start<1500000000LL);
+    local_exchange(fd,"ping","","\"ok\":true");close(fd);
+    fd=connect_local();receive_json(fd,hello,sizeof(hello));local_exchange(fd,"ping","","\"ok\":true");close(fd);
+    puts("PASS production 300 immediate root handshakes hand off without sleep; held-active peer still bounded-rejected");
 }
 static void peer(void) {
     pid_t child=fork(); assert(child>=0);
@@ -484,6 +495,43 @@ static void events_race(void) {
     char *d=legacy_drain();assert(json_get_num(d,"seq")==20000 && json_get_num(d,"count")==128 && json_get_num(d,"dropped")==19872);free(d);
     puts("PASS production concurrent producers preserve all 20000 attempt seq decisions and cursor-gap partitions");
 }
+static void events_utf8(void) {
+    JNIEnv env=&java_table;char algorithm[61];for(int i=0;i<20;i++)memcpy(algorithm+i*3,"\xe4\xb8\xad",3);algorithm[60]=0;
+    struct JavaBytes in={1,{65}},out={1,{66}};
+    adh_capture_java_origin(&env,(jstring)algorithm,(jstring)"encrypt",NULL,NULL,(jbyteArray)&in,(jbyteArray)&out,"UnicodeName.method([B)",7,0);
+    int fd=session();char *r=events_response(fd,"0",8);persist_json(r);free(r);close(fd);
+    r=legacy_drain();persist_json(r);free(r);
+    puts("PASS production Chinese20 UTF8 source captured through both shared serializers");
+}
+#ifdef ADH_CAPTURE_TEXT_UTF8
+static void text_java_event(const char *algo,const char *op,const char *origin) {
+    JNIEnv env=&java_table;struct JavaBytes in={1,{65}},out={1,{66}};
+    adh_capture_java_origin(&env,(jstring)algo,(jstring)op,NULL,NULL,(jbyteArray)&in,(jbyteArray)&out,origin,7,0);
+}
+static void events_text(void) {
+    char chinese[301];for(int i=0;i<100;i++)memcpy(chinese+i*3,"\xe4\xb8\xad",3);chinese[300]=0;
+    char algorithm[61],op[25];memcpy(algorithm,chinese,60);algorithm[60]=0;memcpy(op,chinese,24);op[24]=0;
+    adh_capture_push_text(algorithm,"native-chinese");
+    adh_capture_push_text("N\xff\xc0\xafX","native-invalid");
+    text_java_event("\xed\xa0\xbd\xed\xb8\x80\xc0\x80X","line\n\"\\end","\xed\xa0\xbd\xed\xb8\x80.emoji");
+    text_java_event(algorithm,op,chinese);
+    text_java_event("\xed\xa0\xbdZ","\xf0\x28\x8c\x28","\xed\xb8\x80.origin");
+    int fd=session();char *r=events_response(fd,"0",8);persist_json(r);free(r);close(fd);r=legacy_drain();persist_json(r);free(r);
+    struct {char out[240];char guard[16];} bounded;memset(&bounded,0,sizeof(bounded));memset(bounded.guard,'G',16);
+    int truncated,invalid;int n=adh_capture_text_copy(bounded.out,sizeof(bounded.out),chinese,0,&truncated,&invalid);
+    assert(n==237 && truncated && !invalid && !memcmp(bounded.out,chinese,237));for(int i=0;i<16;i++)assert(bounded.guard[i]=='G');
+    char escaped[1441];assert(adh_capture_text_json(escaped,sizeof(escaped),bounded.out,(size_t)n)==237);
+    char result[2048];snprintf(result,sizeof(result),"{\"t\":\"cmdResult\",\"id\":\"text-helper\",\"op\":\"capture_text\",\"ok\":true,\"path\":\"%s\",\"pathTruncated\":true,\"pathEncodingInvalid\":false}",escaped);persist_json(result);
+    n=adh_capture_text_copy(bounded.out,sizeof(bounded.out),"\xf0\x9f\x98\x80\n\"\\",0,&truncated,&invalid);
+    assert(n==7 && !truncated && !invalid && !memcmp(bounded.out,"\xf0\x9f\x98\x80\n\"\\",7));assert(adh_capture_text_json(escaped,sizeof(escaped),bounded.out,(size_t)n)>0);
+    n=adh_capture_text_copy(bounded.out,sizeof(bounded.out),"\xed\xa0\xbd\xed\xb8\x80\xc0\x80X",1,&truncated,&invalid);
+    assert(n==6 && !truncated && !invalid && !memcmp(bounded.out,"\xf0\x9f\x98\x80\0X",6));
+    n=adh_capture_text_copy(bounded.out,3,"\xe4\xb8\xad",0,&truncated,&invalid);assert(n==0 && truncated && !invalid);
+    n=adh_capture_text_copy(bounded.out,sizeof(bounded.out),"\xe4\xb8",0,&truncated,&invalid);assert(n==3 && !truncated && invalid && !memcmp(bounded.out,"\xef\xbf\xbd",3));
+    assert(adh_capture_text_json(escaped,2,"\n",1)==-1 && escaped[0]==0);
+    puts("PASS production UTF8 boundary and MUTF8 emoji/NUL/control/invalid text metadata; strict scalar JSON through local and legacy");
+}
+#endif
 #endif
 #endif
 int main(int argc, char **argv) {
@@ -517,6 +565,7 @@ int main(int argc, char **argv) {
     else if(!strcmp(argv[1],"deadline"))deadline();
     else if(!strcmp(argv[1],"busy"))busy();
     else if(!strcmp(argv[1],"one-connection"))one_connection();
+    else if(!strcmp(argv[1],"handoff-fast"))handoff_fast();
     else if(!strcmp(argv[1],"peer"))peer();
     else if(!strcmp(argv[1],"output-limit"))output_limit();
     else if(!strcmp(argv[1],"host-stall"))host_stall();
@@ -534,6 +583,10 @@ int main(int argc, char **argv) {
     else if(!strcmp(argv[1],"events-invalid"))events_invalid();
     else if(!strcmp(argv[1],"events-frame"))events_frame();
     else if(!strcmp(argv[1],"events-race"))events_race();
+    else if(!strcmp(argv[1],"events-utf8"))events_utf8();
+#ifdef ADH_CAPTURE_TEXT_UTF8
+    else if(!strcmp(argv[1],"events-text"))events_text();
+#endif
 #endif
     else {fprintf(stderr,"unknown fixture mode: %s\n",argv[1]);return 2;}
     return 0;

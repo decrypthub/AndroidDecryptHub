@@ -32,7 +32,7 @@ after(() => {
   assert.ok(path.resolve(dir).startsWith(ownedRoot + path.sep));
   fs.rmSync(dir,{recursive:true,force:true});
 });
-const modes = ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race'];
+const modes = ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race','events-utf8','events-text','handoff-fast'];
 for (const mode of modes) test('shipping native Runtime control: '+mode,{
   skip: available ? false : 'Linux root + cc/nm/python3 unavailable (Windows uses isolated WSL fixtures, never adb)',
 },() => {
@@ -43,6 +43,7 @@ for (const mode of modes) test('shipping native Runtime control: '+mode,{
   assert.ok(r, String(result?.stderr || 'missing native mode '+mode));
   assert.equal(r.exit,0,r.stdout+'\n'+r.stderr);
   assert.equal(r.stderr,'');
+  assert.equal(r.validationError,undefined,'wire must be strict UTF8 and JSON: '+JSON.stringify(r.validationError));
   assert.match(r.stdout,/^PASS production /m);
   if (mode === 'long-path') assert.equal(r.validatedJson.length,4,'both local and legacy file/directory JSON must actually parse');
   if (mode === 'fs-limits') assert.equal(r.validatedJson.length,2,'bounded file/directory JSON must actually parse');

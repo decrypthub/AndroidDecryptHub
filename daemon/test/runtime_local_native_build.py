@@ -81,7 +81,7 @@ for name in sorted(missing):
 (out/'unexercised.c').write_text(stub)
 exe = out/'fixture'
 run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),str(fixture),str(out/'unexercised.c'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-o',str(exe)],timeout=30)
-modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race']
+modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race','events-utf8','events-text','handoff-fast']
 cases = {}
 with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as data:
     for mode in modes:
@@ -97,8 +97,36 @@ with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as dat
             if line.startswith('JSON_FILE='):
                 p=Path(line[len('JSON_FILE='):])
                 raw=p.read_bytes()
-                value=json.loads(raw)
+                try:
+                    value=json.loads(raw.decode('utf-8','strict'))
+                    def scalar_text(v):
+                        if isinstance(v,str):v.encode('utf-8','strict')
+                        elif isinstance(v,list):
+                            for x in v:scalar_text(x)
+                        elif isinstance(v,dict):
+                            for k,x in v.items():scalar_text(k);scalar_text(x)
+                    scalar_text(value)
+                except (UnicodeDecodeError,json.JSONDecodeError) as error:
+                    case['validationError']={'file':str(p),'type':type(error).__name__,'message':str(error)}
+                    print('STRICT_WIRE_VALIDATION_FAILED '+str(error),file=sys.stderr)
+                    continue
                 assert len(raw)<=786432 and isinstance(value,dict) and value['t']=='cmdResult' and isinstance(value['ok'],bool)
+                payloads=[x['payload'] for x in value.get('records',[])]+value.get('jcaptures',[])+value.get('captures',[])
+                if mode=='events-utf8':
+                    assert len(payloads)==1
+                    p=payloads[0];assert p['algo']=='中'*18 and p['algo'].encode('utf-8')==bytes.fromhex('e4b8ad')*18 and p['algoTruncated'] is True and p['algoEncodingInvalid'] is False
+                if mode=='events-text':
+                    if value['op']=='capture_text':assert value['path']=='中'*79 and value['pathTruncated'] is True and value['pathEncodingInvalid'] is False
+                    else:
+                        assert len(payloads)==5
+                        native=[p for p in payloads if 'func' in p];java=[p for p in payloads if 'algo' in p]
+                        assert native[0]['func']=='中'*7 and native[0]['funcTruncated'] is True and native[0]['funcEncodingInvalid'] is False
+                        assert native[1]['func']=='N\ufffd\ufffd\ufffdX' and native[1]['funcEncodingInvalid'] is True
+                        assert java[0]['algo']=='\U0001f600\0X' and java[0]['algo'].encode('utf-8')==bytes.fromhex('f09f98800058') and java[0]['algoEncodingInvalid'] is False
+                        assert java[0]['op']=='line\n"\\end' and java[0]['javaTarget']=='\U0001f600.emoji'
+                        assert java[1]['algo']=='中'*18 and java[1]['op']=='中'*5 and java[1]['javaTarget']=='中'*85
+                        assert java[1]['algoTruncated'] is True and java[1]['opTruncated'] is True and java[1]['javaTargetTruncated'] is True
+                        assert java[2]['algo']=='\ufffdZ' and java[2]['algoEncodingInvalid'] is True and java[2]['opEncodingInvalid'] is True and java[2]['javaTargetEncodingInvalid'] is True
                 if value.get('schema')=='adh.events/1':
                     def seq(k):
                         v=value[k]; assert isinstance(v,str) and (v=='0' or v[0] in '123456789' and v.isascii() and v.isdecimal()) and int(v)<=18446744073709551615
@@ -124,4 +152,4 @@ with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as dat
         if r.stderr:
             print(r.stderr,file=sys.stderr,end='')
 (out/'results.json').write_text(json.dumps({'build':build,'cases':cases},ensure_ascii=False,indent=2))
-sys.exit(0 if all(r['exit']==0 for r in cases.values()) else 1)
+sys.exit(0 if all(r['exit']==0 and not r.get('validationError') for r in cases.values()) else 1)

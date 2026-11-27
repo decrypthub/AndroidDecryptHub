@@ -2,6 +2,7 @@
 #define ADH_AGENT_CAPTURE_H
 
 #include <jni.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,12 @@ void adh_capture_java(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jby
 // The six-argument target-supplied nReport registration remains unchanged.
 void adh_capture_java_origin(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jbyteArray iv,
                              jbyteArray in, jbyteArray out, const char *target, int hook_id, int target_truncated);
+#define ADH_CAPTURE_TEXT_UTF8 1
+// Shared bounded record text codec, internal/hidden (not a loader export).
+// mutf8 accepts JNI Modified UTF-8, including surrogate pairs and encoded NUL.
+int adh_capture_text_copy(char *out, size_t cap, const char *in, int mutf8,
+                          int *truncated, int *invalid);
+int adh_capture_text_json(char *out, size_t cap, const char *in, size_t length);
 #ifdef ADH_AGENT_LOCAL_RUNTIME
 #define ADH_LOCAL_EVENTS_CAPACITY 16
 #define ADH_LOCAL_EVENTS_MAX_PAGE 8

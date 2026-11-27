@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -28,6 +29,30 @@ static struct {
 static pthread_mutex_t g_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_started;
 static int g_active;
+static pthread_mutex_t g_connection_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_connection_done;
+static int g_connection_ready;
+static void connection_release(void) {
+    pthread_mutex_lock(&g_connection_lock);
+    g_active=0; pthread_cond_broadcast(&g_connection_done);
+    pthread_mutex_unlock(&g_connection_lock);
+}
+static int connection_claim(void) {
+    // A client closes its socket before the old serve thread observes EOF. A
+    // bounded condition handoff waits for actual cleanup, not a fixed sleep or
+    // a replay. An active peer which does not finish is still rejected.
+    struct timespec until;
+    if (clock_gettime(CLOCK_MONOTONIC,&until)) return -1;
+    until.tv_nsec+=250000000;
+    if (until.tv_nsec>=1000000000) { until.tv_sec++; until.tv_nsec-=1000000000; }
+    pthread_mutex_lock(&g_connection_lock);
+    int error=0;
+    while (g_active && !error) error=pthread_cond_timedwait(&g_connection_done,&g_connection_lock,&until);
+    int claimed=!g_active;
+    if (claimed) g_active=1;
+    pthread_mutex_unlock(&g_connection_lock);
+    return claimed?0:-1;
+}
 
 // A small strict structural validator, NOT the legacy substring extractor.
 // It rejects duplicate keys, non-literal keys, malformed JSON and depth >16.
@@ -305,7 +330,7 @@ static void *serve(void *arg) {
     }
     adh_frame_single_writer_end();
     shutdown(fd,SHUT_RDWR); close(fd);
-    __atomic_store_n(&g_active,0,__ATOMIC_RELEASE);
+    connection_release();
     return NULL;
 }
 static void *accept_connections(void *arg) {
@@ -314,15 +339,14 @@ static void *accept_connections(void *arg) {
         int fd = accept4(listener,NULL,NULL,SOCK_CLOEXEC);
         if (fd < 0) { if (errno == EINTR) continue; break; }
         struct ucred peer; socklen_t size = sizeof(peer);
-        int expected = 0;
         if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
             peer.uid != 0 || peer.pid <= 0 ||
-            !__atomic_compare_exchange_n(&g_active,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            connection_claim()) {
             close(fd); continue;
         }
         pthread_t thread;
         if (pthread_create(&thread,NULL,serve,(void *)(intptr_t)fd)) {
-            close(fd); __atomic_store_n(&g_active,0,__ATOMIC_RELEASE);
+            close(fd); connection_release();
         } else pthread_detach(thread);
     }
     close(listener);
@@ -368,6 +392,15 @@ int adh_runtime_local_start(void) {
         if (strchr(g_package,':')) {
             if (strcmp(g_package,g_identity.process)) goto done;
         } else if (strcmp(g_package,g_identity.package)) goto done;
+    }
+    if (!g_connection_ready) {
+        pthread_condattr_t attr;
+        if (pthread_condattr_init(&attr)) goto done;
+        int error=pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
+        if (!error) error=pthread_cond_init(&g_connection_done,&attr);
+        pthread_condattr_destroy(&attr);
+        if (error) goto done;
+        g_connection_ready=1;
     }
     struct sockaddr_un address; memset(&address,0,sizeof(address));
     address.sun_family = AF_UNIX;

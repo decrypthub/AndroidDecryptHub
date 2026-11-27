@@ -42,10 +42,66 @@ struct CapRec {
     char func[24]; int inl; int n; int tid; long long ts_ns;
     unsigned long long conn;   // SSL* for SSL_read/SSL_write; 0 for every other capture
     char path[240];            // absolute path for open/read/write; empty otherwise
+    int func_len, path_len, func_truncated, path_truncated, func_invalid, path_invalid;
     int nkey; int niv; unsigned char key[CAP_KEY]; unsigned char iv[CAP_IV];
     unsigned char data[CAP_BYTES];
 };
 #define JCAP_MAX 1024
+// Decode/encode bounded text once at publication, not byte-truncate UTF-8 and
+// hope a client decoder silently repairs it. JNI strings use Modified UTF-8.
+static uint32_t capture_text_decode(const unsigned char *p, int mutf8, size_t *used, int *invalid) {
+    unsigned c=p[0]; *used=1; *invalid=0;
+    if (c<0x80) return c;
+    if (mutf8 && c==0xc0 && p[1]==0x80) { *used=2; return 0; }
+    int n=c>=0xc2&&c<=0xdf?2:c>=0xe0&&c<=0xef?3:c>=0xf0&&c<=0xf4?4:0;
+    if (!n) { *invalid=1; return 0xfffd; }
+    uint32_t cp=c&((1u<<(7-n))-1);
+    for (int i=1;i<n;i++) {
+        if (!p[i] || (p[i]&0xc0)!=0x80) { *used=(size_t)i; *invalid=1; return 0xfffd; }
+        cp=(cp<<6)|(p[i]&0x3f);
+    }
+    *used=(size_t)n;
+    if ((n==2&&cp<0x80)||(n==3&&cp<0x800)||(n==4&&cp<0x10000)||cp>0x10ffff) { *invalid=1; return 0xfffd; }
+    if (cp>=0xd800 && cp<=0xdfff) {
+        if (mutf8 && cp<=0xdbff && p[3]==0xed && p[4]>=0xb0 && p[4]<=0xbf && p[5]>=0x80 && p[5]<=0xbf) {
+            uint32_t low=((p[4]&0x3f)<<6)|(p[5]&0x3f);
+            *used=6; return 0x10000+((cp-0xd800)<<10)+(low-0xc00);
+        }
+        *invalid=1; return 0xfffd;
+    }
+    return cp;
+}
+int adh_capture_text_copy(char *out, size_t cap, const char *in, int mutf8, int *truncated, int *invalid) {
+    size_t length=0; *truncated=0; *invalid=0;
+    if (!cap) { *truncated=in&&*in; return 0; }
+    const unsigned char *p=(const unsigned char *)(in?in:"");
+    while (*p) {
+        size_t used; int bad; uint32_t cp=capture_text_decode(p,mutf8,&used,&bad);
+        int bytes=cp<0x80?1:cp<0x800?2:cp<0x10000?3:4;
+        *invalid|=bad;
+        if ((size_t)bytes>cap-1-length) { *truncated=1; break; }
+        if (bytes==1) out[length++]=(char)cp;
+        else {
+            if (bytes==2) out[length++]=(char)(0xc0|(cp>>6));
+            else if (bytes==3) { out[length++]=(char)(0xe0|(cp>>12)); out[length++]=(char)(0x80|((cp>>6)&0x3f)); }
+            else { out[length++]=(char)(0xf0|(cp>>18)); out[length++]=(char)(0x80|((cp>>12)&0x3f)); out[length++]=(char)(0x80|((cp>>6)&0x3f)); }
+            out[length++]=(char)(0x80|(cp&0x3f));
+        }
+        p+=used;
+    }
+    out[length]=0; return (int)length;
+}
+int adh_capture_text_json(char *out, size_t cap, const char *in, size_t length) {
+    static const char hex[]="0123456789abcdef"; size_t n=0;
+    for (size_t i=0;i<length;i++) {
+        unsigned char c=(unsigned char)in[i]; size_t need=c<32?6:c=='"'||c=='\\'?2:1;
+        if (n>=cap || need>=cap-n) { if (cap) out[0]=0; return -1; }
+        if (c<32) { out[n++]='\\';out[n++]='u';out[n++]='0';out[n++]='0';out[n++]=hex[c>>4];out[n++]=hex[c&15]; }
+        else { if (need==2) out[n++]='\\'; out[n++]=(char)c; }
+    }
+    if (!cap) return -1;
+    out[n]=0;return (int)n;
+}
 #define JCAP_KEY 64
 #define JCAP_IV 32
 #define JCAP_DATA 1024
@@ -60,6 +116,7 @@ struct JCapRec {
     int key_total, iv_total, in_total, out_total;
     int origin_hook_id, origin_truncated, input_known, input_present;
     char origin[JCAP_ORIGIN];
+    int algo_len, op_len, origin_len, algo_truncated, op_truncated, algo_invalid, op_invalid, origin_invalid;
     unsigned char key[JCAP_KEY], iv[JCAP_IV], in[JCAP_DATA], out[JCAP_DATA];
 };
 #ifdef ADH_AGENT_LOCAL_RUNTIME
@@ -102,20 +159,14 @@ static void events_publish(void) {
     else g_events_overwritten++;
     pthread_mutex_unlock(&g_events_lock);
 }
-static void event_string(char *out, size_t cap, const char *in) {
-    size_t n=0;
-    while (in && in[n] && n+1<cap) { out[n]=in[n]; n++; }
-    out[n]=0;
-}
 static void events_native(const char *func, const unsigned char *in, int inl,
                           const unsigned char *key, int nkey, const unsigned char *iv, int niv,
                           unsigned long long conn, const char *path, long long ts) {
     struct LocalEvent *event=events_reserve(); if (!event) return;
     event->kind=0; struct CapRec *r=&event->record.native;
-    event_string(r->func,sizeof(r->func),func);
+    r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
     r->inl=inl; r->n=inl<CAP_BYTES?inl:CAP_BYTES; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
-    event_string(r->path,sizeof(r->path),path);
-    for (char *p=r->path; *p; p++) if (*p=='\t'||*p=='\n'||*p=='\r') *p=' ';
+    r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
     r->nkey=key&&nkey>0?(nkey<CAP_KEY?nkey:CAP_KEY):0;
     r->niv=iv&&niv>0?(niv<CAP_IV?niv:CAP_IV):0;
     if (r->nkey) memcpy(r->key,key,(size_t)r->nkey);
@@ -175,14 +226,10 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
     }
     if (g_ring_count < CAP_RING) {
         struct CapRec *r = &g_ring[g_ring_head];
-        strncpy(r->func, func, sizeof(r->func) - 1); r->func[sizeof(r->func)-1]=0;
+        r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
         r->inl = inl; r->n = inl < CAP_BYTES ? inl : CAP_BYTES;
         r->tid = (int)gettid(); r->ts_ns = ts; r->conn = conn;
-        r->path[0] = 0;
-        if (path && path[0]) {
-            snprintf(r->path, sizeof(r->path), "%s", path);
-            for (char *s = r->path; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
-        }
+        r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
         r->nkey = 0; r->niv = 0;
         if (key && nkey > 0) { r->nkey = nkey < CAP_KEY ? nkey : CAP_KEY; memcpy(r->key, key, r->nkey); }
         if (iv && niv > 0)   { r->niv  = niv  < CAP_IV  ? niv  : CAP_IV;  memcpy(r->iv,  iv,  r->niv); }
@@ -241,7 +288,7 @@ static size_t emit_hex(char *out, size_t len, size_t cap, const unsigned char *d
 // Emit one record as a JSON object into (out,len,cap); returns new len. Underflow-safe
 // (cap>len?cap-len:0 guards snprintf's would-be-length return that the old loops mishandled).
 static size_t emit_caprec(char *out, size_t len, size_t cap, const struct CapRec *r, int first) {
-    char funcj[sizeof(r->func)*2+1]; json_escape(r->func,funcj,sizeof(funcj));
+    char funcj[sizeof(r->func)*6+1]; adh_capture_text_json(funcj,sizeof(funcj),r->func,(size_t)r->func_len);
     len += snprintf(out + len, cap > len ? cap - len : 0,
         "%s{\"func\":\"%s\",\"inl\":%d,\"tid\":%d,\"tsNs\":%lld,\"hex\":\"", first ? "" : ",", funcj, r->inl, r->tid, r->ts_ns);
     len = emit_hex(out, len, cap, r->data, r->n);
@@ -259,24 +306,27 @@ static size_t emit_caprec(char *out, size_t len, size_t cap, const struct CapRec
     }
     if (r->conn)
         len += snprintf(out + len, cap > len ? cap - len : 0, ",\"conn\":\"0x%llx\"", r->conn);
-    if (r->path[0]) {
-        char esc[480];
-        json_escape(r->path, esc, sizeof(esc));
+    if (r->path_len) {
+        char esc[sizeof(r->path)*6+1];
+        adh_capture_text_json(esc,sizeof(esc),r->path,(size_t)r->path_len);
         len += snprintf(out + len, cap > len ? cap - len : 0, ",\"path\":\"%s\"", esc);
     }
-    len += snprintf(out + len, cap > len ? cap - len : 0, "}");
+    len += snprintf(out+len,cap>len?cap-len:0,",\"funcTruncated\":%s,\"pathTruncated\":%s,\"funcEncodingInvalid\":%s,\"pathEncodingInvalid\":%s}",
+        r->func_truncated?"true":"false",r->path_truncated?"true":"false",r->func_invalid?"true":"false",r->path_invalid?"true":"false");
     return len;
 }
 static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapRec *r, int first) {
-    char algoj[128], opj[64], originj[JCAP_ORIGIN * 6 + 1];
-    json_escape(r->algo, algoj, sizeof(algoj));
-    json_escape(r->op, opj, sizeof(opj));
-    json_escape(r->origin, originj, sizeof(originj));
+    char algoj[sizeof(r->algo)*6+1], opj[sizeof(r->op)*6+1], originj[JCAP_ORIGIN * 6 + 1];
+    adh_capture_text_json(algoj,sizeof(algoj),r->algo,(size_t)r->algo_len);
+    adh_capture_text_json(opj,sizeof(opj),r->op,(size_t)r->op_len);
+    adh_capture_text_json(originj,sizeof(originj),r->origin,(size_t)r->origin_len);
     len += snprintf(out + len, cap > len ? cap - len : 0,
         "%s{\"recordSchema\":\"java-rich/2\",\"algo\":\"%s\",\"op\":\"%s\",\"tid\":%d,\"tsNs\":%lld", first ? "" : ",", algoj, opj, r->tid, r->ts_ns);
     if (r->input_known) len += snprintf(out + len, cap > len ? cap - len : 0,
         ",\"inputBytesPresent\":%s,\"inputScope\":\"call-argument-snapshot-after-return\"", r->input_present ? "true" : "false");
-    if (r->origin[0] || r->origin_truncated) len += snprintf(out + len, cap > len ? cap - len : 0,
+    len += snprintf(out+len,cap>len?cap-len:0,",\"algoTruncated\":%s,\"opTruncated\":%s,\"algoEncodingInvalid\":%s,\"opEncodingInvalid\":%s,\"javaTargetEncodingInvalid\":%s",
+        r->algo_truncated?"true":"false",r->op_truncated?"true":"false",r->algo_invalid?"true":"false",r->op_invalid?"true":"false",r->origin_invalid?"true":"false");
+    if (r->origin_len || r->origin_truncated) len += snprintf(out + len, cap > len ? cap - len : 0,
         ",\"javaTarget\":\"%s\",\"javaHookId\":%d,\"javaTargetTruncated\":%s", originj, r->origin_hook_id, r->origin_truncated ? "true" : "false");
     len += snprintf(out + len, cap > len ? cap - len : 0, ",\"key\":\"");
     len = emit_hex(out, len, cap, r->key, r->nkey);
@@ -342,7 +392,7 @@ void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limi
     for (int i=0;i<take&&ok;i++) {
         struct LocalEvent *r=&s->events[first+i];
         ok=events_append(out,cap,&len,"%s{\"seq\":\"%llu\",\"kind\":\"%s\",\"payload\":",i?",":"",r->seq,r->kind?"java":"native");
-        size_t reserve=r->kind?JCAP_RECORD_RESERVE:(2*CAP_BYTES+2048);
+        size_t reserve=r->kind?JCAP_RECORD_RESERVE:(2*CAP_BYTES+4096);
         if (!ok || len>=cap || cap-len<reserve) { ok=0; break; }
         len=r->kind?emit_jcaprec(out,len,cap,&r->record.java,1):emit_caprec(out,len,cap,&r->record.native,1);
         if (len>=cap) { ok=0; break; }
@@ -472,7 +522,9 @@ static void io_path(int fd, const char *fallback, char *out, size_t n) {
     else if (fd >= 0) snprintf(out, n, "fd %d", fd);
 }
 static void capture_io(const char *func, int fd, const char *fallback, const unsigned char *bytes, int n) {
-    char path[240];
+    // Four-byte lookahead lets the final record crop at a full UTF-8 boundary
+    // and report truncation, rather than first splitting a character here.
+    char path[244];
     if (n <= 0 || !bytes) return;
     io_path(fd, fallback, path, sizeof(path));
     if (strncmp(path, "socket:", 7) == 0) return;
@@ -611,12 +663,15 @@ static void report_java_capture(
     rec.input_known = metadata_known;
     rec.input_present = jin != NULL;
     rec.origin_hook_id = hook_id > 0 ? hook_id : 0;
-    rec.origin_truncated = origin_truncated || (origin && strlen(origin) >= sizeof(rec.origin));
-    if (origin) snprintf(rec.origin, sizeof(rec.origin), "%s", origin);
+    int origin_cut;
+    rec.origin_len=adh_capture_text_copy(rec.origin,sizeof(rec.origin),origin,1,&origin_cut,&rec.origin_invalid);
+    rec.origin_truncated=origin_truncated||origin_cut;
     const char *a = jalgo ? (*env)->GetStringUTFChars(env, jalgo, NULL) : NULL;
     const char *o = jop ? (*env)->GetStringUTFChars(env, jop, NULL) : NULL;
-    if (a) { strncpy(rec.algo, a, sizeof(rec.algo) - 1); (*env)->ReleaseStringUTFChars(env, jalgo, a); }
-    if (o) { strncpy(rec.op, o, sizeof(rec.op) - 1); (*env)->ReleaseStringUTFChars(env, jop, o); }
+    rec.algo_len=adh_capture_text_copy(rec.algo,sizeof(rec.algo),a,1,&rec.algo_truncated,&rec.algo_invalid);
+    rec.op_len=adh_capture_text_copy(rec.op,sizeof(rec.op),o,1,&rec.op_truncated,&rec.op_invalid);
+    if (a) (*env)->ReleaseStringUTFChars(env, jalgo, a);
+    if (o) (*env)->ReleaseStringUTFChars(env, jop, o);
     rec.tid = (int)gettid();
     rec.ts_ns = now_ns();
     rec.nkey = copy_jba(env, jkey, rec.key, JCAP_KEY, &rec.key_total);
@@ -691,9 +746,9 @@ static char *build_capture_batch(const struct CapRec *caps, int ncaps,
     len += snprintf(out + len, cap - len,
         "{\"t\":\"captureBatch\",\"captures\":[");
     for (int i = 0; i < ncaps; i++) {
-        if (len + (size_t)CAP_BYTES * 2 + 1024 > cap) {
+        if (len + (size_t)CAP_BYTES * 2 + 4096 > cap) {
             size_t nc = cap * 2;
-            while (len + (size_t)CAP_BYTES * 2 + 1024 > nc) nc *= 2;
+            while (len + (size_t)CAP_BYTES * 2 + 4096 > nc) nc *= 2;
             char *no = (char *)realloc(out, nc); if (!no) { free(out); return NULL; }
             out = no; cap = nc;
         }
@@ -1424,9 +1479,9 @@ void adh_cmd_capture_drain(int fd, const char *id) {
         // One record is up to CAP_BYTES of hex (two chars each) plus the JSON wrapper.
         // Growing by a flat 4200 truncated the second TLS record in a batch, which then
         // looked like a short body and broke HTTP reassembly on the host.
-        if (len + (size_t)CAP_BYTES * 2 + 1024 > cap) {
+        if (len + (size_t)CAP_BYTES * 2 + 4096 > cap) {
             size_t nc = cap * 2;
-            while (len + (size_t)CAP_BYTES * 2 + 1024 > nc) nc *= 2;
+            while (len + (size_t)CAP_BYTES * 2 + 4096 > nc) nc *= 2;
             char *no = realloc(out, nc); if (!no) break; out = no; cap = nc;
         }
         len = emit_caprec(out, len, cap, &capcopy[i], i == 0);
