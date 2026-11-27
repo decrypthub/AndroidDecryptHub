@@ -69,13 +69,16 @@ for name in sorted(missing):
 (out/'unexercised.c').write_text(stub)
 exe = out/'fixture'
 run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),str(fixture),str(out/'unexercised.c'),*objects,'-pthread','-ldl','-o',str(exe)],timeout=30)
-modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path']
+modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process']
 cases = {}
 with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as data:
     for mode in modes:
-        command = [str(exe),mode]
-        r = subprocess.run(command,capture_output=True,text=True,timeout=20,env={**os.environ,'TMPDIR':data,'ADH_NATIVE_EVIDENCE_DIR':str(out)})
-        case = {'command':command,'TMPDIR':data,'stdout':r.stdout,'stderr':r.stderr,'exit':r.returncode}
+        process='com.adh.fixture'
+        if mode.startswith('identity-') and mode!='identity-main': process+=':remote'
+        if mode=='identity-long-process': process+='L'*600
+        command = [process,mode]
+        r = subprocess.run(command,executable=str(exe),capture_output=True,text=True,timeout=20,env={**os.environ,'TMPDIR':data,'ADH_NATIVE_EVIDENCE_DIR':str(out)})
+        case = {'command':command,'executable':str(exe),'TMPDIR':data,'stdout':r.stdout,'stderr':r.stderr,'exit':r.returncode}
         cases[mode] = case
         parsed=[]
         for line in r.stdout.splitlines():

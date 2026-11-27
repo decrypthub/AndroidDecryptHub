@@ -92,7 +92,7 @@ static int session(void) {
     // Give the prior worker time to release the one-connection claim.
     usleep(15000);
     int fd = connect_local();
-    char h[4096], ticks[24], instance[64]; receive_json(fd,h,sizeof(h));
+    char h[4096], ticks[24], instance[64], process[512], package[512], actual[512]; receive_json(fd,h,sizeof(h));
     assert(strstr(h,"\"t\":\"runtimeHello\"") && strstr(h,"\"protocol\":\"adh.runtime/1\""));
     assert(strstr(h,"\"maxRequestBytes\":65536") && strstr(h,"\"maxResponseBytes\":786432"));
     assert(!strstr(h,"compat_probe") && !strstr(h,"capture_") && !strstr(h,"native_hook"));
@@ -103,7 +103,11 @@ static int session(void) {
     assert(json_get_str(h,"starttimeTicks",ticks,sizeof(ticks)));
     assert(json_get_str(h,"agentInstanceId",instance,sizeof(instance)) && strlen(instance) == 32);
     for (int i=0;i<32;i++) assert((instance[i]>='0'&&instance[i]<='9')||(instance[i]>='a'&&instance[i]<='f'));
-    snprintf(target,sizeof(target),"{\"package\":\"com.adh.fixture\",\"process\":\"com.adh.fixture\",\"pid\":%d,\"uid\":%u,\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\"}",getpid(),getuid(),ticks,instance);
+    read_cmdline(actual,sizeof(actual));
+    assert(json_get_str(h,"process",process,sizeof(process)) && !strcmp(process,actual));
+    snprintf(package,sizeof(package),"%s",actual); char *colon=strchr(package,':'); if(colon)*colon=0;
+    assert(json_get_str(h,"package",process,sizeof(process)) && !strcmp(process,package));
+    snprintf(target,sizeof(target),"{\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\"}",package,actual,getpid(),getuid(),ticks,instance);
     return fd;
 }
 static void local_exchange(int fd, const char *op, const char *args, const char *expected) {
@@ -331,6 +335,11 @@ static void long_path(void) {
     unlink(file); for(int i=0;i<8;i++) { assert(rmdir(dir)==0); *strrchr(dir,'/')=0; }
     puts("PASS production long-path local and legacy directory/file results parse as complete bounded JSON");
 }
+static void identity_success(void) {
+    int fd=session(); local_exchange(fd,"ping","","\"ok\":true"); close(fd);
+    char actual[512]; read_cmdline(actual,sizeof(actual));
+    printf("PASS production actual /proc cmdline identity: process=%s; handover=%s\n",actual,g_package[0]?g_package:"<none>");
+}
 #endif
 #endif
 int main(int argc, char **argv) {
@@ -338,6 +347,19 @@ int main(int argc, char **argv) {
     signal(SIGPIPE,SIG_IGN);
     if (!strcmp(argv[1], "smoke")) { smoke(); return 0; }
 #ifdef ADH_TEST_LOCAL_RUNTIME
+#ifdef ADH_LOCAL_FS_MAX_BYTES
+    if(!strcmp(argv[1],"identity-inferred"))g_package[0]=0;
+    if(!strcmp(argv[1],"identity-remote-nice"))strcpy(g_package,"com.adh.fixture:remote");
+    if(!strcmp(argv[1],"identity-mismatch") || !strcmp(argv[1],"identity-suffix-mismatch") || !strcmp(argv[1],"identity-long-process")) {
+        strcpy(g_package,!strcmp(argv[1],"identity-suffix-mismatch")?"com.adh.fixture:other":
+                         !strcmp(argv[1],"identity-long-process")?"com.adh.fixture":"com.wrong");
+        assert(adh_runtime_local_start()==-1);
+        char name[108]; assert(adh_runtime_local_socket_name(name,sizeof(name))==0);
+        int f=socket(AF_UNIX,SOCK_STREAM,0); assert(f>=0); struct sockaddr_un a={.sun_family=AF_UNIX}; memcpy(a.sun_path+1,name,strlen(name));
+        assert(connect(f,(struct sockaddr *)&a,offsetof(struct sockaddr_un,sun_path)+1+strlen(name))==-1); close(f);
+        puts("PASS production inconsistent/truncated process identity refuses listener startup"); return 0;
+    }
+#endif
     assert(getuid()==0 && adh_runtime_local_start()==0);
     assert(adh_runtime_local_socket_name(listener_name,sizeof(listener_name))==0);
     if(!strcmp(argv[1],"reads"))reads();
@@ -355,6 +377,7 @@ int main(int argc, char **argv) {
     else if(!strcmp(argv[1],"fs-safety"))fs_safety();
     else if(!strcmp(argv[1],"fs-limits"))fs_limits();
     else if(!strcmp(argv[1],"long-path"))long_path();
+    else if(!strcmp(argv[1],"identity-main") || !strcmp(argv[1],"identity-remote-base") || !strcmp(argv[1],"identity-remote-nice") || !strcmp(argv[1],"identity-inferred"))identity_success();
 #endif
     else {fprintf(stderr,"unknown fixture mode: %s\n",argv[1]);return 2;}
     return 0;

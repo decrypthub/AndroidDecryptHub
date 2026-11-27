@@ -325,6 +325,17 @@ int adh_runtime_local_socket_name(char *out, size_t cap) {
     int n = snprintf(out,cap,"adh.runtime.%d.%s",(int)getpid(),ticks);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
+static int read_local_process(char *out, size_t cap) {
+    // Handover package/nice_name is not the kernel's process identity. Read the
+    // real argv[0], and refuse failure/empty/truncation rather than inventing a
+    // process name (the legacy read_cmdline helper intentionally has a fallback).
+    int fd=open("/proc/self/cmdline",O_RDONLY|O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n;
+    do { n=read(fd,out,cap); } while (n < 0 && errno == EINTR);
+    close(fd);
+    return n > 0 && out[0] && memchr(out,0,(size_t)n) != NULL;
+}
 int adh_runtime_local_start(void) {
     pthread_mutex_lock(&g_start_lock);
     if (g_started) { pthread_mutex_unlock(&g_start_lock); return 0; }
@@ -336,11 +347,18 @@ int adh_runtime_local_start(void) {
     random_fd = open("/dev/urandom",O_RDONLY|O_CLOEXEC);
     if (random_fd < 0 || read_full(random_fd,random,sizeof(random))) goto done;
     for (size_t i = 0; i < sizeof(random); i++) snprintf(g_identity.instance+i*2,3,"%02x",random[i]);
-    if (g_package[0]) snprintf(g_identity.process,sizeof(g_identity.process),"%s",g_package);
-    else read_cmdline(g_identity.process,sizeof(g_identity.process));
-    if (!g_identity.process[0]) goto done;
+    if (!read_local_process(g_identity.process,sizeof(g_identity.process))) goto done;
     snprintf(g_identity.package,sizeof(g_identity.package),"%s",g_identity.process);
     char *colon = strchr(g_identity.package,':'); if (colon) *colon = 0;
+    if (!g_identity.package[0]) goto done;
+    if (g_package[0]) {
+        // Existing Zygisk passes nice_name (possibly "pkg:remote"); the Demo
+        // self-loader passes just "pkg". Both must agree with the actual process.
+        if (!memchr(g_package,0,sizeof(g_package))) goto done;
+        if (strchr(g_package,':')) {
+            if (strcmp(g_package,g_identity.process)) goto done;
+        } else if (strcmp(g_package,g_identity.package)) goto done;
+    }
     struct sockaddr_un address; memset(&address,0,sizeof(address));
     address.sun_family = AF_UNIX;
     size_t length = strlen(g_identity.socket_name);
