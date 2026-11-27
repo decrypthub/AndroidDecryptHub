@@ -123,6 +123,7 @@ export class Devices {
       const uncertain=result.state==='unknown'||result.uncertain===true;
       if(mode==='write')ctx?.acknowledged(uncertain,effect,result.state==='failed');
       return {ok:!uncertain&&result.state!=='failed'&&result.ok!==false,deviceId:c.peer.deviceId,bootId:c.peer.bootId,connectionId:c.id,result,
+        ...(args.method==='agent.events.read'&&result.ok===false?{...(typeof result.code==='string'?{code:result.code}:{}),...(typeof result.error==='string'?{error:result.error}:{})}:{}),
         ...(uncertain?{code:'UNKNOWN_EXECUTION',uncertain:true}:{}),...(result.state==='failed'?{code:result.code||'DEVICE_OPERATION_FAILED'}:{})};
     }catch(error){if(mode==='write')ctx?.acknowledged((error as any).uncertain===true,effect,true);throw error;}
   }

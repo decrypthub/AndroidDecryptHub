@@ -7,7 +7,7 @@ import { OperationError } from './execution_context.ts';
 export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','module.status','scope.get','applications.list','applications.icon','processes.list','certificates.list','host.get','operations.get','operations.reconcile','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','module.status','scope.get','applications.list','applications.icon','processes.list','certificates.list','host.get','operations.get','operations.reconcile','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read']);
 export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
@@ -19,18 +19,23 @@ export interface DevicePeer {deviceId:string;bootId:string;daemonInstanceId:stri
 /** A runtime route is an observed process generation, never a Host session or an ADB serial. */
 export interface RuntimeAgentTarget {deviceId:string;bootId:string;package:string;process:string;pid:number;uid:number;starttimeTicks:string;agentInstanceId:string}
 export interface RuntimeAgentRead {target:RuntimeAgentTarget;op:string;args:Record<string,unknown>}
+export interface RuntimeAgentEventsRead {target:RuntimeAgentTarget;afterSeq:string;limit:number}
 const runtimePackage=(value:unknown)=>typeof value==='string'&&value.length<=255&&/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(value);
 /** Only envelope checks belong here. Device/Agent own the authoritative operation allowlist. */
 export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<DevicePeer,'deviceId'|'bootId'>):void {
-  if(method!=='agent.routes'&&method!=='agent.request.read')return;
+  if(method!=='agent.routes'&&method!=='agent.request.read'&&method!=='agent.events.read')return;
   if(!params||typeof params!=='object'||Array.isArray(params))deviceFail('INVALID_ARGUMENT','runtime capability params must be an object');
   if(method==='agent.routes'){
     if(!runtimePackage(params.package))deviceFail('INVALID_ARGUMENT','agent.routes requires an explicit Android package');
     return;
   }
   const target=params.target;
-  if(!target||typeof target!=='object'||Array.isArray(target)||!uuid(target.deviceId)||!uuid(target.bootId)||!runtimePackage(target.package)||typeof target.process!=='string'||!target.process.length||target.process.length>255||!Number.isSafeInteger(target.pid)||target.pid<1||target.pid>2147483647||!Number.isSafeInteger(target.uid)||target.uid<0||target.uid>2147483647||typeof target.starttimeTicks!=='string'||!/^\d{1,32}$/.test(target.starttimeTicks)||typeof target.agentInstanceId!=='string'||!/^[a-f0-9]{32}$/.test(target.agentInstanceId))deviceFail('INVALID_ARGUMENT','runtime target requires deviceId, bootId, package, process, pid, uid, starttimeTicks and agentInstanceId');
+  if(!target||typeof target!=='object'||Array.isArray(target)||!uuid(target.deviceId)||!uuid(target.bootId)||!runtimePackage(target.package)||typeof target.process!=='string'||!target.process.length||target.process.length>511||!Number.isSafeInteger(target.pid)||target.pid<1||target.pid>2147483647||!Number.isSafeInteger(target.uid)||target.uid<0||target.uid>2147483647||typeof target.starttimeTicks!=='string'||!/^\d{1,24}$/.test(target.starttimeTicks)||typeof target.agentInstanceId!=='string'||!/^[a-f0-9]{32}$/.test(target.agentInstanceId))deviceFail('INVALID_ARGUMENT','runtime target requires deviceId, bootId, package, process (1..511), pid, uid, starttimeTicks (1..24 digits) and agentInstanceId');
   if(target.deviceId!==peer.deviceId||target.bootId!==peer.bootId)deviceFail('TARGET_CHANGED','runtime target belongs to another device or boot; no automatic rebinding');
+  if(method==='agent.events.read'){
+    if(Object.keys(params).length!==3||Object.keys(params).some(key=>!['target','afterSeq','limit'].includes(key))||typeof params.afterSeq!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(params.afterSeq)||BigInt(params.afterSeq)>18446744073709551615n||!Number.isInteger(params.limit)||params.limit<1||params.limit>8)deviceFail('INVALID_ARGUMENT','agent.events.read requires exactly target, canonical uint64 afterSeq string and integer limit 1..8');
+    return;
+  }
   if(typeof params.op!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(params.op)||!params.args||typeof params.args!=='object'||Array.isArray(params.args))deviceFail('INVALID_ARGUMENT','runtime read requires an explicit op and args object');
   if(['t','id','op','target'].some(key=>Object.hasOwn(params.args,key)))deviceFail('INVALID_ARGUMENT','runtime args cannot replace t, id, op or target');
 }

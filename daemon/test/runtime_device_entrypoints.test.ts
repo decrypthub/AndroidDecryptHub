@@ -59,7 +59,7 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       for(const patch of [{pid:target.pid+1},{agentInstanceId:'0'.repeat(32)}])assert.equal((await rpc('devices',call('agent.request.read',{...read,target:{...target,...patch}}))).body.code,'TARGET_CHANGED');
       for(const patch of [{deviceId:'00000000-0000-4000-8000-000000000099'},{bootId:'00000000-0000-4000-8000-000000000099'}])assert.equal((await rpc('devices',call('agent.request.read',{...read,target:{...target,...patch}}))).body.code,'TARGET_CHANGED');
       for(const key of ['t','id','op','target'])assert.equal((await rpc('devices',call('agent.request.read',{...read,args:{[key]:'override'}}))).body.code,'INVALID_ARGUMENT');
-      for(const op of ['write','capture_drain','compat_probe'])assert.equal((await rpc('devices',call('agent.request.read',{...read,op}))).body.code,'UNSUPPORTED_AGENT_OPERATION');
+      for(const op of ['write','capture_drain','compat_probe','got_enum','search','scan_magic','art_dexfiles','events_read'])assert.equal((await rpc('devices',call('agent.request.read',{...read,op}))).body.code,'UNSUPPORTED_AGENT_OPERATION');
       assert.equal((await rpc('devices',call('agent.request.write',read))).body.code,'UNSUPPORTED_METHOD');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
