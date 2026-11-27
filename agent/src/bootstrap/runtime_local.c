@@ -7,6 +7,7 @@
 #include "agent_internal.h"
 #include "agent_cmds_internal.h"
 #include "process_identity.h"
+#include "../capture/capture.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -220,6 +221,14 @@ static int dispatch_local(int fd, const char *line, size_t size) {
         error_reply(fd,id,op,"INVALID_REQUEST"); return -1;
     }
     if (!target_matches(find(m,n,"target"))) { error_reply(fd,id,op,"TARGET_MISMATCH"); return -1; }
+    if (!strcmp(op,"events_read")) {
+        char after[21]; struct value limit=find(m,n,"limit");
+        if (n!=6 || !text(find(m,n,"afterSeq"),after,sizeof(after)) || !limit.begin ||
+            limit.end-limit.begin!=1 || *limit.begin<'1' || *limit.begin>'8') {
+            error_reply(fd,id,op,"INVALID_REQUEST"); return 0;
+        }
+        adh_cmd_events_read(fd,id,after,*limit.begin-'0'); return 0;
+    }
     if (!allowed(op)) {
         // D06: complex ELF/JNI/full-memory inspection remains on the legacy
         // Host only. Do not advertise or dispatch unbounded local engines.
@@ -271,7 +280,8 @@ static int hello(int fd) {
         used += (size_t)snprintf(ops + used, sizeof(ops) - used, "%s\"%s\"", i ? "," : "", READ_OPS[i]);
     int n = snprintf(out,sizeof(out),
         "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
-        "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u}}",
+        "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u},"
+        "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"}}",
         pj,processj,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,ops,
         ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT);
     return n > 0 && (size_t)n < sizeof(out) ? send_line(fd,out) : -1;

@@ -31,6 +31,12 @@ void adh_capture_java(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jby
 // The six-argument target-supplied nReport registration remains unchanged.
 void adh_capture_java_origin(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jbyteArray iv,
                              jbyteArray in, jbyteArray out, const char *target, int hook_id, int target_truncated);
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+#define ADH_LOCAL_EVENTS_CAPACITY 16
+#define ADH_LOCAL_EVENTS_MAX_PAGE 8
+// Independent, stateless local observer. Never drains/resets the legacy queues.
+void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limit);
+#endif
 
 #ifdef __cplusplus
 }

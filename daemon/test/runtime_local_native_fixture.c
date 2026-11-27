@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "bootstrap/agent_internal.h"
 #include "bootstrap/agent_cmds_internal.h"
+#include "capture/capture.h"
 #ifdef ADH_TEST_LOCAL_RUNTIME
 #include "bootstrap/runtime_local.h"
 #endif
@@ -27,6 +28,17 @@ char g_entry[16] = "fixture";
 char g_package[512] = "com.adh.fixture";
 char g_policy[64] = "";
 const char *adh_early_status_json(void) { return "{}"; }
+// No Hook is installed by this fixture. The actual stop/reset code sees an
+// empty ownership backend; all other unexercised backends still abort on use.
+int adh_capture_got_restore(void *wrapper) { (void)wrapper; return 0; }
+unsigned adh_capture_got_pending(void) { return 0; }
+static pthread_mutex_t *first_trylock;
+extern int __real_pthread_mutex_trylock(pthread_mutex_t *lock);
+int __wrap_pthread_mutex_trylock(pthread_mutex_t *lock) {
+    pthread_mutex_t *expected=NULL;
+    if (!__atomic_load_n(&first_trylock,__ATOMIC_RELAXED)) __atomic_compare_exchange_n(&first_trylock,&expected,lock,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+    return __real_pthread_mutex_trylock(lock);
+}
 int __android_log_print(int priority, const char *tag, const char *format, ...) {
     (void)priority; (void)tag; (void)format; return 0;
 }
@@ -99,6 +111,9 @@ static int session(void) {
 #ifdef ADH_LOCAL_FS_MAX_BYTES
     assert(strstr(h,"\"readOps\":[\"ping\",\"maps\",\"read\",\"list_dir\",\"read_file\"]"));
 #endif
+#ifdef ADH_LOCAL_EVENTS_CAPACITY
+    assert(strstr(h,"\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"}"));
+#endif
     assert(json_get_num(h,"pid") == getpid() && json_get_num(h,"uid") == getuid());
     assert(json_get_str(h,"starttimeTicks",ticks,sizeof(ticks)));
     assert(json_get_str(h,"agentInstanceId",instance,sizeof(instance)) && strlen(instance) == 32);
@@ -114,6 +129,17 @@ static void local_exchange(int fd, const char *op, const char *args, const char 
     char line[8192];
     snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"local\",\"op\":\"%s\",\"target\":%s%s}",op,target,args);
     exchange(fd,line,expected);
+}
+static void events_probe(void) {
+    int fd=session();
+#ifdef ADH_LOCAL_EVENTS_CAPACITY
+    local_exchange(fd,"events_read",",\"afterSeq\":\"0\",\"limit\":1","\"schema\":\"adh.events/1\"");
+    puts("PASS production local events extension answers empty stateless cursor page");
+#else
+    local_exchange(fd,"events_read",",\"afterSeq\":\"0\",\"limit\":1","READ_ONLY");
+    puts("PASS production prior local runtime has no events extension and rejects events_read");
+#endif
+    close(fd);
 }
 static void reads(void) {
     int fd = session();
@@ -341,12 +367,133 @@ static void identity_success(void) {
     printf("PASS production actual /proc cmdline identity: process=%s; handover=%s\n",actual,g_package[0]?g_package:"<none>");
 }
 #endif
+#ifdef ADH_LOCAL_EVENTS_CAPACITY
+struct JavaBytes { int n; unsigned char bytes[2048]; };
+static jsize java_len(JNIEnv *env,jarray array) { (void)env; return ((struct JavaBytes *)array)->n; }
+static void java_region(JNIEnv *env,jbyteArray array,jsize off,jsize n,jbyte *out) {
+    (void)env; struct JavaBytes *b=(struct JavaBytes *)array; assert(off>=0 && n>=0 && off+n<=b->n); memcpy(out,b->bytes+off,(size_t)n);
+}
+static const char *java_chars(JNIEnv *env,jstring s,jboolean *copy) { (void)env;(void)copy;return (const char *)s; }
+static void java_release(JNIEnv *env,jstring s,const char *p) { (void)env;(void)s;(void)p; }
+static const struct JNINativeInterface java_table={.GetArrayLength=java_len,.GetByteArrayRegion=java_region,.GetStringUTFChars=java_chars,.ReleaseStringUTFChars=java_release};
+static void java_event(void) {
+    JNIEnv env=&java_table;
+    struct JavaBytes key={1,{1}},iv={2,{2,3}},in={3,{4,5,6}},out={4,{7,8,9,10}};
+    adh_capture_java_origin(&env,(jstring)"AES\"quote",(jstring)"op\\quoted",(jbyteArray)&key,(jbyteArray)&iv,(jbyteArray)&in,(jbyteArray)&out,"class\"x.method([B)",7,0);
+}
+static char *events_response(int fd,const char *after,int limit) {
+    char line[4096]; snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"events\",\"op\":\"events_read\",\"target\":%s,\"afterSeq\":\"%s\",\"limit\":%d}",target,after,limit);
+    request_frame(fd,FRAME_JSON,line,strlen(line));
+    char *r=malloc(ADH_RUNTIME_LOCAL_MAX_OUT+1); assert(r); receive_json(fd,r,ADH_RUNTIME_LOCAL_MAX_OUT+1); return r;
+}
+static void seq_equal(const char *json,const char *key,const char *expected) {
+    char value[32]; assert(json_get_str(json,key,value,sizeof(value)) && !strcmp(value,expected));
+}
+static void *run_legacy_drain(void *arg) { adh_cmd_capture_drain(*(int *)arg,"legacy-drain");return NULL; }
+static char *legacy_drain(void) {
+    int s[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);
+    pthread_t thread;assert(pthread_create(&thread,NULL,run_legacy_drain,&s[1])==0);
+    // Legacy drain has its original bulk budget, not the new local frame cap.
+    // 128 full TLS records alone legitimately exceed 4MiB.
+    size_t cap=(16u<<20)+1;char *r=malloc(cap);assert(r);receive_json(s[0],r,cap);pthread_join(thread,NULL);close(s[0]);close(s[1]);return r;
+}
+static void events_sources(void) {
+    int fd=session();
+    // First event was really produced before local startup/any Host connection.
+    char *pre=events_response(fd,"0",8); seq_equal(pre,"headSeq","1"); free(pre);
+    adh_capture_push_text("NATIVE\"quoted","{\"value\":\"quoted\"}"); java_event();
+    char *a=events_response(fd,"0",8),*b=events_response(fd,"0",8);
+    assert(!strcmp(a,b) && strstr(a,"java-rich/2") && strstr(a,"EARLY")); seq_equal(a,"headSeq","3"); persist_json(a);free(b);
+    char *d=legacy_drain(); assert(json_get_num(d,"count")==2 && json_get_num(d,"jcount")==1 && json_get_num(d,"seq")==2 && json_get_num(d,"backlog")==0); free(d);
+    b=events_response(fd,"0",8); assert(!strcmp(a,b));free(a);free(b);
+    adh_capture_push_text("AFTER_DRAIN","fourth");
+    int s[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);adh_cmd_capture_stop(s[1],"stop");char response[4096];receive_json(s[0],response,sizeof(response));assert(strstr(response,"\"ok\":true"));close(s[0]);close(s[1]);
+    a=events_response(fd,"0",8);seq_equal(a,"headSeq","4");persist_json(a);free(a);
+    adh_capture_push_text("AFTER_STOP","fifth");
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);adh_capture_sender_start(s[1]);receive_json(s[0],response,sizeof(response));assert(strstr(response,"\"t\":\"captureBatch\""));adh_capture_sender_stop(1);close(s[0]);close(s[1]);
+    a=events_response(fd,"0",8);seq_equal(a,"headSeq","5");persist_json(a);close(fd);
+    fd=session();b=events_response(fd,"0",8);assert(!strcmp(a,b));free(a);free(b);close(fd);
+    puts("PASS production native/Java-rich mirror before Host and independent cursor/drain/stop/reset/sender lifetimes");
+}
+static void events_overflow(void) {
+    for(int i=0;i<200;i++){char text[32];snprintf(text,sizeof(text),"event-%d",i);adh_capture_push_text("NATIVE",text);}
+    int fd=session();char *a=events_response(fd,"0",8),*b=events_response(fd,"0",8);
+    assert(!strcmp(a,b));seq_equal(a,"headSeq","200");seq_equal(a,"oldestSeq","185");seq_equal(a,"nextSeq","192");assert(strstr(a,"\"more\":true") && strstr(a,"\"toSeq\":\"184\""));persist_json(a);free(a);free(b);
+    a=events_response(fd,"192",8);seq_equal(a,"nextSeq","200");assert(strstr(a,"\"more\":false"));persist_json(a);free(a);
+    for(int i=0;i<1100;i++)java_event();
+    a=events_response(fd,"0",8);seq_equal(a,"headSeq","1300");seq_equal(a,"oldestSeq","1285");assert(strstr(a,"\"kind\":\"java\""));persist_json(a);free(a);close(fd);
+    char *d=legacy_drain();assert(json_get_num(d,"count")==128 && json_get_num(d,"jcount")==1024 && json_get_num(d,"dropped")==72 && json_get_num(d,"jdropped")==76 && json_get_num(d,"seq")==200);free(d);
+    puts("PASS production mirror continues beyond full native/Java legacy queues with exact retained-gap pagination");
+}
+static void events_busy(void) {
+    adh_capture_push_text("SEED","one");pthread_mutex_t *lock=__atomic_load_n(&first_trylock,__ATOMIC_RELAXED);assert(lock);
+    assert(pthread_mutex_lock(lock)==0);
+    adh_capture_push_text("BUSY","two-only-legacy");
+    int fd=session();char *a=events_response(fd,"0",8);assert(strstr(a,"\"error\":\"BUSY\""));free(a);
+    assert(pthread_mutex_unlock(lock)==0);
+    a=events_response(fd,"0",8);seq_equal(a,"headSeq","2");assert(strstr(a,"\"fromSeq\":\"2\",\"toSeq\":\"2\"") && strstr(a,"\"busy\":\"1\""));persist_json(a);free(a);
+    adh_capture_push_text("AFTER_BUSY","three");
+    a=events_response(fd,"0",8);seq_equal(a,"headSeq","3");persist_json(a);free(a);close(fd);
+    char *d=legacy_drain();assert(json_get_num(d,"count")==3 && json_get_num(d,"dropped")==0);free(d);
+    puts("PASS production actual mirror mutex contention emits BUSY and a real seq gap without stealing legacy capture");
+}
+static void events_invalid(void) {
+    int fd=session();char *a=events_response(fd,"0",1);seq_equal(a,"headSeq","0");persist_json(a);free(a);
+    const char *bad[]={"","00","01","-1","+1"," 1","1x","18446744073709551616","999999999999999999999"};
+    for(size_t i=0;i<sizeof(bad)/sizeof(bad[0]);i++){a=events_response(fd,bad[i],8);assert(strstr(a,"INVALID_REQUEST"));free(a);}
+    a=events_response(fd,"18446744073709551615",8);assert(strstr(a,"FUTURE_CURSOR"));free(a);
+    a=events_response(fd,"1",8);assert(strstr(a,"FUTURE_CURSOR"));free(a);
+    a=events_response(fd,"0",0);assert(strstr(a,"INVALID_REQUEST"));free(a);
+    a=events_response(fd,"0",9);assert(strstr(a,"INVALID_REQUEST"));free(a);
+    char line[4096];snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"invalid\",\"op\":\"events_read\",\"target\":%s,\"afterSeq\":0,\"limit\":8}",target);exchange(fd,line,"INVALID_REQUEST");
+    snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"invalid\",\"op\":\"events_read\",\"target\":%s,\"afterSeq\":\"0\",\"limit\":1.0}",target);exchange(fd,line,"INVALID_REQUEST");
+    snprintf(line,sizeof(line),"{\"t\":\"cmd\",\"id\":\"invalid\",\"op\":\"events_read\",\"target\":%s,\"afterSeq\":\"0\",\"limit\":8,\"extra\":0}",target);exchange(fd,line,"INVALID_REQUEST");
+    char *nonce=strstr(target,"\"agentInstanceId\":\"");assert(nonce);nonce+=strlen("\"agentInstanceId\":\"");*nonce=*nonce=='0'?'1':'0';
+    a=events_response(fd,"0",8);assert(strstr(a,"TARGET_MISMATCH"));free(a);closed(fd);
+    puts("PASS production event cursor/limit/uint64/future/extra-field and target-instance fences");
+}
+static void events_frame(void) {
+    char *text=malloc(26001);assert(text);memset(text,'Q',26000);text[26000]=0;
+    for(int i=0;i<8;i++)adh_capture_push_text("TLS\"quote",text);free(text);
+    int fd=session();adh_commands_lock();char *a=events_response(fd,"0",8);adh_commands_unlock();
+    assert(strlen(a)<ADH_RUNTIME_LOCAL_MAX_OUT && strlen(a)>200000 && strstr(a,"\"inl\":26000"));persist_json(a);free(a);
+    local_exchange(fd,"ping","","\"ok\":true");close(fd);legacy_ping();
+    puts("PASS production eight maximum bounded native payloads serialize valid quoted JSON under frame cap without global command lock");
+}
+static pthread_barrier_t events_barrier;
+static void *events_race_producer(void *unused) {
+    (void)unused; char text[16385]; memset(text,'R',sizeof(text)-1);text[sizeof(text)-1]=0;
+    pthread_barrier_wait(&events_barrier);
+    for(int i=0;i<5000;i++)adh_capture_push_text("RACE",text);
+    return NULL;
+}
+static void events_race(void) {
+    int fd=session();pthread_t threads[4];assert(pthread_barrier_init(&events_barrier,NULL,5)==0);
+    for(int i=0;i<4;i++)assert(pthread_create(&threads[i],NULL,events_race_producer,NULL)==0);
+    pthread_barrier_wait(&events_barrier);char cursor[32]="0";int saved=0;
+    for(int i=0;i<24;i++) {
+        char *r=events_response(fd,cursor,3);
+        if(strstr(r,"\"ok\":true")) {
+            if(saved++<4)persist_json(r);
+            char next[32];assert(json_get_str(r,"nextSeq",next,sizeof(next)));assert(strtoull(next,NULL,10)>=strtoull(cursor,NULL,10));strcpy(cursor,next);
+        } else assert(strstr(r,"BUSY"));
+        free(r);usleep(1000);
+    }
+    for(int i=0;i<4;i++)pthread_join(threads[i],NULL);pthread_barrier_destroy(&events_barrier);
+    char *r=events_response(fd,"0",8);seq_equal(r,"headSeq","20000");persist_json(r);free(r);close(fd);
+    char *d=legacy_drain();assert(json_get_num(d,"seq")==20000 && json_get_num(d,"count")==128 && json_get_num(d,"dropped")==19872);free(d);
+    puts("PASS production concurrent producers preserve all 20000 attempt seq decisions and cursor-gap partitions");
+}
+#endif
 #endif
 int main(int argc, char **argv) {
     assert(argc == 2);
     signal(SIGPIPE,SIG_IGN);
     if (!strcmp(argv[1], "smoke")) { smoke(); return 0; }
 #ifdef ADH_TEST_LOCAL_RUNTIME
+#ifdef ADH_LOCAL_EVENTS_CAPACITY
+    if(!strcmp(argv[1],"events-sources"))adh_capture_push_text("EARLY","before-local-start");
+#endif
 #ifdef ADH_LOCAL_FS_MAX_BYTES
     if(!strcmp(argv[1],"identity-inferred"))g_package[0]=0;
     if(!strcmp(argv[1],"identity-remote-nice"))strcpy(g_package,"com.adh.fixture:remote");
@@ -373,11 +520,20 @@ int main(int argc, char **argv) {
     else if(!strcmp(argv[1],"peer"))peer();
     else if(!strcmp(argv[1],"output-limit"))output_limit();
     else if(!strcmp(argv[1],"host-stall"))host_stall();
+    else if(!strcmp(argv[1],"events-probe"))events_probe();
 #ifdef ADH_LOCAL_FS_MAX_BYTES
     else if(!strcmp(argv[1],"fs-safety"))fs_safety();
     else if(!strcmp(argv[1],"fs-limits"))fs_limits();
     else if(!strcmp(argv[1],"long-path"))long_path();
     else if(!strcmp(argv[1],"identity-main") || !strcmp(argv[1],"identity-remote-base") || !strcmp(argv[1],"identity-remote-nice") || !strcmp(argv[1],"identity-inferred"))identity_success();
+#endif
+#ifdef ADH_LOCAL_EVENTS_CAPACITY
+    else if(!strcmp(argv[1],"events-sources"))events_sources();
+    else if(!strcmp(argv[1],"events-overflow"))events_overflow();
+    else if(!strcmp(argv[1],"events-busy"))events_busy();
+    else if(!strcmp(argv[1],"events-invalid"))events_invalid();
+    else if(!strcmp(argv[1],"events-frame"))events_frame();
+    else if(!strcmp(argv[1],"events-race"))events_race();
 #endif
     else {fprintf(stderr,"unknown fixture mode: %s\n",argv[1]);return 2;}
     return 0;

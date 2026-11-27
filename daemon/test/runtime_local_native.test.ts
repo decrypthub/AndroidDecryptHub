@@ -32,7 +32,7 @@ after(() => {
   assert.ok(path.resolve(dir).startsWith(ownedRoot + path.sep));
   fs.rmSync(dir,{recursive:true,force:true});
 });
-const modes = ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process'];
+const modes = ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race'];
 for (const mode of modes) test('shipping native Runtime control: '+mode,{
   skip: available ? false : 'Linux root + cc/nm/python3 unavailable (Windows uses isolated WSL fixtures, never adb)',
 },() => {
@@ -46,4 +46,5 @@ for (const mode of modes) test('shipping native Runtime control: '+mode,{
   assert.match(r.stdout,/^PASS production /m);
   if (mode === 'long-path') assert.equal(r.validatedJson.length,4,'both local and legacy file/directory JSON must actually parse');
   if (mode === 'fs-limits') assert.equal(r.validatedJson.length,2,'bounded file/directory JSON must actually parse');
+  if (mode.startsWith('events-')) assert.ok(r.validatedJson.length>0,'production event pages must actually JSON.parse and partition the cursor interval');
 });

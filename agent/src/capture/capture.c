@@ -18,6 +18,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <limits.h>
 #include <sys/system_properties.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -61,6 +62,72 @@ struct JCapRec {
     char origin[JCAP_ORIGIN];
     unsigned char key[JCAP_KEY], iv[JCAP_IV], in[JCAP_DATA], out[JCAP_DATA];
 };
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+// Compiled opt-in only; ready before Agent start/Host connect (early GOT hits).
+// No consumer state, pointers into target memory, producer malloc or JSON here.
+struct LocalEvent {
+    unsigned long long seq;
+    int kind;
+    union { struct CapRec native; struct JCapRec java; } record;
+};
+static struct LocalEvent g_events[ADH_LOCAL_EVENTS_CAPACITY];
+static pthread_mutex_t g_events_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_events_write, g_events_count;
+static unsigned long long g_events_seq, g_events_busy, g_events_overwritten;
+static int g_events_exhausted;
+static unsigned long long events_next_seq(void) {
+    // Lock-free atomic allocation also covers a producer rejected by trylock.
+    // Saturation poisons the channel rather than wrapping a cursor to zero.
+    unsigned long long old=__atomic_load_n(&g_events_seq,__ATOMIC_RELAXED);
+    for (;;) {
+        if (old == ULLONG_MAX) { __atomic_store_n(&g_events_exhausted,1,__ATOMIC_RELAXED); return 0; }
+        if (__atomic_compare_exchange_n(&g_events_seq,&old,old+1,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return old+1;
+    }
+}
+static struct LocalEvent *events_reserve(void) {
+    if (pthread_mutex_trylock(&g_events_lock)) {
+        if (events_next_seq()) __atomic_add_fetch(&g_events_busy,1,__ATOMIC_RELAXED);
+        return NULL;
+    }
+    // Retained seq is allocated INSIDE the publication lock. A reader cannot
+    // advance past a reserved event which then publishes late with an old seq.
+    unsigned long long seq=events_next_seq();
+    if (!seq) { pthread_mutex_unlock(&g_events_lock); return NULL; }
+    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq;
+    return event;
+}
+static void events_publish(void) {
+    g_events_write=(g_events_write+1)%ADH_LOCAL_EVENTS_CAPACITY;
+    if (g_events_count < ADH_LOCAL_EVENTS_CAPACITY) g_events_count++;
+    else g_events_overwritten++;
+    pthread_mutex_unlock(&g_events_lock);
+}
+static void event_string(char *out, size_t cap, const char *in) {
+    size_t n=0;
+    while (in && in[n] && n+1<cap) { out[n]=in[n]; n++; }
+    out[n]=0;
+}
+static void events_native(const char *func, const unsigned char *in, int inl,
+                          const unsigned char *key, int nkey, const unsigned char *iv, int niv,
+                          unsigned long long conn, const char *path, long long ts) {
+    struct LocalEvent *event=events_reserve(); if (!event) return;
+    event->kind=0; struct CapRec *r=&event->record.native;
+    event_string(r->func,sizeof(r->func),func);
+    r->inl=inl; r->n=inl<CAP_BYTES?inl:CAP_BYTES; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
+    event_string(r->path,sizeof(r->path),path);
+    for (char *p=r->path; *p; p++) if (*p=='\t'||*p=='\n'||*p=='\r') *p=' ';
+    r->nkey=key&&nkey>0?(nkey<CAP_KEY?nkey:CAP_KEY):0;
+    r->niv=iv&&niv>0?(niv<CAP_IV?niv:CAP_IV):0;
+    if (r->nkey) memcpy(r->key,key,(size_t)r->nkey);
+    if (r->niv) memcpy(r->iv,iv,(size_t)r->niv);
+    memcpy(r->data,in,(size_t)r->n);
+    events_publish();
+}
+static void events_java(const struct JCapRec *r) {
+    struct LocalEvent *event=events_reserve(); if (!event) return;
+    event->kind=1; memcpy(&event->record.java,r,sizeof(*r)); events_publish();
+}
+#endif
 static struct JCapRec g_jcaps[JCAP_MAX];
 static int g_jcap_head = 0, g_jcap_tail = 0, g_njcaps = 0;
 static unsigned long long g_jcap_dropped = 0;   // WS-C: honest drop accounting (Java rich path)
@@ -97,6 +164,9 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
     // producer holds it, account a drop and return immediately instead of stalling the target.
     __atomic_add_fetch(&g_cap_seq, 1, __ATOMIC_RELAXED);
     long long ts = now_ns();
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+    events_native(func,in,inl,key,nkey,iv,niv,conn,path,ts);
+#endif
     if (pthread_mutex_trylock(&g_cap_lock) != 0) {
         __atomic_add_fetch(&g_cap_dropped, 1, __ATOMIC_RELAXED);
         if (!g_cap_first_drop_ns) g_cap_first_drop_ns = ts;   // best-effort diagnostic ts
@@ -171,8 +241,9 @@ static size_t emit_hex(char *out, size_t len, size_t cap, const unsigned char *d
 // Emit one record as a JSON object into (out,len,cap); returns new len. Underflow-safe
 // (cap>len?cap-len:0 guards snprintf's would-be-length return that the old loops mishandled).
 static size_t emit_caprec(char *out, size_t len, size_t cap, const struct CapRec *r, int first) {
+    char funcj[sizeof(r->func)*2+1]; json_escape(r->func,funcj,sizeof(funcj));
     len += snprintf(out + len, cap > len ? cap - len : 0,
-        "%s{\"func\":\"%s\",\"inl\":%d,\"tid\":%d,\"tsNs\":%lld,\"hex\":\"", first ? "" : ",", r->func, r->inl, r->tid, r->ts_ns);
+        "%s{\"func\":\"%s\",\"inl\":%d,\"tid\":%d,\"tsNs\":%lld,\"hex\":\"", first ? "" : ",", funcj, r->inl, r->tid, r->ts_ns);
     len = emit_hex(out, len, cap, r->data, r->n);
     len += snprintf(out + len, cap > len ? cap - len : 0, "\"");
     // key/iv are optional and only present for symmetric records whose key was seen at init.
@@ -218,6 +289,78 @@ static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapR
     len += snprintf(out + len, cap > len ? cap - len : 0, "\",\"inl\":%d,\"outl\":%d,\"keyl\":%d,\"ivl\":%d}", r->in_total, r->out_total, r->key_total, r->iv_total);
     return len;
 }
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+struct EventsSnapshot {
+    unsigned long long head, busy, overwritten;
+    int count;
+    struct LocalEvent events[ADH_LOCAL_EVENTS_CAPACITY];
+};
+static void events_error(int fd, const char *id, const char *error) {
+    char ij[128], out[384]; json_escape(id,ij,sizeof(ij));
+    snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"events_read\",\"ok\":false,\"error\":\"%s\"}",ij,error);
+    send_line(fd,out);
+}
+static int events_u64(const char *s, unsigned long long *out) {
+    if (!s || !*s || (s[0]=='0' && s[1])) return 0;
+    unsigned long long n=0;
+    for (const char *p=s; *p; p++) {
+        if (*p<'0'||*p>'9'||n>(ULLONG_MAX-(unsigned)(*p-'0'))/10) return 0;
+        n=n*10+(unsigned)(*p-'0');
+    }
+    *out=n; return 1;
+}
+static int events_append(char *out, size_t cap, size_t *len, const char *format, ...) {
+    if (*len>=cap) return 0;
+    va_list args; va_start(args,format); int n=vsnprintf(out+*len,cap-*len,format,args); va_end(args);
+    if (n<0 || (size_t)n>=cap-*len) return 0;
+    *len+=(size_t)n; return 1;
+}
+void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limit) {
+    unsigned long long after;
+    if (!events_u64(after_seq,&after) || limit<1 || limit>ADH_LOCAL_EVENTS_MAX_PAGE) { events_error(fd,id,"INVALID_REQUEST"); return; }
+    struct EventsSnapshot *s=malloc(sizeof(*s));
+    if (!s) { events_error(fd,id,"OOM"); return; }
+    if (pthread_mutex_trylock(&g_events_lock)) { free(s); events_error(fd,id,"BUSY"); return; }
+    s->count=g_events_count;
+    int oldest=(g_events_write-g_events_count+ADH_LOCAL_EVENTS_CAPACITY)%ADH_LOCAL_EVENTS_CAPACITY;
+    for (int i=0;i<s->count;i++) memcpy(&s->events[i],&g_events[(oldest+i)%ADH_LOCAL_EVENTS_CAPACITY],sizeof(s->events[i]));
+    s->overwritten=g_events_overwritten;
+    s->busy=__atomic_load_n(&g_events_busy,__ATOMIC_RELAXED);
+    s->head=__atomic_load_n(&g_events_seq,__ATOMIC_RELAXED);
+    int exhausted=__atomic_load_n(&g_events_exhausted,__ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_events_lock);
+    if (exhausted || after>s->head) { free(s); events_error(fd,id,exhausted?"SEQUENCE_EXHAUSTED":"FUTURE_CURSOR"); return; }
+    int first=0; while (first<s->count && s->events[first].seq<=after) first++;
+    int take=s->count-first; int more=take>limit; if (take>limit) take=limit;
+    unsigned long long next=more?s->events[first+take-1].seq:s->head;
+    // Eight worst-case native hex payloads fit comfortably below 768KiB. Keep
+    // per-record reserve checks BEFORE the legacy serializer (no partial JSON).
+    size_t cap=4096+(size_t)limit*(2*CAP_BYTES+4096), len=0;
+    char *out=malloc(cap), ij[128]; json_escape(id,ij,sizeof(ij));
+    if (!out) { free(s); events_error(fd,id,"OOM"); return; }
+    int ok=events_append(out,cap,&len,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"events_read\",\"ok\":true,\"schema\":\"adh.events/1\",\"afterSeq\":\"%llu\",\"nextSeq\":\"%llu\",\"headSeq\":\"%llu\",\"oldestSeq\":\"%llu\",\"records\":[",ij,after,next,s->head,s->count?s->events[0].seq:0);
+    for (int i=0;i<take&&ok;i++) {
+        struct LocalEvent *r=&s->events[first+i];
+        ok=events_append(out,cap,&len,"%s{\"seq\":\"%llu\",\"kind\":\"%s\",\"payload\":",i?",":"",r->seq,r->kind?"java":"native");
+        size_t reserve=r->kind?JCAP_RECORD_RESERVE:(2*CAP_BYTES+2048);
+        if (!ok || len>=cap || cap-len<reserve) { ok=0; break; }
+        len=r->kind?emit_jcaprec(out,len,cap,&r->record.java,1):emit_caprec(out,len,cap,&r->record.native,1);
+        if (len>=cap) { ok=0; break; }
+        ok=events_append(out,cap,&len,"}");
+    }
+    if (ok) ok=events_append(out,cap,&len,"],\"gaps\":[");
+    unsigned long long cursor=after; int gaps=0;
+    for (int i=0;i<take&&ok;i++) {
+        unsigned long long seq=s->events[first+i].seq;
+        if (seq>cursor+1) ok=events_append(out,cap,&len,"%s{\"fromSeq\":\"%llu\",\"toSeq\":\"%llu\",\"reason\":\"not-retained\"}",gaps++?",":"",cursor+1,seq-1);
+        cursor=seq;
+    }
+    if (ok && cursor<next) ok=events_append(out,cap,&len,"%s{\"fromSeq\":\"%llu\",\"toSeq\":\"%llu\",\"reason\":\"not-retained\"}",gaps++?",":"",cursor+1,next);
+    if (ok) ok=events_append(out,cap,&len,"],\"more\":%s,\"dropped\":{\"busy\":\"%llu\",\"overwritten\":\"%llu\"}}",more?"true":"false",s->busy,s->overwritten);
+    if (!ok) events_error(fd,id,"RESPONSE_OVERFLOW"); else send_line(fd,out);
+    free(out); free(s);
+}
+#endif
 // Generic GOT recon: scan every readable non-exec .so region for pointers matching the given
 // resolved symbol addresses, report per-module hit counts (candidate hook sites). Shared by the
 // crypto and file probes — they differ only in which symbols/libs they resolve. `opname` labels
@@ -480,6 +623,9 @@ static void report_java_capture(
     rec.niv  = copy_jba(env, jiv, rec.iv, JCAP_IV, &rec.iv_total);
     rec.nin  = copy_jba(env, jin, rec.in, JCAP_DATA, &rec.in_total);
     rec.nout = copy_jba(env, jout, rec.out, JCAP_DATA, &rec.out_total);
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+    events_java(&rec);
+#endif
     if (pthread_mutex_trylock(&g_cap_lock) != 0) {
         __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);
         return;
