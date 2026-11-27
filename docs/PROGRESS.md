@@ -5718,3 +5718,9 @@ Host **561/561**、JVM **73/73** 无skip，类型、默认/隔离构建、94项M
 - 从用户的“拔掉一台后仍连着的手机读沙盒失败”出发，复现旧transport4缓存、只刷新UI未回收Agent租约、另一手机在名册探测中消失导致错误传播、RPC旧回调误删新连接／并发重复连接。device级ADB按明确serial；Agent路由继续严格代际与进程证明；仅对已选择设备合并名册并重建路由，不自动接入陌生设备或重放APP／Hook写操作。
 - 80项相关自动化与Host类型检查通过；同一实际沙盒请求修前502、修后200返回4项，Demo的Agent重连。保留原数据重启Host，不重启手机、不重装APK、不操作其他应用。当前仅一台物理在线，双机竞态由生产路由协议夹具验证。
 - 审查完整结论见docs/ARCHITECTURE_REVIEW_2026-11-27.md。已确认旧events约981MB整文件回放实际失败；重连报告Agent累计丢失，不能当作本轮新增丢失或宣称已修。后续优先有界恢复／断线数据可靠性，再做同步DB热路径、状态归一、两个脏worktree与旧说明／断言对账。保留真正安全围栏和历史解码，不推倒分层、不盲删旧目录。
+
+## 2026-11-28：调用方无关能力底座项目启动
+
+- 用户授权正式目标／计划／责任落盘和隔离子Agent团队开发。入口docs/capability-platform/PLAN.md，契约CONTRACT.md，责任TEAM.md，验收VALIDATION.md。当前手机不提供MCP；电脑Host仍为共享常驻核心，CLI提供MCP入口；未来手机UI/AI也可调用同一底座，不把编排永久绑定到电脑。
+- 三个工作树从1e133d0分派Runtime、Device、Host负责人，开工status为空；原主目录生成页与两个旧脏worktree保留。
+- 初审确认共享capture sender/POP与slot ownership不能支持直接多客户端写。先做显式opt-in只读M1；M2 Agent级controller lease和M3事件消费者另设完成门禁，不拿M1冒充完整Hook/事件解耦。compat_probe因主动dlopen从M1读集合移除。代码开发中，尚无本轮真机通过声明。
