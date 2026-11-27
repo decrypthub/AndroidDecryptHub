@@ -24,13 +24,13 @@ internal class AndroidAgentConnector : AgentConnector {
             val peer = socket.peerCredentials
             if (peer.pid != process.getInt("pid") || peer.uid != process.getInt("uid")) throw DeviceFault("TARGET_CHANGED", "Agent socket kernel peer identity differs")
             socket.soTimeout = timeoutMs
-            val hello = AgentFrame.read(socket.inputStream, AgentFrame.MAX_REQUEST_BYTES)
+            val hello = readAgentReply(socket.inputStream, AgentFrame.MAX_REQUEST_BYTES)
             return object : AgentConnection {
                 override val hello = hello
                 override fun request(command: JSONObject): JSONObject {
                     val limit = hello.getJSONObject("limits").getInt("maxRequestBytes")
                     AgentFrame.write(socket.outputStream, command, minOf(limit, AgentFrame.MAX_REQUEST_BYTES))
-                    return AgentFrame.read(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), AgentFrame.MAX_RESPONSE_BYTES))
+                    return readAgentReply(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), AgentFrame.MAX_RESPONSE_BYTES))
                 }
                 override fun close() { deadline.cancel(false); socket.close() }
             }
