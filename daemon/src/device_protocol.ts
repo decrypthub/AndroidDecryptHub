@@ -7,7 +7,7 @@ import { OperationError } from './execution_context.ts';
 export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','module.status','scope.get','applications.list','applications.icon','processes.list','certificates.list','host.get','operations.get','operations.reconcile','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','module.status','scope.get','applications.list','applications.icon','processes.list','certificates.list','host.get','operations.get','operations.reconcile','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read']);
 export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
@@ -16,6 +16,24 @@ export function deviceMethodMode(method:string){if(DEVICE_READ_METHODS.has(metho
 export const DEVICE_STDIO_COMMAND='CLASSPATH=/data/adb/modules/adh/daemon.apk app_process /system/bin com.adh.daemon.device.DeviceRpcRelay --base64';
 export interface Bootstrap {schemaVersion:1;deviceId:string;identityFingerprint:string;token:string;stdioVersion?:number}
 export interface DevicePeer {deviceId:string;bootId:string;daemonInstanceId:string;identityFingerprint:string;info:any;capabilities:{methods:Record<string,string>;[key:string]:any};protocol:string}
+/** A runtime route is an observed process generation, never a Host session or an ADB serial. */
+export interface RuntimeAgentTarget {deviceId:string;bootId:string;package:string;process:string;pid:number;uid:number;starttimeTicks:string;agentInstanceId:string}
+export interface RuntimeAgentRead {target:RuntimeAgentTarget;op:string;args:Record<string,unknown>}
+const runtimePackage=(value:unknown)=>typeof value==='string'&&value.length<=255&&/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(value);
+/** Only envelope checks belong here. Device/Agent own the authoritative operation allowlist. */
+export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<DevicePeer,'deviceId'|'bootId'>):void {
+  if(method!=='agent.routes'&&method!=='agent.request.read')return;
+  if(!params||typeof params!=='object'||Array.isArray(params))deviceFail('INVALID_ARGUMENT','runtime capability params must be an object');
+  if(method==='agent.routes'){
+    if(!runtimePackage(params.package))deviceFail('INVALID_ARGUMENT','agent.routes requires an explicit Android package');
+    return;
+  }
+  const target=params.target;
+  if(!target||typeof target!=='object'||Array.isArray(target)||!uuid(target.deviceId)||!uuid(target.bootId)||!runtimePackage(target.package)||typeof target.process!=='string'||!target.process.length||target.process.length>255||!Number.isSafeInteger(target.pid)||target.pid<1||target.pid>2147483647||!Number.isSafeInteger(target.uid)||target.uid<0||target.uid>2147483647||typeof target.starttimeTicks!=='string'||!/^\d{1,32}$/.test(target.starttimeTicks)||typeof target.agentInstanceId!=='string'||!/^[a-f0-9]{32}$/.test(target.agentInstanceId))deviceFail('INVALID_ARGUMENT','runtime target requires deviceId, bootId, package, process, pid, uid, starttimeTicks and agentInstanceId');
+  if(target.deviceId!==peer.deviceId||target.bootId!==peer.bootId)deviceFail('TARGET_CHANGED','runtime target belongs to another device or boot; no automatic rebinding');
+  if(typeof params.op!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(params.op)||!params.args||typeof params.args!=='object'||Array.isArray(params.args))deviceFail('INVALID_ARGUMENT','runtime read requires an explicit op and args object');
+  if(['t','id','op','target'].some(key=>Object.hasOwn(params.args,key)))deviceFail('INVALID_ARGUMENT','runtime args cannot replace t, id, op or target');
+}
 export function parseBootstrap(raw:string):Bootstrap {
   let value:any;try{if(Buffer.byteLength(raw)>8192)throw Error();value=JSON.parse(raw);}catch{deviceFail('INVALID_BOOTSTRAP','USB bootstrap could not be parsed; credential content is never logged');}
   if(!value||value.schemaVersion!==1||!uuid(value.deviceId)||!/^[a-f0-9]{64}$/.test(value.identityFingerprint)||!/^[a-f0-9]{64}$/.test(value.token))deviceFail('INVALID_BOOTSTRAP','invalid USB bootstrap metadata');

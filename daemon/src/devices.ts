@@ -5,7 +5,7 @@ import {AdbDeviceTransport} from './transport/adb_device.ts';
 import {LanDeviceTransport,type LanEnrollment} from './transport/lan_device.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {DeviceClientIdentity} from './device_client_identity.ts';
-import {DeviceError,deviceFail,deviceMethodMode,uuid,type DevicePeer} from './device_protocol.ts';
+import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,type DevicePeer} from './device_protocol.ts';
 import {checkpoint,executionContext} from './execution_context.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;pairing?:LanEnrollment;lanEndpoint?:{address:string;port:number}}
@@ -103,6 +103,7 @@ export class Devices {
     if(args.params!==undefined&&(!args.params||Array.isArray(args.params)||typeof args.params!=='object'))deviceFail('INVALID_ARGUMENT','device params must be an object');
     if(c.peer.capabilities.deniedMethods?.includes(args.method))deviceFail('PERMISSION_DENIED','paired client is not authorized for this capability');
     if(c.peer.capabilities.methods[args.method]!==mode)deviceFail('CAPABILITY_UNSUPPORTED','connected device does not advertise this capability; no fallback');
+    validateRuntimeAgentParams(args.method,args.params,c.peer);
     const ctx=executionContext.getStore();checkpoint();
     if(mode==='write'){
       if(!ctx?.operationId)deviceFail('OPERATION_REQUIRED','device mutations must enter the shared Host operation coordinator');
