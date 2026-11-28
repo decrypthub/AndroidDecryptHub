@@ -52,6 +52,7 @@ internal class DeviceRootWatch(
                 if (!Regex("[a-f0-9]{64}").matches(params.optString("handle"))) throw DeviceFault("INVALID_ARGUMENT", "controller handle required")
             }
             else -> {
+                if (method == "rootWatch.status" && !params.has("id")) return
                 if (!Regex("[a-f0-9-]{36}").matches(params.optString("id"))) throw DeviceFault("INVALID_ARGUMENT", "exact collector run id required")
                 if (method == "rootWatch.read") {
                     integer(params, "afterSeq", 0, 0, 2048); integer(params, "limit", 8, 1, 32)
@@ -65,7 +66,11 @@ internal class DeviceRootWatch(
         return when (method) {
             "rootWatch.prepare" -> prepare()
             "rootWatch.start" -> start(params, principal)
-            "rootWatch.status" -> status(owned(params, principal))
+            "rootWatch.status" -> if (params.has("id")) status(owned(params, principal)) else {
+                if (params.optBoolean("inspect")) principal.authorize("operations.resolve")
+                JSONObject().put("runs", JSONArray(runs.values.filter { params.optBoolean("inspect") || it.principal == principal.id && it.session == principal.sessionId }.map { status(it) }))
+                    .put("notFoundDoesNotProveUnsent", true)
+            }
             "rootWatch.read" -> read(owned(params, principal), params)
             "rootWatch.stop" -> owned(params, principal).let { run ->
                 // Reducing this exact run is allowed even after its Agent lease expired.
@@ -121,7 +126,8 @@ internal class DeviceRootWatch(
             try { process.errorStream.use { input -> while (true) { val n = input.read(bytes); if (n < 0) break; run.stderr = (run.stderr + String(bytes, 0, n, Charsets.UTF_8)).takeLast(4096) } } } catch (_: Exception) { }
         }, "adh-root-watch-stderr").apply { isDaemon = true; start() }
         Thread({
-            try { if (!process.waitFor(spec.getInt("durationMs").toLong() + 5000, TimeUnit.MILLISECONDS)) { run.error = "collector exceeded its bounded lifetime"; stop.createNewFile() } }
+            try { if (!process.waitFor(spec.getInt("durationMs").toLong() + 5000, TimeUnit.MILLISECONDS)) { run.error = "collector exceeded its bounded lifetime"; stop.createNewFile() }
+                else { run.exitCode = process.exitValue(); run.running = false } }
             catch (_: Exception) { run.error = "collector lifetime could not be confirmed" }
         }, "adh-root-watch-deadline").apply { isDaemon = true; start() }
         if (!run.ready.await(5000, TimeUnit.MILLISECONDS) || run.readyRecord == null) throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)
