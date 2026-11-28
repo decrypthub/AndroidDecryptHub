@@ -1,8 +1,11 @@
+import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
+import {readPackageBytes,listPackageEntries} from './file_capabilities.ts';
+import {callDeviceCapability} from './device_bridge.ts';
 import { createHash } from 'node:crypto';
 import { adbExecBuffer, adbExecStream } from './adb_wire.ts';
 import { allowedOwnedRoot, allowedOwnedSave, usesDemoExternal, OWN_FILE_DEMO_PACKAGE, type LocalObserver } from './local_observer.ts';
 
-const run = (cmd: string, args: string[], _opts?: unknown) => adbExecBuffer(args, { timeout: ADB_TIMEOUT_MS, maxBuffer: 256 * 1024 });
+const run = (cmd: string, args: string[], _opts?: unknown) => {requireLegacyDeviceCompatibility();return adbExecBuffer(args,{timeout:ADB_TIMEOUT_MS,maxBuffer:256*1024});};
 const MAX_ENTRIES = 320;
 const PREVIEW_BYTES = 32 * 1024;
 const DEMO_EDIT_BYTES = 8 * 1024;
@@ -171,6 +174,7 @@ function verifiedSerial(observer:LocalObserver):string {
 
 export async function ownFileBrowserOnline(observer:LocalObserver):Promise<boolean> {
   if(!observer.fileBrowserOnly) return false;
+  if(!legacyDeviceCompatibility()){try{await callDeviceCapability('device.state',{},verifiedSerial(observer));return true;}catch{return false;}}
   try{
     const {stdout}=await run('adb',['-s',verifiedSerial(observer),'get-state']);
     return stdout.toString().trim()==='device';
@@ -235,6 +239,7 @@ export async function readOwnedAppFiles(observer:LocalObserver,mode:string,path:
   if(pending>=4) throw new AppFilesError(429,'文件请求过多，请稍后重试。');
   pending++;
   try{
+    if(!legacyDeviceCompatibility())return await readCapabilityAppFiles(observer,mode,relative,root);
     await ensureAppFileTransport(observer,serial);
     const inDemo=usesDemoExternal(observer,root);
     let stdout:Buffer;
@@ -272,6 +277,7 @@ export function parseOwnedTextEdit(body:unknown):{bytes:Buffer;revision:string} 
   return {bytes,revision:item.revision};
 }
 async function sendAppText(serial:string,cmd:string,bytes:Buffer):Promise<void>{
+  requireLegacyDeviceCompatibility();
   await new Promise<void>((done,fail)=>{
     const proc=adbExecStream(['-s',serial,'shell','-T',cmd]) as import('./adb_wire.ts').AdbStream;
     proc.on('error',fail);
@@ -295,6 +301,12 @@ export async function saveOwnedAppText(observer:LocalObserver,root:string,path:s
     if(!('editable' in prior)||!prior.editable) throw new AppFilesError(403,'原文件不可按当前文本权限编辑。');
     if(prior.revision!==revision) throw new AppFilesError(409,'源文件已变化，重新读取后再保存。');
     const next=digest(bytes);
+    if(!legacyDeviceCompatibility()){
+      const state=await callDeviceCapability('device.state',{},serial);
+      const reply=await callDeviceCapability('files.writeText',{package:observer.package,path:capabilityPath(observer,root,relative),text:bytes.toString('utf8'),revision},serial,{expectedRevision:state.stateRevision});
+      if(reply.state!=='succeeded'||reply.result?.revision!==next)throw new AppFilesError(409,'保存结果未复核；请查操作记录，不自动重试');
+      return {ok:true,package:observer.package,path:relative,root,revision:next};
+    }
     if(inDemo){
       const saved=await demoExternal(serial,'save',revision+'.'+bytes.toString('base64url'));
       if(!saved.equals(Buffer.from(next,'ascii'))) throw new AppFilesError(409,'保存结果未复核，请重新读取文件确认。');
@@ -306,4 +318,24 @@ export async function saveOwnedAppText(observer:LocalObserver,root:string,path:s
     return {ok:true,package:observer.package,path:relative,root,revision:next};
   }catch(error){ throw asFileError(error,true); }
   finally{ saving=false; }
+}
+
+function capabilityPath(observer:LocalObserver,root:string,relative:string):string {
+ const base=root==='external'?`/storage/emulated/${observer.externalUser??0}/Android/data/${observer.package}/files`:
+   `/data/user/0/${observer.package}`+(root==='files'?'/files':'');
+ return base+(relative?'/'+relative:'');
+}
+async function readCapabilityAppFiles(observer:LocalObserver,mode:string,path:string,root:string){
+ const serial=verifiedSerial(observer),absolute=capabilityPath(observer,root,path);
+ const identity={ok:true,package:observer.package,path,root};
+ if(mode==='list'){
+  const data=await listPackageEntries(observer.package,absolute,MAX_ENTRIES,serial);
+  return {...identity,entries:data.entries.map(e=>({name:e.name,type:e.type,size:e.type==='file'?e.size:null,modifiedAt:e.mtime*1000})),limited:!data.complete};
+ }
+ const data=await readPackageBytes(observer.package,absolute,PREVIEW_BYTES+1,serial);
+ const truncated=!data.complete||data.bytes.length>PREVIEW_BYTES,bytes=data.bytes.subarray(0,PREVIEW_BYTES);
+ if(bytes.includes(0))throw new AppFilesError(415,'此文件不能作为文本预览。');
+ let text:string;try{text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes,{stream:truncated});}catch{throw new AppFilesError(415,'此文件不是可预览的 UTF-8 文本。');}
+ const editable=allowedOwnedSave(observer,root,path)&&!truncated&&!/[\r\uFEFF]/u.test(text);
+ return {...identity,text,truncated,editable,...(editable?{revision:digest(bytes),editLimit:PREVIEW_BYTES}:{})};
 }

@@ -1,7 +1,7 @@
 import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
 import { adbExec } from './adb_wire.ts';
 import { apkBadging, applicationLabel, pickBadgingIcon } from './scope_list.ts';
-import { deviceApplications, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
+import { deviceCacheKey, deviceApplications, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
 const PKG_RE = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)*$/;
 
 export interface CatalogApp {
@@ -16,14 +16,16 @@ export interface CatalogApp {
 
 interface Listed extends CatalogApp { icon: string }
 
-let listed: Listed[] = [];
-let listedAt = 0;
-let runningByPackage = new Map<string, '' | 'background' | 'foreground'>();
-let runningAt = 0;
-let runningJob: Promise<void> | null = null;
-const labels = new Map<string, string>();
-const icons = new Map<string, string>();
-let pumping = false;
+interface CatalogCache {
+  listed:Listed[];listedAt:number;runningByPackage:Map<string,''|'background'|'foreground'>;runningAt:number;
+  runningJob:Promise<void>|null;labels:Map<string,string>;icons:Map<string,string>;pumping:boolean;identityJobs:Map<string,Promise<void>>;
+}
+const catalogCaches=new Map<string,CatalogCache>();
+function cache():CatalogCache {
+  const key=deviceCacheKey();let value=catalogCaches.get(key);
+  if(!value){if(catalogCaches.size>=64)catalogCaches.delete(catalogCaches.keys().next().value!);value={listed:[],listedAt:0,runningByPackage:new Map(),runningAt:0,runningJob:null,labels:new Map(),icons:new Map(),pumping:false,identityJobs:new Map()};catalogCaches.set(key,value);}
+  return value;
+}
 
 function adbBase(serial = deviceSerial()): string[] {
   return deviceAdbPrefix(serial);
@@ -87,13 +89,13 @@ async function readRunningState(serial = deviceSerial()): Promise<Map<string, ''
 }
 
 async function refreshRunningState(serial = deviceSerial()): Promise<void> {
-  if (!runningJob) {
-    runningJob = (async () => {
-      runningByPackage = await readRunningState(serial);
-      runningAt = Date.now();
-    })().finally(() => { runningJob = null; });
+  if (!cache().runningJob) {
+    cache().runningJob = (async () => {
+      cache().runningByPackage = await readRunningState(serial);
+      cache().runningAt = Date.now();
+    })().finally(() => { cache().runningJob = null; });
   }
-  await runningJob;
+  await cache().runningJob;
 }
 
 async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
@@ -101,17 +103,17 @@ async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
   const rpcApps = await deviceApplications(serial).catch(error=>{if(legacyDeviceCompatibility())return null;throw error;});
   if (rpcApps) {
     const running = new Map<string, ''|'background'|'foreground'>(rpcApps.filter(a=>['foreground','background'].includes(a.running??a.r)).map(a=>[a.p,a.running??a.r]));
-    if (active) for (const app of rpcApps) if (app?.p && PKG_RE.test(app.p)) labels.set(app.p, app.l || app.p);
+    if (active) for (const app of rpcApps) if (app?.p && PKG_RE.test(app.p)) cache().labels.set(app.p, app.l || app.p);
     const rows = rpcApps
       .filter(app => app?.p && PKG_RE.test(app.p))
       .map(app => ({
-        package: app.p as string, apk: '', label: (active ? labels.get(app.p) : '') || app.l || app.p,
-        system: !!app.s, running: running.get(app.p) || '', icon: active ? icons.get(app.p) || '' : '',
+        package: app.p as string, apk: '', label: (active ? cache().labels.get(app.p) : '') || app.l || app.p,
+        system: !!app.s, running: running.get(app.p) || '', icon: active ? cache().icons.get(app.p) || '' : '',
         iconVersion: app.u ? String(app.v || 0) + ':' + String(app.u) : app.v ? String(app.v) : '',
         hasIcon: app.i === true,
       }));
     if (active) {
-      listed = rows; listedAt = Date.now(); runningByPackage = running; runningAt = Date.now();
+      cache().listed = rows; cache().listedAt = Date.now(); cache().runningByPackage = running; cache().runningAt = Date.now();
       void pumpIdentity();
     }
     return rows;
@@ -125,19 +127,19 @@ async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
   ]);
   const running = await runningRead;
   if (manager) {
-    for (const [pkg, info] of manager) labels.set(pkg, info.label);
+    for (const [pkg, info] of manager) cache().labels.set(pkg, info.label);
   }
   const byPackage = new Map<string, Listed>();
   for (const row of parsePackageLines(system, true)) byPackage.set(row.package, row);
   for (const row of parsePackageLines(user, false)) byPackage.set(row.package, row);
   const rows: Listed[] = [...byPackage.values()].map(row => ({
     ...row,
-    label: (active ? labels.get(row.package) : '') || row.label,
-    icon: active ? icons.get(row.package) || '' : '',
+    label: (active ? cache().labels.get(row.package) : '') || row.label,
+    icon: active ? cache().icons.get(row.package) || '' : '',
     running: running.get(row.package) || '',
   }));
   if (active) {
-    listed = rows; listedAt = Date.now(); runningByPackage = running; runningAt = Date.now();
+    cache().listed = rows; cache().listedAt = Date.now(); cache().runningByPackage = running; cache().runningAt = Date.now();
     void pumpIdentity();
   }
   return rows;
@@ -146,32 +148,32 @@ async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
 async function resolveIdentity(row: Listed): Promise<void> {
   // The Manager already named this app; the icon resolves lazily from the APK on request.
   // Pulling every app's resources.arsc here just for a badging icon hint floods adb.
-  if (labels.has(row.package)) {
-    icons.set(row.package, '');
+  if (cache().labels.has(row.package)) {
+    cache().icons.set(row.package, '');
     return;
   }
   try {
     const text = await apkBadging(row.apk);
-    if (!labels.has(row.package)) labels.set(row.package, applicationLabel(text) || row.package);
-    icons.set(row.package, pickBadgingIcon(text));
+    if (!cache().labels.has(row.package)) cache().labels.set(row.package, applicationLabel(text) || row.package);
+    cache().icons.set(row.package, pickBadgingIcon(text));
   } catch {
-    if (!labels.has(row.package)) labels.set(row.package, row.package);
-    icons.set(row.package, '');
+    if (!cache().labels.has(row.package)) cache().labels.set(row.package, row.package);
+    cache().icons.set(row.package, '');
   }
 }
 
 async function pumpIdentity(): Promise<void> {
-  if (pumping) return;
-  pumping = true;
+  if (cache().pumping) return;
+  cache().pumping = true;
   try {
-    const pending = listed.filter(row => !icons.has(row.package)).sort((a, b) => Number(a.system) - Number(b.system));
+    const pending = cache().listed.filter(row => !cache().icons.has(row.package)).sort((a, b) => Number(a.system) - Number(b.system));
     let index = 0;
     const worker = async () => {
       while (index < pending.length) await resolveIdentity(pending[index++]);
     };
     await Promise.all([worker(), worker()]);
   } finally {
-    pumping = false;
+    cache().pumping = false;
   }
 }
 
@@ -182,39 +184,39 @@ export async function readAppCatalog(serial?: string): Promise<CatalogApp[]> {
   if (serial && serial !== deviceSerial()) {
     return (await refreshList(serial)).map(({ icon: _icon, ...row }) => row);
   }
-  if (!listedAt || Date.now() - listedAt > 60000) await refreshList();
-  else if (!runningAt || Date.now() - runningAt > 10000) await refreshRunningState().catch(() => {});
-  return listed.map(row => ({
+  if (!cache().listedAt || Date.now() - cache().listedAt > 60000) await refreshList();
+  else if (!cache().runningAt || Date.now() - cache().runningAt > 10000) await refreshRunningState().catch(() => {});
+  return cache().listed.map(row => ({
     package: row.package,
     apk: row.apk,
-    label: labels.get(row.package) || row.label,
+    label: cache().labels.get(row.package) || row.label,
     system: row.system,
-    running: runningByPackage.get(row.package) || row.running,
+    running: cache().runningByPackage.get(row.package) || row.running,
     iconVersion: row.iconVersion,
     hasIcon: row.hasIcon,
   }));
 }
 
-const identityJobs = new Map<string, Promise<void>>();
+
 
 /** Resolve this one package's label/icon now instead of waiting for the background queue. */
 export async function ensureCatalogIdentity(pkg: string): Promise<void> {
-  let row = listed.find(item => item.package === pkg);
+  let row = cache().listed.find(item => item.package === pkg);
   if (!row) {
     await refreshList().catch(() => {});
-    row = listed.find(item => item.package === pkg);
+    row = cache().listed.find(item => item.package === pkg);
   }
-  if (!row || icons.has(pkg)) return;
-  let job = identityJobs.get(pkg);
+  if (!row || cache().icons.has(pkg)) return;
+  let job = cache().identityJobs.get(pkg);
   if (!job) {
-    job = resolveIdentity(row).finally(() => identityJobs.delete(pkg));
-    identityJobs.set(pkg, job);
+    job = resolveIdentity(row).finally(() => cache().identityJobs.delete(pkg));
+    cache().identityJobs.set(pkg, job);
   }
   await job;
 }
 
 export function catalogIcon(pkg: string): { apk: string; path: string } | null {
-  if (!icons.has(pkg)) return null;
-  const row = listed.find(item => item.package === pkg);
-  return row ? { apk: row.apk, path: icons.get(pkg) || '' } : { apk: '', path: '' };
+  if (!cache().icons.has(pkg)) return null;
+  const row = cache().listed.find(item => item.package === pkg);
+  return row ? { apk: row.apk, path: cache().icons.get(pkg) || '' } : { apk: '', path: '' };
 }

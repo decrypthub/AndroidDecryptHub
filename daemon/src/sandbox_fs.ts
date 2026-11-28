@@ -1,3 +1,6 @@
+import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
+import {readPackageBytes,listPackageEntries} from './file_capabilities.ts';
+import {deviceRequestScope} from './agent_scope.ts';
 import {deviceAdbPrefix} from './device_bridge.ts';
 import { checkpoint, trackedEffect } from './execution_context.ts';
 // The app sandbox lives on the phone at /data/data/<package> (often a symlink to
@@ -240,11 +243,13 @@ function adbBase(): string[] {
 }
 
 async function adbShell(command: string): Promise<string> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await trackedEffect(() => adbExec([...adbBase(), 'shell', command], { timeout: 45000, maxBuffer: 8 * 1024 * 1024 }));
   return String(stdout ?? '');
 }
 
 async function adbOut(command: string, maxBuffer = 2 * 1024 * 1024): Promise<Buffer> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await trackedEffect(() => adbExecBuffer([...adbBase(), 'exec-out', command], { timeout: 120_000, maxBuffer }));
   return stdout;
 }
@@ -268,6 +273,7 @@ export async function pullPackageFile(
 ): Promise<SandboxRead> {
   const p = assertPackage(pkg);
   const abs = confinePackagePath(p, raw);
+  if(deps===defaultDeps&&!legacyDeviceCompatibility())return capabilityRead(p,abs,PACKAGE_FILE_READ_CAP);
   let text: string;
   try { text = await deps.shell(sandboxStatCommand(abs)); }
   catch (e) { throw explainAdb(e); }
@@ -314,6 +320,7 @@ function requireReal(pkg: string, parsed: ParsedSandbox, rawText: string): strin
 
 export async function listDevicePath(raw: string, deps: SandboxDeps = defaultDeps): Promise<SandboxListing> {
   const abs = confineDevicePath(raw);
+  if(deps===defaultDeps&&!legacyDeviceCompatibility()){const pkg=assertPackage(deviceRequestScope()?.package||'');return capabilityList(pkg,abs);}
   let text: string;
   try { text = await deps.shell(sandboxListCommand(abs)); }
   catch (e) { throw explainAdb(e); }
@@ -326,6 +333,7 @@ export async function listDevicePath(raw: string, deps: SandboxDeps = defaultDep
 
 export async function readDevicePath(raw: string, deps: SandboxDeps = defaultDeps): Promise<SandboxRead> {
   const abs = confineDevicePath(raw);
+  if(deps===defaultDeps&&!legacyDeviceCompatibility()){const pkg=assertPackage(deviceRequestScope()?.package||'');return capabilityRead(pkg,abs,SANDBOX_READ_CAP);}
   let text: string;
   try { text = await deps.shell(sandboxStatCommand(abs)); }
   catch (e) { throw explainAdb(e); }
@@ -346,6 +354,7 @@ export async function readDevicePath(raw: string, deps: SandboxDeps = defaultDep
 export async function listSandboxDir(pkg: string, raw: string, deps: SandboxDeps = defaultDeps): Promise<SandboxListing> {
   const p = assertPackage(pkg);
   const abs = confineSandboxPath(p, raw);
+  if(deps===defaultDeps&&!legacyDeviceCompatibility())return capabilityList(p,abs);
   let text: string;
   try { text = await deps.shell(sandboxListCommand(abs)); }
   catch (e) { throw explainAdb(e); }
@@ -358,6 +367,7 @@ export async function listSandboxDir(pkg: string, raw: string, deps: SandboxDeps
 export async function readSandboxFile(pkg: string, raw: string, deps: SandboxDeps = defaultDeps): Promise<SandboxRead> {
   const p = assertPackage(pkg);
   const abs = confineSandboxPath(p, raw);
+  if(deps===defaultDeps&&!legacyDeviceCompatibility())return capabilityRead(p,abs,SANDBOX_READ_CAP);
   let text: string;
   try { text = await deps.shell(sandboxStatCommand(abs)); }
   catch (e) { throw explainAdb(e); }
@@ -380,4 +390,14 @@ export async function readSandboxFile(pkg: string, raw: string, deps: SandboxDep
     truncated: fsize > buf.length,
     b64: buf.toString('base64'),
   };
+}
+
+async function capabilityList(pkg:string,path:string):Promise<SandboxListing>{
+ const result=await listPackageEntries(pkg,path,SANDBOX_LIST_CAP);
+ return {ok:true,path,count:result.entries.length,truncated:!result.complete,
+   entries:result.entries.map(e=>({name:e.name,type:e.type==='directory'?'d':'f',size:e.size,mode:Number.isInteger(e.mode)?e.mode:0,mtime:e.mtime}))};
+}
+async function capabilityRead(pkg:string,path:string,cap:number):Promise<SandboxRead>{
+ const result=await readPackageBytes(pkg,path,cap);
+ return {ok:true,path,size:result.bytes.length,fsize:result.totalBytes,truncated:!result.complete,b64:result.bytes.toString('base64')};
 }

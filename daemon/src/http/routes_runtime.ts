@@ -414,7 +414,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
           try { return send(200, await listDeviceDir(sid, path)); }
           catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
         }
-        try { return send(200, await (localObserver ? listDevicePath(path) : listSandboxDir(pkg, path))); }
+        try { return send(200, await (listSandboxDir(pkg, path))); }
         catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
       }
       const sid = pickSid(url.searchParams.get('session'));
@@ -438,7 +438,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
           } catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
         }
         try {
-          const r = await (localObserver ? readDevicePath(String(path)) : readSandboxFile(pkg, String(path)));
+          const r = await (readSandboxFile(pkg, String(path)));
           const text = Buffer.from(r.b64, 'base64').toString('utf8');
           return send(200, { ...r, text });
         } catch (e) { return send(502, { ok: false, error: (e as Error).message }); }

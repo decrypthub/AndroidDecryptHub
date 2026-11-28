@@ -4,7 +4,7 @@ import { adbExecBuffer } from './adb_wire.ts';
 import { catalogIcon, ensureCatalogIdentity } from './app_catalog.ts';
 import { apkAaptDumps } from './scope_list.ts';
 import { shQuote } from './sandbox_fs.ts';
-import { deviceIcon, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
+import { deviceCacheKey, deviceIcon, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
 export interface PackageIcon { body: Buffer; type: string; etag: string }
 
 const cache = new Map<string, { at: number; v: PackageIcon | null }>();
@@ -132,7 +132,8 @@ const resIndexCache = new Map<string, Promise<ResIndex | null>>();
 
 /** Manifest xmltree + resource table + string pool for one APK, fetched once per path. */
 function getResIndex(apk: string): Promise<ResIndex | null> {
-  let job = resIndexCache.get(apk);
+  const cacheKey=deviceCacheKey()+'\n'+apk;
+  let job = resIndexCache.get(cacheKey);
   if (!job) {
     job = (async () => {
       const [manifestTree, resources, strings] = await apkAaptDumps(apk, [], [
@@ -141,7 +142,7 @@ function getResIndex(apk: string): Promise<ResIndex | null> {
       if (!resources || !strings) return null;
       return { manifestTree, table: parseResourceTable(resources), pool: parseStringPool(strings) };
     })();
-    resIndexCache.set(apk, job);
+    resIndexCache.set(cacheKey, job);
   }
   return job;
 }
@@ -496,7 +497,7 @@ async function resolveIcon(pkg: string, serial = deviceSerial()): Promise<Packag
 
 /** The launcher bitmap named by aapt, not a foreground or monochrome layer. */
 export async function readPackageIcon(pkg: string, serial?: string, version = ''): Promise<PackageIcon | null> {
-  const key = (serial || deviceSerial()) + ':' + pkg + ':' + version;
+  const key = deviceCacheKey(serial) + ':' + pkg + ':' + version;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < (hit.v ? POS_TTL : NEG_TTL)) return hit.v;
   let job = inflight.get(key);

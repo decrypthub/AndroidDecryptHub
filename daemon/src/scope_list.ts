@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { shQuote } from './sandbox_fs.ts';
-import { deviceApplications, callDeviceCapability, deviceScopeGet, deviceScopeReplace, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
+import { deviceCacheKey, deviceApplications, callDeviceCapability, deviceScopeGet, deviceScopeReplace, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
 
 const execFileP = promisify(execFile);
 const SCOPE_PATH = '/data/adb/adh/scope.json';
@@ -50,8 +50,8 @@ export function applicationLabel(badging: string): string {
 
 type ScopeCache={at:number;packages:string[];error:string|null};
 const caches=new Map<string,ScopeCache>();
-const getCache=()=>caches.get(deviceSerial())??null;
-const setCache=(value:ScopeCache)=>caches.set(deviceSerial(),value);
+const getCache=()=>caches.get(deviceCacheKey())??null;
+const setCache=(value:ScopeCache)=>caches.set(deviceCacheKey(),value);
 // The job's value is the label write, not the label: `resolveLabel` is consumed inside the .then.
 const labelJobs = new Map<string, Promise<void>>();
 
@@ -228,7 +228,7 @@ export function pickBadgingIcon(badging: string): string {
 }
 
 const labelsByDevice=new Map<string,Map<string,string>>();
-function deviceLabels(){const k=deviceSerial();let v=labelsByDevice.get(k);if(!v){v=new Map();labelsByDevice.set(k,v);}return v;}
+function deviceLabels(){const k=deviceCacheKey();let v=labelsByDevice.get(k);if(!v){v=new Map();labelsByDevice.set(k,v);}return v;}
 
 /** Names already known. A package with no name yet is still listed; the lookup fills in later. */
 export function scopeSwitcherApps(packages: string[], labels: ReadonlyMap<string, string> = deviceLabels()): ScopedApp[] {
@@ -236,7 +236,7 @@ export function scopeSwitcherApps(packages: string[], labels: ReadonlyMap<string
 }
 
 function startLabel(pkg: string): void {
-  const resolvedLabels=deviceLabels(),jobKey=deviceSerial()+'\n'+pkg;
+  const resolvedLabels=deviceLabels(),jobKey=deviceCacheKey()+'\n'+pkg;
   if (resolvedLabels.has(pkg) || labelJobs.has(jobKey)) return;
   const job = detached(()=>resolveLabel(pkg)).then(label => {
     resolvedLabels.set(pkg, label || pkg);

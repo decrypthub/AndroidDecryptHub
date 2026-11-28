@@ -10,6 +10,10 @@ import {legacyDeviceCompatibility} from './legacy_device.ts';
 
 const bootSerial=process.env.ANDROID_SERIAL||process.env.ADH_SERIAL||'';
 export function deviceSerial():string{return deviceRequestScope()?.serial??bootSerial;}
+/** Metadata partition, not an ADB serial. LAN never invents a serial value. */
+export function deviceCacheKey(serial?:string):string{
+  const scope=deviceRequestScope();return scope?.deviceId?'device:'+scope.deviceId:'serial:'+(serial??deviceSerial());
+}
 export function deviceAdbPrefix(serial=deviceSerial()):string[]{
   if(!validDeviceSerial(serial))throw new AgentScopeError('DEVICE_REQUIRED','请先选择已连接的设备');
   assertRequestedTarget(serial);return ['-s',serial];
@@ -65,10 +69,16 @@ function validateCapability(c:DeviceConnection,method:string){
 /** Host operation context is mandatory for mutations. The local panel marker
  * can create only its pre-existing, server-whitelisted ordinary intent; it is
  * not operator/manage authentication and never overrides a held P1 control. */
-export async function callDeviceCapability(method:string,params:any,serial?:string,options:{expectedRevision?:number;budgetMs?:number}={}):Promise<any>{
+export async function callDeviceCapability(method:string,params:any,serial?:string,options:{expectedRevision?:number;budgetMs?:number;connectionId?:string}={}):Promise<any>{
   const c=await requireDeviceConnection(serial);const mode=validateCapability(c,method);
+  if(options.connectionId!==undefined&&c.id!==options.connectionId)throw new DeviceError('TARGET_CHANGED','分块传输的设备连接已变化；未重绑');
   const target=peerTarget(c);const budget=Math.min(options.budgetMs??15000,60000,executionContext.getStore()?.remainingMs?.()??60000);
-  if(mode==='read'){checkpoint();const result=await c.rpc.request(method,params,target,undefined,budget);note(c);return result;}
+  if(mode==='read'){
+    checkpoint();
+    const dataMethod=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']).has(method);
+    const result=dataMethod?await (await import('./device_data.ts')).callDeviceDataCapability(method,params,c,budget):await c.rpc.request(method,params,target,undefined,budget);
+    note(c);return result;
+  }
   const ctx=executionContext.getStore();
   if(!ctx?.operationId){
     if(!hasTrustedPanelIntent(method))throw new DeviceError('OPERATION_REQUIRED','设备写入必须进入共享 Host 操作层');
@@ -85,7 +95,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
     throw new DeviceError(op.error?.code||'DEVICE_OPERATION_FAILED',op.error?.message||'设备操作未确认，请查看操作记录',op.state==='unknown');
   }
   checkpoint();
-  if(ctx.connectionOnly||ctx.securityOnly)throw new DeviceError('OPERATION_REQUIRED','恢复/撤权上下文不可执行普通设备写入');
+  if(ctx.connectionOnly||ctx.securityOnly&&method!=='rootWatch.stop')throw new DeviceError('OPERATION_REQUIRED','恢复/撤权上下文不可执行普通设备写入');
   const scope=deviceRequestScope();const pinned=scope?.session;
   if(ctx.resource!=='device:'+c.peer.deviceId){
     const {sessions}=await import('./state.ts');const session=pinned?sessions.get(pinned):undefined;
@@ -93,7 +103,9 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
     const matches=route?.kind==='device-runtime'
       ? route.connectionId===c.id&&route.target.deviceId===target.deviceId&&route.target.bootId===target.bootId&&route.daemonInstanceId===target.daemonInstanceId
       : session?.deviceBinding?.serial===c.serial&&!!c.serial&&session.deviceBinding.bootId===target.bootId;
-    if(!pinned||!ctx.resource?.startsWith('target:'+pinned+':')||!matches)
+    const selected=serial||scope?.serial||(scope as any)?.deviceId||(scope as any)?.connectionId;
+    const hostOrchestration=ctx.resource==='host'&&!!selected;
+    if(!hostOrchestration&&(!pinned||!ctx.resource?.startsWith('target:'+pinned+':')||!matches))
       throw new DeviceError('TARGET_CHANGED','Host 操作未绑定此设备与进程代际');
   }
   const key=keyForRequest(),proof=key?observed.get(key):undefined;

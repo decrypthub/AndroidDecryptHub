@@ -1,4 +1,4 @@
-import {withTrustedPanelIntent} from '../panel_intent.ts';
+import {withTrustedPanelIntent,routinePanelIntent} from '../panel_intent.ts';
 import {assertRequestedTarget} from '../agent_scope.ts';
 import type http from 'node:http';
 
@@ -63,46 +63,15 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
         res.setHeader('cache-control','private, max-age=3600');
         return await route.handler();
       }
-      if(localObserver&&route.path==='/api/apps/control'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
-        res.setHeader('cache-control','no-store');
-        return await withTrustedPanelIntent(['process.control'],()=>route.handler());
-      }
-      if(localObserver&&route.path==='/api/capture/families'&&observerHost(req.headers.host)&&
-          (req.method==='GET'||req.method==='POST'&&sameOrigin)){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
-      // Panel device management (connect/disconnect/observe) is the panel's own
-      // control, not a managed operation; the route validates the action set.
-      if(localObserver&&route.path==='/api/devices'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
-      // The USB panel writes one installed package into the phone scope file. The managed
-      // operation fence is for AI writes; this click is the panel's own injection control.
-      if(localObserver&&route.path==='/api/scope'&&observerHost(req.headers.host)&&
-          (req.method==='GET'||req.method==='POST'&&sameOrigin)){
-        res.setHeader('cache-control','no-store');
-        return await withTrustedPanelIntent(['scope.replace','scope.patch'],()=>route.handler());
-      }
+      const panelMethods=req.method==='POST'?routinePanelIntent(route.path,req.headers,observerHost(req.headers.host)):undefined;
       // Standalone local file browser: one explicitly granted text file, never a managed Agent action.
       if(localObserver?.fileBrowserOnly&&route.path===OWN_APP_FILES_ROUTE&&req.method==='POST'&&
           observerHost(req.headers.host)&&sameOrigin) {
         res.setHeader('cache-control','no-store');
-        return await route.handler();
+        return await withTrustedPanelIntent(['files.writeText'],()=>route.handler());
       }
       // Panel record delete: same-origin click on the local observation store, not a managed Agent operation.
       if(localObserver&&route.path==='/api/captures/'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
-      // One-click unpack is the panel's own analysis button on the observed app, same class of
-      // human control as scope/app control above; the managed operation fence is for AI writes.
-      if(localObserver&&route.path==='/api/unpack/run'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
-      if(localObserver&&route.path==='/api/module/watch'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
         res.setHeader('cache-control','no-store');
         return await route.handler();
       }
@@ -123,10 +92,16 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
         if(req.headers['x-adh-operation'])args._operation=JSON.parse(String(req.headers['x-adh-operation']));
         const spec=resolveSpec(describeHttp(url.pathname,req.method||'GET',args),args);
         const engine=getOperations(), resource=spec.mode==='read' && spec.session && !sessions.get(spec.session)?.online?'host':engine.resource(spec);
-        res.setHeader('x-adh-control',JSON.stringify(engine.snapshot(resource)));
+        const snapshot=engine.snapshot(resource);
+        // A real local same-origin UI click gets a fresh server-side ordinary
+        // operation. Supplied CAS headers remain authoritative; no operator or
+        // management privilege is manufactured from page/JSON data.
+        if(panelMethods&&spec.mode==='write'&&!args._operation)args._operation={expectedRevision:snapshot.revision,controlEpoch:snapshot.epoch,hostEpoch:snapshot.hostEpoch};
+        res.setHeader('x-adh-control',JSON.stringify(snapshot));
         if(spec.mode==='read' && !args._operation?.taskId)return await executeManaged(spec,args,principal,async()=>route.handler());
         buffered=true;
-        const result:any=await executeManaged(spec,args,principal,async()=>{await route.handler();return output||{httpStatus:204,body:null,contentType:'application/json'};},'http');
+        const invoke=async()=>{await route.handler();return output||{httpStatus:204,body:null,contentType:'application/json'};};
+        const result:any=await executeManaged(spec,args,principal,()=>panelMethods?withTrustedPanelIntent(panelMethods,invoke):invoke(),'http');
         buffered=false;
         res.setHeader('x-adh-control',JSON.stringify(engine.snapshot(resource)));
         if(result.httpStatus!==undefined) {
