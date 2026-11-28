@@ -1,11 +1,12 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import type {RuntimeAgentTarget} from './device_protocol.ts';
 
 export class AgentScopeError extends Error {
   status=409;
   code:string;
   constructor(code:string,message:string){super(message);this.code=code;}
 }
-export interface AgentDeviceBinding {
+export interface UsbAgentDeviceBinding {
   kind:'usb-route';
   package:string;
   serial:string;transportId:string;leaseId:string;bootId:string;
@@ -15,7 +16,13 @@ export interface AgentDeviceBinding {
   linkEvidence?:'usb-devpath'|'windows-adb-roster';
   process:Readonly<{pid:number;uid:number;starttimeTicks:string;name:string}>;
 }
-export interface DeviceRequestScope {serial?:string;package?:string;session?:string}
+export interface RuntimeAgentDeviceBinding {
+  kind:'device-runtime';package:string;deviceId:string;connectionId:string;bootId:string;daemonInstanceId:string;
+  serial?:string;verifiedAt:number;assurance:'authenticated-device-runtime';
+  target:Readonly<RuntimeAgentTarget>;process:Readonly<{pid:number;uid:number;starttimeTicks:string;name:string}>;
+}
+export type AgentDeviceBinding=UsbAgentDeviceBinding|RuntimeAgentDeviceBinding;
+export interface DeviceRequestScope {serial?:string;package?:string;session?:string;deviceId?:string;connectionId?:string}
 const scopeStorage=new AsyncLocalStorage<Readonly<DeviceRequestScope>>();
 export const deviceRequestScope=()=>scopeStorage.getStore();
 export function validDeviceSerial(value:string){return /^[A-Za-z0-9_.:[\]-]{1,200}$/.test(value);}
@@ -24,13 +31,15 @@ export function withDeviceScope<T>(scope:DeviceRequestScope,fn:()=>T):T {
   if(scope.serial!==undefined&&!validDeviceSerial(scope.serial))throw new AgentScopeError('INVALID_DEVICE_SCOPE','无效的设备串号');
   if(scope.package!==undefined&&!validPackage(scope.package))throw new AgentScopeError('INVALID_PACKAGE_SCOPE','无效的应用包名');
   const parent=deviceRequestScope();
-  for(const key of ['serial','package','session'] as const)
+  if(scope.deviceId!==undefined&&!/^[a-f0-9-]{36}$/i.test(scope.deviceId))throw new AgentScopeError('INVALID_DEVICE_SCOPE','无效的设备身份');
+  if(scope.connectionId!==undefined&&(!scope.connectionId||scope.connectionId.length>200||/[\r\n\0]/.test(scope.connectionId)))throw new AgentScopeError('INVALID_DEVICE_SCOPE','无效的连接身份');
+  for(const key of ['serial','package','session','deviceId','connectionId'] as const)
     if(parent?.[key]&&scope[key]&&parent[key]!==scope[key])throw new AgentScopeError('TARGET_SCOPE_CONFLICT',`请求的 ${key} 与已固定目标不一致`);
   return scopeStorage.run(Object.freeze({...parent,...scope}),fn);
 }
 export function httpDeviceScope(headers:Record<string,unknown>):DeviceRequestScope {
   const scope:DeviceRequestScope={};
-  for(const [header,key] of [['x-adh-device-serial','serial'],['x-adh-package','package']] as const){
+  for(const [header,key] of [['x-adh-device-serial','serial'],['x-adh-package','package'],['x-adh-device-id','deviceId'],['x-adh-connection-id','connectionId']] as const){
     const value=headers[header];if(value===undefined||value==='')continue;
     if(typeof value!=='string')throw new AgentScopeError('INVALID_DEVICE_SCOPE','目标标头必须只有一个值');
     scope[key]=value;
@@ -49,6 +58,8 @@ export function assertSessionScope(target:ScopedSession,scope=deviceRequestScope
   if(scope?.package&&scope.package!==target.package)throw new AgentScopeError('TARGET_SCOPE_CONFLICT','应用与当前请求不一致');
   if(scope?.serial&&(!target.deviceBinding||target.deviceBinding.serial!==scope.serial))
     throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','此会话没有绑定到请求中的设备，请重新连接或明确选择旧会话');
+  if(scope?.deviceId&&(target.deviceBinding?.kind!=='device-runtime'||target.deviceBinding.deviceId!==scope.deviceId))throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','会话没有绑定到选中的认证设备');
+  if(scope?.connectionId&&(target.deviceBinding?.kind!=='device-runtime'||target.deviceBinding.connectionId!==scope.connectionId))throw new AgentScopeError('TARGET_SCOPE_CONFLICT','会话认证连接已改变');
   const proof=target.deviceBinding?.process;
   if(target.deviceBinding&&target.deviceBinding.package!==target.package)throw new AgentScopeError('TARGET_SCOPE_CONFLICT','进程验证与应用包名不一致');
   if(proof&&(target.pid!==proof.pid||target.uid!==proof.uid||target.starttimeTicks!==proof.starttimeTicks||target.process!==proof.name))
@@ -56,9 +67,9 @@ export function assertSessionScope(target:ScopedSession,scope=deviceRequestScope
 }
 export function selectAgentSession<T extends ScopedSession>(rows:T[],options:{package?:string;serial?:string}={}):T|undefined {
   const scope=deviceRequestScope();const serial=options.serial??scope?.serial,pkg=options.package??scope?.package;
-  let online=rows.filter(s=>s.online&&(!pkg||s.package===pkg)&&(!serial||s.deviceBinding?.serial===serial));
+  let online=rows.filter(s=>s.online&&(!pkg||s.package===pkg)&&captureMatchesDevice(s,serial)&&(!scope?.connectionId||s.deviceBinding?.kind==='device-runtime'&&s.deviceBinding.connectionId===scope.connectionId));
   if(!online.length)return undefined;
-  const devices=new Set(online.map(s=>s.deviceBinding?`usb:${s.deviceBinding.serial}`:'legacy-unverified'));
+  const devices=new Set(online.map(s=>captureDeviceKey(s.deviceBinding)||'legacy-unverified'));
   if(devices.size>1)throw new AgentScopeError('AMBIGUOUS_DEVICE','同名应用来自多个设备，请先选择设备或会话');
   if(new Set(online.map(s=>s.package)).size>1)throw new AgentScopeError('AMBIGUOUS_APP','有多个在线应用，请指定应用或会话');
   const main=online.filter(s=>s.process===s.package);if(main.length)online=main;
@@ -67,10 +78,13 @@ export function selectAgentSession<T extends ScopedSession>(rows:T[],options:{pa
   const selected=online.sort((a,b)=>b.connectedAt-a.connectedAt)[0];assertSessionScope(selected,scope);return selected;
 }
 export function freezeDeviceBinding(binding:AgentDeviceBinding):Readonly<AgentDeviceBinding>{
-  return Object.freeze({...binding,process:Object.freeze({...binding.process})});
+  return Object.freeze({...binding,...(binding.kind==='device-runtime'?{target:Object.freeze({...binding.target})}:{}),process:Object.freeze({...binding.process})});
 }
+export function captureDeviceKey(binding?:Readonly<AgentDeviceBinding>):string|undefined{return binding?.serial??(binding?.kind==='device-runtime'?binding.deviceId:undefined);}
+export function captureScopeKey():string|undefined{return deviceRequestScope()?.serial??deviceRequestScope()?.deviceId;}
 export function captureMatchesDevice(entry:{deviceBinding?:Readonly<AgentDeviceBinding>},serial=deviceRequestScope()?.serial):boolean {
-  return !serial||entry.deviceBinding?.serial===serial;
+  const deviceId=deviceRequestScope()?.deviceId;
+  return (!serial||entry.deviceBinding?.serial===serial)&&(!deviceId||entry.deviceBinding?.kind==='device-runtime'&&entry.deviceBinding.deviceId===deviceId);
 }
 const validators=new Map<string,(binding:Readonly<AgentDeviceBinding>)=>Promise<void>>();
 export function registerAgentRouteValidator(leaseId:string,validate:(binding:Readonly<AgentDeviceBinding>)=>Promise<void>){
@@ -79,6 +93,11 @@ export function registerAgentRouteValidator(leaseId:string,validate:(binding:Rea
 }
 export async function verifyAgentBinding(target:ScopedSession):Promise<void>{
   assertSessionScope(target);const binding=target.deviceBinding;if(!binding)return;
+  if(binding.kind==='device-runtime'){
+    const {getDevices}=await import('./device_host.ts'),c=getDevices().connectionFor({deviceId:binding.deviceId,connectionId:binding.connectionId});
+    if(c.peer.bootId!==binding.bootId||c.peer.daemonInstanceId!==binding.daemonInstanceId)throw new AgentScopeError('DEVICE_ROUTE_EXPIRED','设备认证代际已变化；不会自动重绑');
+    return;
+  }
   const validate=validators.get(binding.leaseId);if(!validate)throw new AgentScopeError('DEVICE_ROUTE_EXPIRED','设备路由已失效，请重新连接');
   await validate(binding);assertSessionScope(target);
 }
@@ -93,8 +112,8 @@ export function assertRequestedTarget(serial?:string,pkg?:string):void{
 }
 
 export function scopeSessionRows<T extends ScopedSession>(rows:T[]):T[]{
-  const scope=deviceRequestScope();const result=rows.filter(s=>(!scope?.serial||s.deviceBinding?.serial===scope.serial)&&(!scope?.package||s.package===scope.package));
-  const domains=new Set(result.map(s=>s.deviceBinding?.serial??'legacy-unverified'));
+  const scope=deviceRequestScope();const result=rows.filter(s=>captureMatchesDevice(s)&&(!scope?.package||s.package===scope.package));
+  const domains=new Set(result.map(s=>captureDeviceKey(s.deviceBinding)??'legacy-unverified'));
   if(domains.size>1)throw new AgentScopeError('AMBIGUOUS_DEVICE','操作包含多个设备，请指定设备或会话');
   return result;
 }

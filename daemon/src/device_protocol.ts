@@ -7,8 +7,8 @@ import { OperationError } from './execution_context.ts';
 export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','module.status','scope.get','applications.list','applications.icon','processes.list','certificates.list','host.get','operations.get','operations.reconcile','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read']);
-export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','host.get','operations.get','operations.reconcile','runtime.diagnostics','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read']);
+export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
 export function deviceFail(code:string,message:string,uncertain=false):never{throw new DeviceError(code,message,uncertain);}
@@ -21,9 +21,10 @@ export interface RuntimeAgentTarget {deviceId:string;bootId:string;package:strin
 export interface RuntimeAgentRead {target:RuntimeAgentTarget;op:string;args:Record<string,unknown>}
 export interface RuntimeAgentEventsRead {target:RuntimeAgentTarget;afterSeq:string;limit:number}
 const runtimePackage=(value:unknown)=>typeof value==='string'&&value.length<=255&&/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(value);
+export const canonicalUint64=(value:unknown):value is string=>typeof value==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(value)&&BigInt(value)<=18446744073709551615n;
 /** Only envelope checks belong here. Device/Agent own the authoritative operation allowlist. */
 export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<DevicePeer,'deviceId'|'bootId'>):void {
-  if(method!=='agent.routes'&&method!=='agent.request.read'&&method!=='agent.events.read')return;
+  if(!method.startsWith('agent.'))return;
   if(!params||typeof params!=='object'||Array.isArray(params))deviceFail('INVALID_ARGUMENT','runtime capability params must be an object');
   if(method==='agent.routes'){
     if(!runtimePackage(params.package))deviceFail('INVALID_ARGUMENT','agent.routes requires an explicit Android package');
@@ -32,12 +33,24 @@ export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<De
   const target=params.target;
   if(!target||typeof target!=='object'||Array.isArray(target)||!uuid(target.deviceId)||!uuid(target.bootId)||!runtimePackage(target.package)||typeof target.process!=='string'||!target.process.length||target.process.length>511||!Number.isSafeInteger(target.pid)||target.pid<1||target.pid>2147483647||!Number.isSafeInteger(target.uid)||target.uid<0||target.uid>2147483647||typeof target.starttimeTicks!=='string'||!/^\d{1,24}$/.test(target.starttimeTicks)||typeof target.agentInstanceId!=='string'||!/^[a-f0-9]{32}$/.test(target.agentInstanceId))deviceFail('INVALID_ARGUMENT','runtime target requires deviceId, bootId, package, process (1..511), pid, uid, starttimeTicks (1..24 digits) and agentInstanceId');
   if(target.deviceId!==peer.deviceId||target.bootId!==peer.bootId)deviceFail('TARGET_CHANGED','runtime target belongs to another device or boot; no automatic rebinding');
-  if(method==='agent.events.read'){
-    if(Object.keys(params).length!==3||Object.keys(params).some(key=>!['target','afterSeq','limit'].includes(key))||typeof params.afterSeq!=='string'||!/^(0|[1-9][0-9]{0,19})$/.test(params.afterSeq)||BigInt(params.afterSeq)>18446744073709551615n||!Number.isInteger(params.limit)||params.limit<1||params.limit>8)deviceFail('INVALID_ARGUMENT','agent.events.read requires exactly target, canonical uint64 afterSeq string and integer limit 1..8');
+  if(method==='agent.events.read'||method==='agent.bulk.events'){
+    if(Object.keys(params).length!==3||Object.keys(params).some(key=>!['target','afterSeq','limit'].includes(key))||!canonicalUint64(params.afterSeq)||!Number.isInteger(params.limit)||params.limit<1||params.limit>8)deviceFail('INVALID_ARGUMENT','agent event reads require exactly target, canonical uint64 afterSeq string and integer limit 1..8');
     return;
   }
+  const exact=(keys:string[])=>{if(Object.keys(params).some(key=>!keys.includes(key)))deviceFail('INVALID_ARGUMENT','unrecognized runtime envelope field');};
+  const handle=()=>{if(typeof params.handle!=='string'||!/^[a-f0-9]{64}$/.test(params.handle))deviceFail('INVALID_ARGUMENT','opaque controller handle is required');};
+  const lease=()=>{if(!Number.isInteger(params.leaseMs)||params.leaseMs<1000||params.leaseMs>120000)deviceFail('INVALID_ARGUMENT','controller lease must be 1000..120000 ms');};
+  if(method==='agent.controller.status'){exact(['target']);return;}
+  if(method==='agent.operations.get'){exact(['target','operationId']);if(typeof params.operationId!=='string'||!/^[\w-]{1,128}$/.test(params.operationId))deviceFail('INVALID_ARGUMENT','explicit original operation id required');return;}
+  if(method==='agent.controller.claim'){exact(['target','leaseMs','expectedControllerVersion']);lease();if(!canonicalUint64(params.expectedControllerVersion))deviceFail('INVALID_ARGUMENT','observed controller version required');return;}
+  if(method==='agent.controller.renew'){exact(['target','handle','leaseMs','expectedRenewalVersion']);handle();lease();if(!canonicalUint64(params.expectedRenewalVersion))deviceFail('INVALID_ARGUMENT','observed renewal version required');return;}
+  if(method==='agent.controller.release'){exact(['target','handle','expectedControllerVersion','cleanup']);handle();if(!canonicalUint64(params.expectedControllerVersion)||params.cleanup!=='owned-only')deviceFail('INVALID_ARGUMENT','release requires observed version and owned-only cleanup');return;}
+  if(method==='agent.controller.recover'){if(!canonicalUint64(params.observedControllerVersion)||params.acknowledge!==true)deviceFail('INVALID_ARGUMENT','recovery requires observed version and explicit acknowledgement');return;}
+  if(method==='agent.bulk.read')return; // The negotiated source DTO is checked by the dedicated bulk adapter.
+  if(method==='agent.request.controlledRead'||method==='agent.request.write'){exact(['target','handle','op','args']);handle();}
+  else exact(['target','op','args']);
   if(typeof params.op!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(params.op)||!params.args||typeof params.args!=='object'||Array.isArray(params.args))deviceFail('INVALID_ARGUMENT','runtime read requires an explicit op and args object');
-  if(['t','id','op','target'].some(key=>Object.hasOwn(params.args,key)))deviceFail('INVALID_ARGUMENT','runtime args cannot replace t, id, op or target');
+  if(['t','id','op','target','principalId','controllerId','epoch','leaseToken','operationId','operationSeq','intentFingerprint','command'].some(key=>Object.hasOwn(params.args,key)))deviceFail('INVALID_ARGUMENT','runtime args cannot replace reserved dispatch/controller fields');
 }
 export function parseBootstrap(raw:string):Bootstrap {
   let value:any;try{if(Buffer.byteLength(raw)>8192)throw Error();value=JSON.parse(raw);}catch{deviceFail('INVALID_BOOTSTRAP','USB bootstrap could not be parsed; credential content is never logged');}

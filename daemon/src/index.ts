@@ -1,6 +1,7 @@
 // ADH Daemon — Android DecryptHub host daemon.
 // Boot + agent-TCP frame decode live here. REST route domains live under src/http/.
 import http from 'node:http';
+import {legacyDeviceCompatibility} from './legacy_device.ts';
 import net from 'node:net';
 import {acceptAgentSocket} from './agent_transport.ts';
 import {UsbAgentRoutes,setUsbAgentRoutes} from './usb_agent_routes.ts';
@@ -62,14 +63,14 @@ httpServer.on('upgrade', (req, socket, head) => {
 
 // ---- boot -----------------------------------------------------------------
 
-await initLocalObserver();
+if(legacyDeviceCompatibility())await initLocalObserver();
 initializeHost();
 initializeOperations();
 const bindAddress = localObserver ? '127.0.0.1' : '0.0.0.0';
 const usbRoutes=new UsbAgentRoutes({deviceAgentPort:DEVICE_AGENT_PORT,legacyHostPort:AGENT_PORT,
   ownsLegacyListener:()=>agentServer.listening,onConnection:(sock,lease)=>acceptAgentSocket(sock,lease)});
 setUsbAgentRoutes(usbRoutes);
-if(!localObserver?.fileBrowserOnly&&!localObserver?.demoApiSerial){
+if(legacyDeviceCompatibility()&&!localObserver?.fileBrowserOnly&&!localObserver?.demoApiSerial){
   await new Promise<void>((resolve,reject)=>{agentServer.once('error',reject);agentServer.listen(AGENT_PORT,bindAddress,()=>{agentServer.off('error',reject);resolve();});});
   if(process.env.ADH_SKIP_ARTIFACT_LOAD!=='1'){
     try{
@@ -125,7 +126,7 @@ setInterval(() => {
 // The injected agent only reaches this process through adb reverse. Re-apply it on a
 // short interval so a USB reconnect does not leave the panel looking at a dead target.
 const keepReverse = () => ensureAdbReverse([HTTP_PORT], (line) => log(line));
-if (!localObserver) {
+if (!localObserver&&legacyDeviceCompatibility()) {
   keepReverse();
   setInterval(keepReverse, 15_000).unref();
 }
@@ -137,6 +138,7 @@ if (!localObserver) {
   adbTrackDevices(raw => {
     roster=raw;clearTimeout(devTimer);
     devTimer = setTimeout(() => {
+      if(!legacyDeviceCompatibility()){broadcastLive('devices.changed',{});return;}
       void usbRoutes.reconcileKnown(parseAdbDevices(roster)).then(results=>{
         for(const r of results)if(r.error)log('[agent-route]',r.serial,r.error);
       }).catch(e=>log('[agent-route]',(e as Error).message)).finally(()=>broadcastLive('devices.changed', {}));

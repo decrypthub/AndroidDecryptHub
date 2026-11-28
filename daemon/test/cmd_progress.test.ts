@@ -1,3 +1,5 @@
+// This fixture deliberately exercises the explicitly enabled legacy TCP path.
+process.env.ADH_LEGACY_DEVICE_COMPAT='1';
 // Live progress channel: a long command must report while it is in flight, and must stop reporting
 // the moment it settles. These assertions are about the CONTRACT the WebSocket client relies on:
 //   cmd.start    once, before anything can complete

@@ -9,6 +9,7 @@ import {captureMatchesScope,deviceRequestScope,captureMatchesDevice,freezeDevice
 import net from 'node:net';
 import { atomicWriteJson, storagePaths } from './storage.ts';
 import type { IncomingMessage } from 'node:http';
+import type {RuntimeAgentTarget} from './device_protocol.ts';
 import { mkdirSync, writeFileSync, existsSync, appendFileSync, readFileSync, readdirSync, statSync, unlinkSync, openSync, readSync, closeSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -48,6 +49,10 @@ export interface MapsRegion {
 export interface AgentSession {
   sessionId: string;
   readonly deviceBinding?:Readonly<AgentDeviceBinding>;
+  readonly route?:Readonly<{kind:'device-runtime';target:Readonly<RuntimeAgentTarget>;connectionId:string;daemonInstanceId:string;serial?:string}|{kind:'legacy-compat';explicitCompatibility:true}>;
+  controller?:{protocol:string;controlledOps?:string[];controlledReadOps?:string[];controlledReadActions?:Record<string,string[]>;controlledReadPredicates?:Record<string,Record<string,unknown>>;[key:string]:unknown};
+  bulk?:{protocol:string;[key:string]:unknown};
+  dataHealth?:{state:string;cursor:string;inserted:number;queuedBytes:number;gaps:number;error?:string;code?:string};
   pid: number;
   uid: number;
   // Decimal /proc/self/stat field 22, supplied by current agents at hello.
@@ -617,6 +622,16 @@ export function pushCaptureBatch(entries: Capture[]): Capture[] {
   return accepted;
 }
 
+/** Publish only after the Runtime source/captures/cursor transaction has committed. The SQLite
+ * history is authoritative; do not synchronously duplicate raw data into the legacy JSONL sink. */
+export function publishCommittedCaptures(entries:Capture[]):void {
+  captures.push(...entries);capturePushed+=entries.length;
+  for(const c of entries)bumpSession(c.sessionId,'pushed');
+  for(const pkg of new Set(entries.map(c=>c.package??''))){
+    for(const c of evictPackageFromMemory(captures,pkg,settings.capture.retain)){captureEvicted++;bumpSession(c.sessionId,'evicted');}
+  }
+}
+
 /** Drop in-memory captures and the on-disk packages/ tree. Returns disk errors (if any). */
 export function clearCaptureStore(): string[] {
   if(deviceRequestScope()?.serial){for(let i=captures.length-1;i>=0;i--)if(captureMatchesScope(captures[i]))captures.splice(i,1);return clearAllPersistedCaptures(DATA_DIR);}
@@ -668,6 +683,7 @@ export function captureModules() { return { cryptoModule: settings.capture.crypt
 export type CapCategory = 'crypto' | 'net' | 'file' | 'system';
 export interface Capture {
   displayId?:number;captureGeneration?:string;
+  runtimeSource?:string;runtimeSeq?:string;agentInstanceId?:string;
   id: number; sessionId: string; deviceBinding?:Readonly<AgentDeviceBinding>; source: 'java' | 'native'; func: string; algo: string; op: string;
   category: CapCategory;
   inl: number; tid: number; tsNs: number; ts: number; hex: string; preview: string;

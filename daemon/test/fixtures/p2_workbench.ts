@@ -1,3 +1,5 @@
+// This fixture deliberately exercises the explicitly enabled legacy TCP path.
+process.env.ADH_LEGACY_DEVICE_COMPAT='1';
 // Standalone synthetic workbench Host; no index.ts, real ADB, live data or real target.
 import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';

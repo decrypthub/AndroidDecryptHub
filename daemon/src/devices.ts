@@ -105,6 +105,20 @@ export class Devices {
     if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select one authenticated device connection explicitly; no failover');
     return matches[0];
   }
+  /** Independently authenticated read/data stream, intentionally not a selectable control handle. */
+  async openDataConnection(selector:{deviceId:string;connectionId:string}):Promise<DeviceConnection> {
+    const base=this.connectionFor(selector);let data:DeviceConnection;
+    if(base.transport==='adb')data=await this.adapter.connect(base.serial!,base.transportId,undefined,base.usbMode??'forward');
+    else{
+      const record=this.records[base.peer.deviceId];if(!record?.pairing)deviceFail('DEVICE_NOT_PAIRED','data stream requires the existing explicit LAN pairing');
+      data=await this.lan.connect(base.peer,record.pairing,this.clientIdentity.read(),base.address!,base.port);
+    }
+    if(data===base||data.rpc===base.rpc||data.id===base.id||data.peer.deviceId!==base.peer.deviceId||data.peer.bootId!==base.peer.bootId||data.peer.daemonInstanceId!==base.peer.daemonInstanceId||data.peer.identityFingerprint!==base.peer.identityFingerprint||base.rpc.stream.destroyed){
+      try{await data.close();}catch{/* Preserve the identity failure, never touch the control stream. */}
+      deviceFail('TARGET_CHANGED','independent data stream has a different authenticated installation or generation');
+    }
+    return data;
+  }
   async disconnect(deviceId:string,connectionId?:string){
     const c=this.connection(deviceId,connectionId,true),ctx=executionContext.getStore();checkpoint();const effect=ctx?.dispatched({kind:'device',action:'connection.close'});
     try{const cleanup=await c.close();if(!cleanup.confirmed)throw Error();this.connections.delete(c.id);ctx?.acknowledged(false,effect);return {ok:true,connectionId:c.id,cleanup};}

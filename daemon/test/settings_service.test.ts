@@ -1,3 +1,5 @@
+// This fixture deliberately exercises the explicitly enabled legacy TCP path.
+process.env.ADH_LEGACY_DEVICE_COMPAT='1';
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

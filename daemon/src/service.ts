@@ -1,4 +1,10 @@
 import {captureHistory} from './state.ts';
+import {sendRuntimeCommand} from './runtime_gateway.ts';
+import {RuntimeEventStore,runtimeSourceKey,type RuntimeEvent} from './runtime_event_store.ts';
+import {RuntimeEventReceiver} from './runtime_event_receiver.ts';
+import {callDeviceDataCapability} from './device_data.ts';
+import {getDevices} from './device_host.ts';
+import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {richCaptureEvidence} from './capture_origin.ts';
 import {captureMatchesScope,scopeSessionRows} from './agent_scope.ts';
 import {assertSessionScope,selectAgentSession,verifyAgentBinding,deviceRequestScope} from './agent_scope.ts';
@@ -18,7 +24,7 @@ import { basename, join } from 'node:path';
 import {
   frameJson, agentSockets, pending, nextCmdId, sessions, dumps, log, rememberDump,
   captureTimers, captureModules, settings, recentJavaIn, captures,
-  pushCapture, pushCaptureBatch, broadcast, hexToPreview, previewForCapture, captureDisplayFields, classify, categoryOf, capStats,
+  pushCapture, pushCaptureBatch, publishCommittedCaptures,broadcast, hexToPreview, previewForCapture, captureDisplayFields, classify, categoryOf, capStats,
   pruneArtifacts, DATA_DIR, captureSettingsForPackage, CRYPTO_FAMILY_KEYS, packageFamilies,
 } from './state.ts';
 import { shouldAutoArmPackage, scopedApps } from './scope_list.ts';
@@ -52,6 +58,14 @@ export async function sendCmd(sessionId: string, op: string, args: Record<string
   if(target)await verifyAgentBinding(target);
   else if(deviceRequestScope()?.serial)throw Object.assign(new Error('设备会话不存在'),{code:'TARGET_OFFLINE'});
   checkpoint(sessionId);
+  if(target?.route?.kind==='device-runtime'){
+    const cmdId=nextCmdId(),startedAt=Date.now();broadcastLive('cmd.start',{cmdId,op,sessionId,timeoutMs});
+    const beat=setInterval(()=>broadcastLive('cmd.progress',{cmdId,op,sessionId,elapsedMs:Date.now()-startedAt,remainingMs:Math.max(0,timeoutMs-(Date.now()-startedAt))}),1000);beat.unref();
+    try{const result=await sendRuntimeCommand(target,op,args,timeoutMs);broadcastLive('cmd.done',{cmdId,op,sessionId,ok:result.ok!==false,state:'responded',targetStopped:false,elapsedMs:Date.now()-startedAt});return result;}
+    catch(error){broadcastLive('cmd.done',{cmdId,op,sessionId,ok:false,state:(error as {uncertain?:boolean}).uncertain?'unknown':'failed',targetStopped:false,elapsedMs:Date.now()-startedAt});throw error;}
+    finally{clearInterval(beat);}
+  }
+  if(!legacyDeviceCompatibility())throw Object.assign(new Error('Legacy Agent TCP is disabled; select a negotiated Device runtime session or explicitly enable ADH_LEGACY_DEVICE_COMPAT=1'),{code:'LEGACY_COMPAT_REQUIRED'});
   const sock = agentSockets.get(sessionId);
   if (!sock || sock.destroyed) return Promise.reject(new Error('agent not connected'));
   return trackedEffect(() => new Promise((resolve, reject) => {
@@ -140,7 +154,7 @@ function inferKind(b: Buffer): string {
 // partial dump as a complete artifact (and a zero-filled hole in a reassembled ELF look real).
 export interface MemRead { buf: Buffer; requested: number; read: number; complete: boolean; error?: string; }
 export async function readMemEx(sid: string, addr: bigint, size: number): Promise<MemRead> {
-  const CHUNK = 1 << 20;
+  const CHUNK = sessions.get(sid)?.route?.kind==='device-runtime'?64*1024:1<<20;
   const parts: Buffer[] = [];
   let a = addr, remaining = size;
   let error: string | undefined;
@@ -1194,7 +1208,7 @@ export async function drainSession(sid: string): Promise<DrainOutcome> {
   catch (e) { return { ok: false, error: (e as Error).message }; }
 }
 
-export function forgetCaptureSession(sid: string) { captureDrainers.delete(sid); }
+export function forgetCaptureSession(sid: string) { captureDrainers.delete(sid);runtimeReceivers.get(sid)?.close();runtimeReceivers.delete(sid); }
 
 const captureLoopPending = new Set<string>();
 
@@ -1240,7 +1254,7 @@ function captureArmBlockedReason(pkg: string): string | null {
 // Bookkeeping happens before store processing for the same reason as the old drain path: the
 // records have already left the agent's ring, so a local processing failure must not erase the
 // fact that the agent delivered them.
-function processCaptureFrame(sid: string, r: any, now: number) {
+function processCaptureFrame(sid: string, r: any, now: number,projectOnly=false,nextCaptureId=()=>++capSeq):Capture[] {
   const pkg = sessions.get(sid)?.package ?? '';
   const announce = (entry: Capture) => {
     const outl = entry.outl ?? (entry.outHex ? entry.outHex.length / 2 : 0);
@@ -1256,10 +1270,10 @@ function processCaptureFrame(sid: string, r: any, now: number) {
   };
   const drainedEntries: Capture[] = [];
   for (const c of (r.jcaptures ?? [])) {
-    if (c.in) recentJavaIn.set(`${sid}:${c.in}`, now);
+    if (!projectOnly&&c.in) recentJavaIn.set(`${sid}:${c.in}`, now);
     const hasBody = Number(c.inl) > 0 || Number(c.outl) > 0 || (typeof c.out === 'string' && c.out.length > 0);
     const entry: Capture = {
-      id: ++capSeq, sessionId: sid, package: pkg, source: 'java', func: javaHook(String(c.op || ''), hasBody), algo: c.algo, op: c.op,
+      id: nextCaptureId(), sessionId: sid, package: pkg, source: 'java', func: javaHook(String(c.op || ''), hasBody), algo: c.algo, op: c.op,
       category: 'crypto',
       ...richCaptureEvidence(c),
       inl: c.inl, tid: c.tid, tsNs: c.tsNs, ts: now,
@@ -1270,13 +1284,13 @@ function processCaptureFrame(sid: string, r: any, now: number) {
   }
   for (const [k, t] of recentJavaIn) if (now - t > 2000) recentJavaIn.delete(k);
   for (const c of (r.captures ?? [])) {
-    if (c.hex && recentJavaIn.has(`${sid}:${c.hex}`)) continue;
+    if (!projectOnly&&c.hex && recentJavaIn.has(`${sid}:${c.hex}`)) continue;
     const { algo, op } = classify(c.func);
     const category = categoryOf(c.func);
     const filePath = typeof c.path === 'string' && c.path ? c.path : '';
     if (category === 'file' && filePath.startsWith('socket:')) continue;
     const entry: Capture = {
-      id: ++capSeq, sessionId: sid, package: pkg, source: 'native', func: c.func, algo, op,
+      id: nextCaptureId(), sessionId: sid, package: pkg, source: 'native', func: c.func, algo, op,
       category,
       inl: c.inl, tid: c.tid, tsNs: c.tsNs, ts: now,
       hex: c.hex, preview: filePath && category === 'file' ? filePath : previewForCapture(c.func, c.hex),
@@ -1287,7 +1301,34 @@ function processCaptureFrame(sid: string, r: any, now: number) {
     };
     drainedEntries.push(entry);
   }
+  if(projectOnly)return drainedEntries;
   for (const entry of pushCaptureBatch(drainedEntries)) announce(entry);
+  return drainedEntries;
+}
+
+let runtimeEventStore:RuntimeEventStore|undefined;
+const runtimeReceivers=new Map<string,RuntimeEventReceiver<Capture>>();
+function runtimeProject(sid:string,event:RuntimeEvent,nextId:()=>number):Capture[]{
+  const s=sessions.get(sid),route=s?.route;if(!s||route?.kind!=='device-runtime')throw new Error('Runtime capture session changed');
+  const frame=event.kind==='java'?{jcaptures:[event.payload]}:{captures:[event.payload]};
+  return processCaptureFrame(sid,frame,Date.now(),true,nextId).map(c=>({...c,deviceBinding:s.deviceBinding,runtimeSource:runtimeSourceKey(route.target),runtimeSeq:event.seq,agentInstanceId:route.target.agentInstanceId}));
+}
+export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture>{
+  const existing=runtimeReceivers.get(sid);if(existing)return existing;
+  const session=sessions.get(sid),route=session?.route;
+  if(!session||route?.kind!=='device-runtime')throw new Error('Authenticated Device runtime session required');
+  const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
+  runtimeEventStore??=new RuntimeEventStore(captureHistory);
+  const receiver=new RuntimeEventReceiver<Capture>({target:route.target,store:runtimeEventStore,
+    read:afterSeq=>callDeviceDataCapability('agent.bulk.events',{target:route.target,afterSeq,limit:8},base,15000),
+    project:(event,nextId)=>runtimeProject(sid,event,nextId),
+    publish:(rows,page)=>{
+      publishCommittedCaptures(rows);
+      for(const c of rows)broadcastLive('capture.new',{...c,hex:undefined,keyHex:undefined,ivHex:undefined,outHex:undefined,...captureDisplayFields(c),...richCaptureEvidence({...c}),...(c.category==='crypto'?{view:cryptoView(c)}:{})});
+      if(page.gaps.length)broadcastLive('capture.gap',{sessionId:sid,package:session.package,deviceBinding:session.deviceBinding,gaps:page.gaps,committedCursor:receiver.health.cursor,complete:false});
+    }});
+  runtimeReceivers.set(sid,receiver);session.dataHealth=receiver.health;captureDrainers.set(sid,()=>receiver.poll());
+  base.rpc.stream.once('close',()=>{receiver.close();session.online=false;});receiver.start();return receiver;
 }
 
 export function ingestAgentCaptureFrame(sid: string, r: any) {
@@ -1335,6 +1376,7 @@ export function ingestAgentCaptureFrame(sid: string, r: any) {
 }
 
 export function startCaptureLoop(sid: string, opts?: { skipArm?: boolean }) {
+  if(sessions.get(sid)?.route?.kind==='device-runtime'){startRuntimeCaptureLoop(sid);return;}
   // Recovery now happens explicitly after module imports; resume above restored IDs.
   capSeq = captures.reduce((max, capture) => Math.max(max, Number(capture.id) || 0), Math.max(capSeq,captureHistory.highWater));
   if (captureTimers.has(sid)) return; // already streaming

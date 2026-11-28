@@ -1,4 +1,5 @@
 import {getCaptureControls} from './capture_controls.ts';
+import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {independentDeviceScope} from './agent_scope.ts';
 import net from 'node:net';
 import {acceptsLocalHello,isOwnDemoPackage,localObserver,noteObservedPid} from './local_observer.ts';
@@ -10,6 +11,7 @@ import {normalizeStarttimeTicks} from './proc_identity.ts';
 import type {UsbAgentLease} from './usb_agent_routes.ts';
 
 export function acceptAgentSocket(sock:net.Socket,lease?:UsbAgentLease) {
+  if(!legacyDeviceCompatibility()){sock.destroy();return;}
   let queue=Promise.resolve();
   let session: AgentSession | null = null;
   let acc: Buffer = Buffer.alloc(0);
@@ -46,6 +48,7 @@ export function acceptAgentSocket(sock:net.Socket,lease?:UsbAgentLease) {
       const id = nextId();
       session = {
         sessionId: id,
+        route:{kind:'legacy-compat',explicitCompatibility:true},
         pid: msg.pid ?? 0,
         uid: msg.uid ?? 0,
         starttimeTicks: normalizeStarttimeTicks(msg.starttimeTicks),

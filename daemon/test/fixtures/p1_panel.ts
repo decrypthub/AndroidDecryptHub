@@ -1,3 +1,5 @@
+// This fixture deliberately exercises the explicitly enabled legacy TCP path.
+process.env.ADH_LEGACY_DEVICE_COMPAT='1';
 // Standalone UI fixture. Never imports index.ts or connects to a phone.
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
