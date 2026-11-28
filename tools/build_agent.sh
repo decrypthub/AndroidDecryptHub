@@ -20,6 +20,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/env.sh"
 DEPLOY=0
 for arg in "$@"; do case "$arg" in --deploy) DEPLOY=1 ;; *) echo "unknown flag: $arg" >&2; exit 2 ;; esac; done
 CONNECT_PORT="${ADH_AGENT_CONNECT_PORT:-8761}"
+LOCAL_RUNTIME="${ADH_AGENT_LOCAL_RUNTIME:-ON}"
+LEGACY_TCP="${ADH_AGENT_LEGACY_TCP:-OFF}"
+for mode in "$LOCAL_RUNTIME" "$LEGACY_TCP"; do
+  case "$mode" in ON|OFF) ;; *) echo 'ADH_AGENT_LOCAL_RUNTIME / ADH_AGENT_LEGACY_TCP must be explicit ON or OFF' >&2; exit 2 ;; esac
+done
 if [[ ! "$CONNECT_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$CONNECT_PORT" -gt 65535 ]; then echo 'invalid ADH_AGENT_CONNECT_PORT' >&2; exit 2; fi
 if [ "$DEPLOY" = 1 ] && [ "$CONNECT_PORT" != 8761 ]; then
   echo "custom-port agents are sandbox-only; refusing --deploy" >&2
@@ -62,6 +67,7 @@ hostpath() {
   fi
 }
 echo ">> configuring agent ($ABI) with $CMAKE_BIN"
+echo ">> runtime transport: local=$LOCAL_RUNTIME legacyTcp=$LEGACY_TCP"
 "$CMAKE_BIN" -S "$(hostpath "$ROOT/agent")" -B "$(hostpath "$BUILD_DIR")" -G Ninja \
   -DCMAKE_MAKE_PROGRAM="$(hostpath "$NINJA_BIN")" \
   -DCMAKE_TOOLCHAIN_FILE="$(hostpath "$TC")" \
@@ -69,6 +75,8 @@ echo ">> configuring agent ($ABI) with $CMAKE_BIN"
   -DANDROID_PLATFORM=android-26 \
   -DANDROID_STL=c++_static \
   -DCMAKE_BUILD_TYPE=Release \
+  -DADH_AGENT_LOCAL_RUNTIME="$LOCAL_RUNTIME" \
+  -DADH_AGENT_LEGACY_TCP="$LEGACY_TCP" \
   -DADH_AGENT_CONNECT_PORT="${ADH_AGENT_CONNECT_PORT:-8761}" >/dev/null
 
 echo ">> building"

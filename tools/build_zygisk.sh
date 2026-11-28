@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Build ADH Zygisk companion .so + Magisk module zip (adh-zygisk.zip).
-# Depends on libadh_agent.so. Rebuilds it when missing or when agent sources are newer,
-# so a module zip cannot ship a stale agent.
+# Always configures the incremental Agent build with explicit transport options,
+# so a module zip cannot silently reuse a stale legacy/local CMake cache.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/env.sh"
+if [ "${ADH_AGENT_CONNECT_PORT:-8761}" != 8761 ]; then
+  echo "!! custom-port Agents are fixture-only; refusing to package a stale canonical Agent" >&2; exit 2
+fi
 node "$ROOT/tools/check_release_versions.mjs"
 
 ZY="$ROOT/injector/zygisk"
@@ -13,19 +16,17 @@ DIST="$ZY/dist"
 AGENT_SO="$ROOT/agent/build/libadh_agent.so"
 MANAGER_APK="$ROOT/device/manager/build/outputs/apk/debug/manager-debug.apk"
 DAEMON_APK="$ROOT/device/daemon/build/outputs/apk/debug/daemon-debug.apk"
+ROOT_WATCH="$ROOT/agent/build/adh-root-watch"
 
-need_agent=0
-if [ ! -f "$AGENT_SO" ]; then
-  need_agent=1
-else
-  newer="$(find "$ROOT/agent/src" "$ROOT/agent/CMakeLists.txt" -type f -newer "$AGENT_SO" -print -quit 2>/dev/null || true)"
-  [ -n "$newer" ] && need_agent=1
-fi
-if [ "$need_agent" = 1 ]; then
-  echo ">> building libadh_agent.so (missing or older than agent sources)"
-  bash "$ROOT/tools/build_agent.sh"
-fi
+echo ">> checking incremental libadh_agent.so build and explicit transport configuration"
+bash "$ROOT/tools/build_agent.sh"
 [ -f "$AGENT_SO" ] || { echo "!! agent .so still missing"; exit 1; }
+
+echo ">> building fixed root-side collector"
+bash "$ROOT/tools/build_root_watch.sh"
+[ -f "$ROOT_WATCH" ] || { echo "!! fixed root collector missing"; exit 1; }
+ROOT_WATCH_SHA256="$(sha256sum "$ROOT_WATCH" | awk '{print $1}')"
+[[ "$ROOT_WATCH_SHA256" =~ ^[a-f0-9]{64}$ ]] || { echo "!! invalid root collector build hash"; exit 1; }
 
 # Version pairing is an invariant, not a convention: the agent reports AGENT_VER at hello and the
 # host compares it with module.prop, so a stale AGENT_VER ships a module that lies about its own
@@ -55,11 +56,12 @@ if [[ ! "$MANAGER_CERT_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
   echo "!! invalid Manager signing certificate digest: $MANAGER_CERT_SHA256"
   exit 1
 fi
-echo ">> building Root Device Daemon (Manager signer $MANAGER_CERT_SHA256)"
+echo ">> building Root Device Daemon (Manager signer $MANAGER_CERT_SHA256; collector $ROOT_WATCH_SHA256)"
 (
   cd "$ROOT/device"
   bash ./gradlew :daemon:assembleDebug \
     -PadhManagerCertSha256="$MANAGER_CERT_SHA256" \
+    -PadhRootWatchSha256="$ROOT_WATCH_SHA256" \
     --console=plain
 )
 [ -f "$DAEMON_APK" ] || { echo "!! Device Daemon APK missing: $DAEMON_APK"; exit 1; }
@@ -89,7 +91,7 @@ echo ">> verified export: zygisk_companion_entry"
 
 STAGE="$ZY/.stage"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/zygisk" "$STAGE/META-INF/com/google/android"
+mkdir -p "$STAGE/zygisk" "$STAGE/bin" "$STAGE/META-INF/com/google/android"
 cp "$MOD/module.prop" "$STAGE/"
 cp "$MOD/customize.sh" "$STAGE/"
 cp "$MOD/action.sh" "$STAGE/"
@@ -104,6 +106,11 @@ cp "$MOD/META-INF/com/google/android/update-binary" "$STAGE/META-INF/com/google/
 cp "$MOD/META-INF/com/google/android/updater-script" "$STAGE/META-INF/com/google/android/"
 cp "$COMPANION" "$STAGE/zygisk/$ABI.so"
 cp "$AGENT_SO" "$STAGE/libadh_agent.so"
+cp "$ROOT_WATCH" "$STAGE/bin/adh-root-watch"
+chmod 0755 "$STAGE/bin/adh-root-watch"
+if [ "$(sha256sum "$STAGE/bin/adh-root-watch" | awk '{print $1}')" != "$ROOT_WATCH_SHA256" ]; then
+  echo "!! packaged root collector differs from the binary pinned into Device Daemon"; exit 1
+fi
 # Optional tracer payload: shipped in the MODULE (never in the sandbox APK - a real target does not
 # carry it). The companion hands an fd to allowlisted processes only when /data/adb/adh/qbdi.enabled
 # exists, so the default injection carries no QBDI code, mapping or string at runtime.

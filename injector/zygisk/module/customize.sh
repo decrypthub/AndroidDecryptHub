@@ -11,6 +11,7 @@ if unzip -l "$ZIPFILE" 'libQBDI.so' >/dev/null 2>&1; then
   set_perm "$MODPATH/libQBDI.so" 0 0 0644
 fi
 unzip -o "$ZIPFILE" 'daemon.apk' -d "$MODPATH" >&2
+unzip -o "$ZIPFILE" 'bin/adh-root-watch' -d "$MODPATH" >&2 || abort "! Missing fixed ADH root collector"
 unzip -o "$ZIPFILE" 'LICENSE' 'NOTICE' 'third_party_licenses/*' -d "$MODPATH" >&2
 unzip -o "$ZIPFILE" 'device-daemon' -d "$MODPATH" >&2
 unzip -o "$ZIPFILE" 'action.sh' -d "$MODPATH" >&2
@@ -25,6 +26,7 @@ set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/device-daemon" 0 0 0755
 set_perm "$MODPATH/daemon.apk" 0 0 0644
+set_perm "$MODPATH/bin/adh-root-watch" 0 0 0755
 
 # The optional combined bundle carries the Manager APK at the ZIP root. A
 # normal adh-zygisk.zip does not, so its installation behavior stays unchanged.
