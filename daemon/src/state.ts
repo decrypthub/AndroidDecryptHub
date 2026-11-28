@@ -553,7 +553,7 @@ export const captureStatusSemantics = Object.freeze({
   on: { source: 'legacy-pop-timer', deprecatedFor: 'device-runtime', authoritativeForRuntime: false },
   counters: { source: 'legacy-pop-capStats', deprecatedFor: 'device-runtime', fields: ['seq', 'emitted', 'dropped', 'jdropped', 'backlog', 'sessions', 'liveSessions'] },
   runtime: { source: 'independent-events-journal', field: 'runtime', authoritativeForCaptureState: false },
-  captureState: { source: 'capture_controls', action: 'get', endpoint: '/api/capture/controls', fields: 'runtime.methods: Java active / Native ownedSlots' },
+  captureState: { source: 'capture_controls', action: 'get', endpoint: '/api/capture/controls', fields: 'runtime.methods: active; Native additionally requires authorized=true (ownedSlots alone is not activity)' },
 });
 export function configStats() { return { captures: captures.length, dumps: dumps.size, events: events.length, on: captureTimers.size > 0, captureStatus: captureStatusSemantics, agents: sessions.size, capture: captureHealth(), artifacts: artifactStats() }; }
 // Which crypto family a capture belongs to for the legacy Host filter.

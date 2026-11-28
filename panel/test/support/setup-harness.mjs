@@ -38,7 +38,7 @@ export function viewModel() {
 export function setupComponent(file, props = {}, bindings = {}) {
   const descriptor = parse(readFileSync(join(panel,'src/components',file),'utf8')).descriptor;
   if(file==='CapturePanel.vue'&&bindings.store){bindings.store.devices??=[];bindings.store.selectedDeviceKey??='';}
-  const timeline=readFileSync(join(panel,'src/log_timeline.ts'),'utf8');const cache=readFileSync(join(panel,'src/log_cache.ts'),'utf8');
+  const timeline=readFileSync(join(panel,'src/log_timeline.ts'),'utf8');const cache=readFileSync(join(panel,'src/log_cache.ts'),'utf8');const boards=readFileSync(join(panel,'../daemon/src/capture_boards.ts'),'utf8');
   if(bindings.window)bindings.window={addEventListener:()=>{},removeEventListener:()=>{},...bindings.window};
   // Imports are intentionally stripped by this setup harness. Keep the real store helper
   // contracts available for both authenticated Runtime fixtures and older serial fixtures.
@@ -48,8 +48,9 @@ export function setupComponent(file, props = {}, bindings = {}) {
   };
   const selectedStorageKey=()=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId??target.serial??'';};
   const matchesSelectedDevice=binding=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===target.deviceId:!!target.serial&&binding?.serial===target.serial;};
+  const {captureMethodActive,captureMethodActivationKnown}=evaluate(boards,{});
   const context = {
-    ...evaluate(timeline,{}),...evaluate(cache,{}),
+    ...evaluate(timeline,{}),...evaluate(cache,{}),captureMethodActive,captureMethodActivationKnown,
     ...Vue,
     defineProps:() => props,
     defineEmits:() => () => {},

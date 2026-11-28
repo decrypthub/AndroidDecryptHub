@@ -6,6 +6,7 @@ const drafts=new Map<string,{config:any;revision:number}>();
 import {ref,computed,watch,onBeforeUnmount} from 'vue';
 import {store,appSessions,selectedSerial,selectedIdentity,selectedStorageKey,matchesSelectedDevice} from '../store';
 import {getCaptureControls,writeCaptureControls,type CaptureControlsView} from '../api';
+import {captureMethodActive,captureMethodActivationKnown} from '../../../daemon/src/capture_boards';
 import {SearchOutline,RefreshOutline,ChevronDownOutline} from '@vicons/ionicons5';
 const props=defineProps<{group?:'all'|'crypto'|'system'|'network'}>();
 const FEATURES=[['digest','摘要',1],['hmac','HMAC',2],['symmetric','对称加密',4],['asymmetric','非对称签名',8],['tls','TLS 明文',16],['aead','AEAD',32],['system','系统检测',64],['file','文件访问',128]] as const;
@@ -42,10 +43,10 @@ const controlsDisabled=computed(()=>busy.value||!!pendingTarget.value||!!review.
 const unconfirmed=computed(()=>view.value?.lastIntent?.state==='unknown'||((view.value?.control as any)?.uncertainOperations?.length??0)>0);
 const rows=computed(()=>methods.value.filter(m=>(m.families&groupMask.value)&&(!!query.value||(m.families&activeFeature.value[2]))&&(backend.value==='all'||m.backend===backend.value)&&(!query.value||`${m.id} ${m.class??''} ${m.symbol??''} ${m.params??''}`.toLowerCase().includes(query.value.trim().toLowerCase()))&&(stateFilter.value==='all'||stateFilter.value==='active'&&isActive(m)||stateFilter.value==='inactive'&&!isActive(m)||stateFilter.value==='error'&&isProblem(m))).sort((a,b)=>a.id.localeCompare(b.id)));
 const more=computed(()=>[{label:'全选',key:'all'},{label:'全不选',key:'none'}]);
-function isActive(m:any){return !!view.value?.runtime&&(m.backend==='java'?m.active===true:Number(m.ownedSlots)>0);}
-function isProblem(m:any){return !!m.error||Number(m.changedSlots)>0||Number(m.unreadableSlots)>0||['failed','install-failed','owner-conflict','ownership-unknown','dependency-unavailable'].includes(m.state)||(!isActive(m)&&view.value?.lastIntent?.results?.some((r:any)=>r.id===m.id&&r.expected&&!r.ok));}
+function isActive(m:any){return !!view.value?.runtime&&captureMethodActive(m);}
+function isProblem(m:any){return !!m.error||Number(m.changedSlots)>0||Number(m.unreadableSlots)>0||m.backend==='native'&&Number(m.ownedSlots)>0&&!captureMethodActivationKnown(m)||['failed','install-failed','owner-conflict','ownership-unknown','dependency-unavailable'].includes(m.state)||(!isActive(m)&&view.value?.lastIntent?.results?.some((r:any)=>r.id===m.id&&r.expected&&!r.ok));}
 function methodName(m:any){return m.backend==='java'?`${String(m.class??'').split('.').at(-1)}.${m.method}(${m.params??''})`:m.symbol;}
-function stateLabel(m:any){if(!view.value?.runtime)return '离线';if(isProblem(m))return '需处理';if(isActive(m))return '观测中';return m.patched?'已停用观测':'未启用';}
+function stateLabel(m:any){if(!view.value?.runtime)return '离线';if(m.backend==='native'&&Number(m.ownedSlots)>0&&!isActive(m))return !captureMethodActivationKnown(m)?'授权未确认':m.authorized===false?'授权失效（槽位保留）':'已停用（槽位保留）';if(isProblem(m))return '需处理';if(isActive(m))return '观测中';return m.patched?'已停用观测':'未启用';}
 function toggleMethod(m:any,value:boolean){if(controlsDisabled.value||!currentChoices.value.enabled||dependencies.value.has(m.id))return;const f=draft.value.features[feature.value];f.methods=value?[...new Set([...f.methods,m.id])]:f.methods.filter((x:string)=>x!==m.id);}
 function menu(action:string){if(!draft.value)return;const f=draft.value.features[feature.value];if(action==='all')f.methods=methods.value.filter(m=>m.families&activeFeature.value[2]).map(m=>m.id);if(action==='none')f.methods=[];}
 function retain(){if(changed.value&&draft.value)drafts.set(key(target.value),{config:copy(draft.value),revision:view.value!.revision});}
