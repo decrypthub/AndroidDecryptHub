@@ -5,7 +5,8 @@ import {store,belongsToApp,capRemoveWhere,capDisplayCap,DISPLAY_CAPS,panelDispla
 import {downloadBlob} from '../user_actions';
 import {createCaptureExport} from '../capture_export';
 import {getCaptures,getExchanges,getCaptureDetail,clearCaptureBoard,type Cap} from '../api';
-import {LogTimeline,virtualWindow} from '../log_timeline';
+import {LogTimeline,virtualWindow,clampScrollTop} from '../log_timeline';
+import PanelLoadState from './PanelLoadState.vue';
 import {cacheLogRows,confirmCacheGeneration,clearCachedScope,cachedGeneration,cachedCount,readCachedRows,saveCachedPage,readCachedPage,saveCachedDetail,readCachedDetail,cacheWarning,refreshPreference,removeCachedRow,archiveReplyMatches} from '../log_cache';
 import {catClass,cryptoView,capturePreviewPlaceholder,exchangeInputPreview,captureLengths,rowLens,systemRow,fmtTime,CATLABEL,type CatKey} from '../capview';
 import {SearchOutline,FilterOutline,ArrowDownOutline} from '@vicons/ionicons5';
@@ -42,10 +43,13 @@ const renderedRows=computed(()=>rows.value.slice(windowed.value.start,windowed.v
 const isHistoricalMode=computed(()=>!followBottom.value),canPrevPage=computed(()=>hasOlder.value&&!pageLoading.value),canNextPage=computed(()=>!followBottom.value),pageNumber=computed(()=>Math.max(1,Math.ceil(allRows.value.length/capDisplayCap.value))),countText=computed(()=>`${allRows.value.length} 条`);
 const advCount=computed(()=>Number(filter.min!=null||filter.max!=null)+Number(props.kind==='crypto'&&filter.cat>=0)+Number(props.kind==='system'&&filter.kind!=='all')+Number(hasTimeRange.value));
 const filterActive=computed(()=>!!(filter.q.trim()||advCount.value));
-const listFootLeft=computed(()=>`已加载 ${allRows.value.length.toLocaleString('zh-CN')} 条`);
+const listFootLeft=computed(()=>pageLoading.value?(allRows.value.length?`更新中 · 已显示 ${allRows.value.length.toLocaleString('zh-CN')} 条`:'正在读取日志…'):`已加载 ${allRows.value.length.toLocaleString('zh-CN')} 条`);
 const footHint=computed(()=>[listFootLeft.value,`浏览器缓存 ${cacheCount.value.toLocaleString('zh-CN')} 条`,`Host归档 ${archiveCount.value.toLocaleString('zh-CN')} 条${props.kind==='net'?'原始TLS':''}`,filter.paused?'持续刷新已关闭；采集与缓存继续':'持续刷新已开启',hasOlder.value?'向上滚动继续加载更早记录':'已到最早记录',loadError.value,cacheNote.value,'浏览器缓存不会主动淘汰；配额、浏览器清理仍可能影响，不代替备份'].filter(Boolean).join(' · '));
-const listLoading=computed(()=>pageLoading.value&&!allRows.value.length),emptyText=computed(()=>!store.chosenPkg?'先在顶部选择应用。':loadError.value||((pageLoading.value)?'正在读取日志…':filterActive.value?'没有符合筛选条件的记录。':'还没有记录。'));
+const listLoading=computed(()=>pageLoading.value&&!allRows.value.length),emptyText=computed(()=>!store.chosenPkg?'先在顶部选择应用。':(loadError.value?'记录读取失败，请重试。':((pageLoading.value)?'正在读取日志…':filterActive.value?'没有符合筛选条件的记录。':'还没有记录。')));
 function listElement(){return document.getElementById(LIST_ID[props.kind]);}
+// KeepAlive can reattach a list at DOM scrollTop=0 while its old virtual window
+// still points far below the viewport. Reconcile both halves after reactivation.
+async function restoreViewport(){const saved=scrollTop.value;await nextTick();const el=listElement();if(!el||!active.value)return;if(followBottom.value){await bottom();return;}suppressScroll=true;viewportHeight.value=el.clientHeight||700;el.scrollTop=clampScrollTop(allRows.value.length,saved,viewportHeight.value,rowHeight.value);scrollTop.value=el.scrollTop;await nextTick();suppressScroll=false;}
 async function bottom(){await nextTick();const el=listElement();if(el){suppressScroll=true;el.scrollTop=Math.max(0,el.scrollHeight-el.clientHeight);scrollTop.value=el.scrollTop;viewportHeight.value=el.clientHeight;await nextTick();suppressScroll=false;}followBottom.value=true;newCount.value=0;}
 function mergeRecords(items:any[],network=false){const model=network?netModel:capModel,added=model.merge(items.map(c=>({...c,order:Number(c.order??c.seq??c.id)})));if(network)exchanges.value=[...model.items];else loaded.value=[...model.items];return added;}
 async function loadServerPage(beforeId:number|null,force=false){
@@ -67,7 +71,7 @@ async function loadServerPage(beforeId:number|null,force=false){
   if(target!==identity()||token!==request)return;if(filter.paused)freezeInputs();
   await nextTick();if(beforeId!==null&&anchor!=null){const index=allRows.value.findIndex(r=>r.id===anchor);if(index>=0&&el){suppressScroll=true;el.scrollTop=index*rowHeight.value+offset;scrollTop.value=el.scrollTop;await nextTick();suppressScroll=false;}}
   else if(wasFollowing||!positioned.value)await bottom();positioned.value=true;
- }catch(e){if(target!==identity()||token!==request)return;loadError.value=(e as Error).message;if(!allRows.value.length){const g=generation.value||await cachedGeneration(cacheScope);if(g){generation.value=g;const items=await readCachedRows(cacheScope,g,beforeId,capDisplayCap.value);if(target!==identity()||token!==request)return;mergeRecords(items,props.kind==='net');oldestCursor.value=items.length?Number(items[0].order??items[0].id):beforeId;hasOlder.value=items.length>0;cacheCount.value=await cachedCount(cacheScope,g);cacheNote.value='离线缓存；尚未确认Host最新清理状态。';if(filter.paused){frozenCaptures.value=[...loaded.value];frozenExchanges.value=[...exchanges.value];}await bottom();}}}
+ }catch(e){if(target!==identity()||token!==request)return;loadError.value=['TimeoutError','AbortError'].includes((e as Error).name)?'读取日志超时，请重试。':(e as Error).message;if(!allRows.value.length){const g=generation.value||await cachedGeneration(cacheScope);if(g){generation.value=g;const items=await readCachedRows(cacheScope,g,beforeId,capDisplayCap.value);if(target!==identity()||token!==request)return;mergeRecords(items,props.kind==='net');oldestCursor.value=items.length?Number(items[0].order??items[0].id):beforeId;hasOlder.value=items.length>0;cacheCount.value=await cachedCount(cacheScope,g);cacheNote.value='离线缓存；尚未确认Host最新清理状态。';if(filter.paused){frozenCaptures.value=[...loaded.value];frozenExchanges.value=[...exchanges.value];}await bottom();}}}
  finally{if(target===identity()&&token===request)pageLoading.value=false;}
 }
 async function loadExchanges(){if(props.kind==='net')await loadServerPage(null,true);}
@@ -110,8 +114,9 @@ let debounce:ReturnType<typeof setTimeout>|undefined;watch([()=>filter.q,()=>fil
 watch([()=>identity()],()=>{resetLoaded();filter.paused=!refreshPreference(scope());filter.q='';filter.kind='all';filter.cat=-2;filter.min=null;filter.max=null;fromMs.value=null;toMs.value=null;if(active.value)void loadServerPage(null,true);});
 const clearListener=(e:Event)=>{void applyClear((e as CustomEvent).detail);};
 function startPolling(){if(poll)return;poll=window.setInterval(()=>{if(active.value&&!filter.paused&&!modalOpen.value&&store.wsState!=='live')void loadServerPage(null,true);cacheNote.value=cacheWarning()||cacheNote.value;},3000);}function stopPolling(){if(poll)clearInterval(poll);poll=0;clearTimeout(networkDebounce);networkDebounce=0;}
-onMounted(()=>{filter.paused=!refreshPreference(scope());window.addEventListener('adh:capture-clear',clearListener);window.addEventListener('keydown',searchShortcut);startPolling();void loadServerPage(null,true);if(typeof ResizeObserver!=='undefined'){resize=new ResizeObserver(entries=>{viewportHeight.value=entries[0]?.contentRect.height||700;});const el=listElement();if(el)resize.observe(el);}});
-onActivated(()=>{active.value=true;startPolling();if(!filter.paused||!loaded.value.length&&!exchanges.value.length)void loadServerPage(null,true);});onDeactivated(()=>{active.value=false;stopPolling();});onUnmounted(()=>{request++;stopPolling();resize?.disconnect();clearTimeout(debounce);window.removeEventListener('adh:capture-clear',clearListener);window.removeEventListener('keydown',searchShortcut);});
+onMounted(()=>{filter.paused=!refreshPreference(scope());window.addEventListener('adh:capture-clear',clearListener);window.addEventListener('keydown',searchShortcut);startPolling();void loadServerPage(null,true);if(typeof ResizeObserver!=='undefined'){resize=new ResizeObserver(entries=>{if(active.value&&entries[0]?.contentRect.height>0)void restoreViewport();});const el=listElement();if(el)resize.observe(el);}});
+watch(rowHeight,()=>{if(active.value)void restoreViewport();});
+onActivated(()=>{active.value=true;void restoreViewport();startPolling();if(!filter.paused||!loaded.value.length&&!exchanges.value.length)void loadServerPage(null,true);});onDeactivated(()=>{active.value=false;request++;pageLoading.value=false;stopPolling();});onUnmounted(()=>{request++;stopPolling();resize?.disconnect();clearTimeout(debounce);window.removeEventListener('adh:capture-clear',clearListener);window.removeEventListener('keydown',searchShortcut);});
 
 
 onScopeDispose(()=>{request++;clearTimeout(debounce);});
@@ -141,7 +146,7 @@ onScopeDispose(()=>{request++;clearTimeout(debounce);});
           </n-popover>
         </div>
       </div>
-      <span v-if="loadError||cacheNote" class="log-storage-note" role="status">{{ loadError||cacheNote }}</span>
+      <div v-if="loadError||cacheNote" class="log-storage-note" :role="loadError?'alert':'status'"><span>{{ loadError||cacheNote }}</span><n-button v-if="loadError" text size="tiny" :disabled="pageLoading" @click="loadServerPage(null,true)">重试读取</n-button></div>
     </div>
 
     <n-modal v-model:show="advOpen" preset="card" title="筛选" size="small" content-scrollable
@@ -198,8 +203,10 @@ onScopeDispose(()=>{request++;clearTimeout(debounce);});
           <n-button text size="tiny" type="primary" @click="jumpLatest">跳到最新</n-button>
         </div>
 
+        <PanelLoadState v-if="pageLoading && allRows.length" class="cap-refresh-state" :loading="active && pageLoading" has-content :label="oldestCursor!==null && !followBottom ? '正在读取更早记录…' : '正在更新记录…'" />
         <div v-if="sel === null && (kind === 'net' ? matchedExchanges.length : rows.length)" class="ledger-head adh-grid" aria-hidden="true"><span>序号</span><span>{{ HEAD_LABELS[kind][0] }}</span><span>{{ HEAD_LABELS[kind][1] }}</span><span>{{ HEAD_LABELS[kind][2] }}</span><span>时间</span></div>
-        <div class="cap-list virtualized" :style="{'--timeline-row-height':rowHeight+'px'}" :class="{ loading: listLoading }" :id="LIST_ID[kind]" tabindex="0" :aria-busy="listLoading" @scroll="onScroll">
+        <div class="cap-list virtualized" :style="{'--timeline-row-height':rowHeight+'px'}" :class="{ loading: pageLoading }" :id="LIST_ID[kind]" tabindex="0" :aria-busy="pageLoading" @scroll="onScroll">
+          <PanelLoadState v-if="listLoading" :loading="active && listLoading" :label="'正在读取'+BOARD_LABEL[kind]+'记录…'" :row-height="rowHeight" />
           <div class="timeline-spacer" :style="{height:windowed.top+'px'}" aria-hidden="true"></div>
           <template v-if="kind === 'net'">
             <div v-for="ex in renderedExchanges" :key="ex.id" class="row cat-net" :class="{ selected: sel === ex.id }"
@@ -213,7 +220,7 @@ onScopeDispose(()=>{request++;clearTimeout(debounce);});
               </div>
               <div class="lens">{{ exchangeInputPreview(ex) }}</div>
             </div>
-            <div v-if="!matchedExchanges.length && !listLoading" class="empty-row" role="status"><p>{{ emptyText }}</p><template v-if="store.chosenPkg"><div class="network-empty-actions" role="group" aria-label="网络记录后续操作"><n-button text type="primary" @click="openNetworkHooks">查看 TLS Hook 配置</n-button><n-button text @click="advOpen=true">检查显示筛选</n-button></div><p class="muted">配置不代表进程已启用。确认后在目标应用触发请求；自定义网络栈可能不受当前 Hook 覆盖。</p></template></div>
+            <div v-if="!matchedExchanges.length && !listLoading" class="empty-row" role="status"><p>{{ emptyText }}</p><template v-if="store.chosenPkg && !loadError"><div class="network-empty-actions" role="group" aria-label="网络记录后续操作"><n-button text type="primary" @click="openNetworkHooks">查看 TLS Hook 配置</n-button><n-button text @click="advOpen=true">检查显示筛选</n-button></div><p class="muted">配置不代表进程已启用。确认后在目标应用触发请求；自定义网络栈可能不受当前 Hook 覆盖。</p></template></div>
           </template>
 
           <template v-else>
@@ -275,8 +282,8 @@ onScopeDispose(()=>{request++;clearTimeout(debounce);});
 <style scoped>
 .cap-list { outline: none; }
 .cap-empty { padding: 48px 16px; }
-/* 加载中不铺骨架：列表为空时只把光标切成加载态，数据来了直接出现，不再有骨架→内容的跳动。 */
 .cap-list.loading, .cap-list.loading .row { cursor: progress; }
+.list-pane>.cap-refresh-state{flex:0 0 auto;overflow:visible}.log-storage-note{display:flex;align-items:center;gap:12px}
 .detail-placeholder { min-height: 62vh; display: grid; place-items: center; padding: 0; }
 .ph-title { font-size: 15px; font-weight: 600; color: var(--ink-2); }
 .ph-desc { margin-top: 6px; font-size: 12.5px; color: var(--muted); }

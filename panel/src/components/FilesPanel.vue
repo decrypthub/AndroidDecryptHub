@@ -24,6 +24,7 @@ import {
 import { store, toast } from '../store';
 import { fsList, fsRead, type FsEntry, perfMs } from '../api';
 import { fmtSize } from '../capview';
+import PanelLoadState from './PanelLoadState.vue';
 
 type SortKey = 'name' | 'size' | 'mtime';
 type PreviewMode = 'text' | 'hex';
@@ -404,8 +405,8 @@ onMounted(() => { if (store.chosenPkg) void load(''); });
             </button>
           </div>
 
-          <!-- 读取目录时不铺骨架：保留上一屏内容，只把光标切成加载态（见 .fs-rows.loading）。 -->
           <div class="fs-rows" :class="{ loading: state === 'loading' }" :aria-busy="state === 'loading'">
+            <PanelLoadState :loading="state === 'loading'" :has-content="!!filteredEntries.length" label="正在读取目录…" />
             <button v-if="parentPath" type="button" class="fs-row fs-parent" @click="goUp">
               <span class="fs-file">
                 <span class="fs-kind dir"><n-icon size="17" :component="ArrowUpOutline" /></span>

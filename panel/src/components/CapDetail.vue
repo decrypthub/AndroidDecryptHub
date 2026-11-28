@@ -200,7 +200,7 @@ async function doDelete() {
 </script>
 
 <template>
-  <div v-if="detail._loading" class="detail-empty detail-loading"><n-spin size="small" /></div>
+  <div v-if="detail._loading" class="detail-empty detail-loading" role="status"><n-spin size="small" /><span>正在读取记录详情…</span></div>
   <div v-else-if="detail._error" class="detail-empty"><n-empty size="small" :description="String(detail._error)" /></div>
   <div v-else class="detail-anim" :key="String(c.id)">
     <div class="detail-head">

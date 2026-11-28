@@ -1,5 +1,16 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-29 切页空白与读取反馈
+
+- 用户截图“已加载549条但表体空白”对应两处可确认缺陷：原加载态刻意只有cursor:progress且隐藏空态；virtualWindow直接使用旧scrollTop，不限制起点，549条/旧offset800000/高度700/行高88的真实Vue组件得到start9082>end549，渲染0行。KeepAlive重新挂回DOM时也没有同步原滚动位置。现收敛到clampScrollTop/virtualWindow有效窗口，并在onActivated、ResizeObserver及行高变化后同步DOM视口；切走取消旧读取的发布资格，不留下永久busy。
+- 共用PanelLoadState：首次读取为明确文字+6行布局骨架，超过2.5秒提示仍在等待，已有内容更新时保留数据并显示非遮挡状态条。日志区区分读取中、确实无结果、失败/超时及显式重试；记录详情和顶部采集状态也区分正在读取/确认。没有虚构百分比或把失败变成“没有记录”。
+- 文件目录、导出记录、SO和Maps接入同一反馈。导出历史不再静默吞读取错误；SO按当前设备/包/进程代围栏旧回复并防重复读取；丢失Maps session清掉loading，旧地址空间回复不能覆盖新目标。不变更采集配置、控制权/unknown、Native/Device能力或传输兼容策略。
+- 同一固定输入生产Vue/虚拟窗口探针：BASELINE549条→渲染0行(exit1)，MODIFIED→渲染16行(exit0)；执行原四角色ROLLBACK.sh --loading-feedback在独立标记副本恢复999个原源码及原已发布HTML，全部SHA一致后再次0行(exit1)，重施恢复16行(exit0)。最终累计patch重建与回滚副本继续延用原四角色验证。
+- 面板290/290（新增15项，原275项全保留）、Vite构建与Host类型检查通过。浏览器只读故障夹具延迟历史GET5000ms，实看6行骨架及慢读取提示，随后进入真实无匹配状态；模拟503后显示原因和重试，显式重试恢复。此故障夹具单独端口、拒绝全部非GET，不作为真机成功证据。
+- 实际8088对自有com.adh.sandbox重新冷起并走读路径：加解密/系统/网络反复切换5次，549条加解密、800条系统和1106个网络条目均有可视行（测量均8行可见），PageUp后切回不丢位置；文件4目录、SO1条、Maps2654段/当前页100行均实际显示。慢/失败截图为故障夹具，正常数据截图来自真实8088；没有通过注入应用内部状态伪造通过。
+- 只原子替换当前Host实际服务的编译面板并HTTP重读SHA；Host进程、手机/Zygote/Device daemon不重启，模块Agent及scope等关键字节保持不变。只按Device/CAS重开自有沙盒，不碰其他目标；既有人工暂停与原unknown隔离保留。源码本地提交，产物与截图在ADH/_live/panel-loading-20261129/loading-feedback-hu5ufaxn，不进Git，不连带推送既有历史提交。
+
+
 ## 2026-11-28/29 HMAC / AES 与 MessageDigest 统一输入链、全局更新及实注入验收
 
 - 用户明确批准容量从40提高到64。共享 CryptoInputCapture 替换并删除 digest-only 实现，按弱对象身份/周期串联 MessageDigest、Mac、Cipher；真实目录54项（12/11/23，另Signature8），不再截掉后半目录。65项目录及超长选择 fail closed；完整覆盖状态按家族独立代际，缺失/禁用依赖不伪造完整输入。

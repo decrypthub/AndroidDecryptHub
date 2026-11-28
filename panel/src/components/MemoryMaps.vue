@@ -19,6 +19,7 @@ import type { MapsRegion, MapsStats } from '../api';
 import { fmtSize } from '../capview';
 import { NPagination, NAlert } from 'naive-ui';
 import { SearchOutline, RefreshOutline, CloseOutline } from '@vicons/ionicons5';
+import PanelLoadState from './PanelLoadState.vue';
 
 const props = defineProps<{ session: string }>();
 
@@ -301,6 +302,7 @@ function clearRows() {
 async function load() {
   const token = ++loadToken;
   if (!props.session) {
+    loading.value = false;
     clearRows();
     error.value = '没有在线会话：先让目标应用注入并连上 agent。';
     return;
@@ -386,10 +388,11 @@ const EMPTY_HINT = computed(() => {
       </div>
       <span class="mem-meta">{{ fmtBig(stats?.mappedBytes ?? 0) }}<template v-if="stats"> · W+X {{ stats.writableExecutable }}</template><template v-if="truncated"> · 已截断</template></span>
     </div>
-    <n-alert v-if="error" type="error" :show-icon="false" class="mem-error">{{ error }}</n-alert>
+    <n-alert v-if="error" type="error" :show-icon="false" class="mem-error">{{ error }} <n-button text size="tiny" :disabled="loading || !session" @click="load()">重试读取</n-button></n-alert>
     <div class="mem-main" :class="{ 'with-detail': !!selected }">
       <section class="mem-left" aria-label="内存区域列表">
         <div class="mem-scroll" :aria-busy="loading">
+          <PanelLoadState :loading="loading" :has-content="!!pageRows.length" label="正在读取内存映射…" />
           <table class="mem-table" aria-label="内存映射">
             <colgroup><col class="w-new"><col class="w-range"><col class="w-size"><col class="w-perm"><col></colgroup>
             <thead><tr><th></th><th>起始地址</th><th class="numeric">大小</th><th>权限</th><th>映射 / 路径</th></tr></thead>

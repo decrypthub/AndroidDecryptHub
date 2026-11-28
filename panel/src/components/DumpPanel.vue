@@ -7,6 +7,7 @@ import type { ApiScope, ModuleLoadRec } from '../api';
 import { unpackFeedback } from '../unpack_feedback';
 import { fmtSize, fmtTime } from '../capview';
 import MemoryMaps from './MemoryMaps.vue';
+import PanelLoadState from './PanelLoadState.vue';
 import { NTabs, NTab, NCollapse, NCollapseItem, NAlert } from 'naive-ui';
 import { SearchOutline, RefreshOutline, DownloadOutline, CodeSlashOutline, CopyOutline } from '@vicons/ionicons5';
 
@@ -32,6 +33,8 @@ interface SoItem { name?: string; path?: string; base?: string; size?: number; s
 const loaded = ref<SoItem[]>([]);
 const packaged = ref<SoItem[]>([]);
 const invError = ref('');
+const invLoading = ref(false), recordsLoading = ref(false), recordsError = ref('');
+let inventoryRequest=0, recordsRequest=0, inventoryKey='', recordsKey='', disposed=false;
 const records = ref<Array<Record<string, unknown>>>([]);
 const history = ref<Array<Record<string, unknown>>>([]);
 const invMs = ref(0);
@@ -102,30 +105,37 @@ const sid = computed(() => liveSession.value?.sessionId ?? '');
 function soTargetKey() { return `${targetKey()}\n${sid.value}`; }
 
 async function refreshInventory() {
-  const key = targetKey();
-  if (!sid.value) { loaded.value = []; packaged.value = []; invError.value = '没有在线会话。'; return; }
+  const key = soTargetKey();
+  if (invLoading.value && inventoryKey===key) return;
+  const token=++inventoryRequest;inventoryKey=key;
+  if (!sid.value) { loaded.value = []; packaged.value = []; invError.value = '没有在线会话。'; invLoading.value=false; return; }
+  invLoading.value=true;invError.value='';
   const t0 = performance.now();
   try {
     const r = await unpackInventory(sid.value);
-    if (key !== targetKey()) return;
+    if (disposed || token!==inventoryRequest || key !== soTargetKey()) return;
     invMs.value = performance.now() - t0;
     if (r.error) { invError.value = r.error; return; }
     loaded.value = r.loaded ?? [];
     packaged.value = r.packaged ?? [];
     invError.value = '';
-  } catch {
-    if (key === targetKey()) invError.value = 'SO 清单读取失败。';
-  }
+  } catch (e) {
+    if (!disposed && token===inventoryRequest && key === soTargetKey()) invError.value = `SO 清单读取失败：${e instanceof Error ? e.message : String(e)}`;
+  } finally { if(token===inventoryRequest)invLoading.value=false; }
 }
 async function refreshRecords() {
-  if (!store.chosenPkg) { records.value = []; history.value = []; return; }
   const key = targetKey(), pkg = store.chosenPkg;
+  if(recordsLoading.value && recordsKey===key)return;
+  const token=++recordsRequest;recordsKey=key;
+  if (!pkg) { records.value = []; history.value = []; recordsLoading.value=false; recordsError.value=''; return; }
+  recordsLoading.value=true;recordsError.value='';
   try {
     const [ev, hi] = await Promise.all([getDumpEvents(pkg), unpackHistory(pkg)]);
-    if (key !== targetKey()) return;
+    if (disposed || token!==recordsRequest || key !== targetKey()) return;
     records.value = (ev.events ?? ev.items ?? []).map(e => ((e as { data?: Record<string, unknown> }).data ?? e));
     history.value = hi.runs ?? hi.records ?? hi.items ?? [];
-  } catch { /* 保旧 */ }
+  } catch(e) { if(!disposed && token===recordsRequest && key===targetKey())recordsError.value=`导出记录读取失败：${e instanceof Error ? e.message : String(e)}`; }
+  finally { if(token===recordsRequest)recordsLoading.value=false; }
 }
 
 // ---- 脱壳记录：run 与独立转储产物合并成可下载行 ----
@@ -311,6 +321,7 @@ onMounted(() => {
   }, 10000);
 });
 onUnmounted(() => {
+  disposed=true;inventoryRequest++;recordsRequest++;
   window.removeEventListener('adh:dump-new', onDumpNew);
   window.removeEventListener('adh:unpack-done', onDumpNew);
   clearInterval(poll);
@@ -320,10 +331,10 @@ watch(() => targetKey(), () => {
   recordQuery.value = ''; recordKind.value = 'all'; soQuery.value = ''; soStatus.value = ''; soStatusKind.value = 'info'; soExport.value = null; soExports.value = {};
   restartTarget.value = null; statusDetails.value = []; statusKind.value = 'info';
   status.value = running.value ? '原目标的脱壳请求仍在进行，切换不会自动取消；结果保留在原 APP 记录中。' : '';
-  records.value = []; history.value = [];
+  records.value = []; history.value = []; loaded.value=[]; packaged.value=[];
   void refreshRecords(); void refreshInventory();
 });
-watch(sid, () => { closeSoDetail(); soExports.value = {}; soExport.value = null; soStatus.value = ''; soStatusKind.value = 'info'; void refreshInventory(); void refreshWatch(); });
+watch(sid, () => { closeSoDetail(); loaded.value=[]; packaged.value=[]; soExports.value = {}; soExport.value = null; soStatus.value = ''; soStatusKind.value = 'info'; void refreshInventory(); void refreshWatch(); });
 const paneEl = ref<HTMLElement | null>(null);
 watch(section, (s) => {
   // 三段内容高低差很大（记录表可以很长，内存表有滚动区）：切段后回到顶部，
@@ -349,7 +360,7 @@ watch(section, (s) => {
         <n-select v-model:value="recordKind" size="small" :options="recordKinds" aria-label="导出记录类型" class="artifact-kind" />
         <span class="artifact-summary">{{ filteredRecords.length }} 条记录</span>
         <div class="artifact-toolbar-actions">
-          <n-button size="small" :disabled="running" aria-label="刷新导出记录" @click="refreshRecords(); refreshInventory()"><template #icon><n-icon :component="RefreshOutline" /></template>刷新</n-button>
+          <n-button size="small" :disabled="running || recordsLoading" :loading="recordsLoading" aria-label="刷新导出记录" @click="refreshRecords(); refreshInventory()"><template #icon><n-icon :component="RefreshOutline" /></template>刷新</n-button>
           <n-button size="small" type="primary" :loading="running" :aria-busy="running" :disabled="running || !store.chosenPkg || statusKind === 'unknown'" @click="run()"><template #icon><n-icon :component="CodeSlashOutline" /></template>{{ running ? '正在导出 DEX…' : '一键脱壳' }}</n-button>
         </div>
       </header>
@@ -357,8 +368,10 @@ watch(section, (s) => {
         <div><strong>{{ status }}</strong><ul v-if="statusDetails.length"><li v-for="detail in statusDetails" :key="detail">{{ detail }}</li></ul></div>
         <n-button v-if="restartTarget" size="small" :disabled="running" @click="restartAndRun">重启此 APP 并脱壳</n-button>
       </div>
+      <n-alert v-if="recordsError" type="warning" :show-icon="false" class="artifact-inline-alert">{{ recordsError }} <n-button text size="tiny" :disabled="recordsLoading" @click="refreshRecords()">重试读取</n-button></n-alert>
       <div class="artifact-split" :class="{ 'detail-open': !!recordDetail }">
       <div class="artifact-list-pane"><div class="artifact-table-scroll">
+        <PanelLoadState :loading="recordsLoading" :has-content="!!filteredRecords.length" label="正在读取导出记录…" />
         <table class="artifact-table" aria-label="导出记录">
           <colgroup><col class="col-time"><col class="col-kind"><col><col class="col-size"><col class="col-action"></colgroup>
           <thead><tr><th>时间</th><th>类型</th><th>产物</th><th class="numeric">大小</th><th class="action-cell">操作</th></tr></thead>
@@ -370,7 +383,7 @@ watch(section, (s) => {
             <td class="action-cell" @click.stop @keydown.stop><n-button v-if="r.sha" tag="a" :href="dumpDownloadUrl(r.sha, r.name)" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载</n-button><span v-else class="muted">—</span></td>
           </tr></tbody>
         </table>
-        <n-empty v-if="!filteredRecords.length" class="artifact-empty" :description="recRows.length ? '没有匹配的导出记录' : '暂无导出记录'"><template v-if="!recRows.length" #extra><n-button size="small" :disabled="running || !store.chosenPkg || statusKind === 'unknown'" @click="run()">导出已加载 DEX</n-button></template></n-empty>
+        <n-empty v-if="!filteredRecords.length && !recordsLoading && !recordsError" class="artifact-empty" :description="recRows.length ? '没有匹配的导出记录' : '暂无导出记录'"><template v-if="!recRows.length" #extra><n-button size="small" :disabled="running || !store.chosenPkg || statusKind === 'unknown'" @click="run()">导出已加载 DEX</n-button></template></n-empty>
       </div>
       <footer class="artifact-footer"><span>共 {{ recRows.length }} 条导出记录</span></footer>
       </div>
@@ -390,7 +403,7 @@ watch(section, (s) => {
       <header class="artifact-toolbar">
         <n-input v-model:value="soQuery" size="small" clearable placeholder="搜索模块名、路径或基址" aria-label="搜索 SO" class="artifact-search"><template #prefix><n-icon :component="SearchOutline" /></template></n-input>
         <span class="artifact-summary">{{ filteredSo.length }} 个模块</span>
-        <div class="artifact-toolbar-actions"><n-button size="small" aria-label="刷新 SO 清单" @click="refreshInventory(); refreshWatch()"><template #icon><n-icon :component="RefreshOutline" /></template>刷新</n-button></div>
+        <div class="artifact-toolbar-actions"><n-button size="small" :loading="invLoading" :disabled="invLoading" aria-label="刷新 SO 清单" @click="refreshInventory(); refreshWatch()"><template #icon><n-icon :component="RefreshOutline" /></template>刷新</n-button></div>
       </header>
       <div class="artifact-sourcebar">
         <n-radio-group v-model:value="soTab" size="small" aria-label="SO 来源">
@@ -399,10 +412,11 @@ watch(section, (s) => {
         </n-radio-group>
         <label v-if="soTab === 'loaded'" class="artifact-watch"><n-switch size="small" :value="watching" :loading="watchBusy" :disabled="watchBusy || !sid" aria-label="监视 SO 加载" @update:value="toggleWatch" /><span>监视加载</span></label>
       </div>
-      <n-alert v-if="invError" type="warning" :show-icon="false" class="artifact-inline-alert">{{ invError }}</n-alert>
+      <n-alert v-if="invError" type="warning" :show-icon="false" class="artifact-inline-alert">{{ invError }} <n-button text size="tiny" :disabled="invLoading || !sid" @click="refreshInventory()">重试读取</n-button></n-alert>
       <div v-if="soStatus" class="artifact-so-status" :data-kind="soStatusKind" :role="soStatusKind === 'error' || soStatusKind === 'unknown' ? 'alert' : 'status'"><span>{{ soStatus }}</span><n-button v-if="soExport" tag="a" :href="dumpDownloadUrl(soExport.sha256, soExport.name)" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载 {{ soExport.name }}</n-button></div>
       <div class="artifact-split" :class="{ 'detail-open': !!soDetail }">
       <div class="artifact-list-pane"><div class="artifact-table-scroll">
+        <PanelLoadState :loading="invLoading" :has-content="!!filteredSo.length" label="正在读取 SO 清单…" />
         <n-collapse v-if="soTab === 'loaded' && (watching || loadEvents.length)" class="artifact-load-events">
           <n-collapse-item :title="`加载事件 · ${loadEvents.length}`" name="events">
             <table class="artifact-table" aria-label="SO 加载事件"><colgroup><col class="col-time"><col><col class="col-address"><col class="col-size"></colgroup>
@@ -427,7 +441,7 @@ watch(section, (s) => {
             </td>
           </tr></tbody>
         </table>
-        <n-empty v-if="!filteredSo.length" class="artifact-empty" :description="soQuery ? '没有匹配的 SO' : soTab === 'loaded' ? '暂无已加载的应用 SO' : '包内 / 私有目录暂无 SO'" />
+        <n-empty v-if="!filteredSo.length && !invLoading && !invError" class="artifact-empty" :description="soQuery ? '没有匹配的 SO' : soTab === 'loaded' ? '暂无已加载的应用 SO' : '包内 / 私有目录暂无 SO'" />
       </div>
       <footer class="artifact-footer"><span>{{ soTab === 'loaded' ? '已加载' : '包内 / 私有目录' }} · {{ filteredSo.length }} / {{ soTab === 'loaded' ? loaded.length : packaged.length }} 个模块</span><span v-if="invMs">读取 {{ Math.round(invMs) }}ms</span></footer>
       </div>

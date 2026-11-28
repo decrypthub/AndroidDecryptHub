@@ -6,4 +6,12 @@ export class LogTimeline<T extends TimelineEntry>{
  clear(){this.byId.clear();this.items=[];}
  remove(id:T['id']){this.byId.delete(id);this.items=this.items.filter(r=>r.id!==id);}
 }
-export function virtualWindow(total:number,scrollTop:number,height:number,rowHeight:number,overscan=8){const start=Math.max(0,Math.floor(scrollTop/rowHeight)-overscan),end=Math.min(total,Math.ceil((scrollTop+Math.max(height,1))/rowHeight)+overscan);return{start,end,top:start*rowHeight,bottom:Math.max(0,(total-end)*rowHeight)};}
+export function clampScrollTop(total:number,scrollTop:number,height:number,rowHeight:number){
+ const count=Number.isFinite(total)?Math.max(0,Math.floor(total)):0,size=Number.isFinite(rowHeight)?Math.max(1,rowHeight):1,viewport=Number.isFinite(height)?Math.max(1,height):1;
+ return Math.min(Math.max(0,count*size-viewport),Number.isFinite(scrollTop)?Math.max(0,scrollTop):0);
+}
+export function virtualWindow(total:number,scrollTop:number,height:number,rowHeight:number,overscan=8){
+ const count=Number.isFinite(total)?Math.max(0,Math.floor(total)):0,size=Number.isFinite(rowHeight)?Math.max(1,rowHeight):1,viewport=Number.isFinite(height)?Math.max(1,height):1,pad=Number.isFinite(overscan)?Math.max(0,Math.floor(overscan)):0;
+ const offset=clampScrollTop(count,scrollTop,viewport,size),start=Math.max(0,Math.floor(offset/size)-pad),end=Math.min(count,Math.ceil((offset+viewport)/size)+pad);
+ return{start,end,top:start*size,bottom:Math.max(0,(count-end)*size)};
+}
