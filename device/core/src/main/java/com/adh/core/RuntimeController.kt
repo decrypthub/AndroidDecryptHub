@@ -33,12 +33,26 @@ class RuntimeController private constructor(private val client: DeviceClient, ta
             if (record.optString("state") != "succeeded") throw DeviceClientFault(record.optString("code", "UNKNOWN_EXECUTION"), "controller transition not confirmed; inspect original operation", record.optString("state") == "unknown", record.optString("operationId"))
             return record.getJSONObject("result")
         }
+        private fun controller(client: DeviceClient, target: JSONObject, record: JSONObject): RuntimeController {
+            val descriptor = successful(record).getJSONObject("response").getJSONObject("controller")
+            check(!descriptor.has("leaseToken")) { "raw Agent token must not enter a client" }
+            return RuntimeController(client, target, AgentControl.handle(descriptor.get("handle")), AgentControl.sequence(descriptor.get("renewalVersion")))
+        }
         fun claim(client: DeviceClient, target: JSONObject, operationId: String, expectedRevision: Long, expectedControllerVersion: String, leaseMs: Int = AgentControl.DEFAULT_LEASE_MS): RuntimeController {
             AgentControl.lease(leaseMs)
             val record = client.write("agent.controller.claim", JSONObject().put("target", target).put("leaseMs", leaseMs).put("expectedControllerVersion", AgentControl.sequence(expectedControllerVersion)), operationId, expectedRevision, 10_000)
-            val controller = successful(record).getJSONObject("response").getJSONObject("controller")
-            check(!controller.has("leaseToken")) { "raw Agent token must not enter a client" }
-            return RuntimeController(client, target, AgentControl.handle(controller.get("handle")), AgentControl.sequence(controller.get("renewalVersion")))
+            return controller(client, target, record)
+        }
+        /** Explicit manage recovery. No resource-version default and no automatic takeover/replay. */
+        fun recover(client: DeviceClient, target: JSONObject, operationId: String, expectedRevision: Long,
+                    observedControllerVersion: String, observedResourceVersion: String, disposition: String,
+                    acknowledge: Boolean, leaseMs: Int = AgentControl.DEFAULT_LEASE_MS): RuntimeController {
+            require(acknowledge && disposition in setOf("retain", "cleanup"))
+            AgentControl.lease(leaseMs)
+            val params = JSONObject().put("target", target).put("observedControllerVersion", AgentControl.sequence(observedControllerVersion))
+                .put("observedResourceVersion", AgentControl.sequence(observedResourceVersion)).put("disposition", disposition).put("acknowledge", true).put("leaseMs", leaseMs)
+            val record = client.write("agent.controller.recover", params, operationId, expectedRevision, 10_000)
+            return controller(client, target, record)
         }
     }
 }

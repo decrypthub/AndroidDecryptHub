@@ -22,6 +22,8 @@ class AgentControllersTest {
         val scopes = ScopeDocuments(File(dir, "scope.json"), files)
         val calls = mutableListOf<JSONObject>()
         var lostAck = false
+        var resourceVersion: Any? = "7"
+        var afterStatus: () -> Unit = {}
         val service: AgentCapabilities
         init {
             File(p, "cmdline").writeText("com.adh.fixture\u0000")
@@ -41,8 +43,11 @@ class AgentControllersTest {
                         when (op) {
                             "controller_acquire", "controller_recover", "controller_renew", "controller_revoke", "controller_status" -> {
                                 val controller = JSONObject().put("controllerId", "controller-one").put("epoch", "1").put("controllerVersion", "1").put("state", "active")
+                                if (resourceVersion != null) controller.put("resourceVersion", resourceVersion)
+                                if (op == "controller_recover" && command.optString("expectedResourceVersion") != resourceVersion) return reply.put("ok", false).put("error", "STALE_RESOURCE_VERSION")
                                 if (op in setOf("controller_acquire", "controller_recover")) controller.put("leaseToken", token)
                                 reply.put("controller", controller)
+                                if (op == "controller_status") afterStatus()
                             }
                             "controller_dispatch" -> {
                                 assertEquals(token, command.getString("leaseToken"))
@@ -69,6 +74,8 @@ class AgentControllersTest {
             return target to claim.getJSONObject("result").getJSONObject("response").getJSONObject("controller").getString("handle")
         }
         fun request(target: JSONObject, handle: String, op: String) = JSONObject().put("target", target).put("handle", handle).put("op", op).put("args", JSONObject())
+        fun recover(target: JSONObject, disposition: String = "retain") = JSONObject().put("target", target).put("observedControllerVersion", "1").put("observedResourceVersion", "7")
+            .put("acknowledge", true).put("disposition", disposition).put("leaseMs", 60000)
         fun ledger() = JSONObject(File(dir, "operations.json").readText())
         fun fault(code: String, action: () -> Unit) { assertEquals(code, (runCatching(action).exceptionOrNull() as DeviceFault).code) }
     }
@@ -113,5 +120,62 @@ class AgentControllersTest {
         assertEquals("unknown", f.ledger().getJSONObject("operations").getJSONObject("lost").getString("state"))
         f.service.disconnected(f.principal)
         f.fault("CONTROLLER_HANDLE_INVALID") { f.operations.read("agent.request.controlledRead", f.request(target, handle, "capture_policy"), principal = f.principal) }
+    }
+
+    @Test fun recoverRequiresCanonicalObservedResourceVersionBeforeAnyAgentOrLedgerEffect() {
+        val f = Fixture(); val target = f.target()
+        val missing = f.recover(target).apply { remove("observedResourceVersion") }
+        f.fault("INVALID_ARGUMENT") { f.write("agent.controller.recover", missing, "missing") }
+        for (value in listOf<Any>(0, "01", "-1", "18446744073709551616")) {
+            f.fault("INVALID_ARGUMENT") { f.write("agent.controller.recover", f.recover(target).put("observedResourceVersion", value), "malformed") }
+        }
+        assertEquals(0, f.calls.size); assertEquals(0L, f.operations.revision()); assertEquals(0, f.ledger().getJSONObject("operations").length())
+    }
+
+    @Test fun oldAgentWithoutAResourceCasVersionIsUnsupportedRatherThanAssumingZero() {
+        val f = Fixture(); val target = f.target()
+        for (unsupported in listOf<Any?>(null, 0, "00")) {
+            f.resourceVersion = unsupported
+            f.fault("UNSUPPORTED_AGENT_OPERATION") { f.write("agent.controller.recover", f.recover(target).put("observedResourceVersion", "0"), "old-agent") }
+        }
+        assertTrue(f.calls.all { it.getString("op") == "controller_status" }); assertEquals(0L, f.operations.revision())
+        assertEquals(0, f.ledger().getJSONObject("operations").length())
+    }
+
+    @Test fun retainAndCleanupForwardBothCasVersionsAndAnInFlightResourceChangeDoesNotGrantAnOwner() {
+        for (disposition in listOf("retain", "cleanup")) {
+            val f = Fixture(); val target = f.target()
+            val record = f.write("agent.controller.recover", f.recover(target, disposition), "recover-$disposition")
+            assertEquals("succeeded", record.getString("state"))
+            val command = f.calls.last(); assertEquals("controller_recover", command.getString("op"))
+            assertEquals("1", command.getString("expectedControllerVersion")); assertEquals("7", command.getString("expectedResourceVersion")); assertEquals(disposition, command.getString("disposition"))
+            assertFalse(record.toString().contains(f.token)); assertEquals("7", f.ledger().getJSONObject("operations").getJSONObject("recover-$disposition").getJSONObject("runtime").getString("expectedResourceVersion"))
+        }
+        val f = Fixture(); val target = f.target()
+        f.fault("STALE_RESOURCE_VERSION") { f.write("agent.controller.recover", f.recover(target).put("observedResourceVersion", "6"), "already-stale") }
+        assertEquals(0L, f.operations.revision())
+        f.afterStatus = { f.resourceVersion = "8" }
+        val record = f.write("agent.controller.recover", f.recover(target, "cleanup"), "raced")
+        assertEquals("failed", record.getString("state")); assertEquals("STALE_RESOURCE_VERSION", record.getString("code")); assertFalse(record.has("result"))
+        assertEquals(1, f.calls.count { it.getString("op") == "controller_recover" })
+    }
+
+    @Test fun sdkRecoverUsesTheProductionAuthenticatedSessionAndKeepsExplicitVersionsAndAcknowledgement() {
+        val f = Fixture(); val target = f.target()
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+            val serving = worker.submit { server.accept().use { DeviceRpcSession(f.operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } }
+            java.net.Socket(java.net.InetAddress.getLoopbackAddress(), server.localPort).use { socket ->
+                DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, f.identity.token, f.identity.fingerprint).use { client ->
+                    assertTrue(runCatching { RuntimeController.recover(client, target, "no-ack", 0, "1", "7", "retain", false) }.isFailure)
+                    assertTrue(runCatching { RuntimeController.recover(client, target, "bad-version", 0, "1", "00", "cleanup", true) }.isFailure)
+                    assertEquals(0, f.calls.size)
+                    val controller = RuntimeController.recover(client, target, "sdk-recover", 0, "1", "7", "cleanup", true)
+                    assertEquals("7", f.calls.last().getString("expectedResourceVersion"))
+                    assertTrue(controller.read("capture_policy").getJSONObject("response").getBoolean("ok"))
+                }
+            }
+            serving.get(3, java.util.concurrent.TimeUnit.SECONDS); worker.shutdownNow()
+        }
     }
 }

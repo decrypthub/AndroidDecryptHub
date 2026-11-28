@@ -76,8 +76,15 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
             "agent.controller.recover" -> {
                 principal.authorize("operations.resolve")
                 if (leases.size >= 128) throw DeviceFault("CONTROLLER_LIMIT", "bounded active controller handle table is full")
+                val observed = checked(call(t, "controller_status", fields(principal), principal, false)).getJSONObject("controller")
+                val resourceVersion = observed.opt("resourceVersion")
+                try { AgentControl.sequence(resourceVersion) } catch (_: Exception) {
+                    throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Runtime resource-version CAS is not negotiated; recovery is unavailable, never assume zero")
+                }
+                if (params.getString("observedResourceVersion") != resourceVersion) throw DeviceFault("STALE_RESOURCE_VERSION", "Runtime resources changed; observe again without replay")
                 runtimeOp = "controller_recover"
                 command = fields(principal).put("expectedControllerVersion", params.getString("observedControllerVersion")).put("acknowledge", true)
+                    .put("expectedResourceVersion", params.getString("observedResourceVersion"))
                     .put("disposition", params.getString("disposition")).put("leaseMs", params.getInt("leaseMs")).put("operationId", operationId)
             }
             "agent.controller.release" -> {
@@ -94,7 +101,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
             else -> throw DeviceFault("UNSUPPORTED_METHOD", "not a controller effect method")
         }
         val evidence = JSONObject().put("runtimeOp", runtimeOp).put("target", JSONObject(t.toString())).put("principalId", owner(principal))
-        for (key in listOf("controllerId", "epoch", "operationId", "operationSeq", "intentFingerprint")) if (command.has(key)) evidence.put(key, command.get(key))
+        for (key in listOf("controllerId", "epoch", "operationId", "operationSeq", "intentFingerprint", "expectedControllerVersion", "expectedResourceVersion", "disposition")) if (command.has(key)) evidence.put(key, command.get(key))
         val active = selected
         return PreparedAgentWrite(evidence) {
             val raw = checked(call(t, runtimeOp, command, principal, true))
