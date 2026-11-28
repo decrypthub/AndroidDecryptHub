@@ -106,6 +106,18 @@ class AgentCapabilitiesTest {
         assertEquals(0, f.connects); assertEquals(0, f.dispatches)
     }
 
+    @Test fun routeReportsActualHelloAbiAndLegacyModeWithoutInventingDefaults() {
+        val f = Fixture()
+        var route = f.routes().getJSONArray("routes").getJSONObject(0)
+        assertFalse(route.has("agentAbi")); assertFalse(route.has("legacyTcp"))
+        f.mutateHello = { it.put("agentVer", "2.0.0-fixture").put("agentAbi", "x86_64").put("legacyTcp", false) }
+        route = f.routes().getJSONArray("routes").getJSONObject(0)
+        assertEquals("2.0.0-fixture", route.getString("agentVer")); assertEquals("x86_64", route.getString("agentAbi")); assertFalse(route.getBoolean("legacyTcp"))
+        f.mutateHello = { it.put("agentAbi", 64).put("legacyTcp", "false") }
+        route = f.routes().getJSONArray("routes").getJSONObject(0)
+        assertFalse(route.has("agentAbi")); assertFalse(route.has("legacyTcp"))
+    }
+
     @Test fun aProcessNameCannotSpoofInstalledPackageUidOwnership() {
         val f = Fixture(); val params = f.params(); f.connects = 0; f.packageAllowed = false
         f.fault("TARGET_DENIED") { f.operations.read("agent.request.read", params) }

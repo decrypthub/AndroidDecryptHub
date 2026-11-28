@@ -97,6 +97,8 @@ internal class AgentCapabilities(
         hello.optJSONObject("controller")?.takeIf { AgentControl.manifest(it) }?.let { route.put("controller", JSONObject(it.toString())).put("writeSupported", true) }
         hello.optJSONObject("bulk")?.takeIf { it.optString("protocol") == AgentBulk.PROTOCOL }?.let { route.put("bulk", JSONObject(it.toString())) }
         (hello.opt("agentVer") as? String)?.takeIf { it.length in 1..128 }?.let { route.put("agentVer", it) }
+        (hello.opt("agentAbi") as? String)?.takeIf { Regex("[A-Za-z0-9_-]{1,64}").matches(it) }?.let { route.put("agentAbi", it) }
+        (hello.opt("legacyTcp") as? Boolean)?.let { route.put("legacyTcp", it) }
         return route
     }
 
