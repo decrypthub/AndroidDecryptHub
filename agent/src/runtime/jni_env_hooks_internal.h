@@ -39,7 +39,7 @@
     X(SetStaticObjectField) X(SetStaticBooleanField) X(SetStaticByteField) X(SetStaticCharField) X(SetStaticShortField) X(SetStaticIntField) X(SetStaticLongField) X(SetStaticFloatField) X(SetStaticDoubleField)
 
 #define ADH_FIELD_ENUM_ENTRY(name) ENV_SLOT_##name,
-#define ADH_FIELD_NAME_ENTRY(name) { #name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0 },
+#define ADH_FIELD_NAME_ENTRY(name) { #name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0, 0 },
 #define ADH_FIELD_SLOT_CASE(name) case ENV_SLOT_##name: return (void **)(uintptr_t)&table->name;
 #define ADH_FIELD_WRAPPER_CASE(name) case ENV_SLOT_##name: return (void *)&name##_wrapper;
 // Fixed-slot dispatch cases, generated from the same list as the enum and the name table: which
@@ -194,7 +194,7 @@ struct EnvHookSlot {
 #define ADH_CALLNV_VOID_FAMILIES(X) \
     X(CallNonvirtualVoidMethod, jobject, ADH_MEMBER_INSTANCE, ENV_SLOT_CallNonvirtualVoidMethod, 91)
 
-#define ADH_SLOT_INIT(name) { name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0 },
+#define ADH_SLOT_INIT(name) { name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0, 0 },
 #define ADH_FIXED_INIT(name) ADH_SLOT_INIT(#name)
 #define ADH_CALL_INITS_3(name, ret, tgt, kind, base) \
     ADH_SLOT_INIT(#name) ADH_SLOT_INIT(#name "V") ADH_SLOT_INIT(#name "A")

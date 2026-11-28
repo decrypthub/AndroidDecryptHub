@@ -65,6 +65,7 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
  char g_policy[64] = "";
 extern const char *adh_early_status_json(void);
 
+#ifdef ADH_AGENT_LEGACY_TCP
 static void *agent_thread(void *arg) {
     (void)arg;
     int failed = 0;
@@ -93,11 +94,13 @@ static void *agent_thread(void *arg) {
     return NULL;
 }
 
+#endif
+
 static void do_start(void) {
 #ifdef ADH_AGENT_LOCAL_RUNTIME
-    // Independent of Host availability, but only present in an explicit build.
-    // The listener only admits root peers and cannot consume capture/trace data.
-    if (adh_runtime_local_start() != 0) LOGE("local read-only runtime failed closed");
+    // Caller-neutral control/bulk startup is independent of Host availability.
+    // Only kernel-authenticated root broker peers can connect.
+    if (adh_runtime_local_start() != 0) LOGE("local runtime failed closed");
 #endif
     // Optional bootstrap hook: registrations that happen before the host's first command are the
     // interesting ones on a hardened target (they name the VM's native entry points). Off by
