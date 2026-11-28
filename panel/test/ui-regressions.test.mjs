@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 import { resolve, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import {setupComponent} from './support/setup-harness.mjs';
+import {runtimeDevice,runtimeBinding} from './support/runtime-fixture.mjs';
 const panel = resolve(process.env.ADH_PANEL_ROOT || fileURLToPath(new URL('../', import.meta.url)));
 const require = createRequire(join(panel, 'package.json'));
 const { reactive, ref, computed, watch } = require('vue');
@@ -37,10 +39,7 @@ function dialog(overrides = {}) {
     appControl:async () => ({ok:true}), observePackage:async () => ({ok:true}),
     ...overrides,
   };
-  const script = parse(source).descriptor.scriptSetup.content.replace(/^import[^\n]*\n/gm, '');
-  const js = ts.transpileModule(script, { compilerOptions:{ target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.None } }).outputText;
-  const load = new Function(...Object.keys(context), `${js}\nreturn { pick, toggleInject, control, apps, toastMsg, busy:typeof busy==='undefined'?null:busy, onlinePackages:typeof onlinePackages==='undefined'?null:onlinePackages };`);
-  return { ...load(...Object.values(context)), store, events };
+  return {...setupComponent('AppDialog.vue',{show:true},context),store,events};
 }
 
 test('api: preserves a structured HTTP error instead of only its status', async () => {
@@ -120,7 +119,7 @@ test('control: open/restart/stop share one in-flight operation lock', async () =
 });
 
 test('labels: injection permission is not described as a running injected session', () => {
-  assert.match(source, /\['injected', '已开启'\]/);assert.match(source,/s\.deviceBinding\?\.serial===serial/);
+  assert.match(source, /\['injected', '已开启'\]/);const d=dialog();d.store.scope.add('com.allowed.only');assert.equal(d.onlinePackages.value.has('com.allowed.only'),false);assert.equal(d.runningLabel({package:'com.allowed.only'}),'状态未确认');d.dispose();
   assert.match(source, /允许注入/);
   assert.match(source, /runningLabel\(a\)/);assert.doesNotMatch(source,/采集在线/);
 });
@@ -162,12 +161,12 @@ test('settings: display pages do not repeat preference-storage rules', () => {
 
 test('status: online collection only uses the selected device session', () => {
   const d = dialog();
-  d.store.devices[0].agent = {sessionId:'current'};
-  d.store.sessions.set('current',{sessionId:'current',package:'com.adh.sandbox',online:true,deviceBinding:{serial:'TEST'}});
-  d.store.sessions.set('foreign',{sessionId:'foreign',package:'com.example.other',online:true,deviceBinding:{serial:'OTHER'}});
+  const selected=runtimeDevice(),foreign=runtimeDevice(2);foreign.serial=selected.serial;d.store.devices=[selected,foreign];d.store.selectedDeviceKey=selected.key;
+  d.store.sessions.set('current',{sessionId:'current',package:'com.adh.sandbox',online:true,deviceBinding:runtimeBinding(selected,'com.adh.sandbox')});
+  d.store.sessions.set('foreign',{sessionId:'foreign',package:'com.example.other',online:true,deviceBinding:runtimeBinding(foreign,'com.example.other')});
   assert.ok(d.onlinePackages,'online state must be derived from sessions, not the injection scope');
   assert.equal(d.onlinePackages.value.has('com.adh.sandbox'),true);
-  assert.equal(d.onlinePackages.value.has('com.example.other'),false);
+  assert.equal(d.onlinePackages.value.has('com.example.other'),false,'same serial cannot adopt a foreign installation');d.dispose();
 });
 
 test('switch: exposes its disabled state to assistive technology', () => {

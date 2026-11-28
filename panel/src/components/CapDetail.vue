@@ -91,14 +91,14 @@ function rawKind(rawHex?: string, fallbackText?: string): string {
   return tryUtf8(rawHex).readable ? '字符串' : 'bytes';
 }
 
-function formatBlock(mode: FmtMode, rawHex?: string, fallbackText?: string): { display: string; copyVal: string; mono: boolean } {
+function formatBlock(mode: FmtMode, rawHex?: string, fallbackText?: string): { display: string; copyVal: string; mono: boolean; columns?:boolean; hexPairs?:boolean } {
   if (rawHex === '') return { display: '（空字节）', copyVal: '', mono: true };
   if (!rawHex) {
     const t = fallbackText || '';
     return { display: t || '（未捕获字节）', copyVal: t, mono: false };
   }
   const m = resolveMode(mode, rawHex);
-  if (m === 'hex') return { display: (rawHex.match(/../g)??[]).join(' '), copyVal: rawHex, mono: true };
+  if (m === 'hex') return { display: (rawHex.match(/../g)??[]).join(' '), copyVal: rawHex, mono: true, hexPairs:true };
   if (m === 'b64') {
     const b = hexToBase64(rawHex);
     return { display: b, copyVal: b, mono: true };
@@ -110,10 +110,10 @@ function formatBlock(mode: FmtMode, rawHex?: string, fallbackText?: string): { d
     return { display: lossy, copyVal: lossy, mono: false };
   }
   const u = tryUtf8(rawHex);
-  return { display: hexdump(rawHex), copyVal: u.readable ? u.text : rawHex, mono: true };
+  return { display: hexdump(rawHex), copyVal: u.readable ? u.text : rawHex, mono: true, columns:true };
 }
 
-function formatKey(mode: FmtMode, rawHex: string): { display: string; copyVal: string } {
+function formatKey(mode: FmtMode, rawHex: string): { display: string; copyVal: string; columns?:boolean; hexPairs?:boolean } {
   if (mode === 'b64') {
     const b = hexToBase64(rawHex);
     return { display: b, copyVal: b };
@@ -122,8 +122,8 @@ function formatKey(mode: FmtMode, rawHex: string): { display: string; copyVal: s
     const u = tryUtf8(rawHex);
     if (u.readable) return { display: u.text, copyVal: u.text };
   }
-  if (mode === 'hex') return { display: (rawHex.match(/../g)??[]).join(' '), copyVal: rawHex };
-  return { display: hexdump(rawHex), copyVal: rawHex };
+  if (mode === 'hex') return { display: (rawHex.match(/../g)??[]).join(' '), copyVal: rawHex, hexPairs:true };
+  return { display: hexdump(rawHex), copyVal: rawHex, columns:true };
 }
 
 const isCrypto = computed(() => c.value.category === 'crypto');
@@ -169,6 +169,7 @@ const inputBlock = computed(() => {
   if(inputInfo.value.fragment&&(c.value.hex===''||c.value.hex==null&&(c.value.inl??0)===0))return {...block,display:inputInfo.value.emptyText};
   return block;
 });
+const outputBlock = computed(() => formatBlock(fmtOut.value,c.value.outHex));
 const inBytes = computed(() => lengths.value.input.captured ?? lengths.value.input.bytes);
 const outBytes = computed(() => lengths.value.output.captured ?? lengths.value.output.bytes);
 const inRawKind = computed(() => rawKind(c.value.hex, c.value.text));
@@ -290,7 +291,7 @@ async function doDelete() {
         <div class="io-field">
           <div class="io-field-label">KEY · {{ c.keyHex.length / 2 }}B</div>
           <div class="io-data">
-            <pre  class="mono">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
+            <pre class="mono" :class="{columns:formatKey(fmtIn,c.keyHex).columns,'hex-pairs':formatKey(fmtIn,c.keyHex).hexPairs}">{{ formatKey(fmtIn, c.keyHex).display }}</pre>
             <n-button quaternary circle size="small" class="blk-copy" title="复制密钥" aria-label="复制密钥"
               @click="copy(formatKey(fmtIn, c.keyHex).copyVal)">
               <n-icon size="15" :component="CopyOutline" />
@@ -302,7 +303,7 @@ async function doDelete() {
         <div class="io-field">
           <div class="io-field-label">IV · {{ c.ivHex.length / 2 }}B</div>
           <div class="io-data">
-            <pre  class="mono">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
+            <pre class="mono" :class="{columns:formatKey(fmtIn,c.ivHex).columns,'hex-pairs':formatKey(fmtIn,c.ivHex).hexPairs}">{{ formatKey(fmtIn, c.ivHex).display }}</pre>
             <n-button quaternary circle size="small" class="blk-copy" title="复制 IV" aria-label="复制 IV"
               @click="copy(formatKey(fmtIn, c.ivHex).copyVal)">
               <n-icon size="15" :component="CopyOutline" />
@@ -315,7 +316,7 @@ async function doDelete() {
         <div class="io-field">
           <div class="io-field-label">{{ inDataLabel }} · {{ bytes(inBytes) }}{{ inRawKind ? ' · ' + inRawKind : '' }}</div>
           <div class="io-data main">
-            <pre  :class="{ mono: inputBlock.mono }">{{ inputBlock.display }}</pre>
+            <pre :class="{mono:inputBlock.mono,columns:inputBlock.columns,'hex-pairs':inputBlock.hexPairs}">{{ inputBlock.display }}</pre>
             <n-button quaternary circle size="small" class="blk-copy" :title="'复制' + inDataLabel" :aria-label="'复制' + inDataLabel"
               @click="copy(inputBlock.copyVal)">
               <n-icon size="15" :component="CopyOutline" />
@@ -332,9 +333,9 @@ async function doDelete() {
         <div class="io-field">
           <div class="io-field-label">{{ outDataLabel }} · {{ bytes(outBytes) }}{{ outRawKind ? ' · ' + outRawKind : '' }}</div>
           <div class="io-data main">
-            <pre  :class="{ mono: formatBlock(fmtOut, c.outHex).mono }">{{ formatBlock(fmtOut, c.outHex).display }}</pre>
+            <pre :class="{mono:outputBlock.mono,columns:outputBlock.columns,'hex-pairs':outputBlock.hexPairs}">{{ outputBlock.display }}</pre>
             <n-button quaternary circle size="small" class="blk-copy" :title="'复制' + outDataLabel" :aria-label="'复制' + outDataLabel"
-              @click="copy(formatBlock(fmtOut, c.outHex).copyVal)">
+              @click="copy(outputBlock.copyVal)">
               <n-icon size="15" :component="CopyOutline" />
             </n-button>
           </div>
@@ -401,6 +402,8 @@ async function doDelete() {
   overflow: auto;
 }
 .io-data pre.mono { white-space:pre-wrap; word-break:normal; overflow-wrap:anywhere; max-width:100%; font-family: ui-monospace, Consolas, 'Cascadia Mono', monospace; }
+.io-data pre.hex-pairs { overflow-wrap:normal; word-break:normal; }
+.io-data pre.columns { white-space:pre; overflow-wrap:normal; word-break:normal; }
 /* 复制按钮：naive-ui 圆形图标按钮，悬停/聚焦数据块才显现，定位不变 */
 .blk-copy {
   position: absolute; top: 6px; right: 6px;

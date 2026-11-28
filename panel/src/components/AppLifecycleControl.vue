@@ -2,10 +2,10 @@
 import {computed,ref,watch} from 'vue';
 import {PlayOutline,StopOutline} from '@vicons/ionicons5';
 import {appControl,type AppInfo} from '../api';
-import {store,refreshApps,toast,selectedStorageKey,matchesSelectedDevice} from '../store';
+import {store,refreshApps,toast,selectedStorageKey,selectedIdentity,matchesSelectedDevice} from '../store';
 const props=defineProps<{serial:string;package:string;app?:AppInfo}>();
 const busy=ref(false),confirmed=ref<{key:string;before:unknown;running:boolean}|null>(null);
-const targetKey=computed(()=>selectedStorageKey()+'\n'+props.package);
+const targetKey=computed(()=>selectedStorageKey()+'\n'+(selectedIdentity().connectionId??'')+'\n'+props.package);
 const running=computed<boolean|null>(()=>{
  if(confirmed.value?.key===targetKey.value&&props.app?.running===confirmed.value.before)return confirmed.value.running;
  if([...store.sessions.values()].some(s=>s.online&&s.package===props.package&&matchesSelectedDevice(s.deviceBinding)))return true;
@@ -18,9 +18,9 @@ const label=computed(()=>!selectedStorageKey()||!props.package?'先选择设备�
 watch(()=>targetKey.value+'\n'+String(props.app?.running??'unknown'),()=>{confirmed.value=null;});
 async function toggle(){
  if(disabled.value)return;
- const serial=props.serial,pkg=props.package,name=props.app?.label||pkg,key=targetKey.value,before=props.app?.running,action=running.value?'stop':'open';
+ const identity={...selectedIdentity()},serial=props.serial,pkg=props.package,name=props.app?.label||pkg,key=targetKey.value,before=props.app?.running,action=running.value?'stop':'open';
  busy.value=true;
- try{const result=await appControl(pkg,action,serial) as {ok?:boolean;error?:string};if(result?.ok!==true)throw Error(result?.error||'手机未确认操作');
+ try{const result=await appControl(pkg,action,serial,identity) as {ok?:boolean;error?:string};if(result?.ok!==true)throw Error(result?.error||'手机未确认操作');
   if(targetKey.value===key)confirmed.value={key,before,running:action==='open'};
   toast(name+(action==='open'?' 已启动':' 已终止'));void refreshApps();
  }catch(e){toast(name+' 操作未确认：'+(e as Error).message+'；请核对状态后再操作');void refreshApps();}
