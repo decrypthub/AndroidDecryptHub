@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { httpCapturePreview, previewForCapture } from '../src/state.ts';
+import {httpCapturePreview, previewForCapture} from "../src/capture_model.ts";
 
 test('request preview is the method plus URL, using the Host header', () => {
   const text = [

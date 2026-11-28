@@ -119,7 +119,7 @@ bash tools/flash_device.sh --reboot # 推到当前手机并刷入（KernelSU/Mag
 cd device && ./gradlew :core:test :daemon:assembleDebug :manager:assembleDebug
 
 # --- run + verify (this is the real pass/fail signal)
-bash tools/dev_up.sh               # idempotent: start Host ADH Daemon + set adb reverse (run first each loop)
+ANDROID_SERIAL=SERIAL bash tools/verify_runtime_reads.sh # read-only current maps/memory; authenticated Device must already be prepared
 bash tools/verify_all.sh           # full regression; device checks auto-SKIP (not FAIL) if offline
 bash tools/verify_v04_crypto.sh    # a single acceptance check (exit 0 = PASS). one per capability slice
 
@@ -134,7 +134,7 @@ There is no separate lint step. `CLAUDE.md` (for Claude) is kept in sync with th
 Each layer has a `MAP.md` — read it before editing that layer:
 
 - `tools/MAP.md` — `tools/lib/verify_common.sh` + `tools/lib/env.sh`. **Add a verify script = source the lib + one node heredoc**.
-- `daemon/src/MAP.md` — Host ADH Daemon: `state.ts` ← `service.ts` ← `mcp.ts` / `index.ts`.
+- daemon/src/MAP.md — current domain operations, explicit stores and composition; no service facade.
 - `device/MAP.md` — device multi-module: `:core` (scope contract) + `:daemon` (AIDL) + `:manager` (Compose).
 - `injector/` — Zygisk Magisk zip (`injector/zygisk/`).
 - `agent/src/MAP.md` — Agent source ownership and Phase 3 extraction rules; read it before moving capabilities out of bootstrap.
@@ -152,7 +152,7 @@ Each layer has a `MAP.md` — read it before editing that layer:
 - **On the original Windows workstation there is NO rooted device.** The unit there (`a22fecdd`, PGP110 /
   Android 15 / SDK 35 / arm64-v8a) is the user's **daily driver and deliberately unrooted** (verified
   2026-09-29: `id` → `uid=2000(shell)`, no `su`, `/data/adb` permission denied). Do not flash it, install
-  anything on it, or start/stop apps on it; `tools/dev_up.sh` also runs `adb reverse` against whatever is
+  anything on it, or start/stop apps on it; the retired automatic bootstrap used to run reverse against whatever was
   attached, so skip it for host-only work. The sandbox app is not installed there, so all 81 device scripts
   fail or hang waiting for an agent — **do not run the full `verify_all.sh` on that machine**; the host-subset
   recipe (36/36 on 2026-09-29) is in `docs/HANDOVER.md` §2.2.
@@ -179,7 +179,7 @@ The P4 user request extends the P3 UDS-only transport boundary with an explicitl
 
 当前工作按 docs/capability-platform/PLAN.md 与 CONTRACT.md 执行。未来手机UI/AI与电脑Host/CLI可调用同一能力，当前不开发这些新产品。MCP仅电脑侧，不进入Agent/Device服务；Device可增加轻量Agent能力代理，不承担重分析/日志数据库。旧“Device surface仅scope/module/process”是此前阶段范围，不能据此否定本次用户明确批准的Agent能力服务扩展。
 
-本次M1严格只读、显式构建启用，保留旧Agent/面板兼容。现有pointer ownership和单命令锁不等于跨调用方控制权；M2 owner及事件consumer门禁通过前，不开放本地Hook/trace/capture写或共享POP。三方C/Kotlin/TS契约变更由root协调，必须有真实生产代码负对照与无PC Host调用证据。
+M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Runtime、controller 与独立事件 consumer/bulk 使用当前契约；不保留旧 Agent/面板协议、TCP/POP 或版本降级。三方 C/Kotlin/TS 契约变更仍由主 Agent 协调，并保留生产代码负对照和无 PC Host 调用证据。
 
 ## Current-only architecture (2026-11-28 user decision)
 

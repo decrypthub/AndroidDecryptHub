@@ -1,6 +1,7 @@
 import {assertSessionScope,withDeviceScope,verifyAgentBinding,deviceRequestScope} from './agent_scope.ts';
 import { join } from 'node:path';
-import { DATA_DIR, sessions } from './state.ts';
+import {DATA_DIR} from "./host_environment.ts";
+import {sessions} from "./session_store.ts";
 import { Operations, operationFailure, type OperationMeta, type Principal } from './operations.ts';
 import { describeTool, type OperationSpec } from './operation_registry.ts';
 import { initializeOperatorAccess } from './access_context.ts';

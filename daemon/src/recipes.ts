@@ -10,8 +10,12 @@
 //     triage that cannot list dex files is still useful;
 //   - a step returns a SMALL summary, never a raw multi-megabyte agent reply;
 //   - no new agent capability is invented here. Recipes orchestrate; the agent executes.
-import { captures, sessions } from './state.ts';
-import { agentCmd, runUnpackBundle, pickSid, setCapture, drainSession, moduleLoads } from './service.ts';
+import {captures} from "./capture_store.ts";
+import {sessions} from "./session_store.ts";
+import {agentCmd, pickSid} from "./runtime_commands.ts";
+import {runUnpackBundle} from "./unpack_service.ts";
+import {setCapture, drainSession} from "./capture_service.ts";
+import {moduleLoads} from "./dump_service.ts";
 import { detectionReport } from './detect.ts';
 import { assembleHttpExchanges } from './http_exchange.ts';
 

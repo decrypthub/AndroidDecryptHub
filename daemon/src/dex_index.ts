@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DATA_DIR, log } from './state.ts';
+import {DATA_DIR, log} from "./host_environment.ts";
 import { analyzeDexCode, parseDex } from './dex.ts';
 
 const PARSER_VERSION = 2;
@@ -23,7 +23,7 @@ export const DEX_INDEX_FILE = join(DATA_DIR, 'dex-index.sqlite');
 // That second fact is why this default was left alone. Concurrent writers corrupt a SQLite file
 // under any journal mode; I did not measure DELETE preventing anything, and this project does not
 // change a default on a theory. The real fix is to stop sharing the database at all — set
-// ADH_DATA_DIR (daemon/src/state.ts) to local disk, which was measured to take this same index from
+// ADH_DATA_DIR (daemon/src/host_environment.ts) to local disk, which was measured to take this same index from
 // 3-of-4 dexes failing with SQLITE_CORRUPT to 4-of-4 classifying in ~1s.
 // Set ADH_SQLITE_JOURNAL to DELETE/TRUNCATE/PERSIST/MEMORY only if you have measured a reason to.
 const JOURNAL_MODES = ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL'];

@@ -8,14 +8,14 @@ import { HTTP_PORT, webUrls } from './config.ts';
 import { handleHttp } from './http/router.ts';
 import { sendHttpError } from './http/response_error.ts';
 import { adbTrackDevices } from './adb_wire.ts';
-import {stopRuntimeDataReceivers} from './service.ts';
+import {stopRuntimeDataReceivers} from "./capture_service.ts";
 import { initializeHost } from './host_lifecycle.ts';
 import { initializeOperations } from './operation_host.ts';
-import {
-  broadcastLive, captureTimers,
-  log, pruneSessions, sessions, wss,
-}
-from './state.ts';
+import {broadcastLive, wss} from "./live_events.ts";
+import {captureTimers} from "./capture_store.ts";
+import {log} from "./host_environment.ts";
+import {pruneSessions} from "./state.ts";
+import {sessions} from "./session_store.ts";
 
 // Top-level error net: no request may crash the daemon. An uncaught JSON.parse throws SyntaxError
 // -> 400; typed errors carry their own status (e.g. readBody's 413, dumpBuf's 404/400); anything

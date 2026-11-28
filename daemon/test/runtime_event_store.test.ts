@@ -91,3 +91,18 @@ test('a process killed before COMMIT resumes zero, and one killed after COMMIT r
     }
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('receiver pause quiesces the current page and preserves unread journal records until resume',async()=>{
+ const f=fixture();let reads=0,release:()=>void=()=>{};
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish:()=>{},read:async afterSeq=>{
+  reads++;if(reads===1)await gate;return {target,response:page(afterSeq,(BigInt(afterSeq)+2n).toString())};
+ }});
+ try{
+  const pending=receiver.poll();receiver.pause();
+  assert.equal(receiver.poll(),pending,'pause must still let the control path await the existing page');
+  release();await pending;assert.equal(f.store.cursor(target),'2');assert.equal(reads,1);
+  assert.equal(await receiver.poll(),null);assert.equal(reads,1);assert.equal(f.store.cursor(target),'2');
+  receiver.resume();await receiver.poll();assert.equal(reads,2);assert.equal(f.store.cursor(target),'4');
+ }finally{receiver.close();f.close();}
+});

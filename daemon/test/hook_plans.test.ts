@@ -9,8 +9,10 @@ import {MCP_MAP} from '../src/mcp.ts';
 import {getOperations,targetResource} from '../src/operation_host.ts';
 import {Operations} from '../src/operations.ts';
 import {describeTool} from '../src/operation_registry.ts';
-import {sessions,captureTimers,settings} from '../src/state.ts';
-import {startCaptureLoop} from '../src/service.ts';
+import {sessions} from "../src/session_store.ts";
+import {captureTimers} from "../src/capture_store.ts";
+import {settings} from "../src/host_settings.ts";
+import {startCaptureLoop} from "../src/capture_service.ts";
 
 const lookup=(name:string)=>MCP_MAP.get(name),ai={role:'ai' as const,id:'fixture',source:'test'};
 const plan=()=>({schemaVersion:1 as const,id:'fixture',title:'Fixture Hook',package:'com.fixture.app',families:Object.fromEntries(FAMILY_KEYS.map(k=>[k,k==='digest'])),steps:[{id:'native',tool:'native_hook',arguments:{action:'hook',mode:'got',module:'libfixture.so',symbol:'read'}}]});
@@ -58,7 +60,7 @@ test('old capability, changed generation, and human runtime changes fail before 
 test('human takeover between plan steps fences the remaining program; hello draining never arms defaults',async()=>{
   const f=fixture();try{const p=plan();p.steps.push({...p.steps[0],id:'second'});const saved=f.plans.put(p,0,lookup);f.stop();
     const op=await f.execute('apply',()=>f.plans.apply(saved.digest,f.sid,lookup));assert.notEqual(op.state,'succeeded');assert.equal(f.calls.filter(x=>x.op==='native_hook').length,1);assert.equal(f.plans.run(op.id).state,'partial-or-failed');
-    settings.capture.enabled=true;settings.startup.antiDebug=true;startCaptureLoop(f.sid);await new Promise(r=>setTimeout(r,300));assert.equal(f.calls.filter(x=>x.op==='capture_start').length,0);
+    settings.capture.enabled=true;startCaptureLoop(f.sid);await new Promise(r=>setTimeout(r,300));assert.equal(f.calls.filter(x=>x.op==='capture_start').length,0);
   }finally{f.close();}
 });
 test('lost step acknowledgement is unknown, keeps prior effects and never replays the plan',async()=>{

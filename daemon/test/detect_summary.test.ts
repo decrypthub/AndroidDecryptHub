@@ -4,7 +4,7 @@ import {
   armDetectJava, detectJavaPlan, pathKind, planDetectModules, selectDetectModules,
   summarizeDetection, sysHooksArmed,
 } from '../src/detect.ts';
-import { policySystemOn } from '../src/service.ts';
+import {policySystemOn} from "../src/capture_service.ts";
 
 const pkg = 'com.example.app';
 const appPath = (name: string) => `/data/app/${pkg}-xx/lib/arm64/${name}`;

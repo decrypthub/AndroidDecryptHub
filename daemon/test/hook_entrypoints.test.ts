@@ -8,7 +8,7 @@ import {join,resolve} from 'node:path';
 import {handleHttp} from '../src/http/router.ts';
 import {getOperations,operationsRoot} from '../src/operation_host.ts';
 import {initializeOperatorAccess} from '../src/access_context.ts';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {FAMILY_KEYS} from '../src/hook_plans.ts';
 
 test('MCP, panel REST and published CLI share immutable plans, CAS and durable write intents',async t=>{

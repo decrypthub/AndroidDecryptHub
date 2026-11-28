@@ -34,11 +34,7 @@ if ! adb -s "$SERIAL" shell 'su -c "test -f /data/adb/adh/zygisk_inject.log"' >/
   exit 0
 fi
 # The injected agent reports to the Host ADH Daemon through adb reverse; without the tunnel the
-# liveness half of this check cannot run (tools/dev_up.sh sets it up).
-if ! adb -s "$SERIAL" reverse --list 2>/dev/null | grep -q 'tcp:876'  ; then
-  echo "SKIP  verify_v75_zygisk_memfd (no adb reverse tunnel; run tools/dev_up.sh first)"
-  exit 0
-fi
+if ! verify_require_current_runtime; then exit 0; fi
 
 set +e
 OUT="$(node - "$HTTP" "$SERIAL" <<'EOF'

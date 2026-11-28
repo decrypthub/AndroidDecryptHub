@@ -28,6 +28,7 @@ class DeviceNeutralStateTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val slowRead = AtomicBoolean(false)
+        val slowConnect = AtomicBoolean(false)
         val calls = AtomicInteger()
         var unknown = false
         val operations = DeviceOperations(identity, files, DeviceBackend { method, _ ->
@@ -48,6 +49,7 @@ class DeviceNeutralStateTest {
             File(process, "status").writeText("Uid:\t10101\t10101\t10101\t10101\n")
             File(process, "stat").writeText("42001 (fixture) S 1 42001 42001 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n")
             AgentCapabilities(operations, scopes, ProcessCatalog(proc), AgentConnector { actual, _ ->
+                if (slowConnect.get()) { entered.countDown(); check(release.await(12, TimeUnit.SECONDS)) }
                 object : AgentConnection {
                     override val hello = JSONObject(actual.toString()).put("t", "runtimeHello").put("protocol", AgentRuntime.PROTOCOL).put("agentInstanceId", "a".repeat(32))
                         .put("readOps", JSONArray(AgentRuntime.READ_OPS.toList())).put("limits", JSONObject().put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES))
@@ -97,6 +99,42 @@ class DeviceNeutralStateTest {
                 println("PASS production framed slow Agent read / independent neutral heartbeat ${elapsed}ms / revision 0")
             } finally { d.release.countDown(); runCatching { pending.get(3, TimeUnit.SECONDS) }; jobs.shutdownNow() }
         } } }
+    }
+
+    @Test fun stalledStatelessAgentConnectDoesNotHoldManagerOrLedgerLock() {
+        for (method in listOf("agent.routes", "agent.request.read", "agent.events.read")) Domain().use { d ->
+            Stream(d.operations).use { slow ->
+                val jobs = Executors.newFixedThreadPool(2)
+                d.slowConnect.set(true)
+                val params = when (method) {
+                    "agent.routes" -> JSONObject().put("package", "com.adh.fixture")
+                    "agent.events.read" -> JSONObject().put("target", d.target).put("afterSeq", "0").put("limit", 1)
+                    else -> JSONObject().put("target", d.target).put("op", "ping").put("args", JSONObject())
+                }
+                val pending = jobs.submit<JSONObject> { slow.request(method, params) }
+                try {
+                    assertTrue(d.entered.await(2, TimeUnit.SECONDS))
+                    // Same production entry as Binder, not the special neutral heartbeat.
+                    val manager = jobs.submit<JSONObject> { d.operations.managerRead("module.status", principal = TEST_OPERATOR) }
+                    assertTrue(manager.get(1, TimeUnit.SECONDS).getBoolean("ok"))
+                    assertFalse("Agent fixture must still be blocked", pending.isDone)
+                    assertEquals(0, d.operations.revision())
+                    println("PASS stalled " + method + " / independent Manager module.status / no ledger change")
+                } finally { d.release.countDown(); runCatching { pending.get(3, TimeUnit.SECONDS) }; jobs.shutdownNow() }
+            }
+        }
+    }
+
+    @Test fun statelessAgentReadChecksAuthorizationAgainBeforeReturning() {
+        Domain().use { d ->
+            val checks = AtomicInteger()
+            val principal = DevicePrincipal("fixture", "fixture-auth", "session") {
+                if (checks.incrementAndGet() == 2) throw DeviceFault("PERMISSION_DENIED", "revoked during route discovery")
+            }
+            val error = runCatching { d.operations.read("agent.routes", JSONObject().put("package", "com.adh.fixture"), principal = principal) }.exceptionOrNull()
+            assertTrue(error is DeviceFault); assertEquals("PERMISSION_DENIED", (error as DeviceFault).code)
+            assertEquals(2, checks.get()); assertEquals(0, d.operations.revision())
+        }
     }
 
     @Test fun slowWritePublishesOnlyDurableRevisionAndDoesNotBlockHeartbeatOrData() {

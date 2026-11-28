@@ -21,7 +21,7 @@ try{
     assert.match(sid,/^S-1-[0-9-]+$/);await run('icacls.exe',[dir,'/inheritance:r','/grant:r',`*${sid}:(OI)(CI)F`,'*S-1-5-18:(OI)(CI)F'],{windowsHide:true});
   }
   assert.match(await su('id'),/uid=0\(root\)/);
-  const critical='/data/adb/adh/scope.json /data/adb/adh/host.endpoint /data/adb/modules/adh/module.prop';
+  const critical='/data/adb/adh/scope.json /data/adb/adh/device-rpc/identity.json /data/adb/modules/adh/module.prop';
   const before=await su('sha256sum '+critical);assert.equal(before.split('\n').length,3);
   const targets=['/data/adb/modules/adh','/data/adb/adh'];
   for(const pkg of ['com.adh.manager','com.adh.sandbox']){

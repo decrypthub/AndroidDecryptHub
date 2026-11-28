@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 const root=process.env.ADH_LIFECYCLE_ROOT?pathToFileURL(process.env.ADH_LIFECYCLE_ROOT.replace(/\/$/,'')+'/'):new URL('../../',import.meta.url);
 const source=(f:string)=>fs.readFileSync(new URL(f,root),'utf8');
 const scope=await import(new URL('daemon/src/agent_scope.ts',root).href),{parseAdbDevices,AdbDeviceTransport}=await import(new URL('daemon/src/transport/adb_device.ts',root).href);
-const b=await import(new URL('daemon/src/device_bridge.ts',root).href),{Devices}=await import(new URL('daemon/src/devices.ts',root).href),{setDevicesForTests}=await import(new URL('daemon/src/device_host.ts',root).href),{DATA_DIR}=await import(new URL('daemon/src/state.ts',root).href);
+const b=await import(new URL('daemon/src/device_bridge.ts',root).href),{Devices}=await import(new URL('daemon/src/devices.ts',root).href),{setDevicesForTests}=await import(new URL('daemon/src/device_host.ts',root).href),{DATA_DIR}=await import("../src/host_environment.ts");
 let fixtureId=0;
 function bridge(){
  const flights:any[]=[];const adapter=new AdbDeviceTransport();adapter.connect=async(serial:string)=>new Promise<any>((resolve,reject)=>{

@@ -4,11 +4,11 @@
 // The symbol list comes from the module dump (module_symbols keeps working on memory
 // reconstructions), the runtime address is base + st_value, and the install loop is bounded by the
 // agent's 16 physical native slots, reporting matched vs installed so truncation is visible.
-import { sendCmd } from './service.ts';
+import {sendCmd} from "./runtime_commands.ts";
 import { nativeHookInstallPayload, normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, type NativeObservationOptions } from './native_hook_args.ts';
 import { loadModuleTable, parseHex, hex } from './module_symbols.ts';
 import { parseDynSymbols, type DynSymbol } from './backtrace.ts';
-import { reconstructSo } from './service.ts';
+import {reconstructSo} from "./dump_service.ts";
 
 export interface SymbolChoice { name: string; address: string; offset: string; size: number }
 

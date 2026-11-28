@@ -3,9 +3,9 @@
 // native_hook, NATIVE_HOOK and NATIVE_HOOK_MEM stay the parts. This module is the front door:
 // stand at a function, then read back one result a person can read. The join is pure so a test
 // can prove "two records become one line" without a device.
-import { captures as stateCaptures } from './state.ts';
-import { agentCmd, pickSid } from './service.ts';
-import { drainSession as serviceDrainSession } from './service.ts';
+import {captures as stateCaptures} from "./capture_store.ts";
+import {agentCmd, pickSid} from "./runtime_commands.ts";
+import {drainSession as serviceDrainSession} from "./capture_service.ts";
 import { memCapturePreview, nativeTracePayload, ensureNativeObservationSupport, parseMemWindows, type NativeObservationOptions } from './native_hook_args.ts';
 
 export interface LookRecord {

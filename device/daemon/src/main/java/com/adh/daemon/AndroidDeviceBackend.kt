@@ -5,7 +5,6 @@ import android.system.Os
 import com.adh.core.AdhPaths
 import com.adh.core.AdhProtocol
 import com.adh.core.CaCertStore
-import com.adh.core.HostEndpoint
 import com.adh.core.PackageControl
 import com.adh.daemon.device.DeviceBackend
 import com.adh.daemon.device.DeviceFiles
@@ -76,16 +75,11 @@ internal class AndroidDeviceBackend(
             val verdict = controlPackage(pkg, action)
             JSONObject().put("ok", verdict == "ok").put("verdict", verdict).put("mayHaveExecuted", true)
         }
-        "host.get" -> JSONObject().put("endpoint", getHostEndpoint())
-        "host.set" -> { val endpoint = checkNotNull(HostEndpoint.parse(params.getString("endpoint"))); files.write(File(AdhPaths.HOST_ENDPOINT_PATH), checkNotNull(HostEndpoint.format(endpoint.first, endpoint.second)), 420); JSONObject().put("ok", true) }
+        "device.reboot" -> JSONObject().put("ok", rebootDevice())
         "certificates.list" -> { val rows = JSONArray(listCaCerts()); JSONObject().put("certificates", rows).put("pendingReboot", (0 until rows.length()).any { !rows.getJSONObject(it).optBoolean("a") }) }
         "certificates.put" -> { val count = putCaCert(Base64.getDecoder().decode(params.getString("base64"))); JSONObject().put("ok", count >= 0).put("stored", count).put("pendingReboot", count > 0) }
         "certificates.delete" -> JSONObject().put("ok", deleteCaCert(params.getString("fileName"))).put("pendingReboot", true)
         "applications.icon" -> applicationIcon(params)
-        "legacy.icon" -> JSONObject().put("base64", Base64.getEncoder().encodeToString(getApplicationIconPng(params.getString("package"))))
-        "legacy.applications" -> JSONObject().put("applications", JSONArray(listApplications()))
-        "legacy.process" -> controlPackage(params.getString("package"), params.getString("action")).let { JSONObject().put("verdict", it).put("ok", it == "ok") }
-        "legacy.reboot" -> JSONObject().put("ok", rebootDevice())
         else -> throw DeviceFault("UNSUPPORTED_METHOD", "device capability is not implemented")
     }
 
@@ -155,22 +149,8 @@ internal class AndroidDeviceBackend(
         }.getOrDefault("")
     }
 
-    fun listApplications(): String {
-        return PackageCatalog.listJson(context)
-    }
-
-    fun getApplicationIconPng(packageName: String?): ByteArray {
-        return PackageCatalog.iconPng(context, packageName)
-    }
-
     fun controlPackage(packageName: String?, action: String?): String {
         return AppProcessControl.run(context, packageName, action)
-    }
-
-    fun getHostEndpoint(): String {
-        val text = runCatching { File(AdhPaths.HOST_ENDPOINT_PATH).readText() }.getOrNull() ?: return ""
-        val parsed = HostEndpoint.parse(text) ?: return ""
-        return "${parsed.first}:${parsed.second}"
     }
 
     fun listCaCerts(): String {

@@ -9,8 +9,8 @@
 //   - is the command channel still delivering whole frames?  -> protocolSelfTest
 // The agent only executes; the "what does this result mean" logic lives in the pure verdict
 // functions below so it is unit-tested without a device (the runner answers with raw fields).
-import { sendCmd } from './service.ts';
-import {sessions} from './state.ts';
+import {sendCmd} from "./runtime_commands.ts";
+import {sessions} from "./session_store.ts";
 
 export interface ProbeDeps {
   send: typeof sendCmd;

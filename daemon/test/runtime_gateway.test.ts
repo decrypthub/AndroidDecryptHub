@@ -9,8 +9,8 @@ import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController} from '../src/runtime_gateway.ts';
-import {sendCmd} from '../src/service.ts';
-import {sessions} from '../src/state.ts';
+import {sendCmd} from "../src/runtime_commands.ts";
+import {sessions} from "../src/session_store.ts";
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 import {withDeviceScope} from '../src/agent_scope.ts';
 const target:RuntimeAgentTarget={deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:'c'.repeat(32),package:'com.adh.gatewayfixture',process:'com.adh.gatewayfixture',pid:21,uid:10001,starttimeTicks:'444'};

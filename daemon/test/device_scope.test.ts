@@ -6,7 +6,7 @@ const root=process.env.ADH_DEVICE_SCOPE_ROOT?pathToFileURL(process.env.ADH_DEVIC
 const load=(name:string)=>import(new URL(`daemon/src/${name}.ts`,root).href);
 let scope:any;try{scope=await load('agent_scope');}catch(e){if((e as any).code!=='ERR_MODULE_NOT_FOUND')throw e;}
 const withScope=(s:any,fn:()=>any)=>scope?scope.withDeviceScope(s,fn):fn();
-const state=await load('state'),service=await load('service'),persist=await load('capture_persist');
+const state=({sessions:(await load("session_store") ).sessions,captures:(await load("capture_store") ).captures,captureTimers:(await load("capture_store") ).captureTimers,pushCapture:(await load("capture_store") ).pushCapture,filterLiveCaptures:(await load("capture_store") ).filterLiveCaptures,knownApps:(await load("capture_store") ).knownApps,recentJavaIn:(await load("capture_store") ).recentJavaIn}),service=({pickSid:(await load("runtime_commands") ).pickSid,sessionForPackage:(await load("runtime_commands") ).sessionForPackage,sendCmd:(await load("runtime_commands") ).sendCmd,onlineSessionsForPackage:(await load("unpack_service") ).onlineSessionsForPackage,protectCaptureArmAfterUnpack:(await load("capture_service") ).protectCaptureArmAfterUnpack,isCaptureArmProtected:(await load("capture_service") ).isCaptureArmProtected,clearCaptureArmProtect:(await load("capture_service") ).clearCaptureArmProtect,projectCaptureRecords:(await load("capture_service") ).projectCaptureRecords}),persist=await load('capture_persist');
 const pkg='com.adh.scopefixture';
 function binding(serial:string){return {kind:'usb-route',package:pkg,serial,transportId:serial==='phoneA'?'1':'2',leaseId:serial,bootId:'12345678-1234-1234-1234-123456789abc',deviceAgentPort:20761,hostAgentPort:30000,verifiedAt:1,assurance:'explicit-usb-route',process:{pid:123,uid:10123,starttimeTicks:'555',name:pkg}};}
 function session(serial:string,id=serial){return {sessionId:id,package:pkg,process:pkg,pid:123,uid:10123,starttimeTicks:'555',online:true,connectedAt:serial==='phoneA'?1:2,deviceBinding:binding(serial)};}
@@ -79,4 +79,24 @@ test('actual API snapshots tab target headers while global inventory stays unsco
  const source=fs.readFileSync(new URL('panel/src/api.ts',root),'utf8');const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,module={exports:{}};const calls:any[]=[];
  vm.runInNewContext(compiled,{module,exports:module.exports,Headers,AbortSignal,performance,window:undefined,fetch:async(path:string,init:any)=>{calls.push({path,serial:init.headers?.get?.('x-adh-device-serial'),package:init.headers?.get?.('x-adh-package')});return {ok:true,json:async()=>({ok:true,apps:[]})};}});
  const api=module.exports as any;assert.equal(typeof api.setApiScopeProvider,'function');api.setApiScopeProvider(()=>({serial:'phoneA',package:pkg}));await api.getApps();await api.getDevices();await api.observePackage('phoneB','com.other.app');assert.equal(calls[0].serial,'phoneA');assert.equal(calls[0].package,pkg);assert.equal(calls[1].serial,null);assert.equal(calls[2].serial,'phoneB');assert.equal(calls[2].package,'com.other.app');
+});
+
+test('unpack connection enumeration includes only the explicitly pinned Runtime link',()=>{
+ clean();const deviceId='00000000-0000-4000-8000-000000000001';
+ for(const connectionId of ['link-a','link-b']){
+  const row:any=session('phoneA',connectionId);
+  row.deviceBinding={...row.deviceBinding,kind:'device-runtime',deviceId,connectionId};
+  state.sessions.set(connectionId,row);
+ }
+ withScope({serial:'phoneA',deviceId,connectionId:'link-a',package:pkg},()=>{
+  assert.deepEqual(service.onlineSessionsForPackage(pkg).map((s:any)=>s.sessionId),['link-a']);
+ });
+ clean();
+});
+test('an unpinned runtime link is never substituted for a missing pinned unpack connection',()=>{
+ clean();const deviceId='00000000-0000-4000-8000-000000000001',row:any=session('phoneA','link-b');
+ row.deviceBinding={...row.deviceBinding,kind:'device-runtime',deviceId,connectionId:'link-b'};
+ state.sessions.set('link-b',row);
+ withScope({serial:'phoneA',deviceId,connectionId:'missing',package:pkg},()=>assert.deepEqual(service.onlineSessionsForPackage(pkg),[]));
+ clean();
 });

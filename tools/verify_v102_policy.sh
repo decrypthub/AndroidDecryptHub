@@ -21,7 +21,6 @@
 # scope file (plus force-stops the target) on exit — pass or fail.
 #
 # SKIPs (exit 0, no RESULT:PASS) when a precondition is missing: no device, no root manager, no adh
-# module, no adb reverse tunnel (tools/dev_up.sh), or the target package is not installed.
 # P5 deliberately retired scope-driven fixed Hook policy. The stronger seven-family real-hit,
 # disabled-family and all-off replacement lives in verify_p5_zygisk.ts / p5_zygisk_cases.ts.
 echo 'RESULT:SKIP retired scope-driven policy contract; run the explicit P5 Host-plan family matrix'
@@ -46,11 +45,7 @@ if ! adb -s "$SERIAL" shell 'su -c "test -d /data/adb/modules/adh"' >/dev/null 2
   exit 0
 fi
 # The install verdict is read back over the Host ADH Daemon's own MCP surface; without the tunnel
-# there is nothing to talk to (tools/dev_up.sh sets it up).
-if ! adb -s "$SERIAL" reverse --list 2>/dev/null | grep -q 'tcp:876'; then
-  echo "SKIP  verify_v102_policy (no adb reverse tunnel; run tools/dev_up.sh first)"
-  exit 0
-fi
+if ! verify_require_current_runtime; then exit 0; fi
 if ! adb -s "$SERIAL" shell "pm list packages" 2>/dev/null | tr -d '\r' | grep -q "^package:${TARGET}\$"; then
   echo "SKIP  verify_v102_policy (target ${TARGET} not installed)"
   exit 0

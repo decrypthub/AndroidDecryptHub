@@ -123,7 +123,7 @@ export async function waitForFreshSessions<T extends { connectedAt?: number }>(
   const pkg=opts.package??deviceRequestScope()?.package;
   let observationError='';
   const refresh=async()=>{
-    try{if(opts.refresh)await opts.refresh();else if(pkg)await (await import('./service.ts')).refreshRuntimeTarget(pkg);observationError='';}
+    try{if(opts.refresh)await opts.refresh();else if(pkg)await (await import("./runtime_discovery.ts")).refreshRuntimeTarget(pkg);observationError='';}
     catch(error){observationError=(error as Error).message;}
   };
   let sessions: T[] = [];

@@ -17,7 +17,6 @@ object DeviceRpcFixture {
         val scopes = ScopeDocuments(File(root, "scope.json"), files)
         val countFile = File(root, "dispatch-count.txt")
         val counter = java.util.concurrent.atomic.AtomicInteger(if (countFile.exists()) countFile.readText().toInt() else 0)
-        var endpoint = ""
         val certificates = org.json.JSONArray()
         var cache:HookPlanCache?=null
         val backend = DeviceBackend { method, params ->
@@ -30,8 +29,6 @@ object DeviceRpcFixture {
                 "applications.list" -> JSONObject().put("applications", org.json.JSONArray()).put("total", 0).put("revision", 1)
                 "applications.icon" -> JSONObject().put("missing", true).put("missingReason", "NO_RENDERABLE_ICON").put("format", "png").put("width", 96).put("height", 96)
                 "processes.list" -> JSONObject().put("processes", org.json.JSONArray()).put("complete", true).put("total", 0)
-                "host.get" -> JSONObject().put("endpoint", endpoint)
-                "host.set" -> { endpoint = params.getString("endpoint"); JSONObject().put("ok", true) }
                 "certificates.list" -> JSONObject().put("certificates", org.json.JSONArray(certificates.toString()))
                 "certificates.put" -> { certificates.put("fixture-ca"); JSONObject().put("ok", true).put("stored", 1).put("pendingReboot", true) }
                 "certificates.delete" -> { if (certificates.length() > 0) certificates.remove(0); JSONObject().put("ok", true).put("pendingReboot", true) }

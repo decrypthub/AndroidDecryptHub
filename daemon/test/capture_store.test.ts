@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { captures, pushCapture, captureStoreStats, storeLossNote, settings, knownApps, sessions, eventPackage, DATA_DIR } from '../src/state.ts';
+import {captures, pushCapture, captureStoreStats, storeLossNote, knownApps} from "../src/capture_store.ts";
+import {settings} from "../src/host_settings.ts";
+import {sessions, eventPackage} from "../src/session_store.ts";
+import {DATA_DIR} from "../src/host_environment.ts";
 
 test('the capture store counts what it evicted instead of forgetting it', () => {
   const savedRetain = settings.capture.retain;

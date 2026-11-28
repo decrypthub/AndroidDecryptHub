@@ -4,7 +4,7 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { handleHttp } from '../src/http/router.ts';
-import { captures, pushCapture } from '../src/state.ts';
+import {captures, pushCapture} from "../src/capture_store.ts";
 
 const saved = captures.slice();
 const server = http.createServer((req, res) => {

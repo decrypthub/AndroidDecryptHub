@@ -54,7 +54,6 @@ fun ConnectionScreen(repository: ScopeRepository) {
                 OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text(stringResource(R.string.connection_port)) }, enabled = !busy, singleLine = true)
                 Button(onClick = { pending = "configure" }, enabled = !busy && (port.toIntOrNull() ?: 0) in 1..65535) { Text(stringResource(R.string.connection_apply)) }
                 HorizontalDivider()
-                snapshot.optString("legacyCallback").takeIf { it.isNotBlank() }?.let { Text(stringResource(R.string.connection_legacy_callback) + it, style = MaterialTheme.typography.bodySmall) }
                 Text(stringResource(R.string.connection_grants), style = MaterialTheme.typography.titleMedium)
                 val grants = snapshot.getJSONArray("grants")
                 if (grants.length() == 0) Text(stringResource(R.string.connection_no_grants))

@@ -11,7 +11,7 @@ import {setDevicesForTests} from '../src/device_host.ts';
 import {getOperations,operationsRoot} from '../src/operation_host.ts';
 import {initializeOperatorAccess} from '../src/access_context.ts';
 import {handleHttp} from '../src/http/router.ts';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {startDeviceFixture,FakeAdb,jvmManifest,pause} from './device_fixture.ts';
 
 test('public CLI pairing, MCP LAN recovery and REST revocation share durable reconciliation and control fences',async t=>{
@@ -49,7 +49,7 @@ test('public CLI pairing, MCP LAN recovery and REST revocation share durable rec
     assert.equal(engine.getOperation(work._operation.id).state,'unknown');assert.equal(engine.getOperation(work._operation.id).reconciliations.length,1,'foreign-device query attaches no substituted evidence');
     await rpc('operations',{action:'resolve',resource,acknowledge:true,_operation:meta(resource)},true);
     await rpc('operations',{action:'takeover',resource,_operation:meta(resource)},true);
-    const blocked=await rpc('devices',{...await intent(recovered,'host.set',{endpoint:'192.0.2.2:8761'}),_operation:meta(resource)});assert.equal(blocked.code,'CONTROL_HELD');
+    const blocked=await rpc('devices',{...await intent(recovered,'certificates.put',{base64:'AA=='}),_operation:meta(resource)});assert.equal(blocked.code,'CONTROL_HELD');
     await rpc('operations',{action:'release',resource,_operation:meta(resource)},true);
     const grant=devices.list().devices.find(device=>device.deviceId===usb.deviceId)?.pairing;
     assert.ok(grant,'the explicitly paired fixture must retain its enrollment');

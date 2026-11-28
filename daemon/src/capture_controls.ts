@@ -1,4 +1,4 @@
-import {CAPTURE_BOARDS,BOARD_MASK,captureBoards,featureBoard,featureCaptureEnabled,captureMethodActive,captureMethodActivationKnown,type CaptureBoard} from './capture_boards.ts';
+import {CAPTURE_BOARDS, BOARD_MASK, captureBoards, featureBoard, featureCaptureEnabled, captureMethodActive, captureMethodActivationKnown, type CaptureBoard} from "../../shared/capture_boards.ts";
 import {existsSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -6,8 +6,10 @@ import {atomicWriteJson} from './storage.ts';
 import {localEffect,OperationError} from './execution_context.ts';
 import {assertRequestedTarget,assertSessionScope,verifyAgentBinding,validDeviceSerial,validPackage,deviceRequestScope,captureDeviceKey} from './agent_scope.ts';
 import {claimRuntimeController,runtimeControllerView} from './runtime_gateway.ts';
-import {DATA_DIR,sessions} from './state.ts';
-import {sendCmd,drainSession,startCaptureLoop,pauseCaptureDrains,resumeCaptureDrains,clearCaptureEchoMemo} from './service.ts';
+import {DATA_DIR} from "./host_environment.ts";
+import {sessions} from "./session_store.ts";
+import {sendCmd} from "./runtime_commands.ts";
+import {drainSession, startCaptureLoop, pauseCaptureDrains, resumeCaptureDrains, clearCaptureEchoMemo} from "./capture_service.ts";
 import {getHookPlans} from './hook_plan_host.ts';
 
 export const CAPTURE_FEATURES=[['digest','摘要',1],['hmac','HMAC',2],['symmetric','对称加密',4],['asymmetric','非对称签名',8],['tls','TLS 明文',16],['aead','AEAD',32],['system','系统检测',64],['file','文件访问',128]] as const;
@@ -119,5 +121,5 @@ export class CaptureControls {
  has(serial:string,pkg:string){return existsSync(this.file({serial,package:pkg}));}
 }
 let controller:CaptureControls|undefined;
-export function getCaptureControls(){return controller??=new CaptureControls(join(DATA_DIR,'capture-controls'),{target:id=>sessions.get(id),command:sendCmd,verify:verifyAgentBinding,held:id=>getHookPlans().heldSessions().has(id),drain:drainSession,pause:pauseCaptureDrains,resume:resumeCaptureDrains,ensureDrain:id=>startCaptureLoop(id,{skipArm:true}),clearMemo:clearCaptureEchoMemo});}
+export function getCaptureControls(){return controller??=new CaptureControls(join(DATA_DIR,'capture-controls'),{target:id=>sessions.get(id),command:sendCmd,verify:verifyAgentBinding,held:id=>getHookPlans().heldSessions().has(id),drain:drainSession,pause:pauseCaptureDrains,resume:resumeCaptureDrains,ensureDrain:id=>startCaptureLoop(id),clearMemo:clearCaptureEchoMemo});}
 export async function captureControlAction(a:any){const c=getCaptureControls();switch(a.action??'get'){case'get':return c.status(a);case'claim':{await claimRuntimeController(a.session);return c.status(a);}case'discover':return c.discover(a);case'save':return c.change(a,false);case'apply':return c.change(a,true);case'board':return c.changeBoard(a);default:return fail('INVALID_ACTION','未知的 Hook 管理动作');}}

@@ -27,29 +27,31 @@ const checks = [];
 const chk = (label, ok, detail = '') => { checks.push([label, !!ok]); console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ' — ' + detail : ''}`); };
 
 // --- pruner unit behaviour (no daemon needed) ---------------------------------------------
-const mod = await import(new URL(`file:///${root.replace(/\\/g, '/')}/daemon/src/state.ts`).href);
+const modUrl=new URL(`file:///${root.replace(/\\/g, '/')}/daemon/src/state.ts`).href;
+const mod=await import(modUrl);
+const {sessions}=await import(new URL('session_store.ts',modUrl).href);
 const now = Date.now();
 const mkSession = (id, { online = false, ageMs = 0 } = {}) => ({
   sessionId: id, package: 'com.unit.test', pid: 1, uid: 1, process: 'p', abi: 'arm64',
   android: '15', sdk: 35, entry: 'start', agentVer: '0',
   connectedAt: now - ageMs, lastSeen: now - ageMs, online, mapsCount: 0, regionsSample: [],
 });
-mod.sessions.clear();
-for (let i = 0; i < 5; i++) mod.sessions.set(`off${i}`, mkSession(`off${i}`, { ageMs: (5 - i) * 1000 }));
-mod.sessions.set('on1', mkSession('on1', { online: true }));
+sessions.clear();
+for (let i = 0; i < 5; i++) sessions.set(`off${i}`, mkSession(`off${i}`, { ageMs: (5 - i) * 1000 }));
+sessions.set('on1', mkSession('on1', { online: true }));
 const dropped = mod.pruneSessions(now);
-const keptOffline = [...mod.sessions.values()].filter((s) => !s.online).length;
-const keptOnline = [...mod.sessions.values()].filter((s) => s.online).length;
+const keptOffline = [...sessions.values()].filter((s) => !s.online).length;
+const keptOnline = [...sessions.values()].filter((s) => s.online).length;
 chk('pruner drops the oldest offline sessions', dropped.length === 3, `dropped=${dropped.length}`);
 chk('pruner keeps OFFLINE_KEEP_PER_PACKAGE offline sessions', keptOffline === mod.OFFLINE_KEEP_PER_PACKAGE, `kept=${keptOffline}`);
 chk('pruner never touches online sessions', keptOnline === 1, `online=${keptOnline}`);
 
 // A single offline session older than the retention window must go too.
-mod.sessions.clear();
-mod.sessions.set('stale', mkSession('stale', { ageMs: mod.OFFLINE_RETENTION_MS + 60_000 }));
+sessions.clear();
+sessions.set('stale', mkSession('stale', { ageMs: mod.OFFLINE_RETENTION_MS + 60_000 }));
 const droppedAged = mod.pruneSessions(now);
 chk('pruner drops offline sessions past retention', droppedAged.includes('stale'));
-mod.sessions.clear();
+sessions.clear();
 
 // The process picker is now a themed Vue select with an explicit non-executing offline config.
 // Capture history is package+device-scoped and outlives pruned sessions, including uninstalled apps.

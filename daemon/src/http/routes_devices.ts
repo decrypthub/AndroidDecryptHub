@@ -1,6 +1,7 @@
 import {deviceRequestScope,withDeviceScope} from '../agent_scope.ts';
 import {deviceAction,getDevices} from '../device_host.ts';
-import {readBody,sessions} from '../state.ts';
+import {readBody} from "../http_body.ts";
+import {sessions} from "../session_store.ts";
 import {deviceRpcLive,callDeviceCapability} from '../device_bridge.ts';
 import {connectNetDevice} from '../device_actions.ts';
 import {parseAdbDevices,realAdbRunner,type AdbRunner} from '../transport/adb_device.ts';

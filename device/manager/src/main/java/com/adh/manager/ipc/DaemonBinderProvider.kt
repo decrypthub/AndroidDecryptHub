@@ -8,8 +8,8 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
-import android.util.Base64
 import com.adh.daemon.IAdhScopeService
+import com.adh.core.AdhProtocol
 import com.adh.manager.data.DaemonClient
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -30,25 +30,6 @@ class DaemonBinderProvider : ContentProvider() {
             }
             install(binder)
             return Bundle().apply { putBoolean("accepted", true) }
-        }
-        if (method == METHOD_APP_CATALOG || method == METHOD_APP_ICON) {
-            val caller = Binder.getCallingUid()
-            if (caller != Process.ROOT_UID && caller != Process.SHELL_UID) {
-                throw SecurityException("only the PC ADB shell may read the app catalog")
-            }
-            val client = awaitClient(CONNECT_TIMEOUT_MS)
-                ?: return Bundle().apply { putString("error", "ADH Device Daemon is unavailable") }
-            return when (method) {
-                METHOD_APP_CATALOG -> {
-                    val json = client.listApplicationsJson
-                    Bundle().apply { putString("base64", Base64.encodeToString(json.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)) }
-                }
-                else -> {
-                    val bytes = client.applicationIconPng(arg ?: "")
-                    if (bytes.isEmpty()) return Bundle().apply { putString("error", "no icon") }
-                    Bundle().apply { putString("base64", Base64.encodeToString(bytes, Base64.NO_WRAP)) }
-                }
-            }
         }
         return super.call(method, arg, extras)
     }
@@ -73,8 +54,6 @@ class DaemonBinderProvider : ContentProvider() {
 
     companion object {
         private const val METHOD_PUBLISH = "publishDaemonBinder"
-        private const val METHOD_APP_CATALOG = "appCatalog"
-        private const val METHOD_APP_ICON = "appIcon"
         private const val EXTRA_BINDER = "daemonBinder"
         private const val CONNECT_TIMEOUT_MS = 3_000L
         private val client = AtomicReference<DaemonClient?>()
@@ -88,9 +67,9 @@ class DaemonBinderProvider : ContentProvider() {
 
         private fun install(binder: IBinder) {
             val service = IAdhScopeService.Stub.asInterface(binder)
+            check(service.protocolVersion == AdhProtocol.VERSION) { "update Manager and Device Daemon together" }
             val adapter = object : DaemonClient {
                 override val protocolVersion: Int get() = service.protocolVersion
-                override val scopeJson: String get() = service.scopeJson
                 override val scopeSnapshotJson:String get()=service.scopeSnapshotJson
                 override val connectionStateJson: String get() = service.connectionStateJson
                 override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String = service.configureLanJson(enabled, address, port, stateRevision)
@@ -98,14 +77,11 @@ class DaemonBinderProvider : ContentProvider() {
                 override fun patchScopePackages(packagesJson:String,scopeRevision:String,stateRevision:Long):String=service.patchScopePackagesJson(packagesJson,scopeRevision,stateRevision)
                 override fun hookPlanState(packageName:String):String=service.getHookPlanStateJson(packageName)
                 override fun revokeHookPlan(packageName:String,deploymentId:String,cacheRevision:Long,stateRevision:Long):String=service.revokeHookPlanJson(packageName,deploymentId,cacheRevision,stateRevision)
-                override fun setScopeJson(json: String): Boolean = service.setScopeJson(json)
                 override val listApplicationsJson: String get() = service.listApplications()
                 override fun applicationIconPng(packageName: String): ByteArray =
                     service.getApplicationIconPng(packageName) ?: ByteArray(0)
                 override fun controlPackage(packageName: String, action: String): String =
                     service.controlPackage(packageName, action).orEmpty()
-                override fun getHostEndpoint(): String = service.hostEndpoint.orEmpty()
-                override fun setHostEndpoint(endpoint: String): Boolean = service.setHostEndpoint(endpoint)
                 override fun listCaCertsJson(): String = service.listCaCerts().orEmpty()
                 override fun putCaCert(encoded: ByteArray): Int = service.putCaCert(encoded)
                 override fun deleteCaCert(fileName: String): Boolean = service.deleteCaCert(fileName)

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { listDeviceDir, readDeviceFile, summarizeFile } from '../src/fs_browse.ts';
-import {sessions,type AgentSession} from '../src/state.ts';
+import {sessions} from "../src/session_store.ts";
+import {type AgentSession} from "../src/host_types.ts";
 
 test('an empty path is refused before anything is sent to the agent', async () => {
   let calls = 0;

@@ -1,5 +1,16 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 Manager / 旧脚本 / 共享模块 / Host 职责清理
+
+- 按「不做旧兼容」执行：Manager 仅接受当前 Binder 22，删除历史事务、版本下限矩阵与 Host 回拨配置；作用域只走带 scopeRevision/stateRevision 的 package-only CAS，不回放 unknown、不覆盖 Host 策略。应用目录/图标与进程控制复用当前 Device 能力。
+- 删除退役自动 bootstrap、早期 TCP/reverse 验收与闲置 Native 夹具入口；当前 read-only runtime 验收要求明确 Device/connection pin，不偷偷重连或换通道。P5 工具核固定 collector/Agent 字节，不恢复回拨配置。
+- 两个纯模块移入 shared，面板不再 import daemon 源码；删除 service.ts 门面，把 Runtime、memory、artifact、dump、capture、unpack 与各 store 分开。state 只组合恢复/保留与状态，root-watch 纯模型独立；生产静态依赖环为 0。移除闲置 startup pre-arm 与无效 drain pause 集合，暂停落到实际 receiver。
+- 最后实机验收发现并修复两处非单测可替代的问题：Android LocalSocket 必须先创建 FD、在 connect 前设置读写超时，目标接入队列满时才不会永久占锁；三种无账本 Agent 只读不占 Device writer 锁。Host RPC 将读 EOF 视为终止，ADB shell-v2 半开流不再把已关闭 DATA 通道伪装在线；不重放写入，未确认写入仍保留不确定性。脱壳按明确连接筛选执行会话，不把同一 Runtime 在另一连接的别名混入任务。
+- 最新 Host 全量 974/974、typecheck 通过；面板 270/270 与生产构建通过；Android JVM 共 150 项、148 通过/2 条有条件夹具跳过，两 APK 构建通过。当前-only 负对照输入 Binder 21：原版和独立副本回滚均继续读取一次，修改版在业务读取前拒绝；972 个原始文件 SHA 全部恢复一致，重施后再通过。EOF 负对照也在回滚版复现、修改版 3/3 通过。
+- 真机 Manager 首页、454 应用目录及图标、连接与证书只读页通过；拥塞 UDS 的生产 connector 连续三次约 250ms 退出。DATA 空闲 32 秒真实关闭后被正确标记离线，下一次新只读调用使用同代际独立 DATA；Maps 与 16B ELF 读取通过。自有沙盒显式 Device 重启后导出 4 DEX/0 失败，ZIP/逐文件下载、CRC、DEX SHA1/Adler32/SHA256 全部核对；SO 导出 ELF/SHA 验证通过，浏览器仍为左列表/右详情。
+- 旧 Host/controller 过期时明确拒绝普通脱壳，没有自动接管或重放；本次只重启自有沙盒作新操作验收，不动其他目标。历史采集、原 unknown 记录与配置保留；外部四角色和备份是证据，不是需要删除的源码垃圾。未刷 Agent/Zygisk、未重启整机或发布新版本；新增编译产物仅留外部验收目录，不进入本次提交。证据：ADH/_live/decoupling-closeout-20261128/architecture-cleanup-gnyp4ozq，延续原四角色。
+
+
 ## 2026-11-28 脱壳 / SO / Maps 点击详情：统一左列表、右详情
 
 - 按用户进一步指定的加解密页交互，DEX 记录与 SO 行现在支持点击、Enter/Space 选中；左侧保留列表与筛选，右侧使用同样的详情/返回列表区域。选中行突出显示，关闭详情恢复整宽列表；下载控件阻断冒泡，不把下载误当选行，不通过弹窗或跳页替代。

@@ -44,7 +44,7 @@ verify_resolve_env_host() {
 }
 
 # verify_data_dir — sets ADH_DATA to the daemon's data directory: $ADH_DATA_DIR if set, else the
-# in-repo adhd-data/. Mirrors daemon/src/state.ts. Scripts that read settings.json / events.jsonl
+# in-repo adhd-data/. Mirrors daemon/src/host_environment.ts. Scripts that read settings.json / events.jsonl
 # off disk MUST use this instead of hardcoding "$ROOT/adhd-data": the daemon may legitimately be
 # pointed elsewhere (ADH_DATA_DIR), and the hardcoded read then finds a STALE file from the old
 # location and passes on it — a false green, not a failure. Measured 2026-09-30.
@@ -229,4 +229,16 @@ verify_host_finish() {
   local label="$1"
   if [ "$fail" -eq 0 ]; then echo "✅ $label PASS"; exit 0
   else echo "❌ $label FAIL"; exit 1; fi
+}
+
+# Current transport precondition only; no bootstrap, port mappings or write retries.
+verify_require_current_runtime() {
+  node --input-type=module - "$BASE" <<'NODE'
+const base=process.argv[2];
+try {
+ const response=await fetch(base+'/health',{signal:AbortSignal.timeout(3000)});
+ const h=await response.json();
+ if(!response.ok||!h.ok||h.agent?.transport!=='authenticated-device-runtime'||h.agent?.port!==null)throw new Error('authenticated Device Runtime Host required');
+} catch(error) {console.error('RESULT:SKIP '+error.message);process.exitCode=77;}
+NODE
 }

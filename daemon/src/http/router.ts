@@ -5,7 +5,7 @@ import {assertRequestedTarget} from '../agent_scope.ts';
 import type http from 'node:http';
 
 import { handleMcp } from '../mcp.ts';
-import { sessions } from '../state.ts';
+import {sessions} from "../session_store.ts";
 import {readRequestBody} from './request_body.ts';
 import { packageFromPath } from './package_path.ts';
 import { analysisRoutes, serveDashboard } from './routes_analysis.ts';

@@ -586,7 +586,7 @@ function helpFor(cmd: string): string {
   const spec = COMMANDS[cmd];
   const lines: string[] = [];
   if (!spec) {
-    lines.push(`${CLI_NAME} — Host ADH Daemon command line (a client of adhd; run tools/dev_up.sh first)`);
+    lines.push(`${CLI_NAME} — Host ADH Daemon command line (a client of adhd; start the current authenticated Host first)`);
     lines.push('');
     lines.push(`usage: ${CLI_NAME} <command> [flags]   (flags may also be given as --flag=value)`);
     lines.push('');

@@ -10,7 +10,7 @@
 // JSON, including byte payloads) and `summarizeDiff` (baseline vs variants -> which patches changed the
 // observed value). `recordCall`/`replayCall` only wire those to the agent's detached java_call, so a
 // blocking target method parks one thread instead of the session.
-import { agentCmd } from './service.ts';
+import {agentCmd} from "./runtime_commands.ts";
 
 /** A path is dot/bracket notation over JSON: `args[1][0].$bytesHex`, `result[0].b5`, `[0]`. */
 type Json = unknown;

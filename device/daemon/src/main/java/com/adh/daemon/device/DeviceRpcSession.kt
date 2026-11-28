@@ -57,7 +57,7 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
                 if (target.optString("deviceId") != identity.deviceId || target.optString("bootId") != identity.bootId || target.optString("daemonInstanceId") != identity.instanceId) throw DeviceFault("TARGET_CHANGED", "device/boot/daemon generation differs")
                 val method = request.getString("method")
                 if (method !in setOf("device.info", "device.capabilities", "device.state")) {
-                    val plane = if (method in com.adh.core.AgentBulk.DATA_METHODS || method in setOf("rootWatch.read", "files.read", "files.list", "applications.list", "applications.icon", "applications.metadata", "legacy.icon")) "bulk" else "control"
+                    val plane = if (method in com.adh.core.AgentBulk.DATA_METHODS || method in setOf("rootWatch.read", "files.read", "files.list", "applications.list", "applications.icon", "applications.metadata")) "bulk" else "control"
                     if (selectedPlane != null && selectedPlane != plane) throw DeviceFault("BULK_CONNECTION_REQUIRED", "bulk and control require independent authenticated Device connections")
                     selectedPlane = plane
                 }

@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,readFileSync} from 'node:fs';
-import * as state from '../src/state.ts';
+
+import * as currentSessionStore from '../src/session_store.ts';
 import {stopPackage,runningPid} from '../src/app_launch.ts';
 
 test('retired implementation modules, web assets and socket registries are actually absent',()=>{
  for(const path of ['src/legacy_device.ts','src/agent_transport.ts','src/usb_agent_routes.ts','src/local_observer.ts','src/owned_app_files.ts','public/workbench.html','public/workbench.js','public/operation-client.js'])assert.equal(existsSync(new URL('../'+path,import.meta.url)),false,path);
- for(const name of ['agentSockets','pending','inflight','failPendingFor','frameJson'])assert.equal(name in state,false,name);
+ for(const name of ['agentSockets','pending','inflight','failPendingFor','frameJson'])assert.equal(name in currentSessionStore,false,name);
  const boot=readFileSync(new URL('../src/index.ts',import.meta.url),'utf8');assert.doesNotMatch(boot,/createServer\(sock|agentServer|ensureAdbReverse|legacyDeviceCompatibility/);
 });
 test('neither an old environment switch nor an old fixture opt-in can dispatch ADB business',async()=>{

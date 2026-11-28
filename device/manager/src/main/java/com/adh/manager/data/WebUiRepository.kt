@@ -1,6 +1,5 @@
 package com.adh.manager.data
 
-import com.adh.core.HostEndpoint
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -16,9 +15,6 @@ data class WebUiStatus(
     val primaryUrl: String,
     val lanUrl: String? = null,
     val localUrl: String = HostWebUiRepository.LOCAL_URL,
-    /** Computer the injected process should dial. Null when only loopback is known. */
-    val callbackHost: String? = null,
-    val callbackPort: Int = 8761,
 )
 
 interface WebUiRepository {
@@ -134,11 +130,7 @@ internal fun statusFromHealth(body: String, deviceIpv4: String?, reachedHost: St
         val reached = "http://$reachedHost:$port"
         parsed = parsed.copy(primaryUrl = reached, lanUrl = reached)
     }
-    val callbackHost = when {
-        HostEndpoint.isUsefulIpv4(reachedHost.orEmpty()) -> reachedHost
-        else -> hostOf(parsed.lanUrl.orEmpty())?.takeIf { HostEndpoint.isUsefulIpv4(it) }
-    }
-    return parsed.copy(callbackHost = callbackHost)
+    return parsed
 }
 
 internal fun parseWebUiStatus(body: String, deviceIpv4: String? = null): WebUiStatus {
@@ -151,20 +143,12 @@ internal fun parseWebUiStatus(body: String, deviceIpv4: String? = null): WebUiSt
         .orEmpty()
     val local = web?.optString("local").orEmpty().ifBlank { HostWebUiRepository.LOCAL_URL }
     val lan = preferredLanUrl(lans, deviceIpv4)
-    val callbackHost = lan?.let { hostOf(it) }?.takeIf { HostEndpoint.isUsefulIpv4(it) }
     return WebUiStatus(
         reachable = health.optBoolean("ok", true),
         primaryUrl = lan ?: local,
         lanUrl = lan,
         localUrl = local,
-        callbackHost = callbackHost,
-        callbackPort = agentPortOf(body),
     )
-}
-
-internal fun agentPortOf(body: String): Int {
-    val port = runCatching { JSONObject(body).optJSONObject("agent")?.optInt("port", 0) ?: 0 }.getOrDefault(0)
-    return if (port in 1..65535) port else 8761
 }
 
 /** Prefer the address the phone can actually open: same IPv4 subnet, else the first reported LAN. */

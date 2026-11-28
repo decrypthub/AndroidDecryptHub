@@ -6,7 +6,7 @@ import {callDeviceDataCapability} from './device_data.ts';
 import {withDeviceScope,independentDeviceScope} from './agent_scope.ts';
 import {detached} from './execution_context.ts';
 import {scanJsonlSync} from './jsonl_stream.ts';
-import {normalizeRootWatch,projectRootSample,type RootWatchTarget} from './root_watch.ts';
+import {normalizeRootWatch, projectRootSample, type RootWatchTarget} from "./root_watch_model.ts";
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {atomicWriteJson} from './storage.ts';
 import {createHash} from 'node:crypto';

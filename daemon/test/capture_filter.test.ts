@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { filterLiveCaptures } from '../src/state.ts';
+import {filterLiveCaptures} from "../src/capture_store.ts";
 
 // live_captures used to filter by category only, so the sandbox self-check records and a real
 // target's records arrived as one undifferentiated stream and the only way to tell them apart was

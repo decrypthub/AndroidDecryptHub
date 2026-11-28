@@ -2,13 +2,11 @@ package com.adh.core
 
 /**
  * Device-side path + package constants — single source of truth for Manager / Device Daemon.
- * Zygisk C++ mirrors [SCOPE_PATH] / [HOST_ENDPOINT_PATH] / [MANAGER_PKG] / [MODULE_DIR] by hand
+ * Zygisk C++ mirrors [SCOPE_PATH] / [MANAGER_PKG] / [MODULE_DIR] by hand
  * (see injector/zygisk/jni/main.cpp); keep in sync when changing.
  */
 object AdhPaths {
     const val SCOPE_PATH = "/data/adb/adh/scope.json"
-    /** One line `ipv4:port`. The agent dials this after `127.0.0.1:8761` fails. */
-    const val HOST_ENDPOINT_PATH = "/data/adb/adh/host.endpoint"
     const val SCOPE_DIR = "/data/adb/adh"
     const val DEVICE_RPC_DIR = "/data/adb/adh/device-rpc"
     const val DEVICE_IDENTITY_PATH = "/data/adb/adh/device-rpc/identity.json"

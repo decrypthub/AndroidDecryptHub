@@ -31,9 +31,13 @@ const { initializeOperatorAccess } = await loadSource('access_context.ts');
 const operatorKey=initializeOperatorAccess(operationsRoot);
 async function patchSettings(patch:any,apply?:any){const engine=getOperations(),s=engine.snapshot('host');const op=await engine.execute({name:'fixture.settings',mode:'write'},patch,{role:'operator',id:'fixture',source:'test'},{expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch},()=>rawPatchSettings(patch,apply));return op.result;}
 
-const { drainSession, forgetCaptureSession, startCaptureLoop } = await loadSource('service.ts');
+const { drainSession, forgetCaptureSession, startCaptureLoop } = await loadSource('capture_service.ts');
 const { appendCaptureLine } = await loadSource('capture_persist.ts');
-const {  captureTimers, captures, captureHistory, DATA_DIR, DEFAULT_SETTINGS,  restoreHostState, sessions, SETTINGS_FILE, settings } = await loadSource('state.ts');
+const {captureTimers,captures,captureHistory}=await loadSource('capture_store.ts');
+const {DATA_DIR}=await loadSource('host_environment.ts');
+const {DEFAULT_SETTINGS,SETTINGS_FILE,settings}=await loadSource('host_settings.ts');
+const {restoreHostState}=await loadSource('state.ts');
+const {sessions}=await loadSource('session_store.ts');
 
 const server = http.createServer((req, res) => { handleHttp(req, res).catch(error => { res.writeHead(500); res.end(String(error)); }); });
 let address: string;
@@ -74,7 +78,7 @@ function fakeAgent(fail = false, native: any[] = [], { sid = 'fixture', pkg = 'c
     return true;
   } } as any);
   seedRuntimeCaptures(sid,native);
-  startCaptureLoop(sid, { skipArm: true });
+  startCaptureLoop(sid);
   return calls;
 }
 
@@ -394,3 +398,5 @@ for(const entry of ['mcp','/api/config','/api/settings/import']){
   assert.ok(calls.includes('capture_stop'));assert.equal(calls.includes('capture_start'),false);
  });
 }
+
+test("retired automatic startup settings are rejected before persistence or target execution",()=>{assert.throws(()=>rawPatchSettings({startup:{antiDebug:true}}),/startup setting was retired/);});

@@ -12,7 +12,7 @@ const mcpUrl = pathToFileURL(resolve('src/mcp.ts')).href;
 const stateUrl = pathToFileURL(resolve('src/state.ts')).href;
 const lifecycleUrl = pathToFileURL(resolve('src/host_lifecycle.ts')).href;
 const maintenanceUrl = pathToFileURL(resolve('src/maintenance.ts')).href;
-const serviceUrl = pathToFileURL(resolve('src/service.ts')).href;
+const serviceUrl = pathToFileURL(resolve('src/artifact_service.ts')).href;
 const guard = `
   import assert from 'node:assert/strict';
   import fs from 'node:fs';
@@ -80,7 +80,7 @@ test('recovery retains expired evidence and corrupt index bytes; cleanup needs a
       const evidenceSnapshot = () => snapshot().filter(([path]) => !['capture-history.sqlite','capture-history.sqlite-wal','capture-history.sqlite-shm'].includes(path.slice(path.lastIndexOf('/')+1)));
       await import(${JSON.stringify(mcpUrl)});
       assert.deepEqual(snapshot(), before, 'module imports must not change existing bytes or metadata');
-      const state = await import(${JSON.stringify(stateUrl)});
+      const state = ({ ...(await import(new URL("state.ts",${JSON.stringify(stateUrl)}))), ...(await import(new URL("host_environment.ts",${JSON.stringify(stateUrl)}))), ...(await import(new URL("event_store.ts",${JSON.stringify(stateUrl)}))), ...(await import(new URL("host_settings.ts",${JSON.stringify(stateUrl)}))), ...(await import(new URL("artifact_store.ts",${JSON.stringify(stateUrl)}))), ...(await import(new URL("capture_store.ts",${JSON.stringify(stateUrl)}))) });
       assert.equal(state.captures.length, 0); assert.equal(state.dumps.size, 0);
       const {initializeHost} = await import(${JSON.stringify(lifecycleUrl)});
       assert.equal(initializeHost().alreadyInitialized, false);

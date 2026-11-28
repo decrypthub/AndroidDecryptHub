@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assessAnalysis, type AssessmentDeps } from '../src/analysis_assist.ts';
 import { MCP_MAP } from '../src/mcp.ts';
-import { sessions, captures } from '../src/state.ts';
+import {sessions} from "../src/session_store.ts";
+import {captures} from "../src/capture_store.ts";
 
 const session = { sessionId: 's_assess', package: 'synthetic.example', process: 'synthetic.example', pid: 777, online: true, starttimeTicks: '12345', caps: { ops: ['native_hook'] } };
 function setup(hooks: any[] = []) {

@@ -1,6 +1,6 @@
 import {Duplex} from 'node:stream';
 import {createHash} from 'node:crypto';
-import {sessions} from '../src/state.ts';
+import {sessions} from "../src/session_store.ts";
 import {setDevicesForTests} from '../src/device_host.ts';
 import {DeviceError} from '../src/device_protocol.ts';
 import {forgetRuntimeController} from '../src/runtime_gateway.ts';

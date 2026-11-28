@@ -1,6 +1,6 @@
 import test from'node:test';import assert from'node:assert/strict';import{pathToFileURL}from'node:url';
 const root=process.env.ADH_USABILITY_ROOT?pathToFileURL(process.env.ADH_USABILITY_ROOT.replace(/\/$/,'')+'/'):new URL('../../',import.meta.url),load=(file:string)=>import(new URL(`daemon/src/${file}.ts`,root).href);
-const state=await load('state'),scope=await load('agent_scope'),service=await load('service'),routes=await load('http/routes_system');
+const state=({sessions:(await load("session_store") ).sessions,captures:(await load("capture_store") ).captures,captureDisplayFields:(await load("capture_model") ).captureDisplayFields,wss:(await load("live_events") ).wss}),scope=await load('agent_scope'),service=await load("capture_service"),routes=await load('http/routes_system');
 const payload='mode=0\tret=-1\tlr=0x12\tpath=/data/中文 空间/a=b',hex=Buffer.from(payload).toString('hex'),pkg='com.adh.displayfixture',activity={method:'access',object:'/data/中文 空间/a=b',result:'返回 -1'};
 const binding:any={kind:'usb-route',package:pkg,serial:'displayPhone',transportId:'1',leaseId:'fixture',bootId:'boot',deviceAgentPort:20001,hostAgentPort:20002,verifiedAt:1,assurance:'explicit-usb-route',process:{pid:1,uid:10001,starttimeTicks:'1',name:pkg}};
 test.after(()=>{state.sessions.delete('s_display');state.captures.splice(0);});

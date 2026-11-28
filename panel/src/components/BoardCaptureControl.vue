@@ -3,7 +3,7 @@ import {computed,ref,watch,onBeforeUnmount} from 'vue';
 import {store,appSessions,selectedSerial,selectedIdentity,selectedStorageKey,matchesSelectedDevice,toast} from '../store';
 import {getCaptureControls,type CaptureControlsView} from '../api';
 import {setBoardCapture} from '../board_capture';
-import {BOARD_LABEL,boardCaptureState,type CaptureBoard} from '../../../daemon/src/capture_boards';
+import {BOARD_LABEL,boardCaptureState,type CaptureBoard} from '../../../shared/capture_boards';
 const props=defineProps<{kind:CaptureBoard}>();
 const views=ref<CaptureControlsView[]>([]),loading=ref(false),busy=ref(false),error=ref('');let request=0,disposed=false;
 const connectionLost=computed(()=>{const d=store.devices.find(d=>d.key===store.selectedDeviceKey);return !!d?.deviceId&&(d.online===false||d.rpc===false);});

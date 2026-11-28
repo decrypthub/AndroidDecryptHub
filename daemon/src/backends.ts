@@ -3,8 +3,9 @@
 //
 // Official paths: Zygisk (device scope via ADH Manager → Device Daemon) and sandbox self-load.
 // Frida Gadget is not a product backend — do not advertise cache/loader commands here.
-import { agentCmd, modulesFromMaps } from './service.ts';
-import { sessions } from './state.ts';
+import {agentCmd} from "./runtime_commands.ts";
+import {modulesFromMaps} from "./dump_service.ts";
+import {sessions} from "./session_store.ts";
 
 export function backendMatrix() {
   return {

@@ -137,13 +137,7 @@ class ScopeJsonTest {
         assertFalse(apps[0].system)
         assertEquals("com.android.settings", apps[1].packageName)
         assertTrue(apps[1].system)
-        assertEquals(21, AdhProtocol.VERSION)
-        assertEquals(21, AdhProtocol.MIN_CONNECTION_AUTH_VERSION)
-        assertEquals(19, AdhProtocol.MIN_DEVICE_DOMAIN_VERSION)
-        assertEquals(AdhProtocol.MIN_HOST_ENDPOINT_VERSION, 17)
-        assertEquals(AdhProtocol.MIN_CA_CERT_VERSION, 18)
-        assertEquals(AdhProtocol.MIN_PROCESS_VERSION, 4)
-        assertEquals(AdhProtocol.MIN_APP_OPEN_VERSION, 6)
+        assertEquals(22, AdhProtocol.VERSION)
     }
 
     @Test

@@ -20,9 +20,8 @@ data class ModuleStatus(
  */
 interface ScopeRepository {
     fun load(): ScopeConfig
-    fun save(config: ScopeConfig): Result<Unit>
     /** Current Manager edits packages only, never a full legacy policy replacement. */
-    fun savePackages(packages: Set<String>): Result<Unit> = Result.failure(UnsupportedOperationException("package-only scope CAS requires an updated Device Daemon"))
+    fun savePackages(packages: Set<String>): Result<Unit>
     fun listApplications(): List<InstalledApp>
     fun applicationIcon(packageName: String): ByteArray? = null
     fun supportsPackageControl(): Boolean = false
@@ -34,13 +33,7 @@ interface ScopeRepository {
     fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): Result<Unit> = Result.failure(UnsupportedOperationException("connection authorization unsupported"))
     fun revokePairing(grantId: String, stateRevision: Long): Result<Unit> = Result.failure(UnsupportedOperationException("connection authorization unsupported"))
 
-    /**
-     * Remember the computer an injected process should dial when USB reverse is absent.
-     * The address was already learned from Host `/health`; this only asks the root daemon to store it.
-     */
-    fun rememberHostEndpoint(host: String, port: Int): HostRemember = HostRemember.Unavailable
-
-    /** Protocol v18. False when the connected daemon predates certificate import. */
+    /** Certificates are supported by the current Device Daemon. */
     fun supportsCaCerts(): Boolean = false
     fun listCaCerts(): List<CaCert> = emptyList()
     /** How many CAs were stored, 0 when none qualify, -1 on reject. */
@@ -50,5 +43,3 @@ interface ScopeRepository {
     fun hookPlanState(packageName:String):String? = null
     fun revokeHookPlan(packageName:String,deploymentId:String,cacheRevision:Long,stateRevision:Long):Result<Unit> = Result.failure(UnsupportedOperationException("Host plans unavailable"))
 }
-
-enum class HostRemember { Saved, Unsupported, Unavailable }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nativeHookIdentity } from '../src/state.ts';
+import {nativeHookIdentity} from "../src/capture_model.ts";
 
 // The identity of a native-hook record lives INSIDE its payload (the agent emits one JSON object per
 // record), so the store could not answer "which hook produced this" without the caller parsing the

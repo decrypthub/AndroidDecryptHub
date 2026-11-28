@@ -34,10 +34,7 @@ if ! adb -s "$SERIAL" shell 'su -c "test -d /data/adb/modules/adh"' >/dev/null 2
   echo "SKIP  verify_v98_injected_java_surface (adh Zygisk module not installed)"
   exit 0
 fi
-if ! adb -s "$SERIAL" reverse --list 2>/dev/null | grep -q 'tcp:876'; then
-  echo "SKIP  verify_v98_injected_java_surface (no adb reverse tunnel; run tools/dev_up.sh first)"
-  exit 0
-fi
+if ! verify_require_current_runtime; then exit 0; fi
 
 set +e
 OUT="$(node - "$HTTP" "$SERIAL" <<'EOF'

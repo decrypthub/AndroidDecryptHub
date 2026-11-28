@@ -1,5 +1,6 @@
 import {join} from 'node:path';
-import {DATA_DIR,settings} from './state.ts';
+import {DATA_DIR} from "./host_environment.ts";
+import {settings} from "./host_settings.ts";
 import {HookPlans,validatePlan,legacyPlan,canonical,type PlanTool} from './hook_plans.ts';
 import {getDevices} from './device_host.ts';
 import {OperationError} from './execution_context.ts';

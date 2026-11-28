@@ -7,7 +7,8 @@
 //
 // It also owns the other direction - module -> its whole dynamic symbol table - because that is the
 // same dump, the same parser and the same honesty rule (`native_symbols`, see moduleSymbols below).
-import { modulesFromMaps, reconstructSo, sendCmd } from './service.ts';
+import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
+import {sendCmd} from "./runtime_commands.ts";
 import { parseDynSymbols, symbolize, type DynSymbol } from './backtrace.ts';
 import { finiteNumber } from './num.ts';
 

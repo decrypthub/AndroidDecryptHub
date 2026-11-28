@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {withDeviceScope} from '../src/agent_scope.ts';
-import {captureHistory,captureHealth,configStats,sessions,type AgentSession} from '../src/state.ts';
+import {captureHistory, captureHealth} from "../src/capture_store.ts";
+import {configStats} from "../src/state.ts";
+import {sessions} from "../src/session_store.ts";
+import {type AgentSession} from "../src/host_types.ts";
 import {RuntimeEventStore} from '../src/runtime_event_store.ts';
 import {systemRoutes} from '../src/http/routes_system.ts';
 import {MCP_MAP} from '../src/mcp.ts';
-import {boardCaptureState} from '../src/capture_boards.ts';
+import {boardCaptureState} from "../../shared/capture_boards.ts";
 import {emptyCaptureConfig} from '../src/capture_controls.ts';
 import type {RuntimeAgentTarget} from '../src/device_protocol.ts';
 test('committed Runtime journal and actual hook state never inherit legacy POP off/zero semantics',async()=>{

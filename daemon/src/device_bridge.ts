@@ -116,7 +116,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
   if(ctx.connectionOnly||ctx.securityOnly&&method!=='rootWatch.stop')throw new DeviceError('OPERATION_REQUIRED','恢复/撤权上下文不可执行普通设备写入');
   const scope=deviceRequestScope();const pinned=scope?.session;
   if(ctx.resource!=='device:'+c.peer.deviceId){
-    const {sessions}=await import('./state.ts');const session=pinned?sessions.get(pinned):undefined;
+    const {sessions}=await import("./session_store.ts");const session=pinned?sessions.get(pinned):undefined;
     const route=(session as any)?.route;
     const matches=route?.kind==='device-runtime'
       ? route.connectionId===c.id&&route.target.deviceId===target.deviceId&&route.target.bootId===target.bootId&&route.daemonInstanceId===target.daemonInstanceId

@@ -12,7 +12,7 @@ import { coldStartPackage, mayLaunchPackage, waitForFreshSessions } from './app_
 import { preferMainProcess } from './dump_inventory.ts';
 import { runRecipe } from './recipes.ts';
 import { mergeScope, packageInstalled, readScopeFile, writeScopePackages } from './scope_list.ts';
-import { onlineSessionsForPackage, runUnpackBundle } from './service.ts';
+import {onlineSessionsForPackage, runUnpackBundle} from "./unpack_service.ts";
 
 export interface AnalyzeOptions {
   /** Add the package to the phone's injection allowlist when it is missing. Default: true. */

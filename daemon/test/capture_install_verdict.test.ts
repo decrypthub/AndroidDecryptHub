@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const { captureInstallVerdict } = await import('../src/service.ts');
+const {captureInstallVerdict}=await import("../src/capture_service.ts");
 
 function captureReply() {
   return {

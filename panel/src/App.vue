@@ -15,7 +15,7 @@ import AppDialog from './components/AppDialog.vue';
 import AppLifecycleControl from './components/AppLifecycleControl.vue';
 import BoardCaptureControl from './components/BoardCaptureControl.vue';
 import HelpDialog from './components/HelpDialog.vue';
-import type {CaptureBoard} from '../../daemon/src/capture_boards';
+import type {CaptureBoard} from '../../shared/capture_boards';
 import CapturePanel from './components/CapturePanel.vue';
 import FilesPanel from './components/FilesPanel.vue';
 import DumpPanel from './components/DumpPanel.vue';

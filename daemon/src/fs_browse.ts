@@ -8,8 +8,9 @@
 // Reading a target file is an analysis capability, not a convenience: shared_prefs, keystores,
 // certificates, config files and extraction scripts all live here. The agent caps a read at 1 MB
 // and reports `truncated` honestly; the host never pretends a truncated read is complete.
-import { sendCmd,downloadRuntimeFile } from './service.ts';
-import {sessions} from './state.ts';
+import {sendCmd} from "./runtime_commands.ts";
+import {downloadRuntimeFile} from "./artifact_service.ts";
+import {sessions} from "./session_store.ts";
 import {open} from 'node:fs/promises';
 
 export interface BrowseDeps { send: typeof sendCmd }

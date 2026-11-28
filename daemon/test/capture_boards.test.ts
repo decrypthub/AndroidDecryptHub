@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {pathToFileURL} from 'node:url';
 const root=pathToFileURL((process.env.ADH_HOOK_UI_ROOT||path.resolve(import.meta.dirname,'../..')).replace(/\\/g,'/')+'/');
-const mod=await import(new URL('daemon/src/capture_controls.ts',root).href);let boards:any;try{boards=await import(new URL('daemon/src/capture_boards.ts',root).href);}catch(e){if((e as any).code!=='ERR_MODULE_NOT_FOUND')throw e;}
+const mod=await import(new URL('daemon/src/capture_controls.ts',root).href);let boards:any;try{boards=await import(new URL('shared/capture_boards.ts',root).href);}catch(e){if((e as any).code!=='ERR_MODULE_NOT_FOUND')throw e;}
 const scope={serial:'fixturePhone',package:'com.adh.controls',session:'s_1'};
 async function fixture(){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'adh-board-')),calls:any[]=[],all=new Map<string,any>();let held=false;

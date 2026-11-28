@@ -50,7 +50,7 @@ test('production Kotlin/Node protocol keeps two devices isolated and preserves s
     assert.equal(wrongResource.state,'failed');assert.equal(wrongResource.error.code,'TARGET_CHANGED');
     const stale=await f.write(a,'scope.patch',{scopeRevision:before.result.scopeRevision,set:[]});
     assert.equal(stale.state,'failed');assert.equal(f.engine.getOperation(stale.id,true).result.result.code,'STALE_SCOPE');
-    const args={action:'call',deviceId:a.deviceId,connectionId:a.connectionId,bootId:a.bootId,daemonInstanceId:a.daemonInstanceId,expectedDeviceRevision:0,method:'host.set',params:{endpoint:'fixture:123'}};
+    const args={action:'call',deviceId:a.deviceId,connectionId:a.connectionId,bootId:a.bootId,daemonInstanceId:a.daemonInstanceId,expectedDeviceRevision:0,method:'certificates.put',params:{base64:'AA=='}};
     const badVersion=await f.execute(args);assert.equal(badVersion.state,'failed');assert.equal(badVersion.error.code,'STALE_DEVICE_STATE');
     assert.equal((await f.read(a.deviceId,'scope.get')).result.scopeRevision,after.result.scopeRevision);
     const cached=readFileSync(join(f.root,'devices.json'),'utf8');assert.ok(!cached.includes('"token"'));assert.ok(!cached.includes('privateKey'));

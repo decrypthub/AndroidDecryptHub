@@ -11,8 +11,8 @@ import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController} from '../src/runtime_gateway.ts';
 import {captureControlAction,emptyCaptureConfig} from '../src/capture_controls.ts';
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
-import {sessions} from '../src/state.ts';
-import {forgetCaptureSession} from '../src/service.ts';
+import {sessions} from "../src/session_store.ts";
+import {forgetCaptureSession} from "../src/capture_service.ts";
 import {MCP_MAP} from '../src/mcp.ts';
 const target:RuntimeAgentTarget={deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:'a'.repeat(32),package:'com.adh.controlwirefixture',process:'com.adh.controlwirefixture',pid:44,uid:10001,starttimeTicks:'77'};
 

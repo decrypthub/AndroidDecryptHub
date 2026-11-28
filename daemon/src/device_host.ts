@@ -1,5 +1,5 @@
 import {join} from 'node:path';
-import {DATA_DIR} from './state.ts';
+import {DATA_DIR} from "./host_environment.ts";
 import {Devices} from './devices.ts';
 import {getOperations} from './operation_host.ts';
 import {deviceFail} from './device_protocol.ts';

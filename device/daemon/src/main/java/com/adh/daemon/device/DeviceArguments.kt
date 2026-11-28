@@ -1,6 +1,5 @@
 package com.adh.daemon.device
 
-import com.adh.core.HostEndpoint
 import com.adh.core.CaCertStore
 import com.adh.core.PackageControl
 import org.json.JSONObject
@@ -19,7 +18,7 @@ internal object DeviceArguments {
                     if (method == "scope.replace") packages(params.getJSONObject("document"), "packages")
                     else for (key in listOf("set", "add", "remove")) if (params.has(key)) packages(params, key)
                 }
-                "process.control", "legacy.process" -> {
+                "process.control" -> {
                     require(PackageControl.mayControl(params.getString("package")) && PackageControl.isAction(params.getString("action")))
                     if (method == "process.control") {
                         val rows = params.getJSONArray("expectedProcesses"); require(rows.length() <= 128)
@@ -28,7 +27,6 @@ internal object DeviceArguments {
                         }
                     }
                 }
-                "host.set" -> require(HostEndpoint.parse(params.getString("endpoint")) != null)
                 "certificates.put" -> { val bytes = Base64.getDecoder().decode(params.getString("base64")); require(bytes.size <= CaCertStore.MAX_BUNDLE_BYTES) }
                 "certificates.delete" -> require(Regex("[0-9a-f]{8}\\.[0-9]{1,2}").matches(params.getString("fileName")))
             }

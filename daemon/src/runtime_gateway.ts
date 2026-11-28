@@ -1,7 +1,10 @@
 /** The transport-neutral gateway behind all existing service.sendCmd callers. */
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
-import {sessions,broadcast,broadcastLive,DATA_DIR,type AgentSession} from './state.ts';
+import {sessions} from "./session_store.ts";
+import {broadcast, broadcastLive} from "./live_events.ts";
+import {DATA_DIR} from "./host_environment.ts";
+import {type AgentSession} from "./host_types.ts";
 import {freezeDeviceBinding,withDeviceScope,deviceRequestScope,verifyAgentBinding,type RuntimeAgentDeviceBinding} from './agent_scope.ts';
 import {getDevices} from './device_host.ts';
 import {callDeviceCapability,requireDeviceConnection} from './device_bridge.ts';

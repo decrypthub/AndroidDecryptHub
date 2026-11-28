@@ -1,6 +1,6 @@
 import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
-import {sessions} from './state.ts';
+import {sessions} from "./session_store.ts";
 export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; connectionOnly?:boolean; securityOnly?:boolean }
 const readTools = new Set([

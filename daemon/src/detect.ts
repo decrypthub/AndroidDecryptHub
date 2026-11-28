@@ -9,8 +9,10 @@
 // It does not install anything by itself. Java hooks are a separate, caller-named plan.
 
 import { appOwnedSoModules } from './so_select.ts';
-import { modulesFromMaps, sendCmd as serviceSendCmd } from './service.ts';
-import { capturePackage, captures as stateCaptures, sessions as stateSessions } from './state.ts';
+import {modulesFromMaps} from "./dump_service.ts";
+import {sendCmd as serviceSendCmd} from "./runtime_commands.ts";
+import {capturePackage, captures as stateCaptures} from "./capture_store.ts";
+import {sessions as stateSessions} from "./session_store.ts";
 
 export type DetectKind = 'identifier' | 'deviceinfo' | 'debug' | 'root' | 'signature' | 'emulator' | 'integrity' | 'prop' | 'other';
 

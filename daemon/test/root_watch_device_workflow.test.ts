@@ -11,7 +11,8 @@ import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController} from '../src/runtime_gateway.ts';
-import {sessions,DATA_DIR} from '../src/state.ts';
+import {sessions} from "../src/session_store.ts";
+import {DATA_DIR} from "../src/host_environment.ts";
 import {executeManaged,getOperations} from '../src/operation_host.ts';
 import {describeTool} from '../src/operation_registry.ts';
 import {prepareRootWatch,startRootWatch,readRootWatch,stopRootWatch,rootWatchStatus} from '../src/root_watch.ts';

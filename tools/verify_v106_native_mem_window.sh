@@ -31,7 +31,7 @@ const routes = read('daemon/src/http/routes_runtime.ts');
 const record = read('agent/src/hook/native_hooks_record.cpp'), spec = read('agent/src/hook/native_hooks_spec.cpp');
 for(const unit of ['record','spec'])if(!read('agent/CMakeLists.txt').includes('src/hook/native_hooks_'+unit+'.cpp'))problems.push('shipping native memory owner missing '+unit);
 const header = read('agent/src/hook/native_hooks.h');
-const state = read('daemon/src/state.ts');
+const state = read('daemon/src/capture_model.ts');
 has(mcp, 'parseMemWindows', 'mcp');
 has(mcp, 'mem: memSpec', 'mcp payload');
 has(routes, 'parseMemSpec', 'rest');

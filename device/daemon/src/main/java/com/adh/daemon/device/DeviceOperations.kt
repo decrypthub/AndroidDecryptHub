@@ -63,9 +63,11 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             principal?.authorize(method); authorize()
             return result
         }
-        // Bulk package metadata does not touch the operation ledger. Keep it out
-        // of the writer lock so icon/catalog traffic cannot block scope or control.
-        if (method in setOf("legacy.icon", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
+        // Stateless Agent reads and bulk metadata do not inspect the durable ledger.
+        // Never hold its writer lock while connecting to a frozen target process:
+        // Binder module/scope reads must remain usable while Agent I/O is pending.
+        // Controller reads and agent.operations.get retain their serialized authority path.
+        if (method in setOf("agent.routes", "agent.request.read", "agent.events.read", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
             principal?.authorize(method); authorize()
             enabled(method)
             val result = execute(method, params, principal = principal)
@@ -178,7 +180,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         principal.authorize("lan.status"); principal.authorize("pairings.list")
         val service = network ?: throw DeviceFault("UNSUPPORTED_METHOD", "connection authorization is not configured")
         JSONObject().put("device", identity.descriptor()).put("lan", service.execute("lan.status", JSONObject())).put("grants", service.execute("pairings.list", JSONObject()).getJSONArray("grants"))
-            .put("legacyCallback", read("host.get", principal = principal).optString("endpoint")).put("stateRevision", revision())
+            .put("stateRevision", revision())
     }
     fun disconnected(principal: DevicePrincipal) { agents?.disconnected(principal); rootWatch?.disconnected(principal) }
     fun managerWrite(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject = synchronized(lock) { write(method, params, UUID.randomUUID().toString(), revision(), principal, DeviceRpc.MAX_BUDGET_MS) }

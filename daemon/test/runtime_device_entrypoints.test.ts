@@ -11,7 +11,7 @@ import {setDevicesForTests} from '../src/device_host.ts';
 import {getOperations,operationsRoot} from '../src/operation_host.ts';
 import {initializeOperatorAccess} from '../src/access_context.ts';
 import {handleHttp} from '../src/http/router.ts';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {startDeviceFixture,FakeAdb,jvmManifest,pause} from './device_fixture.ts';
 
 const pkg='com.adh.runtime.fixture';
@@ -103,7 +103,7 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       assert.equal((await rpc('devices',{action:'pair',deviceId:peer.deviceId,connectionId:peer.connectionId,bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,permissions:['read'],_operation:meta(resource)})).body._operation.state,'succeeded');
       const lan=(await rpc('devices',{action:'connect',transport:'lan',deviceId:peer.deviceId,address:'127.0.0.1',port:configured.result.result.port,_operation:meta(resource)})).body;assert.equal(lan._operation.state,'succeeded');
       const ping=(await rpc('devices',call('agent.request.read',read,lan.connectionId))).body;assert.equal(ping.result.response.ok,true);
-      const denied=(await rpc('devices',await intent('host.set',{endpoint:'192.0.2.1:1234'},lan.connectionId))).body;assert.equal(denied.code,'PERMISSION_DENIED');assert.equal(denied._operation.state,'failed');
+      const denied=(await rpc('devices',await intent('certificates.put',{base64:'AA=='},lan.connectionId))).body;assert.equal(denied.code,'PERMISSION_DENIED');assert.equal(denied._operation.state,'failed');
       assert.equal((await rpc('devices',call('agent.request.write',read,lan.connectionId))).body.code,'CONTROL_REQUIRED');
       const runtimeWrite=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
       assert.ok(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.deniedMethods.includes('agent.request.write'),'the authenticated read-only grant denies the broker M2 method');

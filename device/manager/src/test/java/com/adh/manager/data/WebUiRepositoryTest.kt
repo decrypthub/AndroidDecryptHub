@@ -40,6 +40,7 @@ class WebUiRepositoryTest {
         val body = """{"ok":true,"service":"adhd","web":{"local":"http://127.0.0.1:8088","lan":["http://192.168.150.1:8088"]}}"""
 
         val status = statusFromHealth(body, deviceIpv4 = "192.168.200.178", reachedHost = "192.168.200.108")
+        assertEquals("http://192.168.200.108:8088", status?.primaryUrl)
 
         assertEquals("http://192.168.200.108:8088", status?.primaryUrl)
         assertEquals("http://192.168.200.108:8088", status?.lanUrl)
@@ -81,32 +82,30 @@ class WebUiRepositoryTest {
     }
 
     @Test
-    fun callbackUsesTheReachedComputerAndTheAgentPort() {
+    fun browserUsesTheReachedComputerWithoutAgentCallback() {
         val body = """{"ok":true,"service":"adhd","agent":{"port":8761},"web":{"local":"http://127.0.0.1:8088","lan":["http://192.168.150.1:8088"]}}"""
 
         val status = statusFromHealth(body, deviceIpv4 = "192.168.200.178", reachedHost = "192.168.200.108")
+        assertEquals("http://192.168.200.108:8088", status?.primaryUrl)
 
-        assertEquals("192.168.200.108", status?.callbackHost)
-        assertEquals(8761, status?.callbackPort)
     }
 
     @Test
-    fun loopbackProbeStillRemembersTheReportedLan() {
+    fun loopbackProbeUsesTheReportedBrowserLan() {
         val body = """{"ok":true,"service":"adhd","agent":{"port":9000},"web":{"local":"http://127.0.0.1:8088","lan":["http://192.168.200.108:8088"]}}"""
 
         val status = statusFromHealth(body, deviceIpv4 = "192.168.200.178", reachedHost = "127.0.0.1")
+        assertEquals("http://192.168.200.108:8088", status?.lanUrl)
 
-        assertEquals("192.168.200.108", status?.callbackHost)
-        assertEquals(9000, status?.callbackPort)
     }
 
     @Test
-    fun noLanAddressMeansTheProcessCanOnlyUseUsbReverse() {
+    fun noLanAddressLeavesOnlyTheBrowserLoopbackLink() {
         val body = """{"ok":true,"service":"adhd","web":{"local":"http://127.0.0.1:8088","lan":[]}}"""
 
         val status = statusFromHealth(body, deviceIpv4 = null, reachedHost = "127.0.0.1")
+        assertEquals("http://127.0.0.1:8088", status?.primaryUrl)
+        assertEquals(null, status?.lanUrl)
 
-        assertEquals(null, status?.callbackHost)
-        assertEquals(8761, status?.callbackPort)
     }
 }

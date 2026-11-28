@@ -13,7 +13,7 @@ cp.execFile=(()=>{throw Error('device subprocess forbidden in P1 fixture');}) as
 cp.spawn=(()=>{throw Error('device subprocess forbidden in P1 fixture');}) as unknown as typeof cp.spawn;
 syncBuiltinESMExports();
 const {handleHttp}=await import('../src/http/router.ts');
-const {sessions,DATA_DIR,wss}=await import('../src/state.ts');
+const {sessions}=await import("../src/session_store.ts"), {DATA_DIR}=await import("../src/host_environment.ts"), {wss}=await import("../src/live_events.ts");
 const {getOperations,operationsRoot,targetResource,automaticSnapshot,runAutomatic}=await import('../src/operation_host.ts');
 const {initializeOperatorAccess}=await import('../src/access_context.ts');
 const key=initializeOperatorAccess(operationsRoot);

@@ -231,7 +231,7 @@ class AgentCapabilitiesTest {
         val identity = DeviceIdentity(DeviceFiles(dir), boot)
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val operations = DeviceOperations(identity, DeviceFiles(dir), DeviceBackend { method, _ ->
-            if (method == "host.set") { calls.incrementAndGet(); Thread.sleep(200) }
+            if (method == "certificates.put") { calls.incrementAndGet(); Thread.sleep(200) }
             JSONObject().put("ok", true)
         })
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
@@ -240,7 +240,7 @@ class AgentCapabilitiesTest {
             Socket("127.0.0.1", server.localPort).use { socket ->
                 val client = DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, identity.token, identity.fingerprint)
                 socket.soTimeout = 40
-                val error = runCatching { client.write("host.set", JSONObject(), "sdk-timeout-1", 0, 1000) }.exceptionOrNull() as DeviceClientFault
+                val error = runCatching { client.write("certificates.put", JSONObject(), "sdk-timeout-1", 0, 1000) }.exceptionOrNull() as DeviceClientFault
                 assertEquals("UNKNOWN_EXECUTION", error.code); assertTrue(error.uncertain); assertEquals("sdk-timeout-1", error.operationId)
                 assertTrue(runCatching { client.read("device.state") }.isFailure)
                 client.close()

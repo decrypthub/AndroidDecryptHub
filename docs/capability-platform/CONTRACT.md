@@ -1,3 +1,5 @@
+> 阶段历史：本文件是 M1 冻结合同，不代表当前默认构建/只读限制或兼容策略。当前 Runtime/controller/bulk 已演进；现行约束见 AGENTS.md 的 Current-only architecture、当前源码契约与 docs/PROGRESS.md。不得据本页恢复实验开关、旧 TCP/POP 或旧客户端兼容。
+
 # M1能力契约（版本2，D06安全收窄，2026-11-28）
 
 本版本只读；写能力和消耗型事件读取未交付。`compat_probe`实际会dlopen库，已由三方共同从M1移除；不改变旧PC处理器语义。只读并非零分配/零JNI attach，仍须限量、限帧、限时。

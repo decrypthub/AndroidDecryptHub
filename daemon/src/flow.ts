@@ -14,8 +14,8 @@
 //
 // Pure: no state, no I/O, no daemon imports beyond the record/type it reads. `flowCorrelate`
 // is the thin impure shell that reads the live capture store.
-import { captures, storeLossNote } from './state.ts';
-import type { Capture } from './state.ts';
+import {captures, storeLossNote} from "./capture_store.ts";
+import {type Capture} from "./host_types.ts";
 
 /** A crypto record and a net record correlate when they ran on the same thread within this window. */
 export const WINDOW_NS = 200_000_000;

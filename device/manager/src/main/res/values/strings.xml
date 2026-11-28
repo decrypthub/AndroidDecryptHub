@@ -112,5 +112,4 @@
     <string name="connection_usb_pairing">电脑首次配对通过受信任的 USB 连接完成。</string>
     <string name="connection_listening">TLS 正在监听</string>
     <string name="connection_not_listening">TLS 未监听</string>
-    <string name="connection_legacy_callback">旧版兼容回拨：</string>
 </resources>

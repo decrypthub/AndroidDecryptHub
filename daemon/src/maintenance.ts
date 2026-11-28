@@ -1,8 +1,11 @@
 import { checkpoint, localEffect } from './execution_context.ts';
 // Destructive retention is reachable only through an explicit operation, never import/boot/save.
 import { retainCaptureFiles } from './capture_persist.ts';
-import { applyCaptureRetainCap, DATA_DIR, previewArtifactRetention, settings } from './state.ts';
-import { pruneArtifactsAndIndex } from './service.ts';
+import {applyCaptureRetainCap} from "./capture_store.ts";
+import {DATA_DIR} from "./host_environment.ts";
+import {previewArtifactRetention} from "./artifact_store.ts";
+import {settings} from "./host_settings.ts";
+import {pruneArtifactsAndIndex} from "./artifact_service.ts";
 
 export function maintainData(options: { dryRun?: boolean; confirm?: boolean } = {}) {
   const dryRun = options.dryRun !== false;

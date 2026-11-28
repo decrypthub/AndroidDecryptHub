@@ -13,11 +13,15 @@ import {
   rebuildStandardDex, recoverFromSnapshots, searchDex, stripMethodCode,
 } from '../dex.ts';
 import { ensureDexIndex, listDexReflections, searchDexIndex } from '../dex_index.ts';
-import {dumpBuf, dumpBufPath, modulesFromMaps, persistArtifact, pickSid, reconstructSo,
-  repairDexHeader, sendCmd,} from '../service.ts';
+import {dumpBuf, dumpBufPath, persistArtifact} from "../artifact_service.ts";
+import {modulesFromMaps, reconstructSo, repairDexHeader} from "../dump_service.ts";
+import {pickSid, sendCmd} from "../runtime_commands.ts";
 import { resolveModule, ModuleAmbiguousError } from '../memory.ts';
-import { broadcast, dumps, readBody, rememberDump, sessions } from '../state.ts';
-import type { DumpMeta } from '../state.ts';
+import {broadcast} from "../live_events.ts";
+import {dumps, rememberDump} from "../artifact_store.ts";
+import {readBody} from "../http_body.ts";
+import {sessions} from "../session_store.ts";
+import {type DumpMeta} from "../host_types.ts";
 import type { Route, RouteContext, SendResponse } from './types.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

@@ -6,7 +6,7 @@ const drafts=new Map<string,{config:any;revision:number}>();
 import {ref,computed,watch,onBeforeUnmount} from 'vue';
 import {store,appSessions,selectedSerial,selectedIdentity,selectedStorageKey,matchesSelectedDevice} from '../store';
 import {getCaptureControls,writeCaptureControls,type CaptureControlsView} from '../api';
-import {captureMethodActive,captureMethodActivationKnown} from '../../../daemon/src/capture_boards';
+import {captureMethodActive,captureMethodActivationKnown} from '../../../shared/capture_boards';
 import {SearchOutline,RefreshOutline,ChevronDownOutline} from '@vicons/ionicons5';
 const props=defineProps<{group?:'all'|'crypto'|'system'|'network'}>();
 const FEATURES=[['digest','摘要',1],['hmac','HMAC',2],['symmetric','对称加密',4],['asymmetric','非对称签名',8],['tls','TLS 明文',16],['aead','AEAD',32],['system','系统检测',64],['file','文件访问',128]] as const;

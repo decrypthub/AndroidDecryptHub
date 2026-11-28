@@ -1,8 +1,9 @@
-import {sessionForPackage} from '../service.ts';
-import {
-  dumpAllDex, dumpAppSo, dumpOneAppSo, dumpRegion, inventoryUnpack, listUnpackBundles, listUnpackRuns,
-  pickSid, pullPackageSo, runUnpackBundle, sendCmd, unpackOneDex, writeMem, restoreMem, listWriteUndo, moduleLoads, autoAntiDebugEnabled, recordRuntimeTrace,
-} from '../service.ts';
+import {sessionForPackage} from "../runtime_commands.ts";
+import {dumpAllDex, dumpAppSo, dumpOneAppSo, inventoryUnpack, pullPackageSo, unpackOneDex, moduleLoads} from "../dump_service.ts";
+import {dumpRegion} from "../artifact_service.ts";
+import {listUnpackBundles, listUnpackRuns, runUnpackBundle} from "../unpack_service.ts";
+import {pickSid, sendCmd, recordRuntimeTrace} from "../runtime_commands.ts";
+import {writeMem, restoreMem, listWriteUndo} from "../memory_service.ts";
 import { watchSyscalls } from '../syscall_watch.ts';
 import { nativeBacktrace } from '../backtrace.ts';
 import { traceDigest } from '../trace_digest.ts';
@@ -18,7 +19,9 @@ import { syscallTraceStart, syscallTraceDigest, syscallTraceStop } from '../sysc
 import { liveDisasm , assertCallableAddress } from '../memory.ts';
 import { mapsView } from '../maps_view.ts';
 import { listRecipes, runRecipe } from '../recipes.ts';
-import { readBody, sessions, settings, MAX_BODY_BYTES } from '../state.ts';
+import {readBody, MAX_BODY_BYTES} from "../http_body.ts";
+import {sessions} from "../session_store.ts";
+import {settings} from "../host_settings.ts";
 import type { Route, RouteContext } from './types.ts';
 
 // A non-numeric throttleMs is a caller error, not a device failure: answer 400 before the
@@ -508,7 +511,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const sid = pickSid(url.searchParams.get('session'));
       if (!sid) return send(400, { error: 'no session' });
       const s = sessions.get(sid);
-      return send(200, { ok: true, session: sid, package: s?.package, agentVer: s?.agentVer, caps: s?.caps ?? null, startupHooks: s?.startupHooks ?? null, host: { bodyMaxBytes: MAX_BODY_BYTES, autoAntiDebug: autoAntiDebugEnabled(), preArmPackages: settings.startup.packages } });
+      return send(200, { ok: true, session: sid, package: s?.package, agentVer: s?.agentVer, caps: s?.caps ?? null, host: { bodyMaxBytes: MAX_BODY_BYTES } });
     } },
     // Same implementation as the recipe MCP tool: one call, many steps, per-step ok/ms/error.
     { path: '/api/recipes', handler: () => send(200, { ok: true, recipes: listRecipes() }) },

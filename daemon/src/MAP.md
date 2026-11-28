@@ -1,162 +1,50 @@
-# ADH Daemon (daemon/src/) — MAP
+# Host ADH Daemon — 当前源码导航
 
-ADH Daemon / `adhd` (Node 24 + TypeScript, runs `.ts` directly, no build step). HTTP/WS `8088`; Agent control/bulk use authenticated Device Runtime UDS. App pin: `GET /<package>` and `POST /<package>/mcp`.
+Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP 共用操作层；目标执行仅走认证 Device/Runtime。
 
-`version.ts` reads the Host package version for health and MCP initialization; diagnostic report format
-version stays independent and includes `hostVersion`. `tools/check_release_versions.mjs` fences bundle source versions.
+## 入口与协调
 
-## P2 human workbench (2026-11-16)
+| 位置 | 职责 |
+|---|---|
+| index.ts、http/router.ts、http/routes_*.ts | 启动与 HTTP/WS 适配，不是第二套业务 |
+| mcp.ts、cli.ts | MCP 目录与 CLI 客户端 |
+| operation_host.ts、operation_registry.ts、execution_context.ts | 操作身份、版本、控制权、未知结果和执行证据 |
+| devices.ts、device_host.ts、device_bridge.ts、transport/ | Device 身份、连接和 USB/LAN 适配 |
+| runtime_gateway.ts、runtime_event_receiver.ts、runtime_event_store.ts | Runtime 路由、独立 bulk、有界接收与原子事件/缺口/游标持久化 |
 
-`http/request_body.ts`区分8 MiB控制请求与64 MiB产物分析/任务信封；REST、普通/包固定MCP
-统一入口。`http/response_error.ts`负责有界排空后的413响应。`operations.ts`将64 MiB内结果
-完整持久化，`operation_host.ts`对旧/超限omitted明确返回错误，保留执行状态且不重放。
-实测范围见[大产物验收](../../docs/LARGE_ARTIFACT_ACCEPTANCE_2026-11-17.md)。
+## 领域操作：直接导入所属模块
 
-## P5 Host Hook plans (2026-11-16)
+| 模块 | 唯一职责 |
+|---|---|
+| runtime_commands.ts | sendCmd、agentCmd、目标选择与命令进度；无 TCP/ADB 降级 |
+| runtime_discovery.ts | 只读发现和接收器挂接，不隐式安装 Hook |
+| memory_service.ts | 有界内存读、确认写入、会话撤销 |
+| startup_hooks.ts | 显式启动策略与延后扩宽 |
+| capture_service.ts | 采集控制、接收器生命周期、已提交记录投影 |
+| artifact_service.ts | 缓冲区/流式产物持久化与显式维护 |
+| dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
+| unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
+| root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖 |
 
-- P5 real Android follow-up: explicit `devices connect usbMode=stdio` uses the same RPC/identity/ledger on a root byte stream when SELinux denies adbd-to-su UDS forward. `transport/adb_device.ts` negotiates raw transport before authentication, never falls back or replays. See [P5_ANDROID_ACCEPTANCE.md](../../docs/P5_ANDROID_ACCEPTANCE.md).
+service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。旧 hello 自动 pre-arm、startup 配置和沙盒专属自动挂钩已删除；自动化使用显式当前 Hook plan。
 
-- `hook_plans.ts` owns immutable JSON plan versions, library CAS, explicit target preflight, coordinated steps/receipts and ownership-checked undo. `hook_plan_host.ts` dispatches the same actions for MCP, REST and published Python CLI. No hello/settings auto-install.
-- Device early cache and reversible scope migration use the P3/P4 verified device RPC, never legacy target identity inference or ADB fallback. See [P5_HOOK_PLANS.md](../../docs/P5_HOOK_PLANS.md).
+## 状态所有权
 
-## P2 human workbench details
+| 模块 | 持有内容 |
+|---|---|
+| host_environment.ts / host_types.ts | 路径、日志 / Host 记录类型 |
+| session_store.ts | Session、命令 ID、会话归属 |
+| host_settings.ts | 配置与逐包采集选择 |
+| artifact_store.ts | 产物元数据、来源恢复、显式保留规划 |
+| event_store.ts | Host 事件和序列 |
+| capture_model.ts | 分类与显示投影，不依赖可变采集存储 |
+| capture_store.ts | 记录、历史、保留、健康计数 |
+| live_events.ts / http_body.ts | 有界 WS 发布 / HTTP 请求体单次有界读取 |
+| state.ts | 仅恢复、Session 维护与状态汇总组合；叶模块不得反向依赖 |
 
-- Task get includes revision, resources and operation counts. CLI / MCP task controls can use `_operation.expectedTaskRevision`. Filtered lists expose independent task and operation pagination. Intent-key get looks up a previously submitted operation.
-- `execution_context.ts` assigns bounded effect IDs so concurrent dispatch/acknowledgement pairs remain correct; `operations.ts` persists up to 64 metadata-only effect rows and omission counts. New operation timestamps are factual; missing legacy data stays missing. Do not include payloads/keys or turn an acknowledgement into proof of target success.
-- UI is validated against a synthetic loopback Host, never the active service. Worktree isolation protects dynamically served static assets too. See [`docs/P2_WORKBENCH.md`](../../docs/P2_WORKBENCH.md).
+根 shared/ 的 capture_boards.ts、crypto_view.ts 供浏览器与 Host 共用，保留单份纯实现；面板不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
 
-## P1 execution / durable tasks / operator control (2026-11-16)
+## 验证
 
-- `operation_registry.ts` classifies effects/resources for MCP and REST; `operation_host.ts` resolves target generations and shared API responses. `operations.ts` owns versions, scheduling, idempotency, cancellation, deadline/unknown/recovery and takeover. `task_store.ts` is an authoritative SQLite ledger, never a rebuildable cache.
-- `execution_context.ts` carries checkpoints and dispatch/acknowledgement across async boundaries into agent/ADB/file mutations. Delayed automatic policy is epoch-bound. Never silently refresh an old AI request after conflict.
-- See [`docs/P1_OPERATIONS.md`](../../docs/P1_OPERATIONS.md) for states, migration, API, limits and isolation boundaries. Plain reads stay compatible; legacy unversioned writes fail closed. `initializeOperations()` is explicit at boot, not import-time.
-
-## P0 Host lifecycle / shared settings (2026-11-16)
-
-- `storage.ts`: pure path resolution; explicit ADH_DATA_DIR isolates captures too; optional ADH_CAPTURES_DIR for legacy layouts. Atomic settings/text writes use temporary files, fsync and rename.
-- `host_lifecycle.ts`: index.ts explicitly initializes recovery before listening. state/MCP imports do not create directories, load history, clean data or open the DEX SQLite cache. Recovery is idempotent and does not rewrite provenance sidecars.
-- `settings_service.ts` serializes saving and applying Host defaults and per-app algorithm choices. The panel uses `GET` and `POST /api/capture/families` to read a package and change one switch. `settings.json` keeps complete selections by package, including all-off selections. The Host defaults apply to packages without a selection, and Host settings import/export retains the legacy shape.
-- App settings dispatch to sessions with the selected package. Reconnect uses the saved selection through the existing operation coordinator. Sessions with an open Hook plan retain its policy. Persistence failures leave memory and sessions untouched, and runtime failures include the per-session results.
-- `maintenance.ts`: explicit preview/confirmed retention. No age/size deletion at import, boot, periodic session sweep, settings save, dump write or capture append. Memory views remain bounded; disk maintenance is opt-in through settings(action=maintenance) or /api/maintenance.
-- `scope_list.ts`: re-read and preserve the COMPLETE scope document, replace only packages, stage/rename on device, verify full readback. ScopeIO enables host regression tests without ADB. This does not add cross-writer CAS or change the phone schema.
-
-Behavior, migration and test boundaries: [`docs/P0_HOST_STATE.md`](../../docs/P0_HOST_STATE.md). The 2026-11-16 capability inventory is a historical baseline, not a live source-hash gate.
-
-## Module layout (post-split)
-
-Analysis additions (2026-10-24): `trace_store.ts` drains bounded `qbdi_read` pages into Host JSONL,
-then queries/stats/slices the stored instructions (active-call, instrumented-module coverage).
-`crypto_evidence.ts` verifies explicitly paired bytes, keeps private raw material on disk and returns
-paged fingerprints/provenance. `runtime_diagnostics.ts` reads root procfs without agent RPC;
-`proc_identity.ts` shares exact PID starttime parsing with `root_watch.ts`. MCP owns their adapters.
-`analysis_guide.ts` owns the MCP initialization instructions and five on-demand workflow guides
-(start/writer/crypto/trace/stuck). It is Host-only metadata: no target calls or repository access
-are required to read it. Tool-call templates are not executed; variables must come from live facts.
-`analysis_assist.ts` implements `analysis_guide(action=assess)`: current-session capture references,
-health and at most one bounded read-only hook-status request become a stage, evidence gaps,
-forbidden conclusions, one proposed next call and an identifier checkpoint. No proposal is executed.
-
-| File | Role | Imports |
-|---|---|---|
-| `config.ts` | **Process configuration.** ADH port env vars plus Host LAN/local Web UI URL discovery. | node only |
-| `scope_list.ts` | **Phone scope list + adb reverse.** The web switcher reads `/data/adb/adh/scope.json` and launcher labels through adb. `ensureAdbReverse` puts `tcp:8761` and `tcp:8088` back after a USB drop so an already-injected process can dial the host again. | node only |
-| `sandbox_fs.ts` | **App sandbox listing without a live process.** `listSandboxDir` / `readSandboxFile` read `/data/data/<package>` (and the `/data/user/<id>/` path it resolves to) through `adb` + `su`. Paths are confined to that package before anything is sent. The web file panel calls `/api/fs/list?package=` and `/api/fs/read` with `package`; a request that only has `session` still goes through the agent in `fs_browse.ts`. | node only |
-| `state.ts` | **Shared state + leaf helpers.** All registries (`sessions`/`dumps`/`agentSockets`/`pending`), `events`+`recordEvent`, `settings`+`mergeSettings`/`saveSettings`/`configStats`, `AgentSession.caps` (the agent's self-described ops+limits, set from the `caps` frame right after hello), `AgentSession.startupHooks` (the pre-arm that actually ran, with hookIds), `settings.startup` (antiDebug/module/extraTargets/packages/widenAfterMs/widenTargets — the host-side policy applied at hello plus the delayed widening, OFF by default), `readBody` (capped at `MAX_BODY_BYTES` = 8MB; an oversized body rejects with status 413 and the top-level error net answers it), capture store (classification puts `MODULE_LOAD` in the `system` category so the existing views show it), (`captures`/`pushCapture`/`clearCaptureStore`/`captureTimers`/`capStats`/`captureHealth`), plus the pure `filterLiveCaptures(category, session, package)` that `live_captures` shares with `http_exchanges` semantics (a record is attributed by its own package stamp first, so it stays attributable after its process exits), **on-disk artifact store** (`loadArtifactsFromDisk` adopts `captures/` into the `dumps` map at boot, `pruneArtifacts` enforces `settings.artifacts`, `artifactStats`), classification (`hexToPreview`/`categoryOf`/`classify`/`cryptoIdentify`), `captureModules` (reads settings, not a target constant), infra (`wss`/`broadcast`/`log`/`readBody`), framing (`frameJson`/`FRAME_JSON`/`FRAME_MAX`). **Imports nothing from service/mcp/index** (no cycles). | node + ws + `capture_persist.ts` |
-| `capture_persist.ts` | **Package-scoped capture log.** Append/load/trim/clear/export/age-prune `adhd-data/packages/<pkg>/captures.jsonl`. Per-package retain so one app cannot evict another. No daemon state imports. | node:fs only |
-| `scope_list.ts` | Switcher = phone `scope.json` only. `autoArmAllowed(pkg, entry, scope)` is the pure rule (unit-tested): `entry === 'jni_onload'` is a self-load session and always arms; a scope that was never read fails open; otherwise the package must be listed. Keyed on HOW the agent was loaded instead of a special package name, so the daemon holds no target identity. Never merge capture-disk packages into the app list. **Host-side write** (2026-11-12): `readScopeFile` / `mergeScope` / `writeScopePackages` / `packageInstalled` are the AI/operator channel — the file is written through adb+su, read back to prove the write stuck, and the `adb_data_file` label is set explicitly, because a wrong label fails closed (no injection, no visible error). | node only |
-| `service.ts` | **Service layer.** Agent-command transport (`sendCmd`/`agentCmd`/`pickSid`), dump engine (`readMem`/`reconstructSo`/`repairDexHeader`/`dumpRegion`/`dumpBuf`/`dumpBufPath`/`modulesFromMaps`/`dumpAppSo`), capture ops (`setCapture` — the one implementation behind the `capture_start`/`capture_stop` tools: install + a derived `installed===expected` verdict, and stop-that-drains-first —/`startCaptureLoop`/`dumpAllDex` — which now classifies every dex (carrier vs real code) and indexes it in the same pass —/`autoDumpDex`/`applyCaptureEnabled`), artifact retention (`pruneArtifactsAndIndex` — wires the eviction plan to the dex-index row). `capSeq` is service-local (`++`'d in `startCaptureLoop` — can't reassign an imported binding in ESM). **Memory write + undo:** `writeMem` validates the hex/address before sending (a bad request writes nothing), calls the agent's `write`, and remembers the returned `before` bytes per session (bounded, 64 entries); `restoreMem` puts them back and `listWriteUndo` lists what is still restorable — so an operator/AI patches one branch and undoes it with one call, without tracking bytes. `moduleLoads(sid)` decodes the MODULE_LOAD capture records back into `{path,handle,base,size}` so a caller never hex-decodes a capture by hand. **Startup pre-arm:** `applyStartupHooks(sid)` runs on hello (index.ts) BEFORE the capture loop — `autoAntiDebugEnabled` (settings + `ADH_AUTO_ANTIDEBUG` override) and `shouldPreArm(pkg)` (settings.startup.packages whitelist, empty = all) decide whether to install the minimal plan, then `session.startupHooks` carries the hookIds so they are visible and undoable. The plan is `ptrace` only by default: a measured test showed hooking `access`/`faccessat` at hello makes the app's OWN path checks fail during initialization and killed the sandbox within ~0.5 s. Those two are installed LATER by `startupWidenPlan` / `widenStartupHooks` (`startup.widenAfterMs` + `widenTargets`, unref'd timer, once per session) so the app is settled first — verified on device: at hello 1 hook and `access` → ENOENT, 5 s later 3 hooks and `access` → EACCES, process alive. `daemon/test/agent_caps.test.ts` guards the agent capability manifest against the dispatch chain. **`withCaptureSuspended` was removed on 2026-10-01** together with the one-shot probe routes it existed for: it stopped/restarted the persistent hooks so a probe saw a clean GOT slot, and the last probe that needed that (`file_hook_test`) is gone — reintroduce it deliberately if a future call-site tool needs a clean slot, not by accident. | `state.ts`, `dex.ts`, `so_select.ts`, node |
-| `mcp.ts` | **MCP Server (JSON-RPC).** `MCP_TOOLS` registry (single array — **add a tool = add one entry**) + `handleMcp`. AI-first tools: `capabilities` answers with the agent's own hello `caps` (ops + limits) plus the daemon body cap, so a client plans from the running build instead of a document; `memory_write` / `memory_restore` are the write side of `memory_read` with host-kept undo; `module_watch` arms/disarms the MODULE_LOAD broadcast and lists the records; `recipe` runs a named multi-step workflow from `recipes.ts` (one call instead of eight in the right order); `settings` gets/patches the daemon settings (including the `startup` pre-arm policy) so an AI can configure the daemon without dropping to REST. All of them are shared with the REST routes, never a second implementation. Handlers delegate to `service.ts` primitives + `state.ts` reads + DEX/index/analysis layers. | `state.ts`, `service.ts`, `dex.ts`, `dex_index.ts`, `analysis.ts`, `memory.ts`, `syscall_watch.ts`, `recipes.ts` |
-| `recipes.ts` | **Named multi-step workflows.** The primitives answer "what CAN I do"; a recipe answers "do the thing": `triage` (caps, maps, dex files, a capture window with module-load watch, detection summary, capture counts), `capture_window` (arm capture, optionally run ONE caller-supplied Java method as the trigger, wait, digest), `http_capture` (arm TLS, optionally trigger, drain, pair plaintext into whole HTTP exchanges), `anti_debug` (plan without `confirm:true`; with it, neutralizes ptrace/access/faccessat return+errno and returns the hookIds, `undoHookIds` removes a previous run), `unpack` (cold start + every dex into a bundle). Every step reports `ok`/`ms`/`error` and a failed step does not abort the rest, so a partial answer stays usable; steps return small summaries, never raw agent replies. Recipes orchestrate only — no new agent capability is invented here. Unit-tested (`test/recipes.test.ts`). | `state.ts`, `service.ts`, `detect.ts`, `http_exchange.ts` |
-| `error_codes.ts` | **Machine-readable failure classes.** `classifyError`/`errorPayload` map every tool failure (thrown or returned as `{ok:false}`) to BAD_ARG / NO_SESSION / SESSION_OFFLINE / AGENT_TIMEOUT / UNSUPPORTED_OP / TARGET_CRASHED / CAPTURE_LOSS / HELPER_MISSING / DEVICE_UNAVAILABLE / UNKNOWN, so a client can branch instead of parsing prose. | — |
-| `app_analyze.ts` | **"Analyze this app" in one call.** Given only a package name it adds the package to the injection allowlist when needed (reported as `scopeAdded`), cold-starts it, waits for the Zygisk-injected agent, then runs `triage` plus optional `unpack` / `http_capture`. It owns the part BEFORE a session exists (recipes take a session). Every phase reports `ok`/detail/`error`; one failed phase does not discard the others. Unit-tested (`test/app_analyze.test.ts`: merge rules, main-process pick, refusal before adb). | `app_launch.ts`, `dump_inventory.ts`, `recipes.ts`, `scope_list.ts`, `service.ts` |
-| `http/router.ts` | **REST composition and first-match dispatch.** Creates request context, concatenates route domains in stable order, then `/<package>` dashboard + `POST /<package>/mcp` pin, then 404. | `http/routes_*.ts`, `mcp.ts` |
-| `http/routes_system.ts` | Health, MCP, captures/events, settings, destructive data lifecycle, diagnostics, agent registry, `/wechat-follow.png`, `/raven.svg`/`/raven.png`/`/favicon.ico`, and `/api/mcp/config` (the three-block MCP onboarding the Web panel renders: install / connect / config, built by `mcp_onboarding.ts` from the request's own Host so a LAN browser and a loopback shell each get an address that works) | `config.ts`, `mcp_onboarding.ts`, `state.ts`, `service.ts`, `mcp.ts` | — also serves `GET /api/backends` (injection-backend matrix: sessions by entry + Zygisk pointers; read-only; this route does not shell out to adb). |
-| `http/routes_runtime.ts` | Live agent execution routes: maps, object/JNI/ART, hook/trace, filesystem, memory, trigger, and unpack commands. | `state.ts`, `service.ts`, `memory.ts`, `syscall_watch.ts` |
-| `http/routes_analysis.ts` | Host native/DEX analysis, module reconstruction, dump download, and dashboard routes. | `state.ts`, `service.ts`, `dex.ts`, `dex_index.ts`, `analysis.ts` |
-| `index.ts` | **Boot + agent-TCP frame decode only.** Owns `agentServer`/`httpServer`/WS upgrade/listen/SIGINT and delegates HTTP requests to `http/router.ts`. | `config.ts`, `state.ts`, `service.ts`, `http/router.ts` |
-| `cli.ts` | **`adh` CLI — the operator's command line, and a CLIENT only.** `doctor` (daemon health + flashed-agent-vs-source version pairing + backends), `target` (resolve ONE agent and report its live facts), `unpack` (one-shot `dump_all_dex` + per-dex classification + optional save). Every subcommand is HTTP against `adhd`, so it works against a remote daemon; it imports **only `config.ts`** and nothing imports it. It exists because the "find the online agent for a package and pick its session" block had been hand-copied into 76 `tools/verify_*.sh` scripts and re-derived in every investigation — that block now has one implementation. Flags are declared **per command**, an unknown/misplaced one is a usage error, and both `test/cli_args.test.ts` (declared ⇒ consumed) and `tools/verify_v100_adh_cli.sh` (declared ⇒ observable effect) fail if a flag is accepted and ignored. Exit codes reuse the gate's three states: `0 ok / 1 fail / 2 usage / 3 unavailable` (= SKIP). **Do not add an `mcp` subcommand here**: the product's MCP gateway is the published `adh` CLI (`adh-cli`, PyPI `android-decrypt-hub`); a same-named subcommand with different semantics in this dev CLI shadowed it once already. | `config.ts` |
-| `mcp_onboarding.ts` | **The MCP onboarding payload's single source — three blocks, matching the iOS panel.** `mcpOnboarding(base, {package})` → `note` ("仅限可信网络"), `install` (`pip install android-decrypt-hub`), `connect` (`adh connect host[:port][/package]`), `config` (the `mcpServers` block: `command` = `adh`, `args` = `["mcp"]`). The Web panel renders exactly this; nothing else invents a command, and the panel's hard-coded default block is asserted byte-identical in `test/mcp_onboarding.test.ts`. Why stdio: `adh mcp` proxies `POST /mcp`, and the CLI's README forbids pointing a client at HTTP `/mcp` directly — two earlier versions of this panel did exactly that (raw endpoint + JSON-RPC, then per-client `--transport` commands). Pure functions (`adhConnectTarget`, `adhClientConfig`, `isValidPackage`, `baseFromHost`). A pinned package only rewrites the `connect` target (`adh mcp` reads the saved address, so the config cannot depend on it). | — |
-| `artifacts.ts` | **Pure artifact-store policy** (no state, no fs): `artifactKindOf` maps an on-disk filename to its kind, `planArtifactEviction` decides what to reclaim (over-age first, then oldest-first to the byte budget; `protectSha` spares the artifact just written; an unreadable mtime is kept, not assumed ancient). Unit-tested directly — `state.ts` owns the store, this owns the decisions. | — |
-| `so_select.ts` | **Pure app-SO selection.** `appOwnedSoModules` keeps loaded `.so` files whose path is under the selected package and drops system/apex libraries plus `libadh_agent.so`. Callers: `dumpAppSo` and `detect.ts`. | — |
-| `detect.ts` | **Detection checklist (module V).** Pure `summarizeDetection` turns ptrace/access/faccessat/property lines, detection-shaped open paths, and the named Java detection hooks into debug/root/signature/emulator/integrity counts. `selectDetectModules` picks this app's libraries that import those libc symbols. `planDetectModules` / `armDetectJava` are the live shells (maps + got_enum, and confirm-gated Java hooks). REST `GET /api/detect/summary` and MCP `detect_summary` / `detect_modules` / `detect_java` call the same functions. | `state.ts`, `service.ts`, `so_select.ts` |
-| `dump_inventory.ts` | **Pure dump-page decisions.** `contiguousReadable`; `packageSoDirs` (mapped parents + private `lib/`/`files/`); `preferMainProcess`. | — |
-| `maps_query.ts` | **Maps filtering + address resolution.** `queryMaps` turns the agent's 2000-5000-line maps reply into a filtered, paginated view (path substring / perm / exec / anon / size / limit) with `total`/`matched`/`returned`/`truncated`, and `resolveAddress` answers "which segment is this address in and what is its module-relative file offset". Added 2026-11-12 from a real VMP case where the decrypted copy was dumped from the wrong segment. | — |
-| `zip_store.ts` | Stored (no compression) ZIP builder for unpack bundles. | node:zlib |
-| `hpack.ts` | **HPACK decoder** (RFC 7541). One dynamic table per direction; static table and Huffman codes are the RFC tables. Used only by `http2.ts`. Unit-tested (`test/hpack.test.ts`, C.4.1 then C.4.2). | — |
-| `http2.ts` | **HTTP/2 frames → whole messages.** Strips the client preface, walks DATA/HEADERS/CONTINUATION, decodes header blocks in order. Server push updates the table and is not listed as its own request. | `hpack.ts` |
-| `http_exchange.ts` | **Whole HTTP requests from TLS plaintext.** Pure `assembleHttpExchanges`: group `SSL_read`/`SSL_write` by session + SSL* (`conn`), concatenate each direction. HTTP/1.1 splits on Content-Length or chunked and pairs in order. HTTP/2 pairs by stream id. gzip/deflate/br are decoded here. Records without `conn` are counted and left unpaired. REST `GET /api/http/exchanges` and MCP `http_exchanges` both call it. Unit-tested (`test/http_exchange.test.ts`). | `http2.ts` |
-| `flow.ts` | **Network↔crypto correlation.** The join used to be computed inline in the `/api/flow/watch` handler next to a one-shot agent op that hardcoded the target's `run()` trigger; both are gone (2026-10-01) and the join moved here: pure `correlateFlow(records)` (same thread + `WINDOW_NS` window, `asciiOf` shaping for both sides, an explicit `reason` when the result is empty and a `caveat` on every reply saying this is co-occurrence, NOT the deterministic content-hash join WS-I still owes), plus the thin `flowCorrelate(session)` shell that reads the capture store and attaches `storeLossNote`. Backs the MCP tool `flow_correlate`. Unit-tested (`test/flow.test.ts`), including a cross-thread negative case and the window boundary. Also owns the two payload renderings: `asciiOf` (lossy — non-printables become `.`, fine to READ, useless to PARSE) and `b64Of` (byte-exact, what `live_captures {encoding:"b64"}` hands a consumer that re-frames HTTP and gunzips). | `state.ts` (reads) |
-| `dex.ts` | Pure DEX parser/rebuilder plus proto/field/code analysis (`parseDex`/`analyzeDexCode`/`searchDex`/`extractMethodCode`/`invokeXref`/`cryptoScan`/`analyzeCoverage`/`rebuildStandardDex`/`recoverFromSnapshots`/`stripMethodCode`). No daemon state. | — |
-| `dex_index.ts` | WS-F persistent SQLite index keyed by DEX SHA/size/parser version: strings and callers, fields and read/write sites, methods, call edges, and `Class.forName` targets. | `state.ts`, `dex.ts`, node:sqlite |
-| `analysis.ts` | Host-side ELF analysis shelling out to NDK llvm tools (`analyzeSo`/`cryptoConstScan`/`svcScan`/`disasmSo`/`OBJDUMP`). Also exports `CRYPTO_CONSTS` (the standard constant table) so `crypto_variants.ts` reuses one copy instead of keeping a second. `analyzeSo` is **paged**: `maxStrings`/`stringsOffset`/`minLen`/`maxStringChars` with `stringsTotal`/`nextOffset`/`longStrings`/`scanCapped` in the reply, because an unpaged string dump of a 1.6 MB obfuscated library was ~19 MB of context. | — |
-| `dalvik.ts` | **Dalvik disassembly without a hand-kept opcode table.** Finds the SDK's `dexdump` (env `ADH_DEXDUMP` → `build-tools/<highest version>` → ''), runs `-d` with stdout redirected through an inherited fd (this build-tools' `-o` is broken on Windows), and streams the text into `DexdumpParser` so only the matching methods are kept (`maxMethods`) with a per-body `maxInsns` cap and `insnsTruncated`. `parseDexdump` is the same parser over a string, so the format contract is unit-tested without the SDK. Missing tool or a stale dex header is an explicit `available:false` + reason, never a guessed decode. | node only |
-| `crypto_view.ts` | **加解密 list row.** Pure `cryptoView`: concrete algorithm name, direction, input→output size, hook, key mark, truncation. Vague native labels (`摘要 Digest`) become `摘要 · 未识别` plus the hook. Init-only records set `show:false`. Unit-tested (`test/crypto_view.test.ts`). | — |
-| `crypto_variants.ts` | **Structural crypto identification** (`scanCryptoVariants`), the answer to "the app changed the algorithm". `cryptoConstScan` looks for the STANDARD bytes of a standard algorithm, so a target that implements MD5/base64/CRC itself and perturbs it matches nothing — and the runtime capture path (which names a capture after the library function called) sees nothing either, i.e. both layers go blind at once. This module keys on the parts a mutation leaves intact (MD5: the K table anchors while the IV is rewritten; SHA1: the opposite, the IV anchors while the round constants are rewritten), reports `standard` vs `variant` **with the missing companion as evidence**, finds base64 alphabets by SHAPE (64 distinct chars from the vocabulary, isolated) and counts the substitution drift, and states its own blind spots in `limits` (runtime-generated tables; a mutation that rewrites the anchor too). Verified against compiled fixtures carrying the mutations a reference sample repo actually ships — see `tools/verify_v101_crypto_variants.sh`. Pure: no state, no fs. | — |
-| `capstone.ts` | Pure host-side raw-byte AArch64 disassembly through Capstone 5 (WASM); no daemon state. | `capstone-wasm` |
-| `memory.ts` | Live memory helpers combining agent `read` with host-side Capstone (`liveDisasm`, module+offset resolution). | `service.ts`, `capstone.ts` |
-| `native_hook_args.ts` | Shared native-hook install payload: `normalizeThrottleMs` and `parseMemWindows` (hit-time `auto` / `x0:64` / `x0+16:32`, caps aligned with `ADH_MEM_WIN_*`). `auto` is canonicalized to `auto`. `memCapturePreview` turns a `NATIVE_HOOK_MEM` payload into the line the capture list shows. A bad window throws so the hook is not installed without its copy. | — |
-| `native_look.ts` | **One native observation.** `arm` stands at a function (`mem` defaults to `auto`), `read` joins the newest `NATIVE_HOOK` and `NATIVE_HOOK_MEM` for that hookId and reports `retained.total`. `seq` or `beforeSeq`+`limit` reads an older retained hit. `stop` soft-unhooks so the address can be armed again. Pure `joinNativeLook` / `selectNativeLook` are unit-tested. | `state.ts`, `service.ts`, `native_hook_args.ts` |
-| `native_hook_all.ts` | Batch native hooking by exported-symbol pattern: parses the module dump with `parseDynSymbols`, filters exported FUNCTIONS by prefix/contains/exact (deterministic address order, optional exclude), installs inline hooks up to the 16-slot ceiling and reports matched vs installed plus per-symbol failures; `nativeUnhookAll` removes exactly the given ids. Pure `selectExportSymbols` is unit-tested. | `service.ts`, `module_symbols.ts`, `backtrace.ts` |
-| `java_trace.ts` | Class-level Java tracing in three phases (start = hook_all and keep the hooks, digest = drain + group JAVA_HOOK events per method with a timeline and caller histogram, stop = unhook exactly those ids). Pure `digestJavaTrace` is unit-tested. | `state.ts`, `service.ts` |
-| `oracle.ts` | **Controlled invocation + differential harness** (the primitive that turns "unknown parameter" into a small search space without target knowledge). `record` calls a facade once via the DETACHED java_call (a blocking method parks one thread, not the session) and keeps its arguments as a reusable template; `extract` names the observed value by path and a JSON-looking string is parsed while walking (`result[0].b5` works for a facade returning a JSON string); `replay` re-runs the template with patches applied to the RECORDED arguments (byte payloads stay `{$bytesHex}`, so `[1][0].$bytesHex` is an ordinary path); `diff` runs one replay per variant and returns the dependency matrix (`sensitive` = single-field patches that moved the value, `insensitive` = those that never did; multi-patch variants are not used for attribution). Pure `getPath`/`setPath`/`summarizeDiff` are unit-tested. | `service.ts` (agentCmd) |
-| `syscall_trace.ts` | Three-phase syscall tracing (start = syscall_watch + build the `expected {hookId: nr}` map from its response, digest = shared-drain + syscall_digest, stop = unhook exactly those ids). Keeps the attribution honest end to end and never does an implicit unhook-all. `syscall_trace.test.ts` covers the assembly with injected deps. | `syscall_watch.ts`, `syscall_digest.ts`, `native_hook_all.ts` |
-| `syscall_digest.ts` | Groups watched syscall hits (NATIVE_HOOK events with x8 + the at-hit caller chain) by (syscall number, first caller frame outside libc) with counts/window/tids, and reports runtime-vs-attributed x8 mismatches. Pure `digestSyscallSamples` is unit-tested; `syscallDigest()` reads the capture store and symbolizes the caller frames. | `state.ts`, `module_symbols.ts` |
-| `trace_digest.ts` | Turns a QBDI instruction stream into an analyst-readable digest (pure `digestTrace`: loops by back-edge target, call targets, memory access shapes, materialised constants with crypto magics flagged, branch shape, hottest instructions) and `traceDigest()` runs `qbdi_trace` + symbolizes call targets and hot addresses through `module_symbols.ts`. Unit-tested without a device. | `service.ts`, `module_symbols.ts` |
-| `module_symbols.ts` | Shared address -> module + dynamic symbol resolution (maps region containment, PT_DYNAMIC dynsym, archive-mapped detection) used by `backtrace.ts`, `trace_digest.ts`, `syscall_digest.ts` and `native_hook_all.ts`. It also owns the opposite direction for `native_symbols`: `moduleSymbols(session, {module,kind,contains,limit,offset})` resolves the module against the live maps (`resolveModule`: exact name → exact path → path tail → unambiguous substring, and an AMBIGUOUS selector throws with the candidates instead of picking one), dumps it with `reconstructSo` and parses it with `parseDynSymbols` — the same chain `native_hook_all` uses, so a listed symbol is a hookable one. Pure `pageModuleSymbols` does the filter + page (filters match the whole table, `total` is the match count, `returned` the page, `nextOffset` null at the end; `limit` clamped to 1..5000 so no call can dump a table unpaged). A library mapped out of an archive is reported `symbolSource='archive-mapped'` with ZERO symbols and no dump attempted — there is no standalone ELF image to read. **Symbol parsing is Host work: there is no agent op for it** (adding one would fail `agent_caps.test.ts` and the v87 red line). | `service.ts`, `backtrace.ts`, `num.ts` |
-| `backtrace.ts` | Hook-hit caller backtrace: prefers the at-hit chain the agent captured (x30 + the x29 walk, opt-in per hook via `native_hook backtrace:true`) and falls back to a live x29 walk for explicit fp/lr. Resolves each frame by its containing maps region (min/max path matching mis-attributed sandbox frames to base.apk) and symbolizes through PT_DYNAMIC (`parseDynSymbols`/`symbolize`, works on memory reconstructions where the section table is gone). Honest stops: unmapped return address, unreadable stack, fp outside a writable mapping, non-ascending chain; archive-mapped libs report `symbolSource=archive-mapped` instead of guessing names. | `state.ts`, `service.ts` |
-| `syscall_watch.ts` | Host-orchestrated `svc #0` watch: reconstruct module + `svcScan` + per-site **static attribution** (`attributeSite` decodes the MOV that materialises x8; note JS bitwise AND is signed, so every masked compare is `>>> 0`) + name/number filtering + per-site `native_hook`; events carry x8 as the runtime syscall number. `libc.so` is the main target since app code reaches the kernel through its stubs. Also exports `parseSyscallToken`/`syscallName` for `native_syscall_scan` and the unit test. | `service.ts`, `analysis.ts` |
-**Import graph is one-directional**: `state ← service ← mcp/http/index`; `dex_index` depends only on `state` + pure `dex`; `service` also imports `dex_index` (to drop an index row when retention deletes its dex — `dex_index` does not import `service`, so no cycle); `artifacts` stays pure; `analysis` and `capstone` stay pure; `memory` depends on `service` + `capstone`; `syscall_watch` depends on `service` + `analysis`. No circular refs.
-
-## Why the split (was: one 1585-line `index.ts`)
-
-Adding a crypto hook once meant reading the whole file; the REST surface was inline `if(pathname===)` blocks. State, service, MCP, and the three HTTP route domains are now separate, while `router.ts` preserves one ordered table and one matching implementation.
-
-## Adding a new capability
-
-`root_watch.ts` owns the optional external-root perf collector: build/upload/self-test, explicit
-session PID/UID and existing-TID checks, bounded child lifetime, raw files under
-`ADH_DATA_DIR/root-watch/`, and paged GPR/kernel-stack queries. It imports no agent transport or
-device analysis. `tools/native/root_watch.c` only records kernel samples; it never replays target
-functions or reads a target heap asynchronously. The device acceptance drives the real sandbox
-through the existing daemon and serves the new MCP handler over an isolated HTTP listener.
-
-- **MCP tool**: add one `{ name, description, inputSchema, handler }` to `MCP_TOOLS` in `mcp.ts`. Handler calls `agentCmd`/`dumpBuf`/`dumpRegion`/… from `service.ts`. Done — `tools/list` + `tools/call` pick it up automatically.
-- **REST route**: add one table entry to the owning `http/routes_*.ts` domain. Preserve domain composition order in `http/router.ts` when paths overlap.
-- **Agent command op**: handled in the agent C `command_loop` (Phase 3 — table-driven after refactor).
-- **CLI subcommand**: add one entry to `COMMANDS` in `cli.ts` (its own flags + `handlerFlags`). Two guards
-  then apply automatically: `test/cli_args.test.ts` fails if a declared flag is not in `handlerFlags`, and
-  `tools/verify_v100_adh_cli.sh` fails unless every declared flag has an observable effect. Never add a
-  flag to the shared set "for later" — an accepted-but-ignored flag is how this kind of tool lies.
-- **MCP onboarding text**: edit `mcp_onboarding.ts` (the three blocks). If you touch the `config`
-  block, update the default `<pre id="mcpConfig">` in `public/index.html` in the same change — the unit
-  test compares them byte-for-byte. Do not put an HTTP endpoint into a client config: clients speak
-  stdio, `adh mcp` is the bridge (see the `adh-cli` README). Keep the panel terse; the iOS counterpart
-  is the reference shape (安装 / 连接 / 配置).
-
-## Known flake (pre-existing, in `service.ts` reconstructSo path)
-
-`verify_v08_disasm`/`verify_v08_analyze` intermittently report `exports=0` on the memory-reconstructed `.so`: `readMem` breaks early on a short first chunk (`service.ts` `readMem`), truncating a PT_LOAD and dropping the dynamic segment. Passes on re-run. Fix candidate: read each PT_LOAD segment boundary precisely rather than assuming contiguous.
-
-### backends.ts (module W)
-
-Shared injection-backend matrix: `backendMatrix()` (sessions by entry + Zygisk pointers) and `classifySession()` (zygisk / self_load from the agent's maps). Frida Gadget is not advertised. Used by REST `GET /api/backends` and MCP `backends`.
-
-### root_watch 内存时序
-
-`projectRootSample` 优先使用同条 perf 记录的用户栈解析 `mem`，所有指针跳与目标字节均在快照范围内时才标 `snapshotConsistent:true`。其他窗口保留异步进程读数并标 `false`。不能把 collector 处理记录时读到的堆值当作事件时刻状态。回归测试覆盖已经变化的栈、部分栈、堆指针和带偏移的指针链。
-
-### P3 设备域
-
-`devices.ts` 持久保存安装身份并管理临时连接，`device_protocol.ts` 提供 adh.device/1 codec/签名与预算，`transport/adb_device.ts` 只负责显式发现、固定 ADB transport、USB bootstrap 和自有 forward。`device_host.ts` 延迟初始化；MCP devices / `http/routes_devices.ts` 共用它与 operation_registry。`operations.ts` 的 device:UUID 范围不等于旧 target session；二者未关联时保守互斥，人类持有与 unknown 都不能跨边界绕过。见 docs/P3_DEVICE_DOMAIN.md。不要把 legacy agent 的 serial 或 Host 上唯一设备当成已验证身份。
-
-### P4 LAN 与对账
-
-`transport/device_transport.ts` 抽象认证流，`lan_device.ts` 强制 TLS/SPKI 固定与客户端挑战证明，不导入 ADB。`device_client_identity.ts` 在显式 pair 时排他发布持久密钥，禁止自动轮换；私钥不进入任务或设备缓存。`device_host.ts` 的 reconcile 校验操作归属/完整结果集合，再由 operations 保存独立证据文件，原终态和控制隔离保留。operation_registry 静态区分 connectionOnly/securityOnly，恢复与安全收缩不能变成普通设备写入；给旧工具/路由添加设备/LAN 选择会明确 unsupported。工作台显示最近对账及多个 unknown，元数据版本变化清除人工确认。详见 docs/P4_LAN_AUTH.md；LAN 发现仅列已知端点，不扫描。
-
-### P5 最终沙盒验收补充（2026-11-16）
-
-`transport/stdio_armor.ts` 是 USB stdio/2 的有界 Base64 外层编解码；内层仍为 device_protocol.ts 的 adh.device/1 帧，认证、身份和账本不变。adb_device.ts 只接受设备明确声明的 stdioVersion=2，不回退或重放。对应回归是 stdio_armor.test.ts 和通过正式 Kotlin codec 的 device_stdio.test.ts。
-
-## 2026-11-28 current-only transport
-
-`service.sendCmd` accepts only `AgentSession.route.kind=device-runtime`; `index.ts` has no Agent TCP listener or reverse keepalive. `app_launch`, `scope_list`, `app_catalog`, `package_icon`, `sandbox_fs`, diagnostics and root-watch use Device capabilities without a Host shell fallback. The Vue panel is the only web implementation; retired standalone workbench assets/routes and TCP mock fixtures are deleted. Historical capture provenance remains readable but is never a command route.
+daemon 内运行 npm run typecheck、npm test。architecture_boundaries.test.ts 检查源码边界和静态循环；执行测试另行覆盖协议、授权、数据与持久化，静态门禁不替代执行。
+真实 CLI 互通设置 ADH_CLI_SOURCE 为 adh-cli/src；Kotlin 夹具用 device 的 :daemon:writeDeviceRpcFixtureClasspath 构建。本机可用的验证前提应补齐，不把 SKIP 当 PASS。

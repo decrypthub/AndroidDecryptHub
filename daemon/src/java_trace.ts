@@ -7,8 +7,9 @@
 //   digest -> drain the agent ring THROUGH drainSession (the drain is pop-semantics: only the code
 //             that ingests the records into the local store may send it) and digest those hook ids
 //   stop   -> unhook exactly those ids; id 0 would mean "all hooks" and is refused
-import { captures as stateCaptures, capStats, storeLossNote } from './state.ts';
-import { sendCmd as serviceSendCmd, drainSession as serviceDrainSession } from './service.ts';
+import {captures as stateCaptures, capStats, storeLossNote} from "./capture_store.ts";
+import {sendCmd as serviceSendCmd} from "./runtime_commands.ts";
+import {drainSession as serviceDrainSession} from "./capture_service.ts";
 import { ringNote, type RingHealth } from './syscall_digest.ts';
 
 export interface JavaTraceSample {

@@ -1,6 +1,6 @@
 // Bounded artifact JSON inputs. Control/config requests retain their 8 MiB limit.
 import type {IncomingMessage} from 'node:http';
-import {readBody,MAX_BODY_BYTES} from '../state.ts';
+import {readBody, MAX_BODY_BYTES} from "../http_body.ts";
 
 export const ARTIFACT_BODY_BYTES=64*1024*1024;
 const artifactPaths=new Set([

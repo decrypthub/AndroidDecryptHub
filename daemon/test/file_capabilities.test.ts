@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {Duplex} from 'node:stream';
 import {join} from 'node:path';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {Devices} from '../src/devices.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device.ts';

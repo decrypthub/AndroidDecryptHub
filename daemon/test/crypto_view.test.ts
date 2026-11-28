@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cryptoView, javaHook, readablePreview } from '../src/crypto_view.ts';
+import {cryptoView, javaHook, readablePreview} from "../../shared/crypto_view.ts";
 
 const hex = (text: string) => Buffer.from(text, 'utf8').toString('hex');
 

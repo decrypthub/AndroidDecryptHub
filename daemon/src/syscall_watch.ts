@@ -3,7 +3,8 @@
 // then asks the native-hook manager to inline-hook those exact addresses. NATIVE_HOOK
 // events carry x0-x8; for a syscall site x8 is the syscall number.
 import { svcScan } from './analysis.ts';
-import { modulesFromMaps, reconstructSo, sendCmd } from './service.ts';
+import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
+import {sendCmd} from "./runtime_commands.ts";
 import { resolveModule } from './memory.ts';   // one strict module-name resolution for the whole daemon
 import { nativeHookInstallPayload, normalizeThrottleMs } from './native_hook_args.ts';
 

@@ -71,7 +71,7 @@ class AgentBulkTest {
         var error: Throwable? = null
         val bulk = Thread { try { f.read(target) } catch (caught: Throwable) { error = caught } }
         bulk.start(); assertTrue(started.await(1, TimeUnit.SECONDS))
-        val writer = Thread { f.operations.write("host.set", JSONObject(), "while-bulk", 0, f.principal, 1000); written.countDown() }
+        val writer = Thread { f.operations.write("certificates.put", JSONObject(), "while-bulk", 0, f.principal, 1000); written.countDown() }
         writer.start(); assertTrue("bulk must leave writer/control capacity", written.await(500, TimeUnit.MILLISECONDS))
         File(f.dir, "scope.json").writeText("""{"version":2,"packages":[]}""")
         release.countDown(); bulk.join(2000); writer.join(2000)

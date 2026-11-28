@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { MCP_TOOLS } from '../src/mcp.ts';
-import { captures, capStats } from '../src/state.ts';
+import {captures, capStats} from "../src/capture_store.ts";
 const handler=MCP_TOOLS.find(t=>t.name==='crypto_evidence')!.handler;
 const sid='synthetic-mcp-evidence-adapter';
 const id=900000001;

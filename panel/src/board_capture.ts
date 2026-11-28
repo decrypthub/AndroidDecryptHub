@@ -1,5 +1,5 @@
 import {getCaptureControls,writeCaptureControls,type CaptureControlsView} from './api';
-import {BOARD_FEATURES,type CaptureBoard} from '../../daemon/src/capture_boards';
+import {BOARD_FEATURES,type CaptureBoard} from '../../shared/capture_boards';
 interface BoardTarget{serial?:string;deviceId?:string;connectionId?:string;package:string;kind:CaptureBoard;sessions:string[]}
 interface Dependencies{read:typeof getCaptureControls;write:typeof writeCaptureControls}
 /** Freeze the whole selected APP's online process set. Never guess or replay a new process. */

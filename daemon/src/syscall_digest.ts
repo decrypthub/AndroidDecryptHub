@@ -5,8 +5,9 @@
 // function collects this fingerprint, and how often". This module groups the events by
 // (syscall number, caller symbol) and keeps the runtime x8 next to the statically attributed number,
 // so a wrong attribution shows up as a mismatch instead of silently mislabelling the hook.
-import { captures, capStats, captureStoreStats, storeLossNote } from './state.ts';
-import { sendCmd, drainSession } from './service.ts';
+import {captures, capStats, captureStoreStats, storeLossNote} from "./capture_store.ts";
+import {sendCmd} from "./runtime_commands.ts";
+import {drainSession} from "./capture_service.ts";
 import { loadModuleTable, symbolizeAddresses, parseHex, hex, type SymbolizedAddress } from './module_symbols.ts';
 import { argPlan, decodeArgs, pathOf, summarizeArgs, type DecodedArg } from './syscall_args.ts';
 

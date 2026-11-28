@@ -11,7 +11,7 @@ export async function runRootWatchAcceptance(base: string, serial: string) {
   process.env.ADH_DATA_DIR = join(tmpdir(), `adh-root-watch-acceptance-${process.pid}`);
   process.env.ADH_SKIP_ARTIFACT_LOAD = '1';
   const { handleMcp } = await import('../src/mcp.ts');
-  const { sessions } = await import('../src/state.ts');
+  const {sessions}=await import("../src/session_store.ts");
   const list = await (await fetch(`${base}/api/agents`)).json() as any[];
   const target = list.find((x: any) => x.online && x.package === 'com.adh.sandbox');
   if (!target) { console.log('SKIP verify_v121_root_watch (no online sandbox agent)'); return; }

@@ -40,12 +40,12 @@ for(const mode of ['host','full'])test('verify runner '+mode+' respects device/s
   const calls=join(directory,'calls');
   try{
     const result=spawnSync(shell,['-s','--',script],{input:wrapper,encoding:'utf8',timeout:30000,windowsHide:true,
-      env:{...process.env,ADH_VERIFY_MODE:mode,ANDROID_SERIAL:'a22fecdd',ADH_VERIFY_BOOTSTRAP:'auto',
+      env:{...process.env,ADH_VERIFY_MODE:mode,ANDROID_SERIAL:'a22fecdd',
         ADH_VERIFY_LOG_DIR:logs.replaceAll('\\','/'),ADH_RUNNER_CALLS:calls.replaceAll('\\','/')}});
     if(result.error&&(result.error as NodeJS.ErrnoException).code==='ENOENT'){t.skip('Bash unavailable');return;}
     assert.equal(existsSync(calls),false,'runner invoked ADB or service bootstrap');
     if(mode==='host'){assert.equal(result.status,0,result.stdout+result.stderr);assert.match(result.stdout,/fail=0/);assert.equal(existsSync(logs),true);}
-    else{assert.equal(result.status,2,result.stdout+result.stderr);assert.match(result.stderr,/daily device.*refused before bootstrap/);assert.equal(existsSync(logs),false);}
+    else{assert.equal(result.status,2,result.stdout+result.stderr);assert.match(result.stderr,/daily device.*refused before verification/);assert.equal(existsSync(logs),false);}
   }finally{rmSync(directory,{recursive:true,force:true});}
 });
 

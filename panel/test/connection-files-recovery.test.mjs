@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {Vue,setupComponent,panel} from './support/setup-harness.mjs';
 
 const require=createRequire(import.meta.url),ts=require('typescript');
-const boards=await import(pathToFileURL(path.join(panel,'../daemon/src/capture_boards.ts')));
+const boards=await import(pathToFileURL(path.join(panel,'../shared/capture_boards.ts')));
 const deviceId='00000000-0000-4000-8000-000000000001',pkg='com.adh.recoveryfixture';
 const key=id=>deviceId+':'+id;
 function storeFixture(){

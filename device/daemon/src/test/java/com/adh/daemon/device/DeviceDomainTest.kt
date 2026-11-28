@@ -40,25 +40,25 @@ class DeviceDomainTest {
     @Test fun managerAndRpcMutationsShareOneRevisionAndDeviceOperationIdsNeverReplay() {
         val dir = root(); var calls = 0
         val ops = DeviceOperations(identity(dir), DeviceFiles(dir), DeviceBackend { _, _ -> calls++; JSONObject().put("ok", true) })
-        val manager = ops.managerWrite("host.set", JSONObject().put("endpoint", "192.0.2.1:8761"), TEST_OPERATOR); assertEquals("succeeded", manager.getString("state"))
-        val stale = runCatching { ops.write("host.set", JSONObject(), "old-intent", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
+        val manager = ops.managerWrite("certificates.put", JSONObject().put("base64", "AA=="), TEST_OPERATOR); assertEquals("succeeded", manager.getString("state"))
+        val stale = runCatching { ops.write("certificates.put", JSONObject(), "old-intent", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
         assertEquals("STALE_DEVICE_STATE", stale.code); assertEquals(1, calls)
         val args = JSONObject().put("privateFixture", "synthetic-secret-payload")
-        val first = ops.write("host.set", args, "same-intent", 1, TEST_WRITER, 10000)
-        val again = ops.write("host.set", args, "same-intent", 1, TEST_WRITER, 10000)
+        val first = ops.write("certificates.put", args, "same-intent", 1, TEST_WRITER, 10000)
+        val again = ops.write("certificates.put", args, "same-intent", 1, TEST_WRITER, 10000)
         assertEquals(first.getString("operationId"), again.getString("operationId")); assertEquals(2, calls)
-        assertEquals("IDEMPOTENCY_CONFLICT", (runCatching { ops.write("host.set", JSONObject(), "same-intent", 2, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("IDEMPOTENCY_CONFLICT", (runCatching { ops.write("certificates.put", JSONObject(), "same-intent", 2, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
         assertFalse(File(dir, "operations.json").readText().contains("synthetic-secret-payload"))
     }
     @Test fun crashReservationsBecomeUnknownAndRequireExplicitOperatorReconciliation() {
         val dir = root(); val id = identity(dir)
         val backend = DeviceBackend { _, _ -> JSONObject().put("ok", true) }
         val ops = DeviceOperations(id, DeviceFiles(dir), backend)
-        ops.write("host.set", JSONObject(), "crashed", 0, TEST_WRITER, 10000)
+        ops.write("certificates.put", JSONObject(), "crashed", 0, TEST_WRITER, 10000)
         val file = File(dir, "operations.json"); val stored = JSONObject(file.readText()); stored.getJSONObject("operations").getJSONObject("crashed").put("state", "running"); file.writeText(stored.toString())
         val restored = DeviceOperations(identity(dir), DeviceFiles(dir), backend)
         assertEquals("unknown", restored.read("operations.get", JSONObject().put("operationId", "crashed")).getString("state"))
-        assertEquals("UNKNOWN_EXECUTION", (runCatching { restored.write("host.set", JSONObject(), "new", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("UNKNOWN_EXECUTION", (runCatching { restored.write("certificates.put", JSONObject(), "new", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
         assertEquals("OPERATOR_REQUIRED", (runCatching { restored.write("operations.resolve", JSONObject().put("operationId", "crashed").put("acknowledge", true), "ack-ai", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
         restored.write("operations.resolve", JSONObject().put("operationId", "crashed").put("acknowledge", true), "ack-human", 1, TEST_OPERATOR, 10000)
         val original = restored.read("operations.get", JSONObject().put("operationId", "crashed")); assertEquals("unknown", original.getString("state")); assertTrue(original.has("resolvedAt"))
@@ -104,7 +104,7 @@ class DeviceDomainTest {
             override fun execute(method: String, params: JSONObject): JSONObject { calls++; return JSONObject().put("ok", true) }
             override fun validate(method: String, params: JSONObject) { DeviceArguments.validate(method, params) }
         })
-        for ((method, params) in listOf("scope.patch" to JSONObject().put("set", "bad"), "process.control" to JSONObject().put("package", "com.example.fixture").put("action", "stop"), "host.set" to JSONObject().put("endpoint", "no endpoint"), "certificates.delete" to JSONObject().put("fileName", "../escape"))) {
+        for ((method, params) in listOf("scope.patch" to JSONObject().put("set", "bad"), "process.control" to JSONObject().put("package", "com.example.fixture").put("action", "stop"), "certificates.put" to JSONObject().put("base64", "%%%"), "certificates.delete" to JSONObject().put("fileName", "../escape"))) {
             assertEquals("INVALID_ARGUMENT", (runCatching { ops.write(method, params, UUID.randomUUID().toString(), 0, TEST_WRITER, 1000) }.exceptionOrNull() as DeviceFault).code)
         }
         assertEquals(0, calls); assertEquals(0L, ops.revision())
@@ -114,12 +114,12 @@ class DeviceDomainTest {
         val files = DeviceFiles(dir, { _, _ -> if (fail) throw java.io.IOException("synthetic disk failure") })
         val backend = DeviceBackend { _, _ -> calls++; JSONObject().put("ok", true) }
         val ops = DeviceOperations(id, files, backend); fail = true
-        val error = runCatching { ops.write("host.set", JSONObject(), "no-dispatch", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
+        val error = runCatching { ops.write("certificates.put", JSONObject(), "no-dispatch", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
         assertEquals("DEVICE_LEDGER_UNAVAILABLE", error.code); assertFalse(error.uncertain); assertEquals(0, calls); assertEquals(0L, ops.revision())
         fail = false
-        assertEquals("DEVICE_LEDGER_UNAVAILABLE", (runCatching { ops.write("host.set", JSONObject(), "no-retry", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("DEVICE_LEDGER_UNAVAILABLE", (runCatching { ops.write("certificates.put", JSONObject(), "no-retry", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
         val recovered = DeviceOperations(id, files, DeviceBackend { _, _ -> calls++; fail = true; JSONObject().put("ok", true) })
-        val after = runCatching { recovered.write("host.set", JSONObject(), "uncertain", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
+        val after = runCatching { recovered.write("certificates.put", JSONObject(), "uncertain", 0, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
         assertTrue(after.uncertain); assertEquals(1, calls); assertEquals("unknown", recovered.read("operations.get", JSONObject().put("operationId", "uncertain")).getString("state"))
         fail = false
         val restarted = DeviceOperations(identity(dir), files, backend)
@@ -134,7 +134,7 @@ class DeviceDomainTest {
         val iconThread = Thread { ops.read("applications.icon", JSONObject().put("package", "com.example.fixture")) }
         iconThread.start(); assertTrue(iconStarted.await(1, TimeUnit.SECONDS))
         val writeThread = Thread {
-            ops.write("host.set", JSONObject(), "during-bulk-read", 0, TEST_WRITER, 10000)
+            ops.write("certificates.put", JSONObject(), "during-bulk-read", 0, TEST_WRITER, 10000)
             writeFinished.countDown()
         }
         writeThread.start(); assertTrue(writeFinished.await(500, TimeUnit.MILLISECONDS))

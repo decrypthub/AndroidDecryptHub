@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import {createRequire} from 'node:module';
 import {webcrypto} from 'node:crypto';
 import {withDeviceScope} from '../src/agent_scope.ts';
-import {captureHistory} from '../src/state.ts';
+import {captureHistory} from "../src/capture_store.ts";
 import {systemRoutes} from '../src/http/routes_system.ts';
 const ts=createRequire(import.meta.url)('typescript');
 function panel(name:string,globals:Record<string,unknown>={}){

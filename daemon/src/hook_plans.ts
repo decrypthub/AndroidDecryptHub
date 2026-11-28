@@ -4,8 +4,8 @@ import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {atomicWriteJson} from './storage.ts';
 import {checkpoint,executionContext,localEffect,OperationError} from './execution_context.ts';
-import {sessions} from './state.ts';
-import {agentCmd} from './service.ts';
+import {sessions} from "./session_store.ts";
+import {agentCmd} from "./runtime_commands.ts";
 
 export const FAMILY_KEYS=['digest','hmac','symmetric','asymmetric','tls','aead','system'] as const;
 const SHORT=['d','h','s','a','t','e','y'];

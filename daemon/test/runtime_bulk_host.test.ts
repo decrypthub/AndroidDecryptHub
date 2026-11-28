@@ -11,9 +11,14 @@ import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController,readRuntimeOwnedBulk} from '../src/runtime_gateway.ts';
-import {sendCmd,dumpRegion,downloadRuntimeFile,recordRuntimeTrace,inventoryUnpack,runUnpackBundle} from '../src/service.ts';
+import {sendCmd, recordRuntimeTrace} from "../src/runtime_commands.ts";
+import {dumpRegion, downloadRuntimeFile} from "../src/artifact_service.ts";
+import {inventoryUnpack} from "../src/dump_service.ts";
+import {runUnpackBundle} from "../src/unpack_service.ts";
 import {handleHttp} from '../src/http/router.ts';
-import {sessions,dumps,DATA_DIR} from '../src/state.ts';
+import {sessions} from "../src/session_store.ts";
+import {dumps} from "../src/artifact_store.ts";
+import {DATA_DIR} from "../src/host_environment.ts";
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 import {describeHttp} from '../src/operation_registry.ts';
 import {queryTrace} from '../src/trace_store.ts';

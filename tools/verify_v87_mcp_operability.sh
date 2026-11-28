@@ -192,7 +192,7 @@ notes.push(`red line: scanned=${scanned} files, agent dispatch ops=${agentOps.le
 // ---- capture_start/stop must go through the ONE implementation (no second copy to drift) ----
 const mcpSrc = read('daemon/src/mcp.ts');
 if (!/setCapture\(/.test(mcpSrc)) problems.push('mcp.ts must reach capture_start/capture_stop through setCapture, not by sending the ops itself');
-if (!read('daemon/src/service.ts').includes('export async function setCapture')) problems.push('service.ts must export setCapture (the one implementation behind the capture tools)');
+if (!read('daemon/src/capture_service.ts').includes('export async function setCapture')) problems.push('capture_service.ts must export setCapture (the one implementation behind the capture tools)');
 if (/\bsendCmd\([^,]+,\s*'capture_start'/.test(mcpSrc)) problems.push('mcp.ts sends capture_start directly instead of using setCapture');
 
 // ---- REST and MCP must share the same implementation (no second copy to drift) ----

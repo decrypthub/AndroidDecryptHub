@@ -5,8 +5,8 @@
 // v4.56, the id they handed out ("Class#name:sig -> 0x.."). Joining the two is what turns a pointer
 // into "com.example.Foo#isDebug:Z" - the thing an analyst can actually read, and the signal that
 // says which fields a target probes through native code.
-import { captures, storeLossNote } from './state.ts';
-import { drainSession } from './service.ts';
+import {captures, storeLossNote} from "./capture_store.ts";
+import {drainSession} from "./capture_service.ts";
 
 export interface JniEnvEvent {
   function: string;

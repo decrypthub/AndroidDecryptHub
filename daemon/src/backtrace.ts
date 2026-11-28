@@ -9,8 +9,10 @@
 // `stopReason`); symbols are "exact" only when the symbol table gives a size that covers the address,
 // otherwise the nearest preceding function is named and marked, and a module with no usable symbol
 // table reports `symbol: null` rather than inventing a name.
-import { captures } from './state.ts';
-import { modulesFromMaps, reconstructSo, readMem, sendCmd } from './service.ts';
+import {captures} from "./capture_store.ts";
+import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
+import {readMem} from "./memory_service.ts";
+import {sendCmd} from "./runtime_commands.ts";
 
 export interface BacktraceOptions {
   session: string;

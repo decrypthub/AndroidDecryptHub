@@ -1,8 +1,9 @@
 // Live target-memory helpers that combine an agent read with host-side analysis.
 // They deliberately live in the daemon: the agent only reads bytes.
 import { CAPSTONE_VERSION, disasmBytes } from './capstone.ts';
-import { modulesFromMaps, sendCmd } from './service.ts';
-import type { MapsRegion } from './state.ts';
+import {modulesFromMaps} from "./dump_service.ts";
+import {sendCmd} from "./runtime_commands.ts";
+import {type MapsRegion} from "./host_types.ts";
 
 export interface LiveDisasmOptions {
   addr?: string | number;

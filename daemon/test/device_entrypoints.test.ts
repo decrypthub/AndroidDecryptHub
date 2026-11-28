@@ -11,7 +11,7 @@ import {setDevicesForTests} from '../src/device_host.ts';
 import {getOperations,operationsRoot} from '../src/operation_host.ts';
 import {initializeOperatorAccess} from '../src/access_context.ts';
 import {handleHttp} from '../src/http/router.ts';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {startDeviceFixture,FakeAdb,jvmManifest,pause} from './device_fixture.ts';
 
 test('MCP, REST and published CLI use the same device resource, CAS and operator fence',async t=>{

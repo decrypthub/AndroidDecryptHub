@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {DATA_DIR} from '../src/state.ts';
+import {DATA_DIR} from "../src/host_environment.ts";
 import {Operations} from '../src/operations.ts';
 import {trackedEffect,OperationError} from '../src/execution_context.ts';
 const ai={role:'ai' as const,id:'fixture-owner',source:'test'},operator={role:'operator' as const,id:'fixture-operator',source:'test'};

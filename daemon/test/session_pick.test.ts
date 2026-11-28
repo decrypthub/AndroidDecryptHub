@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { sessions } from '../src/state.ts';
-import { pickSid, sessionForPackage } from '../src/service.ts';
+import {sessions} from "../src/session_store.ts";
+import {pickSid, sessionForPackage} from "../src/runtime_commands.ts";
 
 // Field report: pickSid used `.pop()`, so a renderer child could win over the main process and the
 // tool then failed with ClassNotFound and no hint about the wrong process. The main process must win.

@@ -22,7 +22,7 @@ class DevicePrincipalTest {
     private fun domain(unknown: Boolean = false): DeviceOperations {
         val files = DeviceFiles(Files.createTempDirectory("adh-principal-").toFile())
         return DeviceOperations(DeviceIdentity(files, "00000000-0000-4000-8000-000000000001"), files, DeviceBackend { method, _ ->
-            if (unknown && method == "host.set") throw DeviceFault("FIXTURE_ACK_LOST", "effect unconfirmed", true)
+            if (unknown && method == "certificates.put") throw DeviceFault("FIXTURE_ACK_LOST", "effect unconfirmed", true)
             JSONObject().put("ok", true)
         })
     }
@@ -59,7 +59,7 @@ class DevicePrincipalTest {
 
     @Test fun forgedOperatorActorCannotManufactureManageButManageDoesNotDependOnActor() {
         val restored = domain(unknown = true)
-        assertEquals("unknown", restored.write("host.set", JSONObject(), "uncertain", 0, TEST_OPERATOR, 1000).getString("state"))
+        assertEquals("unknown", restored.write("certificates.put", JSONObject(), "uncertain", 0, TEST_OPERATOR, 1000).getString("state"))
         val pairings = pairings(); val writerKey = key(); val writer = grant(pairings, writerKey, "read", "write")
         Lan(restored, pairings, writerKey, writer).use { client ->
             val denied = client.request("operations.resolve", JSONObject().put("operationId", "uncertain").put("acknowledge", true), meta("forged", 1, "operator"))
@@ -76,7 +76,7 @@ class DevicePrincipalTest {
     @Test fun operationAttributionAndResultAccessComeFromAuthenticationNotActorJson() {
         val ops = domain(); val pairings = pairings(); val key = key(); val grant = grant(pairings, key, "read", "write")
         Lan(ops, pairings, key, grant).use { client ->
-            val result = client.request("host.set", JSONObject().put("endpoint", "192.0.2.1:8761"), meta("audited", 0, "operator")).getJSONObject("result")
+            val result = client.request("certificates.put", JSONObject().put("base64", "AA=="), meta("audited", 0, "operator")).getJSONObject("result")
             assertEquals("operator", result.getString("actor")) // inert audit hint only
             assertEquals("lan:${grant.getString("clientId")}:${grant.getString("grantId")}", result.getString("principalId"))
             assertEquals("lan-client-key", result.getString("principalSource"))
@@ -91,10 +91,10 @@ class DevicePrincipalTest {
     @Test fun dynamicRevocationPrecedesIdempotentResultAndCachedCapabilities() {
         val ops = domain(); val pairings = pairings(); val key = key(); val grant = grant(pairings, key, "read", "write")
         Lan(ops, pairings, key, grant).use { client ->
-            val args = JSONObject().put("endpoint", "192.0.2.1:8761")
-            assertTrue(client.request("host.set", args, meta("once", 0, "ai")).getBoolean("ok"))
+            val args = JSONObject().put("base64", "AA==")
+            assertTrue(client.request("certificates.put", args, meta("once", 0, "ai")).getBoolean("ok"))
             pairings.revoke(JSONObject().put("grantId", grant.getString("grantId")))
-            assertEquals("AUTH_REVOKED", client.request("host.set", args, meta("once", 0, "operator")).getJSONObject("error").getString("code"))
+            assertEquals("AUTH_REVOKED", client.request("certificates.put", args, meta("once", 0, "operator")).getJSONObject("error").getString("code"))
             assertEquals(1L, ops.revision())
         }
     }

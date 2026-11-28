@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeRootWatch, projectRootSample } from '../src/root_watch.ts';
+import {normalizeRootWatch, projectRootSample} from "../src/root_watch_model.ts";
 
 test('root watch validates exact addresses without rounding and preserves single-thread scope', () => {
   assert.deepEqual(normalizeRootWatch({ tid: 42, addr: '0XABCDEF10' }), {

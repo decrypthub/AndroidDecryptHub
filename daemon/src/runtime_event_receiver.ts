@@ -7,13 +7,14 @@ export class RuntimeEventReceiver<T extends {id:number}> {
   readonly target:RuntimeAgentTarget;readonly store:RuntimeEventStore;
   readonly health:RuntimeReceiverHealth;
   private read:(afterSeq:string)=>Promise<any>;private project:(event:RuntimeEvent,nextId:()=>number)=>T[];private publish:(rows:T[],page:RuntimeEventPage)=>void;
-  private inFlight:Promise<any>|undefined;private timer:ReturnType<typeof setTimeout>|undefined;private closed=false;private idleMs=200;
+  private inFlight:Promise<any>|undefined;private timer:ReturnType<typeof setTimeout>|undefined;private closed=false;private paused=false;private idleMs=200;
   constructor(options:{target:RuntimeAgentTarget;store:RuntimeEventStore;read:(afterSeq:string)=>Promise<any>;project:(event:RuntimeEvent,nextId:()=>number)=>T[];publish:(rows:T[],page:RuntimeEventPage)=>void}){
     Object.assign(this,options);this.health={state:'idle',cursor:options.store.cursor(options.target),inserted:0,queuedBytes:0,gaps:options.store.gapCount(options.target)};
   }
   poll():Promise<any>{
     if(this.closed)return Promise.reject(new DeviceError('RECEIVER_CLOSED','runtime event receiver is closed'));
     if(this.inFlight)return this.inFlight;
+    if(this.paused)return Promise.resolve(null);
     const job=(async()=>{
       this.health.state='reading';const after=this.store.cursor(this.target);
       try{
@@ -34,6 +35,9 @@ export class RuntimeEventReceiver<T extends {id:number}> {
     })();
     this.inFlight=job;job.finally(()=>{if(this.inFlight===job)this.inFlight=undefined;}).catch(()=>{});return job;
   }
+  /** Pause new reads; an already in-flight page can commit and be awaited through poll(). */
+  pause(){this.paused=true;}
+  resume(){if(!this.closed)this.paused=false;}
   start(){
     if(this.timer||this.closed)return;
     const tick=async()=>{this.timer=undefined;if(this.closed)return;await this.poll().catch(()=>{});if(!this.closed){this.timer=setTimeout(tick,this.idleMs);this.timer.unref();}};

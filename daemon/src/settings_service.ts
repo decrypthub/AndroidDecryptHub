@@ -2,9 +2,11 @@ import { checkpoint, localEffect } from './execution_context.ts';
 import { getHookPlans } from './hook_plan_host.ts';
 import { isValidPackage } from './mcp_onboarding.ts';
 import { automaticSnapshot, runAutomatic } from './operation_host.ts';
-import { applyCaptureEnabled, applySelectedFamilies, autoAntiDebugEnabled } from './service.ts';
-import { captureSettingsForPackage, configStats, CRYPTO_FAMILY_KEYS, hostSettingsSnapshot, mergeSettings, saveSettings, sessions, settings } from './state.ts';
-import type { CryptoFamilies, CryptoFamily, Settings } from './state.ts';
+import {applyCaptureEnabled, applySelectedFamilies} from "./capture_service.ts";
+import {captureSettingsForPackage, CRYPTO_FAMILY_KEYS, hostSettingsSnapshot, mergeSettings, saveSettings, settings} from "./host_settings.ts";
+import {configStats} from "./state.ts";
+import {sessions} from "./session_store.ts";
+import {type CryptoFamilies, type CryptoFamily, type Settings} from "./host_settings.ts";
 
 // Save, publish and apply in order across both settings entry points and reconnects.
 let tail: Promise<unknown> = Promise.resolve();
@@ -63,6 +65,7 @@ export function patchAppCaptureFamily(patch: unknown) {
 }
 
 export function patchSettings(patch: unknown, applyCapture = applyCaptureEnabled) {
+  if(patch&&typeof patch==="object"&&"startup" in patch)throw new Error("startup setting was retired; use an explicit current Hook plan");
   return serializeSettings(async () => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       return { ok: false, code: 'INVALID_SETTINGS', error: 'settings patch must be an object', persisted: false, applied: [] as string[] };
@@ -112,7 +115,7 @@ export function patchSettings(patch: unknown, applyCapture = applyCaptureEnabled
     }
     return {
       ok: runtime.ok, applied, persisted: true, runtimeApplied: runtime.ok, runtime,
-      settings: hostSettingsSnapshot(), stats: configStats(), autoAntiDebug: autoAntiDebugEnabled(),
+      settings: hostSettingsSnapshot(), stats: configStats(),
       deferred: [ ...(applied.includes('startup') ? ['startup:hook-plan-template-only'] : []),
         ...(['autoDumpDex','cryptoModule','fileModule','sysModule'].some(key=>Object.hasOwn(capture||{},key)) ? ['legacy-capture:hook-plan-template-only'] : []) ],
       maintenanceRequired: applied.includes('artifacts') || !!capture && ['retain', 'maxAgeDays'].some(key => Object.hasOwn(capture, key)),

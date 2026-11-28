@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Master regression runner — runs every version acceptance script and reports a summary.
-# Full mode can bootstrap ADH Daemon + adb reverse. Host mode never bootstraps or discovers ADB.
-# ADH_VERIFY_BOOTSTRAP=skip uses an already prepared, owned environment for full verification.
+# Full mode uses an already prepared authenticated Device Runtime; never bootstraps or changes tunnels.
 # Device-only scripts are skipped (not failed)
 # when no device is attached. Exit 0 only if all RUN scripts passed.
 #
@@ -12,8 +11,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 MODE="${ADH_VERIFY_MODE:-full}"
 case "$MODE" in host|full) ;; *) echo 'invalid ADH_VERIFY_MODE (host/full required)' >&2; exit 2 ;; esac
-BOOTSTRAP="${ADH_VERIFY_BOOTSTRAP:-auto}"
-case "$BOOTSTRAP" in auto|skip) ;; *) echo 'invalid ADH_VERIFY_BOOTSTRAP (auto/skip required)' >&2; exit 2 ;; esac
 source "$ROOT/tools/lib/verify_common.sh"
 STATE=offline
 if [ "$MODE" = full ]; then
@@ -24,17 +21,12 @@ if [ "$MODE" = full ]; then
     [ "$COUNT" -le 1 ] || { echo 'multiple devices: set ANDROID_SERIAL explicitly' >&2; exit 2; }
     SERIAL="$DEVICES"
   fi
-  [ "$SERIAL" != a22fecdd ] || { echo 'daily device a22fecdd refused before bootstrap' >&2; exit 2; }
+  [ "$SERIAL" != a22fecdd ] || { echo 'daily device a22fecdd refused before verification' >&2; exit 2; }
   if [ -n "$SERIAL" ]; then
     export ANDROID_SERIAL="$SERIAL"
     STATE="$(adb -s "$SERIAL" get-state 2>/dev/null | tr -d '\r')"
   fi
-  if [ "$BOOTSTRAP" = auto ]; then
-    [ -n "${ADH_VERIFY_OWNED_ROOT:-}" ] && [ -n "${ADH_DATA_DIR:-}" ] || { echo 'full bootstrap requires ADH_VERIFY_OWNED_ROOT and isolated ADH_DATA_DIR' >&2; exit 2; }
-    existing="$(daemon_pid_on_port "${ADH_HTTP_PORT:-8088}")"
-    if [ -n "$existing" ] && ! verify_pid_owned "$existing"; then echo 'refuse bootstrap over an unowned Host' >&2; exit 2; fi
-    bash tools/dev_up.sh >/dev/null 2>&1
-  fi
+
 fi
 if [ -n "${ADH_VERIFY_LOG_DIR:-}" ]; then
   [ ! -e "$ADH_VERIFY_LOG_DIR" ] || { echo 'ADH_VERIFY_LOG_DIR must be new' >&2; exit 2; }
@@ -45,11 +37,7 @@ else
 fi
 # name:needs_device
 SCRIPTS=(
-  "verify_v01.sh:device"
-  "verify_v02.sh:device"
-  # Agent reconnect: the injected agent must survive a Host ADH Daemon restart (kills + restarts
-  # the daemon inside the script; SKIPs when it cannot find the process to restart).
-  "verify_v37_agent_reconnect.sh:device"
+  "verify_runtime_reads.sh:device"
   # LSPlant Java hooks + Java enum/call + native/GOT hook runtime (v4.2-v4.7). Each script
   # SKIPs cleanly on an older deployed payload; on the current agent they are deterministic.
   "verify_v42_lsplant.sh:device"
@@ -186,7 +174,6 @@ SCRIPTS=(
   "verify_v35_sessions.sh:host"
   "verify_v10_trace.sh:device"
   "verify_v10_export.sh:host"
-  "verify_v10_events.sh:device"
   "verify_v10_qbdi.sh:device"
   "verify_v11_capture.sh:device"
   "verify_v12_rebuild.sh:host"

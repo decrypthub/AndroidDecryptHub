@@ -1,6 +1,6 @@
 import test from'node:test';import assert from'node:assert/strict';import http from'node:http';import{pathToFileURL}from'node:url';
 const root=process.env.ADH_HOOK_UI_ROOT?pathToFileURL(process.env.ADH_HOOK_UI_ROOT.replace(/\/$/,'')+'/'):new URL('../../',import.meta.url),load=(n:string)=>import(new URL(`daemon/src/${n}.ts`,root).href);
-const state=await load('state'),scope=await load('agent_scope'),routes=await load('http/routes_devices'),router=await load('http/router');
+const state=await load("session_store"),scope=await load('agent_scope'),routes=await load('http/routes_devices'),router=await load('http/router');
 const pkg='com.adh.inventory';
 const session=(serial:string,id:string,app=pkg)=>({sessionId:id,package:app,process:app,pid:123,uid:10123,starttimeTicks:'1',online:true,connectedAt:1,lastSeen:1,deviceBinding:{serial,package:app,process:{pid:123,uid:10123,starttimeTicks:'1',name:app}}});
 test.after(()=>state.sessions.clear());

@@ -30,7 +30,7 @@ function evaluate(source, context) {
   return new Function(...Object.keys(context),'exports',`${js}\nreturn {${declarations.join(',')}};`)(...Object.values(context),{});
 }
 
-const {cryptoView:coreCryptoView,inputContentPreview,outputOnlyCapture}=await import(pathToFileURL(join(panel,'../daemon/src/crypto_view.ts')));
+const {cryptoView:coreCryptoView,inputContentPreview,outputOnlyCapture}=await import(pathToFileURL(join(panel,'../shared/crypto_view.ts')));
 export function viewModel() {
   return evaluate(readFileSync(join(panel,'src/capview.ts'),'utf8'), {panelDisplay:{time:'time'},coreCryptoView,inputContentPreview,outputOnlyCapture});
 }
@@ -38,7 +38,7 @@ export function viewModel() {
 export function setupComponent(file, props = {}, bindings = {}) {
   const descriptor = parse(readFileSync(join(panel,'src/components',file),'utf8')).descriptor;
   if(file==='CapturePanel.vue'&&bindings.store){bindings.store.devices??=[];bindings.store.selectedDeviceKey??='';}
-  const timeline=readFileSync(join(panel,'src/log_timeline.ts'),'utf8');const cache=readFileSync(join(panel,'src/log_cache.ts'),'utf8');const boards=readFileSync(join(panel,'../daemon/src/capture_boards.ts'),'utf8');
+  const timeline=readFileSync(join(panel,'src/log_timeline.ts'),'utf8');const cache=readFileSync(join(panel,'src/log_cache.ts'),'utf8');const boards=readFileSync(join(panel,'../shared/capture_boards.ts'),'utf8');
   if(bindings.window)bindings.window={addEventListener:()=>{},removeEventListener:()=>{},...bindings.window};
   // Imports are intentionally stripped by this setup harness. Keep the real store helper
   // contracts available for both authenticated Runtime fixtures and older serial fixtures.

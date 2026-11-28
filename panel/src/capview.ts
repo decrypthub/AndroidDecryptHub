@@ -1,4 +1,4 @@
-import {cryptoView as coreCryptoView,inputContentPreview,outputOnlyCapture} from '../../daemon/src/crypto_view';
+import {cryptoView as coreCryptoView,inputContentPreview,outputOnlyCapture} from '../../shared/crypto_view';
 // 记录 → 视图模型。从旧 index.html 逐行移植的纯函数层，不碰 DOM。
 import type { Cap } from './api';
 import { panelDisplay } from './store';

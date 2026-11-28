@@ -6,7 +6,8 @@
 // pure function over the instruction list (unit-tested without a device); the MCP handler adds
 // symbol names for call targets and hot addresses through module_symbols.
 import { loadModuleTable, symbolizeAddresses, parseHex, hex, type ModuleTable, type SymbolizedAddress } from './module_symbols.ts';
-import {sessions,DATA_DIR} from './state.ts';
+import {sessions} from "./session_store.ts";
+import {DATA_DIR} from "./host_environment.ts";
 import {createReadStream} from 'node:fs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
@@ -311,7 +312,7 @@ export async function traceDigest(session: string, opts: { symLib?: string; symb
   // exported at all (libjdg `main` is a RegisterNatives target), so symbol-only tracing could not
   // reach them.
   if (!opts.addr && !opts.symLib) throw new Error('trace_digest needs symLib (the module that defines the symbol) or addr');
-  const { sendCmd,recordRuntimeTrace } = await import('./service.ts');
+  const {sendCmd, recordRuntimeTrace}=await import("./runtime_commands.ts");
   let raw:any,insns:TraceInsn[];
   if(sessions.get(session)?.route?.kind==='device-runtime'){
     const receipt=await recordRuntimeTrace(session,{...opts});

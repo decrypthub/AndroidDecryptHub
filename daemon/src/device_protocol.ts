@@ -8,8 +8,8 @@ export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
 export const DEVICE_DATA_METHODS=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']);
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','host.get','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
-export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
+export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
 export function deviceFail(code:string,message:string,uncertain=false):never{throw new DeviceError(code,message,uncertain);}
@@ -105,6 +105,9 @@ export class DeviceRpcClient {
         if(value.ok)entry.resolve(value.result);else entry.reject(new DeviceError(String(value.error?.code||'DEVICE_ERROR'),String(value.error?.message||'device rejected request'),value.error?.uncertain===true));
       }
     });
+    // Read EOF is terminal even when an ADB shell-v2 Duplex keeps stdin writable.
+    // Otherwise an idle-closed DATA relay looks live and every future read times out.
+    stream.on('end',()=>this.fail(this.buffer.length?'INVALID_FRAME':'DEVICE_DISCONNECTED'));
     stream.on('error',(error:NodeJS.ErrnoException)=>this.fail('DEVICE_DISCONNECTED',error.code));stream.on('close',()=>{this.fail('DEVICE_DISCONNECTED');onClose();});
   }
   request(method:string,params:any,target?:any,meta?:any,budgetMs=15000,id:string=randomUUID()):Promise<any>{

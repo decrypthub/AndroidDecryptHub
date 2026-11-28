@@ -9,7 +9,7 @@ export function captureControlReachability(root,overrides={}) {
   let tool;walk(mcp,n=>{if(ts.isObjectLiteralExpression(n)&&prop(n,'name')&&ts.isStringLiteral(prop(n,'name'))&&prop(n,'name').text==='capture_controls')tool=n;});
   if(!tool||!ts.isIdentifier(prop(tool,'handler'))||prop(tool,'handler').text!=='captureControlAction'||!imported(mcp,'captureControlAction','./capture_controls.ts','captureControlAction'))fail('MCP capture_controls handler/import edge not proven');
   const action=owner.statements.find(n=>ts.isFunctionDeclaration(n)&&name(n.name)==='captureControlAction'),factory=owner.statements.find(n=>ts.isFunctionDeclaration(n)&&name(n.name)==='getCaptureControls'),klass=owner.statements.find(n=>ts.isClassDeclaration(n)&&name(n.name)==='CaptureControls');
-  if(!action||!factory||!klass||!imported(owner,'sendCmd','./service.ts','sendCmd'))fail('controller action/factory/class/transport import not proven');
+  if(!action||!factory||!klass||!imported(owner,'sendCmd','./runtime_commands.ts','sendCmd'))fail('controller action/factory/class/transport import not proven');
   let injection;walk(factory,n=>{if(ts.isNewExpression(n)&&ts.isIdentifier(n.expression)&&n.expression.text==='CaptureControls')injection=n.arguments?.[1];});
   if(!injection||!ts.isIdentifier(prop(injection,'command'))||prop(injection,'command').text!=='sendCmd')fail('factory command must be the actual imported sendCmd');
   const ctor=klass.members.find(ts.isConstructorDeclaration);if(!ctor?.parameters.some(p=>name(p.name)==='deps'))fail('dependency constructor argument not found');

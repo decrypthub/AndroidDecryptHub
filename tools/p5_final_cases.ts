@@ -8,7 +8,7 @@ const off=()=>Object.fromEntries(families.map(k=>[k,false]));
 export async function finalCases(c:any){
   const {check,tool,deviceWrite,hookDevice,stage,launch,command,su,until,pause,usb,remote,pkg,dir,assets,root}=c;
   const prepared=(await hookDevice(usb,'early-prepare')).result;c.binding=prepared.binding;
-  const originalSha=createHash('sha256').update(readFileSync(join(root,'agent/build-isolated-18761/libadh_agent.so'))).digest('hex');
+  const originalSha=createHash('sha256').update(readFileSync(join(root,'agent/build/libadh_agent.so'))).digest('hex');
   assert.equal(c.binding.agentSha256,originalSha);assert.equal(prepared.supported,true);
   await check('USB stdio/2 preserves all 256 frame-length low bytes and control payloads',async()=>{
     const marker='P5\r\n\u0003\u001a\0/\\☃';for(let n=0;n<256;n++){const padding=marker+'x'.repeat(n);const info=await c.read(usb,'device.info',{padding});assert.equal(info.info.padding,padding);}
@@ -63,7 +63,7 @@ export async function finalCases(c:any){
     const apk=(await command(['shell','pm','path',pkg])).replace(/^package:/,'');assert.match(apk,/^\/data\/app\/[A-Za-z0-9_~+\/=.\-]+\/com\.adh\.p5sandbox-[A-Za-z0-9_~+=.\-]+\/base\.apk$/);
     const agent=apk.replace(/base\.apk$/,'lib/arm64/libadh_agent.so');assert.equal((await su('sha256sum '+agent)).split(' ')[0],before.agentSha256);
     // A valid ELF with a different byte hash, without changing APK/UID/signers or executable code.
-    const variant=Buffer.concat([readFileSync(join(root,'agent/build-isolated-18761/libadh_agent.so')),Buffer.from('\nP5-SANDBOX-REPLACEMENT\n')]);const variantFile=join(dir,'agent-variant.so');writeFileSync(variantFile,variant);
+    const variant=Buffer.concat([readFileSync(join(root,'agent/build/libadh_agent.so')),Buffer.from('\nP5-SANDBOX-REPLACEMENT\n')]);const variantFile=join(dir,'agent-variant.so');writeFileSync(variantFile,variant);
     await command(['push',variantFile,remote+'/agent-variant.so']);await su(`cp ${remote}/agent-variant.so ${agent}; chmod 755 ${agent}`);
     c.binding=(await hookDevice(usb,'early-prepare')).result.binding;assert.equal(c.binding.agentSha256,createHash('sha256').update(variant).digest('hex'));assert.notEqual(c.binding.agentSha256,before.agentSha256);assert.equal(c.binding.earlySupported,true);
     const {agentSha256:oldHash,...rest}=before;const {agentSha256:newHash,...after}=c.binding;assert.deepEqual(after,rest,'only Agent hash may change in this case');

@@ -9,8 +9,9 @@ import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController,maintainRuntimeController,releaseRuntimeControllers,runtimeControllerView} from '../src/runtime_gateway.ts';
-import {sendCmd} from '../src/service.ts';
-import {sessions,DATA_DIR} from '../src/state.ts';
+import {sendCmd} from "../src/runtime_commands.ts";
+import {sessions} from "../src/session_store.ts";
+import {DATA_DIR} from "../src/host_environment.ts";
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 
 test('actual controller renewals use one durable metadata slot, skip busy/no-work, and shutdown releases only known exact owners',async()=>{
