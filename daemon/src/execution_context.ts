@@ -15,7 +15,12 @@ export interface ExecutionContext {
   dispatched(description?: EffectDescription): string | void;
   acknowledged(uncertain: boolean, id?: string | void, failed?: boolean): void;
 }
-export interface EffectDescription { kind: string; action: string; session?: string }
+export interface DeviceEffectEvidence {
+  deviceId?:string;deviceOperationId?:string;
+  deviceTarget?:{deviceId:string;bootId:string;daemonInstanceId:string};
+  runtimeTarget?:{deviceId:string;bootId:string;package:string;process:string;pid:number;uid:number;starttimeTicks:string;agentInstanceId:string};
+}
+export interface EffectDescription extends DeviceEffectEvidence { kind: string; action: string; session?: string }
 export const executionContext = new AsyncLocalStorage<ExecutionContext>();
 export function checkpoint(session?: string) { executionContext.getStore()?.checkpoint(session); }
 export function detached<T>(fn: () => T): T { return executionContext.exit(fn); }

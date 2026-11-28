@@ -1,3 +1,4 @@
+import type {DeviceEffectEvidence} from './execution_context.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,7 +14,7 @@ export interface Task {
   createdBy?: string;
   source?: string;
 }
-export interface Effect {
+export interface Effect extends DeviceEffectEvidence {
   id: string; kind: string; action: string; session?: string;
   state: 'dispatched' | 'acknowledged' | 'failed' | 'unknown';
   startedAt: number; completedAt?: number; uncertainAt?: number;

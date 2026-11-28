@@ -107,6 +107,21 @@ export class Operations {
     }
     if(principal.role!=='operator'&&crossHeld(data,resource))fail('CONTROL_HELD','unassociated legacy targets/device control are operator-held; no identity is guessed');
   }
+  /** Narrow preflight for renewing an ALREADY owned Runtime lease. Does not
+   * grant a write context, claim control, alter a task, or append a business op.
+   * The caller must durably reserve its fixed renew-only metadata before I/O. */
+  validateLeaseMaintenance(resource:string,expected:{hostEpoch:number;controlEpoch:number;role:Role}) {
+    if(this.closed)fail('HOST_CLOSED','operation coordinator is closed');
+    validResource(resource);
+    const data=this.store.read(),control=data.controls[resource]??freshControl(),host=data.controls.host;
+    if(!['ai','operator'].includes(expected.role)||!Number.isSafeInteger(expected.hostEpoch)||!Number.isSafeInteger(expected.controlEpoch))fail('INVALID_CONTROL','lease maintenance requires the original authenticated owner and epoch');
+    if(host.epoch!==expected.hostEpoch||control.epoch!==expected.controlEpoch||control.owner!==expected.role)fail('STALE_CONTROL','lease owner or Host epoch changed; old authority cannot be renewed');
+    if(host.paused||control.paused||expected.role==='ai'&&(host.owner==='operator'||crossHeld(data,resource)))fail('CONTROL_HELD','lease maintenance is paused by current control');
+    const related=Object.values(data.operations).filter(op=>op.mode==='write'&&resourcesConflict(resource,op.resource));
+    if(control.uncertain||related.some(op=>op.state==='unknown'&&!op.resolvedAt||op.uncertainEffect&&!op.resolvedAt))fail('UNKNOWN_EXECUTION','unknown effects block automatic lease maintenance');
+    if(related.some(op=>!terminal.has(op.state)&&(op.inFlight>0||op.cancelRequested||Date.now()>=op.deadline||op.owner!==expected.role)))fail('LEASE_MAINTENANCE_BUSY','conflicting effect is still in flight; skip this renewal attempt');
+    return {resource,revision:control.revision,controlEpoch:control.epoch,hostEpoch:host.epoch,role:control.owner};
+  }
   private take(data: Ledger, resource: string) {
     const control = data.controls[resource] ??= freshControl();
     control.owner = 'operator'; control.epoch++; control.revision++; control.paused = true;
@@ -381,7 +396,7 @@ export class Operations {
         const x=data.operations[op.id];x.mayHaveExecuted=true;x.inFlight++;
         if((x.effects?.length||0)>=64){x.effectsDropped=(x.effectsDropped||0)+1;return;}
         const id=randomUUID();(x.effects??=[]).push({id,kind:String(description?.kind||'external').slice(0,40),action:String(description?.action||'external request').slice(0,160),
-          session:description?.session,state:'dispatched',startedAt:Date.now()});return id;
+          session:description?.session,...(description?.deviceId?{deviceId:description.deviceId,deviceOperationId:description.deviceOperationId,deviceTarget:description.deviceTarget,runtimeTarget:description.runtimeTarget}:{}),state:'dispatched',startedAt:Date.now()});return id;
       }),
       acknowledged: (uncertain,id,failed) => { if(!this.closed)this.store.update(data => {
         const x=data.operations[op.id];x.inFlight=Math.max(0,x.inFlight-1);x.uncertainEffect ||= uncertain;
