@@ -3,8 +3,12 @@
 #include "../capture/capture.h"
 #include "../hook/native_hooks.h"
 #include "../hook/java_lsplant.h"
+#include "../hook/java_crypto.h"
 #include "../hook/hw_watch.h"
 #include "../runtime/jni.h"
+#include "../runtime/jni_hooks.h"
+#include "../runtime/jni_env_hooks.h"
+#include "../runtime/jni_onload.h"
 #include "../runtime/dlopen_watch.h"
 #include "../trace/qbdi_trace.h"
 
@@ -22,7 +26,20 @@ int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t ep
             !strcmp(kind,"java-capture")?ADH_JAVA_OWNER_CAPTURE:ADH_JAVA_OWNER_MANUAL,0)?2:0;
         if(attached)adh_jni_detach(attached);
 #endif
+    } else if(!strcmp(kind,"java-capture-control")) {
+#ifdef ADH_HAVE_LSPLANT
+        result=adh_java_crypto_stop()==0?2:0;
+#endif
+    } else if(!strcmp(kind,"jni-register")) {
+        result=adh_jni_hook_revoke_owned(epoch);
+    } else if(!strcmp(kind,"jni-env")) {
+        result=adh_jni_env_revoke_owned(key,epoch);
+    } else if(!strcmp(kind,"jni-onload")||!strcmp(kind,"jni-onload-watch")) {
+        result=adh_jni_onload_revoke_owned(epoch);
+    } else if(!strcmp(kind,"legacy-sender")) {
+        result=adh_capture_sender_revoke_epoch(epoch);
     } else if(!strcmp(kind,"capture")) {
+        adh_capture_sender_revoke_epoch(epoch);
         char *body=NULL;size_t length=0;
         adh_frame_capture_begin(-7,65536);
         adh_cmd_capture_stop(-7,"owner-cleanup");
@@ -34,8 +51,9 @@ int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t ep
         if(!adh_frame_capture_end(&body,&length)&&body&&strstr(body,"\"ok\":true"))result=2;
         free(body);
     } else if(!strcmp(kind,"hardware-watch")) {
-        char body[4096];int rc=adh_hw_watch_cmd("clear","",8,"",(int)strtol(key,NULL,10),body,sizeof(body));
-        result=rc==0&&strstr(body,"\"ok\":true")?1:0;
+        result=adh_hw_watch_revoke_owned(key,epoch);
+    } else if(!strcmp(kind,"hardware-after")) {
+        result=adh_hw_watch_revoke_after((int)strtol(key,NULL,10),epoch);
     } else if(!strcmp(kind,"file-transfer")) {
         result=adh_bulk_release_owned(key,epoch);
     } else if(!strcmp(kind,"trace")) {

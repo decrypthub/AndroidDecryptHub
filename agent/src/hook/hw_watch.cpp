@@ -14,6 +14,7 @@
 //                  not exist until the function has produced it, so arming after the return is the
 //                  only moment the address is both known and still live.
 #include "hw_watch.h"
+#include "../bootstrap/runtime_control.h"
 
 #include "../capture/capture.h"
 
@@ -37,6 +38,9 @@
 
 namespace {
 struct Watch {
+    uint64_t owner_epoch=0,generation=0;
+    pthread_t thread{};
+    int thread_started=0,cancel=0,clearing=0;
     int fd = -1;
     volatile int active = 0;
     void *ring = nullptr;
@@ -66,6 +70,7 @@ pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // "arm when this native hook returns" table, keyed by the USER-VISIBLE hook id.
 struct AfterArm {
+    uint64_t owner_epoch;
     int hook_uid;
     int reg;
     int off;
@@ -91,7 +96,12 @@ static void *hw_watch_thread(void *arg) {
     pfd.fd = w->fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    int rc = poll(&pfd, 1, 15000);   // bounded: no thread lives forever if nothing fires
+    int rc=0;
+    struct ActiveDone {Watch*w;~ActiveDone(){__atomic_store_n(&w->active,0,__ATOMIC_RELEASE);}} done{w};
+    for(int waited=0;waited<15000;waited+=100) {
+        if(__atomic_load_n(&w->cancel,__ATOMIC_ACQUIRE)||!adh_controller_epoch_active(w->owner_epoch))return nullptr;
+        rc=poll(&pfd,1,100);if(rc!=0)break;
+    }
     w->poll_rc = rc;
     w->poll_revents = pfd.revents;
     if (rc <= 0) return nullptr;
@@ -168,6 +178,8 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
                           char *out, size_t outsz);
 static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *label_prefix,
                    char *out, size_t outsz) {
+    uint64_t epoch=adh_controller_current_epoch();
+    if(!adh_controller_epoch_active(epoch)||!adh_controller_install_permitted(epoch)){snprintf(out,outsz,"{\"ok\":false,\"error\":\"CONTROLLER_FENCED\"}");return -1;}
     if (!addr) {
         snprintf(out, outsz, "{\"ok\":false,\"error\":\"addr is 0\"}");
         return -1;
@@ -177,12 +189,13 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
         return -1;
     }
     int free_slot = -1;
-    for (int i = 0; i < ADH_HW_WATCH_MAX; i++) if (g_watch[i].fd < 0) { free_slot = i; break; }
+    for (int i = 0; i < ADH_HW_WATCH_MAX; i++) if (g_watch[i].fd < 0&&!g_watch[i].thread_started) { free_slot = i; break; }
     if (free_slot < 0) {
         snprintf(out, outsz, "{\"ok\":false,\"error\":\"all %d watch slots are in use\"}", ADH_HW_WATCH_MAX);
         return -1;
     }
     Watch *w = &g_watch[free_slot];
+    w->owner_epoch=epoch;w->generation++;w->cancel=0;w->clearing=0;
     memset(&w->hit_chain, 0, sizeof(w->hit_chain));
     w->hit_ip = 0;
     w->hit_frames = 0;
@@ -245,7 +258,6 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
     pthread_t th;
     pthread_attr_t ta;
     pthread_attr_init(&ta);
-    pthread_attr_setdetachstate(&ta, PTHREAD_CREATE_DETACHED);
     int prc = pthread_create(&th, &ta, hw_watch_thread, w);
     pthread_attr_destroy(&ta);
     if (prc != 0) {
@@ -257,6 +269,8 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
         snprintf(out, outsz, "{\"ok\":false,\"error\":\"pthread_create failed: %d\"}", prc);
         return -1;
     }
+    w->thread=th;w->thread_started=1;
+    char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",free_slot,(unsigned long long)w->generation);adh_controller_resource("hardware-watch",resource,epoch);
     snprintf(out, outsz,
              "{\"ok\":true,\"slot\":%d,\"addr\":\"0x%llx\",\"len\":%d,\"mode\":\"%s\","
              "\"note\":\"the first access is reported as HW_WATCH (faulting ip + call chain); "
@@ -324,6 +338,13 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
             return -1;
         }
         Watch *w = &g_watch[slot];
+        if(w->owner_epoch!=adh_controller_current_epoch()||w->clearing){snprintf(out,outsz,"{\"ok\":false,\"error\":\"WATCH_NOT_OWNED_OR_BUSY\"}");pthread_mutex_unlock(&g_lock);return -1;}
+        w->clearing=1;uint64_t epoch=w->owner_epoch,generation=w->generation;
+        __atomic_store_n(&w->cancel,1,__ATOMIC_RELEASE);
+        if(w->fd>=0)ioctl(w->fd,PERF_EVENT_IOC_DISABLE,0);
+        pthread_t thread=w->thread;int join=w->thread_started;
+        pthread_mutex_unlock(&g_lock);if(join)pthread_join(thread,nullptr);pthread_mutex_lock(&g_lock);
+        if(w->owner_epoch!=epoch||w->generation!=generation){snprintf(out,outsz,"{\"ok\":false,\"error\":\"WATCH_GENERATION_CHANGED\"}");pthread_mutex_unlock(&g_lock);return -1;}
         if (w->fd >= 0) {
             ioctl(w->fd, PERF_EVENT_IOC_DISABLE, 0);
             if (w->ring) munmap(w->ring, w->ring_size);
@@ -333,6 +354,8 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
             w->ring_size = 0;
             __atomic_store_n(&w->active, 0, __ATOMIC_RELEASE);
         }
+        w->thread_started=0;w->clearing=0;
+        char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",slot,(unsigned long long)generation);adh_controller_resource_done("hardware-watch",resource,epoch,1);
         snprintf(out, outsz, "{\"ok\":true,\"cleared\":%d}", slot);
         pthread_mutex_unlock(&g_lock);
         return 0;
@@ -382,20 +405,21 @@ int adh_hw_watch_arm_for_hook(int hook_uid, const uint64_t *regs) {
     // Copy the config under the lock, then arm OUTSIDE it: this runs on the target thread inside a
     // hook's after-stub, and holding g_lock across perf_event_open/mmap/pthread_create made a
     // concurrent `hw_watch status` time out in the target (measured).
-    int reg = -1, off = 0, len = 0;
+    int reg = -1, off = 0, len = 0;uint64_t epoch=0;
     pthread_mutex_lock(&g_lock);
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid != hook_uid) continue;
         reg = g_after[i].reg;
         off = g_after[i].off;
         len = g_after[i].len;
+        epoch=g_after[i].owner_epoch;
         break;
     }
     pthread_mutex_unlock(&g_lock);
-    if (reg < 0) return -1;
+    if (reg < 0||!adh_controller_epoch_active(epoch)||!adh_controller_async_begin(epoch)) return -1;
     uint64_t addr = regs[reg] + (uint64_t)off;
     char res[320] = "";
-    int slot = arm_one(addr, len, "rw", "after:", res, sizeof(res));
+    uint64_t previous=adh_controller_context_enter(epoch);int slot = arm_one(addr, len, "rw", "after:", res, sizeof(res));adh_controller_context_leave(previous);adh_controller_async_end(epoch);
     // Deliberately NOT pushed into the capture ring: that ring needs the daemon's drain loop, and
     // pushing from a hook after-stub made the arm path depend on a second subsystem (a full ring
     // then kept the stub busy). The hit is kept in the slot and served by status; the LOGI line
@@ -407,6 +431,8 @@ int adh_hw_watch_arm_for_hook(int hook_uid, const uint64_t *regs) {
 
 // Configure "arm when hook_uid returns". spec is x0:8 / x2+16:4 / x0:1.
 int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t outsz) {
+    uint64_t epoch=adh_controller_current_epoch();char resource[32];snprintf(resource,sizeof(resource),"%d",hook_uid);
+    if(!adh_controller_install_permitted(epoch)||!adh_controller_resource_allowed("native-",resource,epoch)||!adh_controller_resource_allowed("hardware-after",resource,epoch)){snprintf(out,outsz,"{\"ok\":false,\"error\":\"HOOK_OR_AFTER_NOT_OWNED\"}");return -1;}
     if (hook_uid <= 0 || !spec || !spec[0]) {
         snprintf(out, outsz, "{\"ok\":false,\"error\":\"after needs hookId and spec (e.g. x0:8)\"}");
         return -1;
@@ -453,8 +479,10 @@ int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t 
     // Replace an existing config for the same hook instead of stacking duplicates.
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid == hook_uid) {
+            if(g_after[i].owner_epoch!=epoch){pthread_mutex_unlock(&g_lock);snprintf(out,outsz,"{\"ok\":false,\"error\":\"AFTER_NOT_OWNED\"}");return -1;}
             g_after[i].reg = reg; g_after[i].off = off; g_after[i].len = len;
             pthread_mutex_unlock(&g_lock);
+            adh_controller_resource("hardware-after",resource,epoch);
             snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\",\"replaced\":true}",
                      hook_uid, reg, off, len);
             return 0;
@@ -463,8 +491,10 @@ int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t 
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid == 0) {
             g_after[i].hook_uid = hook_uid;
+            g_after[i].owner_epoch=epoch;
             g_after[i].reg = reg; g_after[i].off = off; g_after[i].len = len;
             pthread_mutex_unlock(&g_lock);
+            adh_controller_resource("hardware-after",resource,epoch);
             snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\"}", hook_uid, reg, off, len);
             return 0;
         }
@@ -472,4 +502,14 @@ int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t 
     pthread_mutex_unlock(&g_lock);
     snprintf(out, outsz, "{\"ok\":false,\"error\":\"no after-arm slot\"}");
     return -1;
+}
+
+int adh_hw_watch_revoke_after(int hook_uid,uint64_t epoch) {
+    int found=0;pthread_mutex_lock(&g_lock);for(auto&after:g_after)if(after.hook_uid==hook_uid&&after.owner_epoch==epoch){after.hook_uid=0;found=1;}pthread_mutex_unlock(&g_lock);return found;
+}
+int adh_hw_watch_revoke_owned(const char*resource,uint64_t epoch) {
+    unsigned slot;unsigned long long generation;char tail;
+    if(sscanf(resource,"%u:%llu%c",&slot,&generation,&tail)!=2||slot>=ADH_HW_WATCH_MAX)return 0;
+    pthread_mutex_lock(&g_lock);int same=g_watch[slot].owner_epoch==epoch&&g_watch[slot].generation==generation;pthread_mutex_unlock(&g_lock);
+    if(!same)return 0;char out[512];return adh_hw_watch_cmd("clear","",8,"",(int)slot,out,sizeof(out))==0;
 }

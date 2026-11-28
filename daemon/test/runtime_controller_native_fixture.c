@@ -4,8 +4,9 @@
 #include "runtime_local_native_fixture.c"
 #undef main
 #include "bootstrap/runtime_control.h"
+#include <poll.h>
 
-static char cid[65],epoch[21],token[65],version[21];
+static char cid[65],epoch[21],token[65],version[21],resource_version[21];
 static char broker_identity[32];
 static char answer[786432];
 static int control_open(void) {
@@ -31,6 +32,7 @@ static void save_lease(void) {
     assert(json_get_str(answer,"epoch",epoch,sizeof(epoch)));
     assert(json_get_str(answer,"leaseToken",token,sizeof(token))&&strlen(token)==64);
     assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));
+    assert(json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
 }
 static void claim(int fd,int lease) {
     control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"ok\":true");
@@ -75,12 +77,14 @@ static void controller_core(void) {
 }
 static void controller_expiry(void) {
     int fd=control_open();claim(fd,1000);usleep(1100*1000);
+    assert(!adh_controller_epoch_active(strtoull(epoch,NULL,10))); /* no status poll needed */
     char p[512],fields[2048];proof(p,sizeof(p));snprintf(fields,sizeof(fields),"%s,\"command\":{\"op\":\"frame_echo\",\"args\":{}}",p);
     control_request(fd,"controller_dispatch",fields,"LEASE_EXPIRED");
     snprintf(fields,sizeof(fields),"%s,\"operationId\":\"renew\",\"operationSeq\":\"1\",\"leaseMs\":60000",p);
     control_request(fd,"controller_renew",fields,"LEASE_EXPIRED");
     control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"state\":\"expired\"");assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));
-    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"operationId\":\"recover\",\"expectedControllerVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\"",version);
+    assert(json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
+    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"operationId\":\"recover\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\"",version,resource_version);
     control_request(fd,"controller_recover",fields,"retainedPreviousEffects");char old_token[65];strcpy(old_token,token);save_lease();assert(strcmp(old_token,token));
     proof(p,sizeof(p));snprintf(fields,sizeof(fields),"%s,\"operationId\":\"renew-1\",\"operationSeq\":\"1\",\"leaseMs\":60000",p);
     control_request(fd,"controller_renew",fields,"renewedUntilMonoMs");char deadline[32];assert(json_get_str(answer,"renewedUntilMonoMs",deadline,sizeof(deadline)));
@@ -99,7 +103,8 @@ static void controller_unknown(void) {
     char p[512],fields[2048];proof(p,sizeof(p));snprintf(fields,sizeof(fields),"%s,\"expectedControllerVersion\":\"%s\",\"cleanup\":\"owned-only\",\"operationId\":\"release\"",p,version);
     control_request(fd,"controller_revoke",fields,"INFLIGHT_UNRESOLVED");assert(!adh_controller_install_permitted(e));
     control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"unknown\":true");assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));
-    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"operationId\":\"recover\",\"expectedControllerVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\"",version);
+    assert(json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
+    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"operationId\":\"recover\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\"",version,resource_version);
     control_request(fd,"controller_recover",fields,"INFLIGHT_UNRESOLVED");adh_controller_async_end(e);
     control_request(fd,"controller_recover",fields,"\"unknown\":true");save_lease();assert(strtoull(epoch,NULL,10)>e);
     assert(!adh_controller_install_permitted(e));close(fd);
@@ -113,6 +118,49 @@ static void controller_peer_death(void) {
     assert(!strcmp(mode,"pidfd")||!strcmp(mode,"proc-starttime"));
     printf("PASS production %s kernel broker-death fence before lease expiry; no PID-only authorization\n",mode);
 }
+static void recover_fields(char*fields,size_t cap,const char*disposition) {
+    assert(json_get_str(answer,"controllerVersion",version,sizeof(version))&&json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
+    snprintf(fields,cap,",\"principalId\":\"principal-A\",\"operationId\":\"recover-observed\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"%s\"",version,resource_version,disposition);
+}
+static void controller_resource_cas(void) {
+    int fd=control_open();claim(fd,60000);uint64_t e=strtoull(epoch,NULL,10);char fields[2048];recover_fields(fields,sizeof(fields),"retain");
+    adh_controller_resource("unprovable","fixture-resource",e);
+    control_request(fd,"controller_recover",fields,"STALE_RESOURCE_VERSION");assert(adh_controller_epoch_active(e));
+    recover_fields(fields,sizeof(fields),"cleanup");control_request(fd,"controller_recover",fields,"RESIDUAL_REMAINS");assert(!strstr(answer,"leaseToken")&&!adh_controller_epoch_active(e));
+    recover_fields(fields,sizeof(fields),"retain");control_request(fd,"controller_recover",fields,"leaseToken");save_lease();assert(strtoull(epoch,NULL,10)>e);assert(!adh_controller_resource_allowed("unprovable","fixture-resource",strtoull(epoch,NULL,10)));
+    close(fd);puts("PASS production resource-version CAS rejects stale observation; unproven cleanup grants no owner; explicit retain preserves exact old resource epoch");
+}
+static void controller_cleanup_exact(void) {
+    int fd=control_open();claim(fd,60000);uint64_t old_epoch=strtoull(epoch,NULL,10);char file[1024],command[2048],first[65],second[65],fields[2048];
+    snprintf(file,sizeof(file),"%s/controller-owned-file",getenv("TMPDIR"));int handle=open(file,O_CREAT|O_TRUNC|O_WRONLY,0600);assert(handle>=0&&write(handle,"fixture",7)==7);close(handle);
+    snprintf(command,sizeof(command),"{\"op\":\"bulk_prepare\",\"args\":{\"source\":\"file\",\"path\":\"%s\"}}",file);dispatch(fd,command,1,"file-old","transferId");assert(json_get_str(answer,"transferId",first,sizeof(first)));
+    control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"ok\":true");recover_fields(fields,sizeof(fields),"retain");control_request(fd,"controller_recover",fields,"leaseToken");save_lease();uint64_t current_epoch=strtoull(epoch,NULL,10);
+    dispatch(fd,command,1,"file-current","transferId");assert(json_get_str(answer,"transferId",second,sizeof(second)));char p[512];proof(p,sizeof(p));
+    snprintf(fields,sizeof(fields),"%s,\"operationId\":\"release-current\",\"expectedControllerVersion\":\"%s\",\"cleanup\":\"owned-only\"",p,version);control_request(fd,"controller_revoke",fields,"\"cleanupComplete\":true");
+    assert(!adh_bulk_release_owned(second,current_epoch));assert(!adh_bulk_release_owned(first,current_epoch));assert(strstr(answer,"\"residuals\":1"));
+    recover_fields(fields,sizeof(fields),"cleanup");control_request(fd,"controller_recover",fields,"leaseToken");assert(!adh_bulk_release_owned(first,old_epoch));assert(strstr(answer,"\"residuals\":0"));
+    close(fd);unlink(file);puts("PASS production owned release closes only its epoch file FD; observed manage cleanup closes prior retained epoch before granting fresh owner");
+}
+struct BlockingEffect {int fd;char command[512];};
+static void*blocked_effect(void*arg){struct BlockingEffect*j=arg;dispatch(j->fd,j->command,1,"blocked-write","\"state\":\"succeeded\"");return NULL;}
+static void controller_blocked_effect(void) {
+    int write_fd=control_open();claim(write_fd,60000);int inspect=control_open();unsigned char byte=0x10;struct BlockingEffect job={.fd=write_fd};snprintf(job.command,sizeof(job.command),"{\"op\":\"write\",\"args\":{\"addr\":\"%p\",\"hex\":\"42\"}}",(void*)&byte);
+    pthread_mutex_lock(&dispatch_pause_lock);pause_effect_dispatch=1;effect_dispatch_paused=0;pthread_mutex_unlock(&dispatch_pause_lock);pthread_t worker;assert(!pthread_create(&worker,NULL,blocked_effect,&job));
+    pthread_mutex_lock(&dispatch_pause_lock);struct timespec until;clock_gettime(CLOCK_REALTIME,&until);until.tv_sec+=5;while(!effect_dispatch_paused)assert(!pthread_cond_timedwait(&dispatch_pause_cond,&dispatch_pause_lock,&until));pthread_mutex_unlock(&dispatch_pause_lock);assert(byte==0x42);
+    control_request(inspect,"controller_status",",\"principalId\":\"principal-A\"","\"inflight\":1");char p[512],fields[2048];proof(p,sizeof(p));snprintf(fields,sizeof(fields),"%s,\"operationId\":\"revoke-during-real-write\",\"expectedControllerVersion\":\"%s\",\"cleanup\":\"owned-only\"",p,version);control_request(inspect,"controller_revoke",fields,"INFLIGHT_UNRESOLVED");assert(byte==0x42);
+    pthread_mutex_lock(&dispatch_pause_lock);pause_effect_dispatch=0;pthread_cond_broadcast(&dispatch_pause_cond);pthread_mutex_unlock(&dispatch_pause_lock);pthread_join(worker,NULL);
+    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"epoch\":\"%s\",\"operationSeq\":\"1\",\"operationId\":\"blocked-write\"",epoch);control_request(inspect,"operation_get",fields,"\"state\":\"succeeded\"");assert(byte==0x42);close(write_fd);close(inspect);
+    puts("PASS production actual write precedes blocked ACK; another control connection observes inflight and fences without undo/replay; original result remains queryable");
+}
+static void controller_legacy_inflight(void) {
+    int inspect=control_open();int sockets[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));int small=1024;assert(!setsockopt(sockets[1],SOL_SOCKET,SO_SNDBUF,&small,sizeof(small)));
+    pthread_t thread;assert(!pthread_create(&thread,NULL,run_commands,&sockets[1]));unsigned char bytes[4096];memset(bytes,'A',sizeof(bytes));char hex[8193],request[9216];memset(hex,'4',8192);for(int i=1;i<8192;i+=2)hex[i]='2';hex[8192]=0;
+    int n=snprintf(request,sizeof(request),"{\"t\":\"cmd\",\"id\":\"legacy-blocked\",\"op\":\"write\",\"addr\":\"%p\",\"hex\":\"%s\"}",(void*)bytes,hex);assert(n>0&&(size_t)n<sizeof(request));request_frame(sockets[0],FRAME_JSON,request,(size_t)n);
+    struct pollfd ready={.fd=sockets[0],.events=POLLIN};assert(poll(&ready,1,3000)>0); /* original result has begun but cannot fit */
+    control_request(inspect,"controller_status",",\"principalId\":\"principal-A\"","\"inflight\":1");char fields[2048];recover_fields(fields,sizeof(fields),"retain");control_request(inspect,"controller_recover",fields,"INFLIGHT_UNRESOLVED");assert(!strstr(answer,"leaseToken"));
+    receive_json(sockets[0],answer,sizeof(answer));assert(strstr(answer,"\"ok\":true"));close(sockets[0]);pthread_join(thread,NULL);for(int i=0;i<4096;i++)assert(bytes[i]=='B');close(inspect);
+    puts("PASS production legacy real-write/backpressured ACK is registered inflight; manage cannot take over before the same dispatcher actually returns");
+}
 int main(int argc,char**argv) {
     assert(argc==2);signal(SIGPIPE,SIG_IGN);assert(getuid()==0);
     assert(adh_runtime_local_start()==0);assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
@@ -121,6 +169,10 @@ int main(int argc,char**argv) {
     else if(!strcmp(argv[1],"controller-capacity"))controller_capacity();
     else if(!strcmp(argv[1],"controller-unknown"))controller_unknown();
     else if(!strcmp(argv[1],"controller-peer-death"))controller_peer_death();
+    else if(!strcmp(argv[1],"controller-resource-cas"))controller_resource_cas();
+    else if(!strcmp(argv[1],"controller-cleanup-exact"))controller_cleanup_exact();
+    else if(!strcmp(argv[1],"controller-blocked-effect"))controller_blocked_effect();
+    else if(!strcmp(argv[1],"controller-legacy-inflight"))controller_legacy_inflight();
     else assert(0);
     return 0;
 }

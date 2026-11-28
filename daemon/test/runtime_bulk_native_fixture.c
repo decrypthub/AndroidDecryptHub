@@ -82,9 +82,16 @@ static void bulk_trace(void) {
     char command[256];snprintf(command,sizeof(command),"{\"op\":\"qbdi_read\",\"args\":{\"traceId\":%llu,\"release\":\"true\"}}",adh_trace_paged_id);source_effect(c,command,1,"\"released\":true");round_trip(data,"bulk_read",fields,"trace expired");close(c);close(data);
     puts("PASS production shared paged trace store/busy during recording/repeatable nonPOP bulk/JSON escaping/exact owned effect release");
 }
+static void bulk_default(void) {
+    for(int i=0;i<1000;i++){adh_capture_push_text("DEFAULT","journal-only");java_event();}
+    char *legacy=legacy_drain();assert(strstr(legacy,"LEGACY_TCP_DISABLED")&&strstr(legacy,"\"legacyBacklog\":0"));free(legacy);
+    int fd=bulk_open();char *page=events_response(fd,"0",8);assert(strstr(page,"\"headSeq\":\"2000\"")&&strstr(page,"\"capacity\":128"));persist_json(page);free(page);close(fd);
+    puts("PASS production default retained-journal-only source; no legacy POP copies/backlog/drop and independent bulk remains live");
+}
 int main(int argc,char**argv) {
     assert(argc==2);signal(SIGPIPE,SIG_IGN);bulk_setup();
     if(!strcmp(argv[1],"bulk-events"))bulk_events();else if(!strcmp(argv[1],"bulk-memory"))bulk_memory();
     else if(!strcmp(argv[1],"bulk-budget"))bulk_budget();else if(!strcmp(argv[1],"bulk-isolation"))bulk_isolation();
-    else if(!strcmp(argv[1],"bulk-file"))bulk_file();else if(!strcmp(argv[1],"bulk-trace"))bulk_trace();else assert(0);return 0;
+    else if(!strcmp(argv[1],"bulk-file"))bulk_file();else if(!strcmp(argv[1],"bulk-trace"))bulk_trace();
+    else if(!strcmp(argv[1],"bulk-default"))bulk_default();else assert(0);return 0;
 }

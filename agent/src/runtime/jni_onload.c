@@ -2,6 +2,7 @@
 // Load-time interception is intentionally out of scope here: this module can enumerate,
 // patch, and manually invoke an exported JNI_OnLoad after the module is mapped.
 #include "jni_onload.h"
+#include "../bootstrap/runtime_control.h"
 #include "dlopen_watch.h"
 
 #include "../bootstrap/agent_internal.h"
@@ -35,6 +36,7 @@ static jint g_onload_last_ret = 0;
 // Load-time watch (v4.30): armed by `jni_onload watch`, consumed by the dlopen wrapper when the
 // matching module appears, so JNI_OnLoad is patched BEFORE ART calls it.
 static int g_watch_armed = 0;
+static uint64_t g_watch_epoch,g_onload_epoch;
 static int g_watch_skip_original = 0;
 static jint g_watch_return_value = 0;
 static char g_watch_module[128] = "";
@@ -45,6 +47,8 @@ static char g_watch_error[192] = "";
 // blocked the next watch). Restored addresses are remembered because Dobby still believes they are
 // hooked - re-hooking one is refused loudly instead of silently not patching.
 static unsigned char g_onload_prologue[24];
+static unsigned char g_onload_installed_bytes[24];
+static int g_onload_installed_size;
 static int g_onload_prologue_len = 0;
 #define ADH_ONLOAD_RESTORED_MAX 4
 static void *g_onload_restored[ADH_ONLOAD_RESTORED_MAX];
@@ -64,6 +68,7 @@ static void snapshot_onload_prologue(void *target) {
 }
 static int restore_onload_prologue(void *target) {
     if (!target || g_onload_prologue_len <= 0) return 0;
+    unsigned char live[24];if(g_onload_installed_size!=g_onload_prologue_len||adh_mem_read_direct(live,(size_t)g_onload_prologue_len,(unsigned long long)(uintptr_t)target)!=g_onload_prologue_len||memcmp(live,g_onload_installed_bytes,(size_t)g_onload_prologue_len))return 0;
     if (!adh_patch_code_bytes(target, g_onload_prologue, (size_t)g_onload_prologue_len)) return 0;
     remember_onload_restored(target);
     g_onload_prologue_len = 0;
@@ -126,7 +131,7 @@ static int resolve_onload(const char *module, void **handle_out, void **target_o
 static jint JNICALL onload_wrapper(JavaVM *vm, void *reserved) {
     jni_onload_fn original = (jni_onload_fn)g_onload_original;
     if (!original) return JNI_ERR;
-    if (g_onload_in_wrapper || !g_onload_active) return original(vm, reserved);
+    if (g_onload_in_wrapper || !g_onload_active || !adh_controller_epoch_active(g_onload_epoch)) return original(vm, reserved);
     g_onload_in_wrapper = 1;
     __atomic_add_fetch(&g_onload_hits, 1, __ATOMIC_RELAXED);
     int skipped = g_onload_skip_original;
@@ -217,7 +222,7 @@ static void list_onload_modules(int fd, const char *id) {
 
 // Called by the dlopen watch once a newly loaded module is mapped and BEFORE the VM calls its
 // JNI_OnLoad, so the patch is in place for the real load-time call. One-shot per watch command.
-int adh_jni_onload_on_module_loaded(const char *path, void *handle, char *error, size_t error_size) {
+static int on_module_loaded_owned(const char *path, void *handle, char *error, size_t error_size) {
 #ifndef ADH_HAVE_INLINE_HOOK
     (void)path; (void)handle; (void)error; (void)error_size;
     return 0;
@@ -275,9 +280,11 @@ int adh_jni_onload_on_module_loaded(const char *path, void *handle, char *error,
     pthread_mutex_lock(&g_onload_lock);
     g_onload_handle = NULL;
     g_onload_target = target;
+    g_onload_epoch=adh_controller_current_epoch();
+    if(adh_mem_read_direct(g_onload_installed_bytes,sizeof(g_onload_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_onload_installed_bytes))g_onload_installed_size=sizeof(g_onload_installed_bytes);
     g_onload_original = original;
     g_onload_installed = 1;
-    g_onload_active = 1;
+    g_onload_active = adh_controller_epoch_active(g_onload_epoch);
     g_onload_hits = 0;
     g_onload_last_ret = 0;
     g_onload_skip_original = skip;
@@ -286,9 +293,22 @@ int adh_jni_onload_on_module_loaded(const char *path, void *handle, char *error,
     snprintf(g_onload_module, sizeof(g_onload_module), "%s", base);
     snprintf(g_onload_path, sizeof(g_onload_path), "%s", path);
     pthread_mutex_unlock(&g_onload_lock);
+    adh_controller_resource("jni-onload",base,g_onload_epoch);
     LOGI("jni_onload watch fired for %s (target=%p skip=%d)", base, target, skip);
     return 1;
 #endif
+}
+int adh_jni_onload_on_module_loaded(const char *path,void *handle,char *error,size_t error_size) {
+    pthread_mutex_lock(&g_onload_lock);uint64_t epoch=g_watch_epoch;int armed=g_watch_armed;pthread_mutex_unlock(&g_onload_lock);
+    if(!armed||!adh_controller_epoch_active(epoch)||!adh_controller_async_begin(epoch))return 0;
+    uint64_t previous=adh_controller_context_enter(epoch);int result=on_module_loaded_owned(path,handle,error,error_size);
+    adh_controller_context_leave(previous);adh_controller_async_end(epoch);return result;
+}
+int adh_jni_onload_revoke_owned(uint64_t epoch) {
+    int found=0;pthread_mutex_lock(&g_onload_lock);
+    if(g_watch_epoch==epoch){g_watch_armed=0;found=1;}
+    if(g_onload_epoch==epoch){g_onload_active=0;g_onload_skip_original=0;found=1;}
+    pthread_mutex_unlock(&g_onload_lock);return found?2:0;
 }
 void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *module,
                         int skip_original, int return_value) {
@@ -314,15 +334,20 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         return;
     }
     if (strcmp(action, "unwatch") == 0) {
+        if(!adh_controller_resource_allowed("jni-onload",NULL,adh_controller_current_epoch())){send_action_result(fd,id,action,0,module,"resource belongs to another controller epoch","");return;}
         pthread_mutex_lock(&g_onload_lock);
+        char previous_module[128];snprintf(previous_module,sizeof(previous_module),"%s",g_watch_module);
         g_watch_armed = 0;
         g_watch_module[0] = 0;
         pthread_mutex_unlock(&g_onload_lock);
+        adh_controller_resource_done("jni-onload-watch",previous_module,adh_controller_current_epoch(),2);
         send_action_result(fd, id, action, 1, "", "", "\"watch\":{\"armed\":false}");
         return;
     }
     if (!module || !module[0]) { send_action_result(fd, id, action, 0, "", "jni_onload requires module", ""); return; }
+    if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("jni-onload",NULL,adh_controller_current_epoch())){send_action_result(fd,id,action,0,module,"controller fenced or JNI_OnLoad resource not owned","");return;}
     if (strcmp(action, "watch") == 0) {
+        g_watch_epoch=adh_controller_current_epoch();
         char derr[256] = "";
         if (!adh_dlopen_watch_install(derr, sizeof(derr))) {
             send_action_result(fd, id, action, 0, module, derr[0] ? derr : "dlopen watch install failed", "");
@@ -348,6 +373,7 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
                  "\"watch\":{\"armed\":true,\"module\":\"%s\",\"skipOriginal\":%s,\"returnValue\":%d},\"dlopenWatch\":%d",
                  module, skip_original ? "true" : "false", return_value, hook_installed);
         send_action_result(fd, id, action, 1, module, "", extra);
+        adh_controller_resource("jni-onload-watch",module,g_watch_epoch);
         return;
     }
     if (strcmp(action, "hook") == 0) {
@@ -357,6 +383,7 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         }
         pthread_mutex_lock(&g_onload_lock);
         if (g_onload_installed && g_onload_target == target) {
+            if(g_onload_epoch!=adh_controller_current_epoch()){pthread_mutex_unlock(&g_onload_lock);dlclose(handle);send_action_result(fd,id,action,0,module,"retained JNI_OnLoad trampoline belongs to old controller epoch","");return;}
             g_onload_active = 1; g_onload_hits = 0; pthread_mutex_unlock(&g_onload_lock); dlclose(handle);
             send_action_result(fd, id, action, 1, g_onload_module, "", ""); return;
         }
@@ -377,10 +404,13 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         }
         pthread_mutex_lock(&g_onload_lock);
         g_onload_handle = handle; g_onload_target = target; g_onload_original = original;
-        g_onload_installed = 1; g_onload_active = 1; g_onload_hits = 0; g_onload_last_ret = 0;
+        g_onload_epoch=adh_controller_current_epoch();
+        if(adh_mem_read_direct(g_onload_installed_bytes,sizeof(g_onload_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_onload_installed_bytes))g_onload_installed_size=sizeof(g_onload_installed_bytes);
+        g_onload_installed = 1; g_onload_active = adh_controller_epoch_active(g_onload_epoch); g_onload_hits = 0; g_onload_last_ret = 0;
         snprintf(g_onload_module, sizeof(g_onload_module), "%s", base_name(path));
         snprintf(g_onload_path, sizeof(g_onload_path), "%s", path);
         pthread_mutex_unlock(&g_onload_lock);
+        adh_controller_resource("jni-onload",g_onload_module,g_onload_epoch);
         send_action_result(fd, id, action, 1, g_onload_module, "", ""); return;
     }
     if (strcmp(action, "unhook") == 0) {
@@ -399,6 +429,7 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         g_onload_skip_original = 0; g_onload_from_watch = 0;
         pthread_mutex_unlock(&g_onload_lock);
         LOGI("jni_onload restored original bytes for %s", hooked_module);
+        adh_controller_resource_done("jni-onload",hooked_module,adh_controller_current_epoch(),1);
         send_action_result(fd, id, action, 1, hooked_module, "", ""); return;
     }
     if (strcmp(action, "call") == 0) {

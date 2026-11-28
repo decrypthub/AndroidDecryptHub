@@ -99,3 +99,23 @@ the build you think you flashed. Both the module zip and the agent must be rebui
 Real Android acceptance caught and fixed an invalid errno default in the early GOT consumer; failures now include a bounded reason. The explicit CMake `ADH_AGENT_CONNECT_PORT` defaults to 8761; port 18761 is used only in sandbox builds, and custom-port `--deploy` is refused. Before-agent-connect GOT hits are verified on Android, full Zygisk delivery is still unverified. See [P5_ANDROID_ACCEPTANCE.md](../../docs/P5_ANDROID_ACCEPTANCE.md).
 
 `bootstrap/early_wire.h` is the shared bounded native validator and SHA implementation; `bootstrap/early_plan.cpp` consumes only verified named capture/GOT observation steps before `adh_agent_start`, stops on an unconfirmed installation and adds agent-reported receipts to hello. `capture_policy` explicitly sets/reads family eligibility. No .init_array timing guarantee. Full contract: [P5_HOOK_PLANS.md](../../docs/P5_HOOK_PLANS.md).
+
+### 2026-11-28 M4 default transport and resource fencing
+
+`ADH_AGENT_LOCAL_RUNTIME=ON` and `ADH_AGENT_LEGACY_TCP=OFF` are product defaults.
+The explicit compatibility build still compiles the old command loop, governed by
+the same controller arbiter; it alone starts the TCP dialler/sender and fills the
+old POP mirrors. Default producers publish only the shared retained journal.
+Runtime hello reports `agentVer`, `agentAbi`, `legacyTcp`, and the four-control-slot
+limit. No target property silently enables the compatibility transport.
+
+Controller recovery requires both `expectedControllerVersion` and
+`expectedResourceVersion` from status. `retain` never restores previous effects;
+`cleanup` fences first, refuses in-flight workers, and traverses exact immutable
+resource/epoch receipts. Unproved cleanup returns `RESIDUAL_REMAINS` without a
+lease token. Resource states distinguish `revoked` from `inert-retained`; retained
+inline/ART patches and pools are not claimed to be original bytes or reclaimed.
+Native/ART/JNI/module/watch hit paths check the published epoch/deadline, asynchronous
+installers carry their immutable epoch, and hardware-watch cleanup joins its real
+worker before releasing the slot. Java capture has a separate registry/reporting
+control-group receipt, not merely per-method soft-disable records.

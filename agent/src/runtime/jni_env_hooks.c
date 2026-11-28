@@ -3,6 +3,7 @@
 // Wrapper families live in jni_env_{fixed,calls,fields,string,misc,objects}.c.
 
 #include "jni_env_hooks_internal.h"
+#include "../bootstrap/runtime_control.h"
 
  struct EnvHookSlot g_env_hooks[] = {
     ADH_FIXED_SLOT_LIST(ADH_FIXED_INIT)
@@ -59,7 +60,8 @@ static unsigned long long g_env_hook_table = 0;
     return __atomic_load_n(&g_env_hooks[index].original, __ATOMIC_ACQUIRE);
 }
  int slot_active(int index) {
-    return __atomic_load_n(&g_env_hooks[index].active, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_env_hooks[index].active, __ATOMIC_ACQUIRE)&&
+       adh_controller_epoch_active(g_env_hooks[index].controller_epoch);
 }
 // True while the slot may still emit a record - the gate for all expensive detail work.
  int env_budget_left(int index) {
@@ -582,6 +584,9 @@ static void send_env_status(int fd, const char *id, const char *function, const 
 // Restore one slot's original entry. Fail-loud: refuse if the entry no longer points at our
 // wrapper (somebody else patched it), and stay active if the page cannot be made writable.
 static int env_hook_uninstall_index(int index, char *error, size_t error_size) {
+    if(!adh_controller_resource_allowed("jni-env",g_env_hooks[index].name,adh_controller_current_epoch())) {
+        snprintf(error,error_size,"JNIEnv slot belongs to another controller epoch");return 0;
+    }
     pthread_mutex_lock(&g_env_hook_lock);
     if (!g_env_hooks[index].installed || !g_env_hooks[index].slot) {
         pthread_mutex_unlock(&g_env_hook_lock);
@@ -601,7 +606,7 @@ static int env_hook_uninstall_index(int index, char *error, size_t error_size) {
                  g_env_hooks[index].name);
         return 0;
     }
-    if (!adh_swap_pointer_in_ro_page(saved_slot, saved_original)) {
+    if (adh_restore_pointer_if_owned(saved_slot,env_hook_wrapper(index),saved_original)!=1) {
         __atomic_store_n(&g_env_hooks[index].active, 1, __ATOMIC_RELEASE);
         snprintf(error, error_size, "%s: table page could not be made writable", g_env_hooks[index].name);
         return 0;
@@ -610,6 +615,7 @@ static int env_hook_uninstall_index(int index, char *error, size_t error_size) {
     g_env_hooks[index].installed = 0;
     __atomic_store_n(&g_env_hooks[index].override_active, 0, __ATOMIC_RELEASE);   // a removed hook must not keep rewriting writes
     pthread_mutex_unlock(&g_env_hook_lock);
+    adh_controller_resource_done("jni-env",g_env_hooks[index].name,adh_controller_current_epoch(),1);
     return 1;
 }
 
@@ -775,6 +781,10 @@ static int env_hook_spec_index(int index) {
 
 static int env_hook_install_index(int index, int override_active, long long override_i, double override_d,
                                   char *error, size_t error_size) {
+    uint64_t epoch=adh_controller_current_epoch();
+    if(!adh_controller_install_permitted(epoch)||!adh_controller_resource_allowed("jni-env",g_env_hooks[index].name,epoch)) {
+        snprintf(error,error_size,"JNIEnv slot controller fenced or not owned");return 0;
+    }
     // Validate the override BEFORE touching the table: it only makes sense for one Set*Field slot.
     if (override_active) {
         const char *name = g_env_hooks[index].name;
@@ -859,7 +869,9 @@ static int env_hook_install_index(int index, int override_active, long long over
         // Release AFTER the values so a wrapper that sees the flag with an acquire load also sees them.
         __atomic_store_n(&g_env_hooks[index].override_active, override_active ? 1 : 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&g_env_hook_lock);
+        g_env_hooks[index].controller_epoch=epoch;
         __atomic_store_n(&g_env_hooks[index].active, 1, __ATOMIC_RELEASE);
+        adh_controller_resource("jni-env",g_env_hooks[index].name,epoch);
         return 1;
     }
     if (g_env_hooks[index].installed) {
@@ -886,6 +898,7 @@ static int env_hook_install_index(int index, int override_active, long long over
         snprintf(error, error_size, "%s: table page could not be made writable", g_env_hooks[index].name);
         return 0;
     }
+    g_env_hooks[index].controller_epoch=epoch;
     __atomic_store_n(&g_env_hooks[index].active, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_env_hook_lock);
     g_env_hooks[index].slot = slot;
@@ -896,7 +909,14 @@ static int env_hook_install_index(int index, int override_active, long long over
     g_env_hooks[index].hits = 0;
     g_env_hooks[index].dropped = 0;
     pthread_mutex_unlock(&g_env_hook_lock);
+    adh_controller_resource("jni-env",g_env_hooks[index].name,epoch);
     return 1;
+}
+
+int adh_jni_env_revoke_owned(const char *name,uint64_t epoch) {
+    if(epoch!=adh_controller_current_epoch())return 0;
+    int index=env_hook_index(name);if(index<0)return 0;
+    char error[320];return env_hook_uninstall_index(index,error,sizeof(error));
 }
 
 void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char *function,

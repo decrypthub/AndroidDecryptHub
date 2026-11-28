@@ -17,6 +17,7 @@ static pthread_mutex_t g_crypto_lock = PTHREAD_MUTEX_INITIALIZER;
 static AdhCryptoRegistry g_registry;
 // Reporter callbacks run on target crypto threads; never take the controller mutex here.
 static std::atomic<bool> g_observing{false};
+static std::atomic<uint64_t> g_observing_epoch{0};
 static bool g_started = false, g_worker_running = false;
 static std::string g_missing_classes;
 
@@ -222,10 +223,10 @@ static bool kick_locked(void) {
     g_worker_running=false;g_registry.error="JAVA_WORKER_FAILED";return false;
 }
 
-extern "C" int adh_java_crypto_running(void) {return g_observing.load(std::memory_order_acquire);}
+extern "C" int adh_java_crypto_running(void) {return g_observing.load(std::memory_order_acquire)&&adh_controller_epoch_active(g_observing_epoch.load(std::memory_order_relaxed));}
 extern "C" int adh_java_crypto_started(void) {pthread_mutex_lock(&g_crypto_lock);int value=g_started;pthread_mutex_unlock(&g_crypto_lock);return value;}
 extern "C" int adh_java_crypto_finished(void) {pthread_mutex_lock(&g_crypto_lock);int value=!g_worker_running;pthread_mutex_unlock(&g_crypto_lock);return value;}
-extern "C" void adh_java_crypto_arm(void) {pthread_mutex_lock(&g_crypto_lock);g_registry.set_running(true);g_observing.store(true,std::memory_order_release);kick_locked();pthread_mutex_unlock(&g_crypto_lock);}
+extern "C" void adh_java_crypto_arm(void) {if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("java-capture-control","registry",adh_controller_current_epoch()))return;adh_controller_resource("java-capture-control","registry",adh_controller_current_epoch());pthread_mutex_lock(&g_crypto_lock);g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);kick_locked();pthread_mutex_unlock(&g_crypto_lock);}
 extern "C" void adh_java_crypto_set_families(unsigned families) {
     pthread_mutex_lock(&g_crypto_lock);g_registry.set_families(families);if(g_registry.running)kick_locked();pthread_mutex_unlock(&g_crypto_lock);
 }
@@ -250,11 +251,13 @@ extern "C" void adh_cmd_java_capture(int fd,const char *id,const char *request) 
     char action[16]="",version[64]="",revision[16]="",selection[AdhCryptoRegistry::limit+2]="";
     std::string failure;
     if(!adh_capture_string_field(request,"action",action,sizeof(action)))failure="INVALID_REQUEST";
+    if(failure.empty()&&std::strcmp(action,"status")&&!adh_controller_resource_allowed("java-capture-control","registry",adh_controller_current_epoch()))failure="RESOURCE_OWNERSHIP";
+    if(failure.empty()&&(!std::strcmp(action,"start")||!std::strcmp(action,"discover")))adh_controller_resource("java-capture-control","registry",adh_controller_current_epoch());
     if(failure.empty()&&!std::strcmp(action,"stop")){if(adh_java_crypto_stop())failure="JAVA_STOP_PENDING";}
     pthread_mutex_lock(&g_crypto_lock);
     if(failure.empty()) {
         if(!std::strcmp(action,"discover")){if(!kick_locked())failure=g_registry.error;}
-        else if(!std::strcmp(action,"start")){g_registry.set_running(true);g_observing.store(true,std::memory_order_release);if(!kick_locked())failure=g_registry.error;}
+        else if(!std::strcmp(action,"start")){g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);if(!kick_locked())failure=g_registry.error;}
         else if(!std::strcmp(action,"set")) {
             if(!adh_capture_string_field(request,"catalog",version,sizeof(version))||!adh_capture_string_field(request,"revision",revision,sizeof(revision))||
                !adh_capture_string_field(request,"selection",selection,sizeof(selection)))failure="INVALID_REQUEST";

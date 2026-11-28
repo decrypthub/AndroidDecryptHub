@@ -9,6 +9,7 @@
 // library loads unless a watch is armed for that library name.
 
 #include "dlopen_watch.h"
+#include "../bootstrap/runtime_control.h"
 
 #include "../bootstrap/agent_internal.h"
 #include "../capture/capture.h"
@@ -44,6 +45,7 @@ static void copy_sym_name(int slot, const char *name) {
 // this catches: the host can dump or hook it at its first appearance instead of noticing a new
 // region in `maps` later.
 static int g_module_watch = 0;
+static uint64_t g_module_epoch;
 
 // Base/size of a just-mapped file from /proc/self/maps. Loader handles carry no address, and
 // dlinfo is not available on every API level this agent supports, so the mapping itself is the
@@ -92,7 +94,7 @@ static void *watch_common(const char *file, void *handle) {
     if (!handle || g_watch_in_wrapper) return handle;
     char error[192] = "";
     g_watch_in_wrapper = 1;
-    if (__atomic_load_n(&g_module_watch, __ATOMIC_RELAXED)) emit_module_load(file, handle);
+    if (__atomic_load_n(&g_module_watch, __ATOMIC_RELAXED)&&adh_controller_epoch_active(g_module_epoch)) emit_module_load(file, handle);
     if (adh_jni_onload_on_module_loaded(file ? file : "", handle, error, sizeof(error))) {
         LOGI("dlopen watch: JNI_OnLoad patched before the VM call for %s", file ? file : "?");
     } else if (error[0]) {
@@ -180,10 +182,12 @@ void adh_cmd_module_watch(int fd, const char *id, const char *action) {
     char error[192] = "";
     int ok = 1;
     if (strcmp(action, "start") == 0) {
-        if (!adh_dlopen_watch_install(error, sizeof(error))) ok = 0;
-        else __atomic_store_n(&g_module_watch, 1, __ATOMIC_RELEASE);
+        if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("module-watch","broadcast",adh_controller_current_epoch())){snprintf(error,sizeof(error),"controller fenced or module watch not owned");ok=0;}
+        else if (!adh_dlopen_watch_install(error, sizeof(error))) ok = 0;
+        else {g_module_epoch=adh_controller_current_epoch();__atomic_store_n(&g_module_watch, 1, __ATOMIC_RELEASE);adh_controller_resource("module-watch","broadcast",g_module_epoch);}
     } else if (strcmp(action, "stop") == 0) {
-        __atomic_store_n(&g_module_watch, 0, __ATOMIC_RELEASE);
+        if(!adh_controller_resource_allowed("module-watch","broadcast",adh_controller_current_epoch())){snprintf(error,sizeof(error),"module watch belongs to another controller epoch");ok=0;}
+        else {__atomic_store_n(&g_module_watch, 0, __ATOMIC_RELEASE);adh_controller_resource_done("module-watch","broadcast",adh_controller_current_epoch(),2);}
     } else if (strcmp(action, "status") != 0) {
         snprintf(error, sizeof(error), "module_watch requires action: start | stop | status");
         ok = 0;

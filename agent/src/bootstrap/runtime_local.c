@@ -18,6 +18,18 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#if defined(__aarch64__)
+#define ADH_RUNTIME_ABI "arm64-v8a"
+#elif defined(__x86_64__)
+#define ADH_RUNTIME_ABI "x86_64"
+#else
+#define ADH_RUNTIME_ABI "unsupported"
+#endif
+#ifdef ADH_AGENT_LEGACY_TCP
+#define ADH_RUNTIME_LEGACY_JSON "true"
+#else
+#define ADH_RUNTIME_LEGACY_JSON "false"
+#endif
 
 static const char *const READ_OPS[] = {
     "ping", "maps", "read", "list_dir", "read_file"
@@ -245,13 +257,14 @@ static size_t compact(char *out, const char *begin, const char *end) {
 static int controller_request(int fd,const char *id,const char *op,
                               struct member *m,size_t n,size_t size) {
     char principal[129]="",controller[65]="",epoch[21]="",token[65]="";
-    char operation[129]="",seq[21]="",fingerprint[65]="",version[21]="";
+    char operation[129]="",seq[21]="",fingerprint[65]="",version[21]="",resource_version[21]="";
     char cleanup[32]="",disposition[32]="";
     struct {const char *name;char *out;size_t cap;} fields[]={
         {"principalId",principal,sizeof(principal)},{"controllerId",controller,sizeof(controller)},
         {"epoch",epoch,sizeof(epoch)},{"leaseToken",token,sizeof(token)},
         {"operationId",operation,sizeof(operation)},{"operationSeq",seq,sizeof(seq)},
         {"intentFingerprint",fingerprint,sizeof(fingerprint)},{"expectedControllerVersion",version,sizeof(version)},
+        {"expectedResourceVersion",resource_version,sizeof(resource_version)},
         {"cleanup",cleanup,sizeof(cleanup)},{"disposition",disposition,sizeof(disposition)}
     };
     for(size_t i=0;i<sizeof(fields)/sizeof(fields[0]);i++) {
@@ -260,6 +273,7 @@ static int controller_request(int fd,const char *id,const char *op,
     }
     struct AdhControllerRequest request={.principal_id=principal,.controller_id=controller,.epoch=epoch,.token=token,
         .operation_id=operation,.operation_seq=seq,.fingerprint=fingerprint,.expected_version=version,
+        .expected_resource_version=resource_version,
         .cleanup=cleanup,.disposition=disposition,.lease_ms=0,.acknowledge=0};
     struct value lv=find(m,n,"leaseMs"),ack=find(m,n,"acknowledge");
     if(lv.begin) {
@@ -276,7 +290,7 @@ static int controller_request(int fd,const char *id,const char *op,
        !text(find(cm,nc,"op"),actual,sizeof(actual))||!actual[0]){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
     struct value av=find(cm,nc,"args");p=(struct parser){av.begin,av.end,0};
     if(!av.begin||!object(&p,args,32,&na)||p.p!=p.end){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
-    static const char *const reserved[]={"t","id","op","target","command","principalId","controllerId","epoch","leaseToken","operationId","operationSeq","intentFingerprint","expectedControllerVersion","leaseMs"};
+    static const char *const reserved[]={"t","id","op","target","command","principalId","controllerId","epoch","leaseToken","operationId","operationSeq","intentFingerprint","expectedControllerVersion","expectedResourceVersion","leaseMs"};
     for(size_t i=0;i<na;i++)for(size_t j=0;j<sizeof(reserved)/sizeof(reserved[0]);j++)
         if(!strcmp(args[i].key,reserved[j])){error_reply(fd,id,op,"RESERVED_ARGUMENT");return 0;}
     struct value ac=find(args,na,"action"),release=find(args,na,"release");int releases=0;
@@ -392,7 +406,7 @@ static int hello(int fd) {
     for (size_t i = 0; i < sizeof(READ_OPS)/sizeof(READ_OPS[0]); i++)
         used += (size_t)snprintf(ops + used, sizeof(ops) - used, "%s\"%s\"", i ? "," : "", READ_OPS[i]);
     int n = snprintf(out,sizeof(out),
-        "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
+        "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"agentVer\":\"" AGENT_VER "\",\"agentAbi\":\"" ADH_RUNTIME_ABI "\",\"legacyTcp\":" ADH_RUNTIME_LEGACY_JSON ",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
         "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u,\"maxControlConnections\":4},"
         "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"},"
         "\"controller\":%s,\"bulk\":{\"protocol\":\"adh.bulk/1\",\"socketName\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"capacity\":128,\"maxPage\":8,\"maxChunkBytes\":65536}}",
@@ -430,7 +444,7 @@ static void *serve(void *arg) {
 }
 static int bulk_hello(int fd) {
     char package[1024],process[1024],out[3072];json_escape(g_identity.package,package,sizeof(package));json_escape(g_identity.process,process,sizeof(process));
-    int n=snprintf(out,sizeof(out),"{\"t\":\"bulkHello\",\"protocol\":\"adh.bulk/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"streamId\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"limits\":{\"maxRequestBytes\":65536,\"maxResponseBytes\":98304,\"maxEventPageBytes\":65536,\"maxChunkBytes\":65536,\"maxBulkConnections\":4}}",package,process,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,g_identity.instance);
+    int n=snprintf(out,sizeof(out),"{\"t\":\"bulkHello\",\"protocol\":\"adh.bulk/1\",\"agentVer\":\"" AGENT_VER "\",\"agentAbi\":\"" ADH_RUNTIME_ABI "\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"streamId\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"limits\":{\"maxRequestBytes\":65536,\"maxResponseBytes\":98304,\"maxEventPageBytes\":65536,\"maxChunkBytes\":65536,\"maxBulkConnections\":4}}",package,process,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,g_identity.instance);
     return n>0&&(size_t)n<sizeof(out)?send_line(fd,out):-1;
 }
 static int decimal_value(struct value value,unsigned long long *out) {

@@ -3,6 +3,7 @@
 
 #include "native_hooks_internal.h"
 #include "../bootstrap/runtime_control.h"
+extern "C" ssize_t adh_mem_read_direct(void*,size_t,unsigned long long);
 
  NativeHookContext g_native_hooks[ADH_NATIVE_MAX_HOOKS];
 static pthread_mutex_t g_native_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -641,6 +642,8 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         pthread_mutex_lock(&g_native_hooks_lock);
         memcpy(g_native_hooks[slot].prologue, prologue, sizeof(prologue));
         g_native_hooks[slot].prologue_len = (int)sizeof(prologue);
+        if(adh_mem_read_direct(g_native_hooks[slot].installed_prologue,sizeof(prologue),(unsigned long long)(uintptr_t)target)==sizeof(prologue))
+            g_native_hooks[slot].installed_prologue_len=(int)sizeof(prologue);
         pthread_mutex_unlock(&g_native_hooks_lock);
         g_native_hook_originals[slot] = original;
         hook_mode = 1;
@@ -834,6 +837,9 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
         pthread_mutex_unlock(&g_native_hooks_lock);
         return (set_error(error, error_size, "no native hook with id %d", hook_id), 0);
     }
+    if(ctx->controller_epoch!=adh_controller_current_epoch()) {
+        pthread_mutex_unlock(&g_native_hooks_lock);return(set_error(error,error_size,"native hook controller epoch differs"),0);
+    }
     int slot = (int)(ctx - g_native_hooks);
     if (ctx->retired && !ctx->unhook_pending) {
         pthread_mutex_unlock(&g_native_hooks_lock);
@@ -938,6 +944,11 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
     if (prologue_len <= 0) {
         set_error(error, error_size, "no captured prologue for id=%d (cannot restore safely)", hook_id);
         return 0;
+    }
+    unsigned char installed[24],live[24];int installed_len=ctx->installed_prologue_len;
+    memcpy(installed,ctx->installed_prologue,sizeof(installed));
+    if(installed_len!=prologue_len||adh_mem_read_direct(live,(size_t)prologue_len,(unsigned long long)(uintptr_t)target)!=prologue_len||memcmp(live,installed,(size_t)prologue_len)) {
+        set_error(error,error_size,"ownership-lost: current inline patch differs; saved bytes were not written");return 0;
     }
     // Restore the ORIGINAL BYTES ourselves. DobbyDestroy is deliberately not used: on this Dobby
     // build it frees the trampoline pool in a way that makes the next DobbyHook crash inside

@@ -149,6 +149,7 @@ struct EnvHookSlot {
     int override_active;
     long long override_i;
     double override_d;
+    uint64_t controller_epoch;
 };
 
 #define ADH_CALL_VALUE_FAMILIES(X) \

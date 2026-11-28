@@ -2,6 +2,7 @@
 #define ADH_AGENT_RUNTIME_JNI_ONLOAD_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,7 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
 
 // Called by the dlopen watch after a module is mapped (see runtime/dlopen_watch.c).
 int adh_jni_onload_on_module_loaded(const char *path, void *handle, char *error, size_t error_size);
+int adh_jni_onload_revoke_owned(uint64_t epoch);
 
 #ifdef __cplusplus
 }

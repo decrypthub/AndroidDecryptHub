@@ -6,6 +6,8 @@ extern "C" {
 #endif
 
 #include <jni.h>
+#include <stdint.h>
+int adh_jni_env_revoke_owned(const char *name,uint64_t epoch);
 
 // Exception state check that never travels through the (possibly hooked) JNIEnv table entry:
 // the agent is attached to the same VM as the target, so its own JNI traffic must not be recorded

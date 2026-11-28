@@ -3,6 +3,7 @@
 // small and bounded: one JNI_NATIVE capture event per registered method (max 16/table),
 // no allocation in the target while the registration lock is held.
 #include "jni_hooks.h"
+#include "../bootstrap/runtime_control.h"
 
 #include "../bootstrap/agent_internal.h"
 #include "../capture/capture.h"
@@ -27,6 +28,10 @@ static unsigned long long g_jni_hook_hits = 0;
 static int g_jni_hook_last_count = 0;
 static char g_jni_hook_error[256] = "";
 static __thread int g_jni_hook_in_wrapper = 0;
+static uint64_t g_jni_controller_epoch;
+static int g_jni_observing=1;
+static unsigned char g_jni_installed_bytes[24];
+static int g_jni_installed_size;
 
 // A registration is a one-shot event: it happens during library init, usually before capture is
 // armed, so pushing it only as a capture record loses it exactly when the caller needs it (the
@@ -62,6 +67,7 @@ static jint JNICALL register_natives_wrapper(JNIEnv *env, jclass clazz,
     register_natives_fn original =
         (register_natives_fn)__atomic_load_n(&g_jni_hook_original_ptr, __ATOMIC_ACQUIRE);
     if (!original) return JNI_ERR;
+    if(!__atomic_load_n(&g_jni_observing,__ATOMIC_ACQUIRE)||!adh_controller_epoch_active(g_jni_controller_epoch))return original(env,clazz,methods,nMethods);
     if (g_jni_hook_in_wrapper) return original(env, clazz, methods, nMethods);
 
     g_jni_hook_in_wrapper = 1;
@@ -94,7 +100,7 @@ static jint JNICALL register_natives_wrapper(JNIEnv *env, jclass clazz,
     return result;
 }
 
-void adh_jni_hook_install_early(void) {
+static void install_early_owned(void) {
 #ifdef ADH_HAVE_INLINE_HOOK
     pthread_mutex_lock(&g_jni_hook_lock);
     int already = g_jni_hook_installed;
@@ -115,12 +121,21 @@ void adh_jni_hook_install_early(void) {
     __atomic_store_n(&g_jni_hook_original_ptr, original, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_jni_hook_lock);
     g_jni_hook_target = target;
+    g_jni_controller_epoch=adh_controller_current_epoch();g_jni_observing=1;
+    if(adh_mem_read_direct(g_jni_installed_bytes,sizeof(g_jni_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_jni_installed_bytes))g_jni_installed_size=sizeof(g_jni_installed_bytes);
     g_jni_hook_installed = 1;
     g_jni_hook_hits = 0;
     g_jni_hook_last_count = 0;
     set_jni_error("");
     pthread_mutex_unlock(&g_jni_hook_lock);
+    adh_controller_resource("jni-register","RegisterNatives",g_jni_controller_epoch);
 #endif
+}
+
+void adh_jni_hook_install_early(void) {
+    if(!adh_controller_async_begin(0))return;
+    uint64_t previous=adh_controller_context_enter(0);install_early_owned();
+    adh_controller_context_leave(previous);adh_controller_async_end(0);
 }
 
 static void send_jni_hook_result(int fd, const char *id, const char *action, int ok,
@@ -157,6 +172,7 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
         return;
     }
     if (strcmp(action, "install") == 0) {
+        if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("jni-register","RegisterNatives",adh_controller_current_epoch())){send_jni_hook_result(fd,id,action,0,"controller fenced or JNI resource not owned");return;}
         int did_attach = 0;
         JNIEnv *env = adh_jni_attach(&did_attach);
         if (!env) {
@@ -189,15 +205,19 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
         __atomic_store_n(&g_jni_hook_original_ptr, original, __ATOMIC_RELEASE);
         pthread_mutex_lock(&g_jni_hook_lock);
         g_jni_hook_target = target;
+        g_jni_controller_epoch=adh_controller_current_epoch();g_jni_observing=1;
+        if(adh_mem_read_direct(g_jni_installed_bytes,sizeof(g_jni_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_jni_installed_bytes))g_jni_installed_size=sizeof(g_jni_installed_bytes);
         g_jni_hook_installed = 1;
         g_jni_hook_hits = 0;
         g_jni_hook_last_count = 0;
         set_jni_error("");
         pthread_mutex_unlock(&g_jni_hook_lock);
+        adh_controller_resource("jni-register","RegisterNatives",g_jni_controller_epoch);
         send_jni_hook_result(fd, id, action, 1, "");
         return;
     }
     if (strcmp(action, "uninstall") == 0) {
+        if(!adh_controller_resource_allowed("jni-register","RegisterNatives",adh_controller_current_epoch())){send_jni_hook_result(fd,id,action,0,"JNI resource not owned");return;}
         pthread_mutex_lock(&g_jni_hook_lock);
         if (!g_jni_hook_installed || !g_jni_hook_target) {
             pthread_mutex_unlock(&g_jni_hook_lock);
@@ -206,6 +226,7 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
         }
         void *target = g_jni_hook_target;
         pthread_mutex_unlock(&g_jni_hook_lock);
+        unsigned char live[24];if(g_jni_installed_size!=sizeof(live)||adh_mem_read_direct(live,sizeof(live),(unsigned long long)(uintptr_t)target)!=sizeof(live)||memcmp(live,g_jni_installed_bytes,sizeof(live))){send_jni_hook_result(fd,id,action,0,"ownership-lost: current RegisterNatives patch differs; left untouched");return;}
         int ok = adh_inline_unhook(target);
         pthread_mutex_lock(&g_jni_hook_lock);
         if (ok) {
@@ -215,6 +236,7 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
             set_jni_error("inline unhook failed");
         }
         pthread_mutex_unlock(&g_jni_hook_lock);
+        if(ok)adh_controller_resource_done("jni-register","RegisterNatives",adh_controller_current_epoch(),1);
         send_jni_hook_result(fd, id, action, ok ? 1 : 0, ok ? "" : "inline unhook failed");
         return;
     }
@@ -256,4 +278,10 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
     }
     send_jni_hook_result(fd, id, action, 0, "jni_hook requires action: install | uninstall | status");
 #endif
+}
+
+int adh_jni_hook_revoke_owned(uint64_t epoch) {
+    if(g_jni_controller_epoch!=epoch)return 0;
+    __atomic_store_n(&g_jni_observing,0,__ATOMIC_RELEASE);
+    return 2;
 }

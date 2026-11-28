@@ -37,6 +37,19 @@ int adh_capture_got_restore(void *wrapper) { (void)wrapper; return 0; }
 unsigned adh_capture_got_pending(void) { return 0; }
 static pthread_mutex_t *first_trylock;
 static pthread_mutex_t *second_trylock;
+static pthread_mutex_t dispatch_pause_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dispatch_pause_cond=PTHREAD_COND_INITIALIZER;
+static int pause_effect_dispatch, effect_dispatch_paused;
+extern int __real_adh_command_dispatch(int,const char*,int);
+int __wrap_adh_command_dispatch(int fd,const char*line,int nonblocking) {
+    int rc=__real_adh_command_dispatch(fd,line,nonblocking);
+    if(nonblocking&&strstr(line,"\"op\":\"write\"")) {
+        pthread_mutex_lock(&dispatch_pause_lock);
+        if(pause_effect_dispatch){effect_dispatch_paused=1;pthread_cond_broadcast(&dispatch_pause_cond);while(pause_effect_dispatch)pthread_cond_wait(&dispatch_pause_cond,&dispatch_pause_lock);}
+        pthread_mutex_unlock(&dispatch_pause_lock);
+    }
+    return rc;
+}
 extern int __real_pthread_mutex_trylock(pthread_mutex_t *lock);
 int __wrap_pthread_mutex_trylock(pthread_mutex_t *lock) {
     pthread_mutex_t *expected=NULL;

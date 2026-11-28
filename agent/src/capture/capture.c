@@ -215,10 +215,15 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
     // injected latency is an ANR risk and a timing-based anti-debug surface). Count every
     // attempt atomically, then TRY the lock without waiting: if a sender batch or another
     // producer holds it, account a drop and return immediately instead of stalling the target.
+#ifdef ADH_AGENT_LEGACY_TCP
     __atomic_add_fetch(&g_cap_seq, 1, __ATOMIC_RELAXED);
+#endif
     long long ts = now_ns();
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     events_native(func,in,inl,key,nkey,iv,niv,conn,path,ts);
+#endif
+#ifndef ADH_AGENT_LEGACY_TCP
+    return; /* Default product has exactly the retained journal, no unused POP copy. */
 #endif
     if (pthread_mutex_trylock(&g_cap_lock) != 0) {
         __atomic_add_fetch(&g_cap_dropped, 1, __ATOMIC_RELAXED);
@@ -343,9 +348,9 @@ static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapR
 }
 #ifdef ADH_AGENT_LOCAL_RUNTIME
 struct EventsSnapshot {
-    unsigned long long head, busy, overwritten;
-    int count;
-    struct LocalEvent events[ADH_BULK_EVENTS_CAPACITY];
+    unsigned long long head, busy, overwritten,oldest;
+    int count,more;
+    struct LocalEvent events[ADH_LOCAL_EVENTS_MAX_PAGE];
 };
 static void events_error(int fd, const char *id, const char *error) {
     char ij[128], out[384]; json_escape(id,ij,sizeof(ij));
@@ -374,20 +379,26 @@ static void events_read_window(int fd, const char *id, const char *after_seq, in
     struct EventsSnapshot *s=malloc(sizeof(*s));
     if (!s) { events_error(fd,id,"OOM"); return; }
     if (pthread_mutex_trylock(&g_events_lock)) { free(s); events_error(fd,id,"BUSY"); return; }
-    s->count=g_events_count<window?g_events_count:window;
-    int oldest=(g_events_write-s->count+ADH_BULK_EVENTS_CAPACITY)%ADH_BULK_EVENTS_CAPACITY;
-    for (int i=0;i<s->count;i++) memcpy(&s->events[i],&g_events[(oldest+i)%ADH_BULK_EVENTS_CAPACITY],sizeof(s->events[i]));
+    int retained=g_events_count<window?g_events_count:window;
+    int oldest=(g_events_write-retained+ADH_BULK_EVENTS_CAPACITY)%ADH_BULK_EVENTS_CAPACITY;
+    s->oldest=retained?g_events[oldest].seq:0;s->count=0;int eligible=0;size_t reserved=4096;
+    for(int i=0;i<retained;i++) {
+        const struct LocalEvent*r=&g_events[(oldest+i)%ADH_BULK_EVENTS_CAPACITY];if(r->seq<=after)continue;eligible++;
+        size_t need=r->kind?JCAP_RECORD_RESERVE:((size_t)r->record.native.n*2+4096);
+        if(s->count>=limit||need>budget-reserved)continue;
+        /* Once a page is full it cannot skip a large record and publish later
+         * seqs. The retained prefix defines the exact next cursor. */
+        if(s->count!=eligible-1)continue;
+        memcpy(&s->events[s->count++],r,sizeof(*r));reserved+=need;
+    }
+    s->more=s->count<eligible;
     s->overwritten=g_events_published>(unsigned)window?g_events_published-(unsigned)window:0;
     s->busy=__atomic_load_n(&g_events_busy,__ATOMIC_RELAXED);
     s->head=__atomic_load_n(&g_events_seq,__ATOMIC_RELAXED);
     int exhausted=__atomic_load_n(&g_events_exhausted,__ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_events_lock);
     if (exhausted || after>s->head) { free(s); events_error(fd,id,exhausted?"SEQUENCE_EXHAUSTED":"FUTURE_CURSOR"); return; }
-    int first=0; while (first<s->count && s->events[first].seq<=after) first++;
-    int available=s->count-first,take=available; if(take>limit)take=limit;
-    size_t reserved=4096;int fit=0;
-    for(;fit<take;fit++){const struct LocalEvent*r=&s->events[first+fit];size_t next=r->kind?JCAP_RECORD_RESERVE:((size_t)r->record.native.n*2+4096);if(next>budget-reserved)break;reserved+=next;}
-    take=fit;int more=take<available;
+    int first=0,take=s->count,more=s->more;
     if(more&&!take){free(s);events_error(fd,id,"RESPONSE_OVERFLOW");return;}
     unsigned long long next=more?s->events[first+take-1].seq:s->head;
     // Eight worst-case native hex payloads fit comfortably below 768KiB. Keep
@@ -395,7 +406,7 @@ static void events_read_window(int fd, const char *id, const char *after_seq, in
     size_t cap=budget, len=0;
     char *out=malloc(cap), ij[128]; json_escape(id,ij,sizeof(ij));
     if (!out) { free(s); events_error(fd,id,"OOM"); return; }
-    int ok=events_append(out,cap,&len,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"events_read\",\"ok\":true,\"schema\":\"adh.events/1\",\"afterSeq\":\"%llu\",\"nextSeq\":\"%llu\",\"headSeq\":\"%llu\",\"oldestSeq\":\"%llu\",\"records\":[",ij,after,next,s->head,s->count?s->events[0].seq:0);
+    int ok=events_append(out,cap,&len,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"events_read\",\"ok\":true,\"schema\":\"adh.events/1\",\"afterSeq\":\"%llu\",\"nextSeq\":\"%llu\",\"headSeq\":\"%llu\",\"oldestSeq\":\"%llu\",\"records\":[",ij,after,next,s->head,s->oldest);
     for (int i=0;i<take&&ok;i++) {
         struct LocalEvent *r=&s->events[first+i];
         ok=events_append(out,cap,&len,"%s{\"seq\":\"%llu\",\"kind\":\"%s\",\"payload\":",i?",":"",r->seq,r->kind?"java":"native");
@@ -696,6 +707,9 @@ static void report_java_capture(
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     events_java(&rec);
 #endif
+#ifndef ADH_AGENT_LEGACY_TCP
+    return;
+#endif
     if (pthread_mutex_trylock(&g_cap_lock) != 0) {
         __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);
         return;
@@ -875,6 +889,9 @@ static void *capture_sender_thread(void *arg) {
 }
 
 void adh_capture_sender_start(int fd) {
+#ifndef ADH_AGENT_LEGACY_TCP
+    (void)fd;return;
+#endif
     if(!adh_controller_legacy_sender_allowed())return;
     adh_capture_sender_stop(0);
     if (fd < 0) return;
@@ -885,6 +902,7 @@ void adh_capture_sender_start(int fd) {
     g_sender_generation=adh_controller_legacy_generation_current();
     if (pthread_create(&g_sender_thread, NULL, capture_sender_thread, (void *)(intptr_t)fd) == 0) {
         g_sender_started = 1;
+        char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",fd,g_sender_generation);adh_controller_resource("legacy-sender",resource,g_sender_owner_epoch);
     } else {
         g_sender_fd = -1;
         LOGE("capture sender: pthread_create failed");
@@ -895,6 +913,7 @@ void adh_capture_sender_start(int fd) {
 void adh_capture_sender_stop(int terminate_io) {
     pthread_t thread;
     int fd;
+    unsigned long long epoch,generation;
     pthread_mutex_lock(&g_sender_ctl);
     if (!g_sender_started) {
         g_sender_fd = -1;
@@ -904,6 +923,7 @@ void adh_capture_sender_stop(int terminate_io) {
     __atomic_store_n(&g_sender_stop, 1, __ATOMIC_RELAXED);
     thread = g_sender_thread;
     fd = g_sender_fd;
+    epoch=g_sender_owner_epoch;generation=g_sender_generation;
     pthread_mutex_lock(&g_cap_lock);
     pthread_cond_broadcast(&g_cap_cond);
     pthread_mutex_unlock(&g_cap_lock);
@@ -915,6 +935,7 @@ void adh_capture_sender_stop(int terminate_io) {
     g_sender_fd = -1;
     g_sender_stop = 0;
     pthread_mutex_unlock(&g_sender_ctl);
+    char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",fd,generation);adh_controller_resource_done("legacy-sender",resource,epoch,1);
 }
 
 void adh_capture_sender_stop_owned(int fd,unsigned long long generation,
@@ -925,6 +946,14 @@ void adh_capture_sender_stop_owned(int fd,unsigned long long generation,
     /* Only the owner whose connection is being torn down can reach this stop.
      * No new legacy epoch can start while its old effects remain quarantined. */
     if(owned)adh_capture_sender_stop(terminate_io);
+}
+
+int adh_capture_sender_revoke_epoch(unsigned long long epoch) {
+    pthread_mutex_lock(&g_sender_ctl);int fd=g_sender_fd;
+    unsigned long long generation=g_sender_generation;int owns=g_sender_started&&g_sender_owner_epoch==epoch;
+    pthread_mutex_unlock(&g_sender_ctl);
+    if(owns)adh_capture_sender_stop_owned(fd,generation,epoch,1);
+    return 1; /* No matching sender is also a completed owned-only revocation. */
 }
 
 static void capture_sender_stop_current(int terminate_io) {
@@ -1469,6 +1498,10 @@ void adh_cmd_capture_stop(int fd, const char *id) {
 // ring), first/last drop ts. adhd streams the records and surfaces dropped>0 as
 // complete:false. Buffer grows as needed (the old fixed 64KB could overflow with a full ring).
 void adh_cmd_capture_drain(int fd, const char *id) {
+#ifndef ADH_AGENT_LEGACY_TCP
+    {char ij[128],out[512];json_escape(id,ij,sizeof(ij));
+    snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_drain\",\"ok\":false,\"error\":\"LEGACY_TCP_DISABLED\",\"legacyBacklog\":%d}",ij,g_ring_count+g_njcaps);send_line(fd,out);return;}
+#endif
     char idj[64]; json_escape(id, idj, sizeof(idj));
     const int DRAIN_BATCH = 512;   // bound one response; adhd polls again to clear the backlog
     const int maxBatch = CAP_RING < DRAIN_BATCH ? CAP_RING : DRAIN_BATCH;

@@ -43,6 +43,9 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     public volatile boolean ready;
     public volatile boolean active;
     public volatile long observationEpoch;
+    // Native-owned installations always publish their nonzero controller epoch
+    // before activation. Zero preserves the standalone/bootstrap bridge ABI.
+    public volatile long controllerEpoch;
 
     // Native controllers MUST use this method, not assign active directly. The monitor
     // is held only for observations/configuration, never while invoking the original.
@@ -52,7 +55,7 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         observationEpoch++;
         active = enabled;
     }
-    private boolean observing(long epoch) { return active && observationEpoch == epoch; }
+    private boolean observing(long epoch) { return active && observationEpoch == epoch && (controllerEpoch == 0 || nativeControllerActive(controllerEpoch)); }
     public boolean skipOriginal;
     public String overrideReturn;
     public int argIndex = -1;
@@ -78,6 +81,7 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     }
 
     private static native void nativeReport(int hookId, String target, String arg, String ret, String error, String stack);
+    private static native boolean nativeControllerActive(long controllerEpoch);
     private static native void nativeCrypto(int hookId, String target, String algo, String op, byte[] key, byte[] iv, byte[] in, byte[] out);
 
     private void noteHit() {

@@ -14,12 +14,13 @@ const dir=fs.mkdtempSync(path.join(base,'capture-origin-full-'));
 const win=process.platform==='win32',linux=(p:string)=>win?'/mnt/'+p[0].toLowerCase()+p.slice(2).replaceAll('\\','/'):p;
 const probe=spawnSync(win?'wsl.exe':'sh',[...(win?['--user','root','--exec','sh']:[]),'-c','command -v cc >/dev/null && command -v c++ >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null && test "$(id -u)" = 0'],{encoding:'utf8',windowsHide:true,timeout:30000});
 const modes=['origin','legacy','null','empty','bounds','drop'];let evidence:any,result:any;
-if(probe.status===0){result=spawnSync(win?'wsl.exe':'python3',[...(win?['--user','root','--exec','python3']:[]),linux(builder),linux(root),linux(dir),linux(fixture),...modes],{encoding:'utf8',windowsHide:true,timeout:180000,env:{...process.env,ADH_NATIVE_SANITIZE:'1',ASAN_OPTIONS:'detect_leaks=1:abort_on_error=1'}});if(fs.existsSync(path.join(dir,'results.json')))evidence=JSON.parse(fs.readFileSync(path.join(dir,'results.json'),'utf8'));}
+if(probe.status===0){result=spawnSync(win?'wsl.exe':'python3',[...(win?['--user','root','--exec','env','ADH_NATIVE_SANITIZE=1','ASAN_OPTIONS=detect_leaks=1:abort_on_error=1','python3']:[]),linux(builder),linux(root),linux(dir),linux(fixture),...modes],{encoding:'utf8',windowsHide:true,timeout:180000,env:{...process.env,ADH_NATIVE_SANITIZE:'1',ASAN_OPTIONS:'detect_leaks=1:abort_on_error=1'}});if(fs.existsSync(path.join(dir,'results.json')))evidence=JSON.parse(fs.readFileSync(path.join(dir,'results.json'),'utf8'));}
 after(()=>{assert.ok(path.resolve(dir).startsWith(base+path.sep));fs.rmSync(dir,{recursive:true,force:true});});
 const nativePath=(p:string)=>win&&p.startsWith('/mnt/')?p[5].toUpperCase()+':'+p.slice(6).replaceAll('/','\\'):p;
 for(const mode of modes)test('compiled complete shipping rich-capture producer/serializer with ASAN: '+mode,{skip:probe.status===0?false:'Linux root cc/c++/nm/python3 unavailable; full shipping TU ASAN fixture requires toolchain'},()=>{
     assert.ok(evidence,String(result?.stderr||result?.error||'missing full-TU build ledger'));
     for(const row of evidence.build)assert.equal(row.exit,0,row.stderr);
+    assert.ok(evidence.build.filter((row:any)=>row.command.includes('-c')).every((row:any)=>row.command.includes('-fsanitize=address')),'all real production TUs must actually carry ASAN, including WSL');
     const row=evidence.cases[mode];assert.ok(row,String(result?.stderr||'missing mode'));assert.equal(row.exit,0,row.stdout+'\n'+row.stderr);assert.equal(row.stderr,'');assert.equal(row.validationError,undefined);assert.match(row.stdout,/^PASS production /m);
     if(mode==='drop')return;
     assert.equal(row.validatedJson.length,1);const payload=JSON.parse(fs.readFileSync(nativePath(row.validatedJson[0].file),'utf8'));assert.equal(payload.jcaptures.length,1);const c=payload.jcaptures[0];

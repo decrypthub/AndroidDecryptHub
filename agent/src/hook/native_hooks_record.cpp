@@ -1,5 +1,6 @@
 // ---- native hooks (split from native_hooks.cpp) -------------------------
 #include "native_hooks_internal.h"
+#include "../bootstrap/runtime_control.h"
 
 static __thread uintptr_t t_stack_lo;
 static __thread uintptr_t t_stack_hi;
@@ -107,6 +108,7 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     if (seq_out) seq_out[1] = (uint64_t)g_native_hook_slot_ids[hook_id].load(std::memory_order_relaxed);
     NativeHookContext &ctx = g_native_hooks[hook_id];
     if (__atomic_load_n(&ctx.active, __ATOMIC_ACQUIRE) != 1) return 0;
+    if(!adh_controller_epoch_active(ctx.controller_epoch))return 0;
     g_native_hook_hits[hook_id].fetch_add(1, std::memory_order_relaxed);
     if (g_native_hook_first_hit_ms[hook_id].load(std::memory_order_relaxed) == 0)
         g_native_hook_first_hit_ms[hook_id].store(wall_ms(), std::memory_order_relaxed);
@@ -629,6 +631,7 @@ extern "C" uint64_t adh_native_hook_after(uint64_t retval, uint64_t *regs, int h
     NativeRecorderLease lease(hook_id);
     NativeHookContext &ctx = g_native_hooks[hook_id];
     if (__atomic_load_n(&ctx.active, __ATOMIC_ACQUIRE) != 1) return retval;
+    if(!adh_controller_epoch_active(ctx.controller_epoch))return retval;
     const int arg = __atomic_load_n(&ctx.after_arg, __ATOMIC_RELAXED);
     const int len = __atomic_load_n(&ctx.after_len, __ATOMIC_RELAXED);
     const int off = __atomic_load_n(&ctx.after_off, __ATOMIC_RELAXED);

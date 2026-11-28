@@ -17,6 +17,7 @@ void adh_cmd_capture_drain(int fd, const char *id);
 // capture_stop own its lifecycle so pushed records are either delivered or counted as dropped.
 void adh_capture_sender_start(int fd);
 void adh_capture_sender_stop(int terminate_io);
+int adh_capture_sender_revoke_epoch(unsigned long long epoch);
 int adh_capture_register_reporter(JNIEnv *env, const char *report_class);
 // Push a bounded, target-generated text event (for example a Java hook callback) into the existing capture ring.
 void adh_capture_push_text(const char *func, const char *text);

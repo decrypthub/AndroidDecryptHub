@@ -118,9 +118,11 @@ static void do_start(void) {
     // Java hooks (JCA capture and the trust-manager bypass) are also not armed here. LSPlant
     // rewrites ART, and installing it while the process is still linking classes faults
     // ClassLinker::LinkCode. A session asks for them with java_hook action crypto or bypass.
+#ifdef ADH_AGENT_LEGACY_TCP
     pthread_t t;
     if (pthread_create(&t, NULL, agent_thread, NULL) == 0) pthread_detach(t);
     else LOGE("pthread_create failed");
+#endif
 }
 
 __attribute__((visibility("default")))

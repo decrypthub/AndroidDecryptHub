@@ -254,6 +254,9 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
     json_escape(id, idj, sizeof(idj));
 #ifdef ADH_HAVE_LSPLANT
     if (strcmp(action, "crypto") == 0 || strcmp(action, "bypass") == 0) {
+        if(!strcmp(action,"crypto")&&!adh_controller_resource_allowed("java-capture-control","registry",adh_controller_current_epoch())) {
+            char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"java_hook\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
+        }
         if (strcmp(action, "crypto") == 0) adh_java_crypto_arm();
         else {
             adh_ssl_bypass_set_enabled(1);
@@ -866,7 +869,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             char flags[64]="",action[16]="",idj[128];json_get_str(line,"families",flags,sizeof(flags));json_get_str(line,"action",action,sizeof(action));json_escape(id,idj,sizeof(idj));
             int valid=strlen(flags)==27;
             const char *keys="dhsatey";for(int i=0;i<7&&valid;i++)if(flags[i*4]!=keys[i]||flags[i*4+1]!='='||(flags[i*4+2]!='0'&&flags[i*4+2]!='1')||(i<6&&flags[i*4+3]!=','))valid=0;
-            if(strcmp(action,"status")==0)valid=1;else if(valid){extern void adh_agent_set_policy(const char*);adh_agent_set_policy(flags);}
+            if(strcmp(action,"status")==0)valid=1;else if(valid){if(!adh_controller_resource_allowed("java-capture",NULL,adh_controller_current_epoch())||!adh_controller_resource_allowed("capture",NULL,adh_controller_current_epoch()))valid=0;else{extern void adh_agent_set_policy(const char*);adh_agent_set_policy(flags);}}
             char reply[256];snprintf(reply,sizeof(reply),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_policy\",\"ok\":%s,\"policy\":\"%s\"}",idj,valid?"true":"false",g_policy[0]?g_policy:"d=1,h=1,s=1,a=1,t=1,e=1,y=0");send_line(fd,reply);
         } else if (strcmp(op, "capture_start") == 0) {
             char cmod[64] = "", fmod[64] = "", smod[512] = "";
@@ -996,6 +999,7 @@ int adh_command_dispatch(int fd, const char *line, int nonblocking) {
     } else adh_commands_lock();
     int rc = dispatch_unlocked(fd, line);
     adh_commands_unlock();
+    if(!nonblocking)adh_controller_legacy_complete();
     return rc;
 }
 

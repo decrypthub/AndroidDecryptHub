@@ -378,6 +378,7 @@ static jfieldID g_bridge_active = nullptr;static jfieldID g_bridge_arg_index = n
 static jfieldID g_bridge_arg_value = nullptr;
 static jfieldID g_bridge_silent = nullptr;
 static jfieldID g_bridge_crypto = nullptr;
+static jfieldID g_bridge_controller_epoch = nullptr;
 static jmethodID g_bridge_set_enabled = nullptr;
 static jmethodID g_bridge_clear_crypto = nullptr;
 
@@ -554,7 +555,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         }
     }
 
-    JNINativeMethod natives[2] = {
+    JNINativeMethod natives[3] = {
         {
             const_cast<char *>("nativeReport"),
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
@@ -565,8 +566,10 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B[B[B[B)V"),
             reinterpret_cast<void *>(adh_java_crypto_native),
         },
+        {const_cast<char*>("nativeControllerActive"),const_cast<char*>("(J)Z"),
+         reinterpret_cast<void*>(+[](JNIEnv*,jclass,jlong epoch)->jboolean{return adh_controller_epoch_active((uint64_t)epoch)?JNI_TRUE:JNI_FALSE;})},
     };
-    if (env->RegisterNatives(bridge_class, natives, 2) != JNI_OK) {
+    if (env->RegisterNatives(bridge_class, natives, 3) != JNI_OK) {
         error = "failed to register AdhJavaHookBridge.nativeReport";
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         return nullptr;
@@ -590,6 +593,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     g_bridge_arg_value = env->GetFieldID(bridge_class, "argValue", "Ljava/lang/String;");
     g_bridge_silent = env->GetFieldID(bridge_class, "silent", "Z");
     g_bridge_crypto = env->GetFieldID(bridge_class, "cryptoMode", "I");
+    g_bridge_controller_epoch = env->GetFieldID(bridge_class,"controllerEpoch","J");
     g_bridge_set_enabled = env->GetMethodID(bridge_class, "setEnabled", "(Z)V");
     g_bridge_clear_crypto = env->GetStaticMethodID(bridge_class, "clearCryptoMemo", "()V");
     g_bridge_class = (jclass)env->NewGlobalRef(bridge_class);
@@ -597,7 +601,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
 
     if (!g_bridge_class || !g_bridge_backup || !g_bridge_is_static || !g_bridge_is_ctor || !g_bridge_hook_id ||
         !g_bridge_hits || !g_bridge_last_arg || !g_bridge_last_return || !g_bridge_last_error ||
-        !g_bridge_capture_stack || !g_bridge_last_stack ||
+        !g_bridge_capture_stack || !g_bridge_last_stack || !g_bridge_controller_epoch ||
         !g_bridge_target || !g_bridge_skip_original || !g_bridge_override_return || !g_bridge_arg_index || !g_bridge_arg_value || !g_bridge_silent || !g_bridge_crypto || !g_bridge_ready || !g_bridge_active || !g_bridge_set_enabled || !g_bridge_clear_crypto) {
         error = "AdhJavaHookBridge fields are missing";
         return nullptr;
@@ -617,6 +621,7 @@ static jobject create_bridge_object(JNIEnv *env, int hook_id, std::string &error
         return nullptr;
     }
     env->SetIntField(local, g_bridge_hook_id, hook_id);
+    env->SetLongField(local,g_bridge_controller_epoch,(jlong)adh_controller_current_epoch());
     jobject global = env->NewGlobalRef(local);
     env->DeleteLocalRef(local);
     if (!global) {
@@ -1000,7 +1005,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
         const JavaHookContext &old = g_java_hooks[i];
         if (i != slot && old.patched && old.target_name == signature &&
-                (old.active != 0 || old.owner != owner || old.controller_epoch!=runtime_epoch)) {
+                (old.active != 0 || old.owner != owner)) {
             pthread_mutex_unlock(&g_java_hooks_lock);
             env->DeleteLocalRef(target);
             return fail_hook("Java method already owned; stop it through its owning controller");
@@ -1011,7 +1016,12 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         JavaHookContext &old = g_java_hooks[i];
         if (i == slot || !old.patched || old.active != 0 || !old.bridge ||
             old.target_name != signature || old.owner != owner) continue;
+        char prior_id[32];snprintf(prior_id,sizeof(prior_id),"%d",old.id);
+        if(!adh_controller_resource_allowed("java-",prior_id,runtime_epoch)) {
+            pthread_mutex_unlock(&g_java_hooks_lock);env->DeleteLocalRef(target);return fail_hook("Java bridge belongs to unrevoked old controller resource");
+        }
         jobject old_bridge = old.bridge;
+        env->SetLongField(old_bridge,g_bridge_controller_epoch,(jlong)runtime_epoch);
         jstring empty = env->NewStringUTF("");
         env->SetIntField(old_bridge, g_bridge_hook_id, hook_id);
         env->SetIntField(old_bridge, g_bridge_hits, 0);
@@ -1042,6 +1052,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         if (arg_value_string) env->DeleteLocalRef(arg_value_string);
 
         old.id = hook_id;
+        old.controller_epoch=runtime_epoch;
         old.active = owner == ADH_JAVA_OWNER_MANUAL ? 1 : 0;
         old.used = 1;
         old.patched = 1;
@@ -1169,11 +1180,20 @@ extern "C" int adh_javahook_set_enabled(JNIEnv *env, int id, int owner, int enab
         if (hook.id != id || hook.owner != owner || !hook.patched || !hook.bridge || hook.active == 2) continue;
         int observed = env->GetBooleanField(hook.bridge,g_bridge_active) == JNI_TRUE;
         if(adh_jni_exception_check(env)){adh_jni_exception_clear(env);break;}
+        if(hook.controller_epoch!=adh_controller_current_epoch()) {
+            if(observed)break;
+            if(!enabled){ok=1;break;} // already inert: no cross-owner mutation
+            env->SetLongField(hook.bridge,g_bridge_controller_epoch,(jlong)adh_controller_current_epoch());
+            if(set_bridge_enabled(env,hook.bridge,1)){hook.controller_epoch=adh_controller_current_epoch();hook.active=1;ok=1;}
+            break;
+        }
         if (observed == !!enabled) { hook.active = observed ? 1 : 0; ok = 1; break; }
         if (set_bridge_enabled(env, hook.bridge, enabled)) { hook.active = enabled ? 1 : 0; ok = 1; }
         break;
     }
     pthread_mutex_unlock(&g_java_hooks_lock);
+    if(ok&&enabled)adh_controller_resource(owner==ADH_JAVA_OWNER_CAPTURE?"java-capture":"java-manual",runtime_key,adh_controller_current_epoch());
+    if(ok&&!enabled)adh_controller_resource_done(owner==ADH_JAVA_OWNER_CAPTURE?"java-capture":"java-manual",runtime_key,adh_controller_current_epoch(),2);
     return ok;
 }
 extern "C" int adh_javahook_get_enabled(JNIEnv *env, int id, int owner) {

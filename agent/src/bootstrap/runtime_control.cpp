@@ -2,6 +2,7 @@
 #include "early_wire.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -47,9 +48,18 @@ std::vector<Resource> resources;
 uint64_t next_epoch=0, version=0, resource_generation=0, legacy_generation=0;
 unsigned inflight=0, async_jobs=0;
 bool unknown_effect=false, cleanup_running=false;
+std::atomic<uint64_t> published_epoch{0},published_deadline{0};
+std::atomic<bool> bootstrap_open{true};
 thread_local Peer peer;
 thread_local uint64_t context_epoch=0, local_legacy_generation=0;
 thread_local bool local_dispatch=false;
+thread_local bool legacy_inflight=false;
+thread_local std::string *deferred_reply=nullptr;
+struct DeferredReply {
+    int fd;std::string bytes;std::string*previous;
+    explicit DeferredReply(int socket):fd(socket),previous(deferred_reply){deferred_reply=&bytes;}
+    ~DeferredReply(){deferred_reply=previous;if(!bytes.empty())send_line(fd,bytes.c_str());}
+};
 
 uint64_t mono_ms() {
     timespec t{}; if(clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
@@ -116,11 +126,13 @@ unsigned residuals() {
 void expire() {
     if(owner.kind==Owner::DEVICE&&!owner.fenced&&!same_peer(owner.peer,owner.peer)) {
         owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"broker-disconnected";
+        published_epoch.store(0,std::memory_order_release);
         if(inflight||async_jobs)unknown_effect=true;
         ++version;
     }
     if(owner.kind!=Owner::NONE&&!owner.fenced&&owner.expires&&mono_ms()>=owner.expires) {
         owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"expired";
+        published_epoch.store(0,std::memory_order_release);
         if(inflight||async_jobs)unknown_effect=true;
         ++version;
     }
@@ -140,7 +152,7 @@ std::string description(bool token=false) {
 int reply(int fd,const char*id,const char*op,bool ok,const char*error,const std::string&extra={}) {
     std::string out="{\"t\":\"cmdResult\",\"id\":"+q(id?id:"")+",\"op\":"+q(op?op:"")+",\"ok\":"+(ok?"true":"false");
     if(error&&*error)out+=",\"error\":"+q(error);
-    out+=extra;out+='}';return send_line(fd,out.c_str());
+    out+=extra;out+='}';if(deferred_reply){*deferred_reply=std::move(out);return 0;}return send_line(fd,out.c_str());
 }
 bool proof(const AdhControllerRequest&r) {
     uint64_t epoch=0;
@@ -149,6 +161,7 @@ bool proof(const AdhControllerRequest&r) {
        r.principal_id&&owner.principal==r.principal_id&&same_peer(peer,owner.peer);
 }
 bool expected(const AdhControllerRequest&r) {uint64_t v=0;return number(r.expected_version,v)&&v==version;}
+bool expected_resources(const AdhControllerRequest&r) {uint64_t v=0;return number(r.expected_resource_version,v)&&v==resource_generation;}
 uint32_t lease(const AdhControllerRequest&r) {return r.lease_ms?r.lease_ms:60000;}
 bool lease_valid(const AdhControllerRequest&r) {return lease(r)>=1000&&lease(r)<=120000;}
 bool acquire_owner(const AdhControllerRequest&r) {
@@ -156,6 +169,7 @@ bool acquire_owner(const AdhControllerRequest&r) {
     std::string token,id;if(!random_hex(token,32)||!random_hex(id,16))return false;
     owner=Owner{};owner.kind=Owner::DEVICE;owner.principal=r.principal_id;owner.id=id;owner.token=token;
     owner.peer=peer;owner.epoch=++next_epoch;owner.expires=mono_ms()+lease(r);owner.state="active";owner.claim_id=r.operation_id;
+    bootstrap_open.store(false,std::memory_order_release);published_deadline.store(owner.expires,std::memory_order_relaxed);published_epoch.store(owner.epoch,std::memory_order_release);
     ++version;return true;
 }
 Op*find_op(uint64_t epoch,uint64_t seq,const char*id) {
@@ -176,6 +190,24 @@ bool room() {
 size_t result_bytes() {size_t n=0;for(const auto&o:operations)n+=o.result.size();return n;}
 void trim_results() {
     size_t n=result_bytes();for(auto&o:operations)if(n>MAX_RESULTS&&o.state!="unknown"&&o.state!="running"){n-=o.result.size();o.result.clear();}
+}
+bool clean_resources(std::unique_lock<std::mutex>&guard,uint64_t epoch,bool all) {
+    std::vector<Resource> attempted;cleanup_running=true;
+    for(size_t pass=0;pass<=MAX_RESOURCES;pass++) {
+        std::vector<Resource> pending;
+        for(const auto&r:resources) {
+            if((!all&&r.epoch!=epoch)||(r.state!="active"&&r.state!="residual"))continue;
+            bool seen=false;for(const auto&a:attempted)if(a.epoch==r.epoch&&a.kind==r.kind&&a.key==r.key){seen=true;break;}
+            if(!seen)pending.push_back(r);
+        }
+        if(pending.empty())break;
+        guard.unlock();
+        for(const auto&r:pending){int state=adh_controller_cleanup_resource(r.kind.c_str(),r.key.c_str(),r.epoch);adh_controller_resource_done(r.kind.c_str(),r.key.c_str(),r.epoch,state);attempted.push_back(r);}
+        guard.lock();
+    }
+    cleanup_running=false;
+    for(const auto&r:resources)if((all||r.epoch==epoch)&&(r.state=="active"||r.state=="residual"))return false;
+    return !inflight&&!async_jobs;
 }
 }
 
@@ -205,13 +237,20 @@ extern "C" uint64_t adh_controller_legacy_generation_current(void) {return local
 extern "C" int adh_controller_install_permitted(uint64_t epoch) {
     std::lock_guard<std::mutex>g(lock);expire();
     if(resources.size()>=MAX_RESOURCES)return 0;
-    if(epoch==0)return owner.kind==Owner::NONE||owner.kind==Owner::BOOTSTRAP;
+    if(epoch==0)return bootstrap_open.load(std::memory_order_acquire)&&!owner.fenced&&(owner.kind==Owner::NONE||owner.kind==Owner::BOOTSTRAP);
     return owner.epoch==epoch&&!owner.fenced&&owner.state=="active";
+}
+extern "C" int adh_controller_epoch_active(uint64_t epoch) {
+    if(!epoch)return bootstrap_open.load(std::memory_order_acquire)?1:0;
+    if(published_epoch.load(std::memory_order_acquire)!=epoch)return 0;
+    uint64_t deadline=published_deadline.load(std::memory_order_relaxed);
+    return !deadline||mono_ms()<deadline;
 }
 extern "C" int adh_controller_async_begin(uint64_t epoch) {
     std::lock_guard<std::mutex>g(lock);expire();
     if(epoch&& (owner.epoch!=epoch||owner.fenced))return 0;
     if(!epoch&&owner.kind!=Owner::NONE&&owner.kind!=Owner::BOOTSTRAP)return 0;
+    if(!epoch&&(!bootstrap_open.load(std::memory_order_acquire)||owner.fenced))return 0;
     ++async_jobs;return 1;
 }
 extern "C" void adh_controller_async_end(uint64_t epoch) {
@@ -241,6 +280,7 @@ extern "C" void adh_controller_resource_done_prefix(const char*prefix,const char
 extern "C" void adh_controller_bootstrap_effect(const char*source) {adh_controller_resource("bootstrap",source,0);}
 
 extern "C" int adh_controller_control(int fd,const char*id,const char*op,const AdhControllerRequest*rptr) {
+    DeferredReply output(fd);
     if(!rptr)return reply(fd,id,op,false,"INVALID_REQUEST");const auto&r=*rptr;
     std::unique_lock<std::mutex>g(lock);expire();
     if(!same_peer(peer,peer))return reply(fd,id,op,false,"BROKER_IDENTITY_UNAVAILABLE");
@@ -274,13 +314,19 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
         }
         if(s!=owner.renew_seq+1)return reply(fd,id,op,false,"RENEW_SEQUENCE_MISMATCH");
         owner.renew_seq=s;owner.renew_id=r.operation_id;owner.renew_ms=lease(r);owner.expires=mono_ms()+lease(r);owner.renew_deadline=owner.expires;
+        published_deadline.store(owner.expires,std::memory_order_release);
         return reply(fd,id,op,true,nullptr,",\"controller\":"+description()+",\"renewedUntilMonoMs\":"+q(std::to_string(owner.renew_deadline)));
     }
     if(!strcmp(op,"controller_recover")) {
         if(!expected(r))return reply(fd,id,op,false,"CONTROLLER_VERSION_CHANGED",",\"controller\":"+description());
-        if(!r.acknowledge||!r.disposition||strcmp(r.disposition,"retain")||!lease_valid(r))return reply(fd,id,op,false,"EXPLICIT_RETAIN_REQUIRED");
+        if(!expected_resources(r))return reply(fd,id,op,false,"STALE_RESOURCE_VERSION",",\"controller\":"+description());
+        if(!r.acknowledge||!r.disposition||(strcmp(r.disposition,"retain")&&strcmp(r.disposition,"cleanup"))||!lease_valid(r))return reply(fd,id,op,false,"EXPLICIT_RECOVERY_REQUIRED");
         if(inflight||async_jobs||cleanup_running)return reply(fd,id,op,false,"INFLIGHT_UNRESOLVED",",\"controller\":"+description());
-        if(owner.kind==Owner::DEVICE&&owner.state=="active"&&!owner.fenced)owner.fenced=true;
+        owner.fenced=true;published_epoch.store(0,std::memory_order_release);bootstrap_open.store(false,std::memory_order_release);
+        if(!strcmp(r.disposition,"cleanup")) {
+            owner.state="recovering";++version;
+            if(!clean_resources(g,0,true)){owner.state="residual";++version;return reply(fd,id,op,false,"RESIDUAL_REMAINS",",\"controller\":"+description());}
+        }
         /* Historical unknown and resource rows are deliberately retained.  New
          * owner does not gain permission to clean the previous epoch's rows. */
         if(!acquire_owner(r))return reply(fd,id,op,false,"ENTROPY_OR_EPOCH_UNAVAILABLE");
@@ -291,19 +337,19 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
     if(!expected(r))return reply(fd,id,op,false,"CONTROLLER_VERSION_CHANGED",",\"controller\":"+description());
     if(!r.cleanup||strcmp(r.cleanup,"owned-only"))return reply(fd,id,op,false,"INVALID_CLEANUP");
     owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"revoking";++version;
+    published_epoch.store(0,std::memory_order_release);
     if(inflight||async_jobs){unknown_effect=true;return reply(fd,id,op,false,"INFLIGHT_UNRESOLVED",",\"controller\":"+description());}
-    uint64_t epoch=owner.epoch;std::vector<Resource>snapshot;for(const auto&v:resources)if(v.epoch==epoch&&(v.state=="active"||v.state=="residual"))snapshot.push_back(v);
-    cleanup_running=true;g.unlock();
-    for(const auto&v:snapshot){int rc=adh_controller_cleanup_resource(v.kind.c_str(),v.key.c_str(),epoch);adh_controller_resource_done(v.kind.c_str(),v.key.c_str(),epoch,rc>0);}
-    g.lock();cleanup_running=false;
+    uint64_t epoch=owner.epoch;uint64_t start_resources=resource_generation;
+    bool complete=clean_resources(g,epoch,false);
     if(owner.epoch!=epoch)return reply(fd,id,op,false,"CONTROLLER_CHANGED");
-    owner.state=active_resources(epoch)?"residual":"released";
+    owner.state=complete?"released":"residual";
     if(owner.state=="released"&&!unknown_effect){owner.kind=Owner::NONE;owner.state="idle";}
-    ++version;return reply(fd,id,op,true,nullptr,",\"controller\":"+description());
+    ++version;return reply(fd,id,op,true,nullptr,",\"controller\":"+description()+",\"cleanupComplete\":"+(complete?"true":"false")+",\"cleanupStartResourceVersion\":"+q(std::to_string(start_resources))+",\"cleanupEndResourceVersion\":"+q(std::to_string(resource_generation)));
 }
 
 extern "C" int adh_controller_dispatch(int fd,const char*id,const char*op,const char*action,int releases,
  const char*canonical,const char*line,const AdhControllerRequest*rptr) {
+    DeferredReply output(fd);
     if(!rptr)return reply(fd,id,"controller_dispatch",false,"INVALID_REQUEST");const auto&r=*rptr;
     int mode=adh_command_mode(op,action,releases);
     if(mode==ADH_MODE_UNKNOWN||mode==ADH_MODE_LEGACY_POP)return reply(fd,id,"controller_dispatch",false,mode==ADH_MODE_LEGACY_POP?"USE_BULK_EVENTS":"UNSUPPORTED_OPERATION");
@@ -357,6 +403,7 @@ extern "C" uint64_t adh_controller_legacy_begin(int fd) {
     local_legacy_generation=++legacy_generation;return local_legacy_generation;
 }
 extern "C" int adh_controller_legacy_authorize(int fd,const char*id,const char*op,const char*action,int releases) {
+    DeferredReply output(fd);
     int mode=adh_command_mode(op,action,releases);if(mode==ADH_MODE_SAFE_READ)return 1;
     if(mode==ADH_MODE_UNKNOWN)return 1; // existing unknown-op behavior, no dispatch branch
     std::lock_guard<std::mutex>g(lock);expire();
@@ -365,8 +412,10 @@ extern "C" int adh_controller_legacy_authorize(int fd,const char*id,const char*o
         if(next_epoch==UINT64_MAX)return reply(fd,id,op,false,"EPOCH_EXHAUSTED"),0;
         owner=Owner{};owner.kind=Owner::LEGACY;owner.epoch=++next_epoch;owner.id="legacy:"+std::to_string(local_legacy_generation);
         owner.principal=owner.id;owner.state="active";owner.legacy_generation=local_legacy_generation;++version;
+        bootstrap_open.store(false,std::memory_order_release);published_deadline.store(0,std::memory_order_relaxed);published_epoch.store(owner.epoch,std::memory_order_release);
     }
     if(owner.kind!=Owner::LEGACY||owner.legacy_generation!=local_legacy_generation||owner.fenced)return reply(fd,id,op,false,"CONTROLLER_REQUIRED"),0;
+    ++inflight;legacy_inflight=true;
     context_epoch=owner.epoch;
     if(mode==ADH_MODE_EFFECT||mode==ADH_MODE_LEGACY_POP) {
         /* Legacy has no operation IDs: a lost reply can never be safely replayed. */
@@ -375,11 +424,16 @@ extern "C" int adh_controller_legacy_authorize(int fd,const char*id,const char*o
     }
     return 1;
 }
+extern "C" void adh_controller_legacy_complete(void) {
+    if(!legacy_inflight)return;
+    std::lock_guard<std::mutex>g(lock);if(inflight)--inflight;legacy_inflight=false;expire();
+}
 extern "C" void adh_controller_legacy_end(int fd,uint64_t generation) {
+    adh_controller_legacy_complete();
     uint64_t epoch=0;bool owns=false;{
         std::lock_guard<std::mutex>g(lock);
         owns=owner.kind==Owner::LEGACY&&owner.legacy_generation==generation;
-        if(owns){epoch=owner.epoch;owner.fenced=true;owner.state="residual";++version;}
+        if(owns){epoch=owner.epoch;owner.fenced=true;owner.state="residual";published_epoch.store(0,std::memory_order_release);if(!active_resources(epoch)&&!unknown_effect){owner.kind=Owner::NONE;owner.state="idle";}++version;}
     }
     if(owns)adh_capture_sender_stop_owned(fd,generation,epoch,1);
     local_legacy_generation=0;context_epoch=0;

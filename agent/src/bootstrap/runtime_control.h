@@ -12,6 +12,7 @@ extern "C" {
 struct AdhControllerRequest {
     const char *principal_id, *controller_id, *epoch, *token;
     const char *operation_id, *operation_seq, *fingerprint, *expected_version;
+    const char *expected_resource_version;
     const char *cleanup, *disposition;
     uint32_t lease_ms;
     int acknowledge;
@@ -36,12 +37,14 @@ uint64_t adh_controller_legacy_begin(int fd);
 void adh_controller_legacy_end(int fd, uint64_t generation);
 int adh_controller_legacy_authorize(int fd, const char *id, const char *op,
                                    const char *action, int releases);
+void adh_controller_legacy_complete(void);
 int adh_controller_legacy_sender_allowed(void);
 uint64_t adh_controller_legacy_generation_current(void);
 uint64_t adh_controller_current_epoch(void);
 uint64_t adh_controller_context_enter(uint64_t epoch);
 void adh_controller_context_leave(uint64_t previous);
 int adh_controller_install_permitted(uint64_t epoch);
+int adh_controller_epoch_active(uint64_t epoch);
 int adh_controller_async_begin(uint64_t epoch);
 void adh_controller_async_end(uint64_t epoch);
 void adh_controller_resource(const char *kind, const char *key, uint64_t epoch);

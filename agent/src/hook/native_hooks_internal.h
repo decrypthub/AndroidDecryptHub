@@ -150,6 +150,8 @@ struct NativeHookContext {
     int patched;             // inline stub remains installed (soft unhook / reactivation)
     unsigned char prologue[24];   // original bytes captured before the inline patch
     int prologue_len;             // 0 when not captured / not an inline hook
+    unsigned char installed_prologue[24];
+    int installed_prologue_len;
     int site_count;               // mode 2: how many call sites were rewritten (mode 3: slots patched)
     char sites_scope[48];         // mode 2: where they were searched ("module" / "all" / a module name)
     // mode 0 mechanism facts. A GOT hook reports address == target == original (all three are the

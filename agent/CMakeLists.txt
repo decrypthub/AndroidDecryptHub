@@ -1,9 +1,15 @@
 cmake_minimum_required(VERSION 3.22)
 project(adh_agent C CXX ASM)
 
-# M1 controlled local read channel: never enabled by default or by a target-side
-# property. Use a distinct build dir/Host port for an owned Demo fixture.
-option(ADH_AGENT_LOCAL_RUNTIME "Enable trusted-root local read-only Agent UDS" OFF)
+# Caller-neutral product path; the old Host dialler is explicit compatibility.
+option(ADH_AGENT_LOCAL_RUNTIME "Enable trusted-root Runtime control and bulk UDS" ON)
+option(ADH_AGENT_LEGACY_TCP "Enable explicit legacy Host TCP dialler compatibility" OFF)
+if(ADH_AGENT_LEGACY_TCP)
+    add_compile_definitions(ADH_AGENT_LEGACY_TCP=1)
+endif()
+if(NOT ADH_AGENT_LOCAL_RUNTIME AND NOT ADH_AGENT_LEGACY_TCP)
+    message(FATAL_ERROR "At least one explicit Runtime/legacy transport is required")
+endif()
 
 # Explicit sandbox builds may select an owned port, never dial the active analysis Host.
 set(ADH_AGENT_CONNECT_PORT "8761" CACHE STRING "Agent loopback RPC port")
