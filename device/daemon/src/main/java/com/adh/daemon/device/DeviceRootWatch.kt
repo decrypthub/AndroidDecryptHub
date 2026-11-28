@@ -127,7 +127,7 @@ internal class DeviceRootWatch(
         }, "adh-root-watch-stderr").apply { isDaemon = true; start() }
         Thread({
             try { if (!process.waitFor(spec.getInt("durationMs").toLong() + 5000, TimeUnit.MILLISECONDS)) { run.error = "collector exceeded its bounded lifetime"; stop.createNewFile() }
-                else { run.exitCode = process.exitValue(); run.running = false } }
+                else { run.exitCode = process.exitValue(); if (run.error != null) run.running = false } }
             catch (_: Exception) { run.error = "collector lifetime could not be confirmed" }
         }, "adh-root-watch-deadline").apply { isDaemon = true; start() }
         if (!run.ready.await(5000, TimeUnit.MILLISECONDS) || run.readyRecord == null) throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)

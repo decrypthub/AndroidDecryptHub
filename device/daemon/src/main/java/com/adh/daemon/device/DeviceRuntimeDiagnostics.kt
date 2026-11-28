@@ -98,8 +98,10 @@ internal class DeviceRuntimeDiagnostics(
     companion object {
         private val STATUS_KEYS = setOf("Name", "State", "Tgid", "Pid", "TracerPid", "Uid", "Threads")
         fun boundedText(file: File, cap: Int): String = file.inputStream().use { stream ->
-            val bytes = stream.readNBytes(cap + 1)
-            if (bytes.size > cap) throw DeviceFault("BYTE_LIMIT", "kernel observation exceeds byte budget")
+            val buffer = ByteArray(cap + 1); var count = 0
+            while (count < buffer.size) { val n = stream.read(buffer, count, buffer.size - count); if (n < 0) break; if (n == 0) throw DeviceFault("PROC_UNAVAILABLE", "kernel read did not progress"); count += n }
+            if (count > cap) throw DeviceFault("BYTE_LIMIT", "kernel observation exceeds byte budget")
+            val bytes = buffer.copyOf(count)
             Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
                 .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
         }
