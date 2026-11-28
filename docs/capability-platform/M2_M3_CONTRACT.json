@@ -128,7 +128,12 @@
       "Local capture_start must not set shared legacy sender to ephemeral local fd; platform event source independent of legacy sender.",
       "One-shot memory/invoke/load effects are reported non-reversible but are not silently undone; handler completion is separate from resource cleanup.",
       "Unimplementable/unsafe sub-action must fail explicitly and stay in migration matrix, never advertised as proven."
-    ]
+    ],
+    "resultEnvelope": {
+      "write": "cmdResult op stays command.op; add leaseEpoch and writeSeq for the reserved execution. No leaseId in ordinary replies. Exact command id retained. Device checks original op and control receipt before reporting.",
+      "control": "op stays controller_*; acquire/renew successful authenticated owner may receive leaseId. status never includes leaseId. Error has error and code, not guessed success.",
+      "nativeSchema": "Preserve all original handler fields; structured control failure code is authoritative. Adapters retain complete response while promoting explicit business failure, never truncate invalid JSON into success."
+    }
   },
   "device": {
     "readMethods": [
@@ -186,7 +191,15 @@
     "ledger": "M2 writes same durable DeviceOperations CAS/operationId/unknown pipeline; bind principal+server owner into fingerprint and receipt. Another owner cannot use operations.get/reconcile to retrieve lease secrets or result. No re-dispatch on timeout.",
     "releaseQuarantine": "Only narrowly authenticated exact-lease authority reduction may bypass UNKNOWN to release already-inactive control; cannot clear/reconcile original unknown, cannot clean other resources, runtime still denies busy/dirty.",
     "sdk": "TrustedLocalDeviceClient exposes same methods/meta, keeps authenticated stream for lease lifetime; no PC dependence, no arbitrary-App authorization widening.",
-    "manager": "Keep existing thin UI. Migrate process control to common snapshot/expectedProcesses/CAS path rather than Binder legacy.process bypass. Preserve old AIDL transaction numbering; no phoneAI or professional analysis UI."
+    "manager": "Keep existing thin UI. Migrate process control to common snapshot/expectedProcesses/CAS path rather than Binder legacy.process bypass. Preserve old AIDL transaction numbering; no phoneAI or professional analysis UI.",
+    "binderAppend": {
+      "version": 21,
+      "methods": [
+        "getProcessSnapshotJson(package)",
+        "controlPackageVersionedJson(package,action,expectedProcessesJson,stateRevision,operationId)"
+      ],
+      "legacy": "Append only; old IDs stable. Explicit old-version branch only; new daemon errors never legacy fallback."
+    }
   },
   "data": {
     "protocol": "adh.data/1",
@@ -227,5 +240,6 @@
     "Physical only dedicated own fixture/isolation, preserve8088 uptime/oldDemo PID/scope/reverse/boot and original generated HTML.",
     "Default legacy and platform-enabled NDK/Android builds both tested; root owns actual deployment and compiled APK-vs-mapped ELF provenance.",
     "Context-none independent consumer review, fix real blockers, different final reviewer; same original four roles baseline/modified/rollback/reapply, source original bytes and protections verified."
-  ]
+  ],
+  "revision": "r2"
 }
