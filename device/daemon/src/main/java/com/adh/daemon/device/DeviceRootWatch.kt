@@ -11,6 +11,8 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
 
 /** Fixed, SHA-pinned kernel collector. No arbitrary executable or shell API.
  * Bounded raw transfer scratch only; interpretation and durable history are PC work. */
@@ -22,6 +24,7 @@ internal class DeviceRootWatch(
     private val expectedSha256: String,
     private val requireOwner: (DevicePrincipal, JSONObject) -> String,
     private val helper: File = File("/data/adb/modules/adh/bin/adh-root-watch"),
+    private val nowMillis: () -> Long = System::currentTimeMillis,
     private val launch: (List<String>) -> Process = { ProcessBuilder(it).start() },
 ) {
     val readMethods = setOf("rootWatch.status", "rootWatch.authorize", "rootWatch.read")
@@ -38,10 +41,88 @@ internal class DeviceRootWatch(
         @Volatile var error: String? = null
         @Volatile var exitCode: Int? = null
         @Volatile var stderr = ""
+        @Volatile var outputClosed = false
     }
     private val runs = ConcurrentHashMap<String, Run>()
     private val dataTickets = DeviceDataTickets<Run>()
     private val directory = File(files.directory, "root-watch")
+    private val scratchLock = Any()
+    private val currentGeneration = HashSet<String>()
+    private data class Scratch(val bytes: Long = 0, val runCount: Int = 0, val previous: Int = 0, val graceUntil: Long = 0, val error: String? = null)
+    private data class ScratchFile(val file: File, val attributes: BasicFileAttributes)
+    @Volatile private var scratch = Scratch()
+    // A corrupt/foreign path disables this optional capability, never Device Daemon startup.
+    init { refreshScratch() }
+
+    private fun scratchInfo(): JSONObject = scratch.let {
+        JSONObject().put("budgetedBytes", it.bytes).put("maxBytes", MAX_TOTAL_SCRATCH_BYTES).put("retainedRuns", it.runCount).put("maxRuns", MAX_RETAINED_RUNS)
+            .put("previousGenerationRuns", it.previous).put("graceRemainingMs", maxOf(0L, it.graceUntil - nowMillis())).put("error", it.error ?: JSONObject.NULL)
+            .put("orphanRisk", "old collectors may outlive their declared bound; no PID is inferred or killed, and ephemeral cleanup does not prove process exit")
+    }
+    private fun refreshScratch(): Scratch = synchronized(scratchLock) {
+        scratch = try { scanScratch() } catch (error: Exception) { Scratch(error = (error as? DeviceFault)?.code ?: "SCRATCH_UNAVAILABLE") }
+        scratch
+    }
+    private fun scanScratch(): Scratch {
+        val path = directory.toPath()
+        if (!java.nio.file.Files.exists(path, NOFOLLOW_LINKS)) return Scratch()
+        if (directory.canonicalFile != directory.absoluteFile || java.nio.file.Files.isSymbolicLink(path) || !java.nio.file.Files.isDirectory(path, NOFOLLOW_LINKS))
+            throw DeviceFault("PATH_DENIED", "collector scratch must be the fixed private ordinary directory")
+        val groups = LinkedHashMap<String, MutableList<ScratchFile>>()
+        var error: String? = null; var seen = 0
+        java.nio.file.Files.newDirectoryStream(path).use { entries ->
+            for (entry in entries) {
+                if (++seen > MAX_SWEEP_FILES) { error = error ?: "SCRATCH_DIRECTORY_LIMIT"; break }
+                val name = entry.fileName.toString()
+                val id = GENERATED_FILE.matchEntire(name)?.groupValues?.get(1)
+                val attributes = runCatching { java.nio.file.Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }.getOrNull()
+                if (id == null || attributes == null || !attributes.isRegularFile || attributes.isSymbolicLink) { error = error ?: "SCRATCH_UNSAFE_ENTRY"; continue }
+                groups.getOrPut(id) { mutableListOf() }.add(ScratchFile(entry.toFile(), attributes))
+            }
+        }
+        var bytes = 0L; var count = 0; var previous = 0; var graceUntil = 0L
+        val now = nowMillis()
+        for ((id, group) in groups) {
+            val current = id in currentGeneration || runs.containsKey(id)
+            val latest = group.maxOf { it.attributes.lastModifiedTime().toMillis() }
+            if (!current && latest < now - ORPHAN_GRACE_MS) {
+                for (item in group) deleteOrdinaryGenerated(item)
+                continue
+            }
+            count++
+            for (item in group) bytes = if (item.attributes.size() > MAX_TOTAL_SCRATCH_BYTES - minOf(bytes, MAX_TOTAL_SCRATCH_BYTES)) MAX_TOTAL_SCRATCH_BYTES + 1 else bytes + item.attributes.size()
+            if (!current) {
+                previous++
+                graceUntil = maxOf(graceUntil, if (latest > Long.MAX_VALUE - ORPHAN_GRACE_MS) Long.MAX_VALUE else latest + ORPHAN_GRACE_MS)
+            }
+        }
+        if (bytes > MAX_TOTAL_SCRATCH_BYTES || count > MAX_RETAINED_RUNS) error = error ?: "SCRATCH_LIMIT"
+        if (previous > 0) error = error ?: "SCRATCH_RECOVERY_PENDING"
+        return Scratch(bytes, count, previous, graceUntil, error)
+    }
+    private fun deleteOrdinaryGenerated(item: ScratchFile) {
+        // No recursion, no link following, no caller paths. Recheck the exact inode before unlink.
+        if (item.file.parentFile != directory || GENERATED_FILE.matchEntire(item.file.name) == null) throw DeviceFault("PATH_DENIED", "not a generated collector scratch entry")
+        val actual = java.nio.file.Files.readAttributes(item.file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        if (!actual.isRegularFile || actual.isSymbolicLink || actual.fileKey() != item.attributes.fileKey() || actual.size() != item.attributes.size() || actual.lastModifiedTime() != item.attributes.lastModifiedTime())
+            throw DeviceFault("SCRATCH_UNSAFE_ENTRY", "collector scratch entry changed during maintenance")
+        java.nio.file.Files.delete(item.file.toPath())
+    }
+    private fun scratchReady(): Scratch = refreshScratch().also { state ->
+        state.error?.let { throw DeviceFault(it, "collector scratch is blocked; inspect its bounded status, no unknown paths are deleted") }
+    }
+    private fun reserveOutput(id: String): File = synchronized(scratchLock) {
+        val state = scratchReady()
+        val reserved = runs.values.filter { it.running || !it.outputClosed }.sumOf { maxOf(0L, MAX_SCRATCH_BYTES - it.file.length()) }
+        if (state.runCount >= MAX_RETAINED_RUNS || state.bytes + reserved + MAX_SCRATCH_BYTES > MAX_TOTAL_SCRATCH_BYTES)
+            throw DeviceFault("SCRATCH_LIMIT", "collector total disk/reservation budget is full; active/current sources are retained")
+        check(directory.mkdirs() || directory.isDirectory)
+        if (directory.canonicalFile != directory.absoluteFile || java.nio.file.Files.isSymbolicLink(directory.toPath())) throw DeviceFault("PATH_DENIED", "collector scratch directory changed")
+        val file = File(directory, "$id.jsonl")
+        check(file.createNewFile()); currentGeneration.add(id)
+        scratch = state.copy(runCount = state.runCount + 1)
+        file
+    }
 
     fun validate(method: String, params: JSONObject) {
         if (method !in readMethods + writeMethods || !enabled) throw DeviceFault("UNSUPPORTED_METHOD", "pinned collector is not available in this build")
@@ -72,7 +153,7 @@ internal class DeviceRootWatch(
             "rootWatch.status" -> if (params.has("id")) status(owned(params, principal)) else {
                 if (params.optBoolean("inspect")) principal.authorize("operations.resolve")
                 JSONObject().put("runs", JSONArray(runs.values.filter { params.optBoolean("inspect") || it.principal == principal.id && it.session == principal.sessionId }.map { status(it) }))
-                    .put("notFoundDoesNotProveUnsent", true)
+                    .put("notFoundDoesNotProveUnsent", true).put("scratch", scratchInfo())
             }
             "rootWatch.authorize" -> owned(params, principal).let { run ->
                 readable(run, principal)
@@ -107,9 +188,11 @@ internal class DeviceRootWatch(
 
     fun assertNoActive(target: JSONObject) {
         if (runs.values.any { it.running && sameTarget(it.target, target) }) throw DeviceFault("EXTERNAL_RESOURCES_ACTIVE", "owned root collector is still active; stop or wait before controller release/recovery")
+        if (scratch.previous > 0 && scratch.graceUntil >= nowMillis()) throw DeviceFault("EXTERNAL_RESOURCES_UNKNOWN", "previous-generation collector lifetime is not yet past its grace period; no PID cleanup is inferred")
     }
 
     private fun prepare(): JSONObject {
+        scratchReady()
         checkHelper()
         val version = command(listOf("--version"), 2000).trim()
         if (version != VERSION) throw DeviceFault("HELPER_VERSION_MISMATCH", "collector protocol differs")
@@ -117,7 +200,7 @@ internal class DeviceRootWatch(
         val result = try { JSONObject(output.lineSequence().filter { it.isNotBlank() }.last()) } catch (_: Exception) { throw DeviceFault("HELPER_INVALID_REPLY", "collector self-test did not return bounded JSON") }
         if (!result.optBoolean("selfTest") || !result.optBoolean("complete") || result.optInt("samples") < 2) throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector self-test failed")
         checkHelper()
-        return JSONObject().put("ok", true).put("version", VERSION).put("sha256", expectedSha256).put("selfTest", result)
+        return JSONObject().put("ok", true).put("version", VERSION).put("sha256", expectedSha256).put("selfTest", result).put("scratch", scratchInfo())
     }
 
     private fun start(params: JSONObject, principal: DevicePrincipal): JSONObject = synchronized(runs) {
@@ -125,22 +208,28 @@ internal class DeviceRootWatch(
         val owner = requireOwner(principal, params)
         checkHelper()
         if (runs.values.count { it.running } >= 4) throw DeviceFault("RESOURCE_LIMIT", "at most four bounded collectors")
-        if (runs.size >= 64) {
-            val old = runs.values.firstOrNull { !it.running } ?: throw DeviceFault("RESOURCE_LIMIT", "collector scratch full")
-            runs.remove(old.id); old.file.delete(); old.stop.delete()
+        if (runs.size >= MAX_RETAINED_RUNS) {
+            val old = runs.values.firstOrNull { !it.running && it.outputClosed } ?: throw DeviceFault("RESOURCE_LIMIT", "collector scratch full")
+            synchronized(scratchLock) {
+                for (file in listOf(old.file, old.stop)) if (java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+                runs.remove(old.id); currentGeneration.remove(old.id)
+            }
         }
-        check(directory.mkdirs() || directory.isDirectory)
-        if (directory.canonicalFile != directory.absoluteFile || java.nio.file.Files.isSymbolicLink(directory.toPath())) throw DeviceFault("PATH_DENIED", "collector scratch is not a private ordinary directory")
-        val id = UUID.randomUUID().toString(); val output = File(directory, "$id.jsonl"); val stop = File(directory, "$id.stop")
-        check(output.createNewFile())
+        val id = UUID.randomUUID().toString(); val output = reserveOutput(id); val stop = File(directory, "$id.stop")
         val spec = params.getJSONObject("spec")
         val args = mutableListOf(helper.absolutePath, target.getInt("pid").toString(), spec.getInt("tid").toString(), spec.getString("addr"),
             spec.getInt("width").toString(), spec.getString("mode"), spec.getInt("durationMs").toString(), spec.getInt("maxEvents").toString(), spec.getInt("stackBytes").toString(), stop.absolutePath)
         for (i in 0 until spec.optJSONArray("breakpoints").let { it?.length() ?: 0 }) args.add(spec.getJSONArray("breakpoints").getString(i))
         for (i in 0 until spec.optJSONArray("mem").let { it?.length() ?: 0 }) args.add("mem=" + spec.getJSONArray("mem").getString(i))
         // Recheck immediately before fixed executable dispatch.
-        verify(target); requireOwner(principal, params); checkHelper()
-        val process = try { launch(args) } catch (_: Exception) { output.delete(); throw DeviceFault("HELPER_START_FAILED", "fixed collector could not be started") }
+        val process = try { verify(target); requireOwner(principal, params); checkHelper(); launch(args) } catch (error: Exception) {
+            synchronized(scratchLock) {
+                if (java.nio.file.Files.exists(output.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(output, java.nio.file.Files.readAttributes(output.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+                currentGeneration.remove(id)
+            }
+            if (error is DeviceFault) throw error
+            throw DeviceFault("HELPER_START_FAILED", "fixed collector could not be started")
+        }
         val run = Run(id, principal.id, principal.sessionId, owner, JSONObject(target.toString()), spec.getInt("tid"), output, stop, process)
         runs[id] = run
         Thread({ consume(run) }, "adh-root-watch-$id").apply { isDaemon = true; start() }
@@ -168,8 +257,13 @@ internal class DeviceRootWatch(
                         if (line.isBlank()) continue
                         val event = JSONObject(line)
                         val encoded = (event.toString() + "\n").toByteArray(Charsets.UTF_8)
-                        if (output.length() + encoded.size > MAX_SCRATCH_BYTES) throw DeviceFault("TRANSFER_LIMIT", "collector raw scratch budget reached")
-                        val offset = output.length(); output.seek(offset); output.write(encoded)
+                        val offset = synchronized(scratchLock) {
+                            if (output.length() > MAX_SCRATCH_BYTES - encoded.size || scratch.bytes > MAX_TOTAL_SCRATCH_BYTES - encoded.size) throw DeviceFault("TRANSFER_LIMIT", "collector raw/total scratch budget reached")
+                            // Reserve first: an interrupted write overcounts until the next scan,
+                            // rather than allowing another writer to exceed the global budget.
+                            scratch = scratch.copy(bytes = scratch.bytes + encoded.size)
+                            output.length().also { output.seek(it); output.write(encoded) }
+                        }
                         if (event.has("seq")) synchronized(run) {
                             val seq = event.getInt("seq")
                             if (seq !in 1..2048 || run.index.isNotEmpty() && seq <= run.index.last().seq) throw DeviceFault("HELPER_INVALID_REPLY", "collector sequence is not increasing")
@@ -189,7 +283,7 @@ internal class DeviceRootWatch(
         } catch (e: Exception) {
             run.error = if (e is DeviceFault) e.code else "collector raw stream failed"
             try { run.stop.createNewFile() } catch (_: Exception) { }
-        } finally { run.running = run.process.isAlive; run.ready.countDown() }
+        } finally { run.running = run.process.isAlive; run.outputClosed = true; run.ready.countDown() }
     }
 
     private fun owned(params: JSONObject, principal: DevicePrincipal): Run {
@@ -204,7 +298,7 @@ internal class DeviceRootWatch(
         .put("samples", synchronized(run) { run.index.size }).put("target", JSONObject(run.target.toString()))
         .put("complete", !run.running && run.error == null && run.exitCode == 0 && run.summary?.optBoolean("complete") == true)
         .put("summary", run.summary ?: JSONObject.NULL).put("error", run.error ?: JSONObject.NULL).put("exitCode", run.exitCode ?: JSONObject.NULL)
-        .put("ready", run.readyRecord ?: JSONObject.NULL).put("controllerOwner", run.owner).put("retention", "bounded-transfer-scratch")
+        .put("ready", run.readyRecord ?: JSONObject.NULL).put("controllerOwner", run.owner).put("retention", "bounded-transfer-scratch").put("scratch", scratchInfo())
     private fun read(run: Run, params: JSONObject): JSONObject {
         val after = integer(params, "afterSeq", 0, 0, 2048); val limit = integer(params, "limit", 8, 1, 32)
         val entries = synchronized(run) { run.index.filter { it.seq > after }.take(limit) }; val events = JSONArray(); var bytes = 0
@@ -235,6 +329,11 @@ internal class DeviceRootWatch(
     companion object {
         const val VERSION = "ADH_ROOT_WATCH_V1"
         const val MAX_SCRATCH_BYTES = 64L * 1024 * 1024
+        const val MAX_TOTAL_SCRATCH_BYTES = 256L * 1024 * 1024
+        const val MAX_RETAINED_RUNS = 64
+        const val ORPHAN_GRACE_MS = 35_000L
+        const val MAX_SWEEP_FILES = 512
+        private val GENERATED_FILE = Regex("([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\\.(?:jsonl|stop)")
         private fun integer(o: JSONObject, name: String, default: Int, low: Int, high: Int) = DeviceRuntimeDiagnostics.integer(o, name, default, low, high)
         private fun sha(file: File): String { val digest = MessageDigest.getInstance("SHA-256"); file.inputStream().use { input -> val data = ByteArray(65536); while (true) { val n = input.read(data); if (n < 0) break; digest.update(data, 0, n) } }; return digest.digest().joinToString("") { "%02x".format(it) } }
         private fun sameTarget(a: JSONObject, b: JSONObject) = listOf("package", "process", "pid", "uid", "starttimeTicks").all { a.opt(it)?.toString() == b.opt(it)?.toString() }
