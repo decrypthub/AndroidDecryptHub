@@ -68,7 +68,7 @@ test('open and restart map to the device actions without a stop/start pair', asy
 
 test('an absent channel falls back to adb and says so only when it was tried', async () => {
   const allowed = await stopPackage(PKG, {
-    channel: null,
+    channel: null, legacyCompatibility:true,
     adbRun: async () => ({ ok: true, stdout: '', stderr: '' }),
   });
   assert.equal(allowed.ok, true);
@@ -77,7 +77,7 @@ test('an absent channel falls back to adb and says so only when it was tried', a
   assert.equal(allowed.mode, 'force-stop');
 
   const unavailable = await startPackage(PKG, {
-    channel: fakeChannel({ processes: async () => null }).channel,
+    channel: fakeChannel({ processes: async () => null }).channel, legacyCompatibility:true,
     adbRun: async (args) => ({ ok: !args.includes('monkey'), stdout: 'com.adh.sandbox.filelab/.Main', stderr: '' }),
   });
   assert.equal(unavailable.via, 'adb');
@@ -102,7 +102,7 @@ test('a changed process set is re-observed once, then reported, never replayed',
       return { state: 'succeeded', result: { ok: true, verdict: 'ok' } };
     },
   };
-  const result = await stopPackage(PKG, { channel, adbRun: failAdb().run });
+  const result = await stopPackage(PKG, { channel, legacyCompatibility:true, adbRun: failAdb().run });
   assert.equal(result.ok, true);
   assert.equal(result.via, 'device');
   assert.equal(seen.length, 2, 'the second dispatch must carry the refreshed identities');
@@ -117,7 +117,7 @@ test('an unverifiable process set retries once, then runs adb with the reason re
     async control() { controlCalls++; throw new DeviceError('IDENTITY_UNVERIFIED', 'cannot verify all current package processes'); },
   };
   const result = await startPackage(PKG, {
-    channel,
+    channel, legacyCompatibility:true,
     adbRun: async () => ({ ok: true, stdout: 'com.adh.sandbox.filelab/.Main', stderr: '' }),
   });
   assert.equal(controlCalls, 2, 'the precondition is re-read once, the write is not replayed blindly');
@@ -175,7 +175,7 @@ test('a class the device domain refuses (system app) uses the operator channel a
     async control() { throw new DeviceError('TARGET_DENIED', 'remote process control is third-party only'); },
   };
   const result = await stopPackage('com.android.settings', {
-    channel, adbRun: async () => ({ ok: true, stdout: '', stderr: '' }),
+    channel, legacyCompatibility:true, adbRun: async () => ({ ok: true, stdout: '', stderr: '' }),
   });
   assert.equal(result.ok, true);
   assert.equal(result.via, 'adb');
@@ -223,7 +223,7 @@ test('a failed record still carries its precondition code and is re-observed onc
         : { state: 'succeeded', result: { ok: true, verdict: 'ok' } };
     },
   };
-  const result = await stopPackage(PKG, { channel, adbRun: failAdb().run });
+  const result = await stopPackage(PKG, { channel, legacyCompatibility:true, adbRun: failAdb().run });
   assert.equal(calls, 2);
   assert.equal(result.ok, true);
   assert.equal(result.via, 'device');
@@ -235,7 +235,7 @@ test('a no-launcher verdict keeps its own wording instead of "failed"', async ()
     async processes() { return { rows: [], complete: true, total: 0 }; },
     async control() { return { state: 'failed', result: { ok: false, verdict: 'no_launcher' } }; },
   };
-  const result = await startPackage(PKG, { channel, adbRun: failAdb().run });
+  const result = await startPackage(PKG, { channel, legacyCompatibility:true, adbRun: failAdb().run });
   assert.equal(result.ok, false);
   assert.match(String(result.error), /没有可启动的入口/);
 });
@@ -246,7 +246,7 @@ test('an unsupported method on an older module build falls back to adb', async (
     async processes() { return { rows: ROWS, complete: true, total: ROWS.length }; },
     async control() { throw new DeviceError('UNSUPPORTED_METHOD', 'device capability is not implemented'); },
   };
-  const result = await stopPackage(PKG, { channel, adbRun: async () => ({ ok: true, stdout: '', stderr: '' }) });
+  const result = await stopPackage(PKG, { channel, legacyCompatibility:true, adbRun: async () => ({ ok: true, stdout: '', stderr: '' }) });
   assert.equal(result.ok, true);
   assert.equal(result.via, 'adb');
   assert.match(String(result.fallback), /UNSUPPORTED_METHOD/);
@@ -262,7 +262,7 @@ test('system and agent packages are refused before any channel is touched', asyn
     async processes() { touched = true; return null; },
     async control() { touched = true; return null; },
   };
-  const result = await stopPackage('android', { channel, adbRun: failAdb().run });
+  const result = await stopPackage('android', { channel, legacyCompatibility:true, adbRun: failAdb().run });
   assert.equal(result.ok, false);
   assert.equal(result.mode, 'denied');
   assert.equal(touched, false);
@@ -292,7 +292,7 @@ test('running pid prefers the main process over a lower secondary pid', async ()
     async processes() { return { rows: [{ ...ROWS[0], process: PKG } as any], complete: true, total: 1 }; },
     async control() { return null; },
   };
-  assert.equal(await runningPid(PKG, { channel, adbRun: failAdb().run }), 4210);
+  assert.equal(await runningPid(PKG, { channel, legacyCompatibility:true, adbRun: failAdb().run }), 4210);
 });
 
 test('a device answer of "no process" is not overruled by adb', async () => {
@@ -304,4 +304,21 @@ test('a device answer of "no process" is not overruled by adb', async () => {
   };
   assert.equal(await runningPid(PKG, { channel, adbRun: adb.run }), 0);
   assert.equal(adb.calls.length, 0);
+});
+
+test('default platform never falls back after absent/unsupported/denied/stale identity',async()=>{
+ for(const code of ['UNSUPPORTED_METHOD','TARGET_DENIED','IDENTITY_UNVERIFIED','TARGET_CHANGED','STALE_DEVICE_STATE']){
+  const adb=failAdb();let dispatches=0;
+  const channel=fakeChannel({control:async()=>{dispatches++;throw new DeviceError(code,'refused');}}).channel;
+  const result=await stopPackage(PKG,{channel,adbRun:adb.run});
+  assert.equal(result.ok,false);assert.equal(adb.calls.length,0);assert.equal(dispatches,1);
+ }
+ const adb=failAdb();assert.equal((await stopPackage(PKG,{channel:null,adbRun:adb.run})).ok,false);
+ await assert.rejects(runningPid(PKG,{channel:null,adbRun:adb.run}),/进程能力/);assert.equal(adb.calls.length,0);
+});
+test('partial process identity snapshot refuses before control dispatch',async()=>{
+ let dispatched=0;const adb=failAdb();
+ const channel=fakeChannel({processes:async()=>({rows:ROWS,complete:false,total:ROWS.length}),control:async()=>{dispatched++;return null;}}).channel;
+ const result=await stopPackage(PKG,{channel,adbRun:adb.run});
+ assert.equal(result.ok,false);assert.equal(dispatched,0);assert.equal(adb.calls.length,0);
 });

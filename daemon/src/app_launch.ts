@@ -1,3 +1,5 @@
+import {legacyDeviceCompatibility} from './legacy_device.ts';
+import {DeviceError} from './device_protocol.ts';
 import { trackedEffect } from './execution_context.ts';
 import { deviceProcessControl, deviceProcesses, deviceSerial, deviceState ,deviceAdbPrefix} from './device_bridge.ts';
 import { adbExec } from './adb_wire.ts';
@@ -41,6 +43,8 @@ export type AdbRun = (args: string[], timeoutMs?: number) => Promise<{ ok: boole
 export interface ControlDeps {
   /** `null` forces the adb path; omit to use the live device channel. */
   channel?: ControlChannel | null;
+  /** Opt in only for a legacy module/fixture. Never chosen by a rejection. */
+  legacyCompatibility?: boolean;
   adbRun?: AdbRun;
 }
 
@@ -139,10 +143,12 @@ async function controlThroughDevice(
   pkg: string,
   action: ControlAction,
   channel: ControlChannel,
+  legacy = false,
 ): Promise<{ result?: LaunchResult; fallback?: string }> {
   const mode = `device:${action}`;
   const snapshot = async () => {
     const answer = await channel.processes(pkg);
+    if(answer && (!answer.complete || processIdentities(answer.rows).length!==answer.rows.length))throw new DeviceError('IDENTITY_UNVERIFIED','进程快照不完整或含未验证身份');
     return answer ? processIdentities(answer.rows) : null;
   };
   const revision = async () => {
@@ -197,7 +203,7 @@ async function controlThroughDevice(
       if (verdict.uncertain) return { result: unconfirmed(verdict.code) };
       if (verdict.ok) return { result: { ok: true, package: pkg, mode, via: 'device' } };
       // A failed record can still carry a precondition code: observe again rather than retry.
-      if (attempt === 0 && RETRY_CODES.has(verdict.code)) {
+      if (legacy && attempt === 0 && RETRY_CODES.has(verdict.code)) {
         const reason = await reobserve();
         if (reason) return { fallback: reason };
         continue;
@@ -210,7 +216,7 @@ async function controlThroughDevice(
       // An unidentified failure is never read as "the channel cannot serve": a write may have
       // been dispatched before the error, and adb would then act on an unknown state.
       if (uncertain) return { result: unconfirmed(code || 'DEVICE_ERROR') };
-      if (attempt === 0 && RETRY_CODES.has(code)) {
+      if (legacy && attempt === 0 && RETRY_CODES.has(code)) {
         const reason = await reobserve();
         if (reason) return { fallback: reason };
         continue;
@@ -280,12 +286,14 @@ async function runControl(pkg: string, action: ControlAction, deps: ControlDeps)
     return { ok: false, package: pkg, mode: 'denied', error: `不允许${ACTION_TEXT[action]}该包名` };
   }
   const channel = resolveChannel(deps);
+  const legacy=legacyDeviceCompatibility(deps.legacyCompatibility);
   let fallback: string | undefined;
   if (channel) {
-    const attempt = await controlThroughDevice(pkg, action, channel);
+    const attempt = await controlThroughDevice(pkg, action, channel, legacy);
     if (attempt.result) return attempt.result;
     fallback = attempt.fallback || 'device channel unavailable';
   }
+  if(!legacy)return {ok:false,package:pkg,mode:'device:'+action,via:'device',error:`DEVICE_CAPABILITY_REQUIRED: ${fallback||'设备能力连接不可用'}；未尝试 ADB/su 回退`};
   const run = deps.adbRun ?? adb;
   const result = action === 'stop'
     ? await stopViaAdb(pkg, run)
@@ -329,12 +337,16 @@ export async function runningPid(pkg: string, deps: ControlDeps = {}): Promise<n
       const answer = await channel.processes(pkg);
       // An answer is authoritative, including "no process": falling back to adb here would
       // resurrect the very reading the device just corrected.
-      if (answer) return pickPackagePid(answer.rows as any[], pkg);
-    } catch {
-      // Channel could not answer; a read failure says nothing about the process table.
+      if (answer) {
+        if(!answer.complete||processIdentities(answer.rows).length!==answer.rows.length)throw new DeviceError('IDENTITY_UNVERIFIED','进程快照不完整');
+        return pickPackagePid(answer.rows as any[], pkg);
+      }
+    } catch(error) {
+      if(!legacyDeviceCompatibility(deps.legacyCompatibility))throw error;
     }
   }
   const run = deps.adbRun ?? adb;
+  if(!legacyDeviceCompatibility(deps.legacyCompatibility))throw new DeviceError('DEVICE_CAPABILITY_REQUIRED','进程能力连接不可用；未用 pidof 猜测进程');
   const out = await run(['shell', 'pidof', pkg], 5_000);
   const pid = Number(String(out.stdout).trim().split(/\s+/)[0]);
   return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
@@ -365,7 +377,7 @@ export async function waitForFreshSessions<T extends { connectedAt?: number }>(
   if (!sessions.length) {
     return {
       ok: false, sessions: [], waitedMs: Date.now() - started,
-      error: '等待 agent 上线超时 — 确认已勾选注入作用域、模块已刷入，且 adb reverse 正常',
+      error: '等待 Agent 能力上线超时 — 确认 APP 已开启注入、模块已更新，Device 连接正常',
     };
   }
   await sleep(settleMs);
