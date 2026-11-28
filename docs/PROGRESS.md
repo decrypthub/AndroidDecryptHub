@@ -1,5 +1,14 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 侧栏图标居中与 MessageDigest 输入链
+
+- 仍使用 Naive UI NButton/NIcon；折叠栏的按钮内容与 rail-line 被自定义 CSS 撑满，但内层行未居中。完整样式链中的计数本来已隐藏，不能归因于计数挤占。新增局部 justify-content:center，实际五个导航图标由左偏 18.5px 变为 0，设置/折叠维持 0；展开标签/计数正常，800px 自动隐藏标签场景也居中且无页面横向溢出。
+- 原采集只盯 digest 终结调用，没有跟踪 update；digest() 无参数不等于空输入。新增按真实对象身份、计算周期与 Hook 覆盖代际关联的有界调用前快照，覆盖 byte/数组片段/ByteBuffer、reset、工厂与可观察 clone；识别 digest(out,offset,length) 是输出缓冲区，不再误作输入。相同对象的嵌套重载只计一次，异常、晚接入、并发/覆盖缺口和截断明确标片段。Agent 不重算哈希、不加分析/数据库，最多 128 对象、每对象 1024B 前缀。
+- 新 java-rich/3 输入完整性、累计长度、对象/周期与 update 次数经 Host 持久化到详情；完整链说明始终可见，不只在“输入片段”时显示。旧记录不猜补，也不按相邻行/tid 拼接；此轮针对 MessageDigest，不把 Mac/Cipher 或自定义覆盖方法的盲区宣称已全部解决。
+- 生产 Java 桥同输入 abc：BASELINE 缺输入/exit1，MODIFIED 输入616263、2次update且只产1条终结记录/exit0，原四角色的 --digest-input 独立副本回滚复现缺输入/exit1；988 原始 SHA 全部恢复，再施加后通过。13 个生产桥用例、Native 完整 TU/ASAN 序列化与覆盖代际门禁通过；Host 981/981、面板 274/274、typecheck、Native 与 Sandbox APK 构建通过，无跳过。
+- 专用机 aa165071 的实际记录 #10237：24B ADH_SHA1_UPDATE_CHAIN_v1，经数组片段和 ByteBuffer 两次 update，digest(out,3,32) 返回20B SHA-1，Host 重算一致；对象1/周期2、完整且无截断。不是沙盒 nReport 自报验收。首次部署发现 Zygisk memfd 旧 Agent 抢先承接 Runtime，单看 APK 库 SHA 会假绿；临时移除沙盒自身作用域后经当前 Device/CAS 重开，以新版自加载 Agent 验证12个 MessageDigest方法，再恢复原作用域。模块/Zygisk、其他包与整机启动代际未改变。
+- 构建遗漏检测 fixture 库导致首次全选择应用的3个 Native system 方法 not-found，保留 partial 回执；补建 fixture 并重新打包后全选择实际 applied。控制暂停下延迟调用被明确拒绝、未执行；没有放宽围栏或回放 unknown。原 unknown 与历史采集保留。8088 当前使用外部验收源码/面板构建（源码与主目录一致），不将生成页面或 APK/SO 交付物混入 Git。证据：ADH/_live/input-chain-and-rail-20261128/fix-c7uo7j3r，沿用原四角色；未发布/刷模块。
+
 ## 2026-11-28 Manager / 旧脚本 / 共享模块 / Host 职责清理
 
 - 按「不做旧兼容」执行：Manager 仅接受当前 Binder 22，删除历史事务、版本下限矩阵与 Host 回拨配置；作用域只走带 scopeRevision/stateRevision 的 package-only CAS，不回放 unknown、不覆盖 Host 策略。应用目录/图标与进程控制复用当前 Device 能力。

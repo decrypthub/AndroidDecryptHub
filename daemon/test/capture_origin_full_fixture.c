@@ -17,7 +17,8 @@ int main(int argc,char**argv) {
     struct JavaBytes input={2048,{0}},output={3072,{0}},empty={0,{0}},key={100,{0}},iv={70,{0}};
     memset(input.bytes,0x61,sizeof(input.bytes));memset(output.bytes,0x62,sizeof(output.bytes));
     const char*origin="java.security.MessageDigest.digest([B)";
-    if(!strcmp(argv[1],"legacy")){assert(adh_capture_register_reporter(&env,"FixtureReporter"));assert(legacy_reporter);legacy_reporter(&env,0,(jstring)"SHA-256",(jstring)"digest",0,0,(jbyteArray)&input,(jbyteArray)&output);}
+    if(!strcmp(argv[1],"digest")){struct AdhDigestEvidence evidence={.object_id=19,.flow_id=23,.total=4096,.updates=2,.flags=7,.output_total=3072};adh_capture_java_digest(&env,(jstring)"SHA-256",(jstring)"digest",(jbyteArray)&input,(jbyteArray)&output,origin,4,0,&evidence);}
+    else if(!strcmp(argv[1],"legacy")){assert(adh_capture_register_reporter(&env,"FixtureReporter"));assert(legacy_reporter);legacy_reporter(&env,0,(jstring)"SHA-256",(jstring)"digest",0,0,(jbyteArray)&input,(jbyteArray)&output);}
     else if(!strcmp(argv[1],"null"))adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",0,0,0,(jbyteArray)&output,origin,4,0);
     else if(!strcmp(argv[1],"empty"))adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",0,0,(jbyteArray)&empty,(jbyteArray)&output,origin,4,0);
     else if(!strcmp(argv[1],"bounds")){char long_origin[800];memset(long_origin,'"',799);long_origin[799]=0;adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",(jbyteArray)&key,(jbyteArray)&iv,(jbyteArray)&input,(jbyteArray)&output,long_origin,4,0);}
@@ -28,6 +29,6 @@ int main(int argc,char**argv) {
         char*body=NULL;size_t n=0;adh_frame_capture_begin(-7,786432);adh_cmd_events_read(-7,"origin","0",8);assert(!adh_frame_capture_end(&body,&n));assert(body&&strstr(body,"overwritten")&&strstr(body,"busy"));free(body);
         puts("PASS production rich retained journal busy/overwrite are explicit; ASAN checks shipping allocations");return 0;
     } else adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",(jbyteArray)&key,(jbyteArray)&iv,(jbyteArray)&input,(jbyteArray)&output,origin,4,0);
-    char*r=NULL;size_t n=0;adh_frame_capture_begin(-7,786432);adh_cmd_events_read(-7,"origin","0",8);assert(!adh_frame_capture_end(&r,&n));assert(r&&strstr(r,"java-rich/2"));persist_json(r);free(r);
+    char*r=NULL;size_t n=0;adh_frame_capture_begin(-7,786432);adh_cmd_events_read(-7,"origin","0",8);assert(!adh_frame_capture_end(&r,&n));assert(r&&strstr(r,!strcmp(argv[1],"digest")?"java-rich/3":"java-rich/2"));persist_json(r);free(r);
     puts("PASS production rich origin/legacy/null/empty/bounds record through complete shipping producer and serializer TU");return 0;
 }

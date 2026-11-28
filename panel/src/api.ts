@@ -26,6 +26,9 @@ export interface Cap {
   keyHex?: string; ivHex?: string; outHex?: string;
   javaTarget?:string; javaTargetTruncated?:boolean; javaHookId?:number; captureMethodId?:string;
   inputBytesPresent?:boolean; inputScope?:string; recordSchema?:string; keyl?:number; ivl?:number;
+  cryptoObjectId?:string; cryptoFlowId?:string; inputTotalBytes?:string; inputUpdateCount?:number;
+  inputComplete?:boolean; inputTruncated?:boolean; inputGap?:boolean;
+
   [k: string]: unknown;
 }
 export interface Session {

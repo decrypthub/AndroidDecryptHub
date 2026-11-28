@@ -231,4 +231,19 @@ object JavaCrypto {
             if (why.length <= 140) "fail $why" else "fail ${why.substring(0, 140)}"
         }
     }
+    /** Platform provider only: validates real Agent update-chain hooks, never nReport. */
+    @JvmStatic fun digestChainFixture(): String {
+        val input = "ADH_SHA1_UPDATE_CHAIN_v1".toByteArray(Charsets.UTF_8)
+        val md = MessageDigest.getInstance("SHA-1", platform("MessageDigest", "SHA-1"))
+        md.update(input, 0, 7)
+        val tail = java.nio.ByteBuffer.wrap(input, 7, input.size - 7)
+        md.update(tail)
+        check(tail.position() == tail.limit())
+        val output = ByteArray(40) { 85.toByte() }
+        val n = md.digest(output, 3, 32)
+        check(n == 20 && output[0] == 85.toByte())
+        return "DIGEST_CHAIN input=" + input.joinToString("") { "%02x".format(it) } +
+            " output=" + output.copyOfRange(3, 3 + n).joinToString("") { "%02x".format(it) }
+    }
+
 }

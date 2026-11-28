@@ -36,6 +36,9 @@ export interface PersistedCapture {
   outl?:number; keyl?:number; ivl?:number;
   recordSchema?:string; javaTarget?:string; javaTargetTruncated?:boolean; javaHookId?:number;
   captureMethodId?:string; inputBytesPresent?:boolean; inputScope?:string;
+  cryptoObjectId?:string; cryptoFlowId?:string; inputTotalBytes?:string; inputUpdateCount?:number;
+  inputComplete?:boolean; inputTruncated?:boolean; inputGap?:boolean;
+
 }
 
 function retentionKey(c:{deviceBinding?:Readonly<AgentDeviceBinding>}){return captureDeviceKey(c.deviceBinding)??'legacy-unverified';}

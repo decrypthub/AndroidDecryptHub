@@ -8,6 +8,7 @@
 // no target knowledge: the native side resolves the requested Java method, installs its
 // backup Method into one bridge instance, and LSPlant routes calls through that instance.
 #include "java_lsplant.h"
+#include "java_crypto.h"
 #include "../bootstrap/runtime_control.h"
 #include "adh_java_hook_bridge_dex.h"
 #include "got.h"
@@ -475,6 +476,16 @@ static void JNICALL adh_java_crypto_native(JNIEnv *env, jclass, jint hook_id, js
     adh_capture_java_origin(env, algo, op, key, iv, in, out, origin.c_str(), hook_id, too_long ? 1 : 0);
 }
 
+static void JNICALL adh_java_digest_native(JNIEnv *env,jclass,jint hook_id,jstring target,jstring algo,
+    jbyteArray input,jbyteArray output,jlong object_id,jlong flow_id,jlong total,jint updates,jint flags,jint output_total) {
+    if(object_id<=0||flow_id<=0||total<0||updates<0||output_total<0)return;
+    bool cut=!target||env->GetStringLength(target)>768;
+    std::string origin=cut?std::string():jstring_to_utf(env,target);
+    AdhDigestEvidence evidence{(uint64_t)object_id,(uint64_t)flow_id,(uint64_t)total,updates,flags,output_total};
+    jstring op=env->NewStringUTF("digest");
+    if(op){adh_capture_java_digest(env,algo,op,input,output,origin.c_str(),hook_id,cut?1:0,&evidence);env->DeleteLocalRef(op);}
+}
+
 static std::string pending_exception_text(JNIEnv *env) {
     if (!env || !adh_jni_exception_check(env)) return "";
     jthrowable throwable = env->ExceptionOccurred();
@@ -597,7 +608,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         }
     }
 
-    JNINativeMethod natives[3] = {
+    JNINativeMethod natives[5] = {
         {
             const_cast<char *>("nativeReport"),
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
@@ -608,10 +619,12 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B[B[B[B)V"),
             reinterpret_cast<void *>(adh_java_crypto_native),
         },
+        {const_cast<char*>("nativeDigest"),const_cast<char*>("(ILjava/lang/String;Ljava/lang/String;[B[BJJJIII)V"),reinterpret_cast<void*>(adh_java_digest_native)},
+        {const_cast<char*>("nativeDigestGeneration"),const_cast<char*>("()J"),reinterpret_cast<void*>(+[](JNIEnv*,jclass)->jlong{return (jlong)adh_java_crypto_digest_generation();})},
         {const_cast<char*>("nativeControllerActive"),const_cast<char*>("(J)Z"),
          reinterpret_cast<void*>(+[](JNIEnv*,jclass,jlong epoch)->jboolean{return adh_controller_epoch_active((uint64_t)epoch)?JNI_TRUE:JNI_FALSE;})},
     };
-    if (env->RegisterNatives(bridge_class, natives, 3) != JNI_OK) {
+    if (env->RegisterNatives(bridge_class, natives, 5) != JNI_OK) {
         error = "failed to register AdhJavaHookBridge.nativeReport";
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         return nullptr;

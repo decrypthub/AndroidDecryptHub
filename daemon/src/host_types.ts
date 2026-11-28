@@ -87,6 +87,9 @@ export interface Capture {
   outl?:number; keyl?:number; ivl?:number;
   recordSchema?:string; javaTarget?:string; javaTargetTruncated?:boolean; javaHookId?:number;
   captureMethodId?:string; inputBytesPresent?:boolean; inputScope?:string;
+  cryptoObjectId?:string; cryptoFlowId?:string; inputTotalBytes?:string; inputUpdateCount?:number;
+  inputComplete?:boolean; inputTruncated?:boolean; inputGap?:boolean;
+
   /** Absolute path for a file open/read/write. Empty when the agent did not resolve the descriptor. */
   path?: string;
   /**

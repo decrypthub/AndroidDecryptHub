@@ -37,7 +37,18 @@ static std::vector<AdhCryptoMethod> sample() {return {
  method("javax.crypto.Cipher","init","int,java.security.Key,java.security.spec.AlgorithmParameterSpec",1,ADH_CF_SYMMETRIC|ADH_CF_AEAD),
  method("javax.crypto.Cipher","doFinal","[B",2,ADH_CF_SYMMETRIC|ADH_CF_AEAD),
  method("javax.crypto.Mac","init","java.security.Key",3,ADH_CF_HMAC),method("javax.crypto.Mac","doFinal","[B",4,ADH_CF_HMAC),
+ method("java.security.MessageDigest","digest","",5,ADH_CF_DIGEST),
  method("java.security.MessageDigest","digest","[B",5,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","digest","[B,int,int",5,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","update","byte",9,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","update","[B",9,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","update","[B,int,int",9,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","update","java.nio.ByteBuffer",9,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","reset","",10,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","getInstance","java.lang.String",11,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","getInstance","java.lang.String,java.lang.String",11,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","getInstance","java.lang.String,java.security.Provider",11,ADH_CF_DIGEST),
+ method("java.security.MessageDigest","clone","",12,ADH_CF_DIGEST),
  method("java.security.Signature","initSign","java.security.PrivateKey",7,ADH_CF_ASYMMETRIC),
  method("java.security.Signature","initVerify","java.security.PublicKey",7,ADH_CF_ASYMMETRIC),
  method("java.security.Signature","sign","",8,ADH_CF_ASYMMETRIC),method("java.security.Signature","verify","[B",8,ADH_CF_ASYMMETRIC)};}
@@ -67,8 +78,18 @@ int main(int argc,char**argv) {
  } else {
 #if ADH_HAS_REGISTRY
    CHECK(!g_registry.publish(sample(),false));
-   if(name=="catalog") {
-     AdhCryptoRegistry other;auto rows=sample();std::reverse(rows.begin(),rows.end());rows.push_back(rows[0]);CHECK(!other.publish(rows,false));CHECK(other.catalog==g_registry.catalog);CHECK(other.methods.size()==10);
+   if(name=="digest-dependencies") {
+     size_t i=find("java.security.MessageDigest","digest","[B");choose(UINT64_C(1)<<i);
+     CHECK(__builtin_popcountll(g_registry.effective())==12);
+   } else if(name=="digest-missing-dependency") {
+     AdhCryptoRegistry missing;CHECK(!missing.publish({method("java.security.MessageDigest","digest","",5,ADH_CF_DIGEST)},false));
+     CHECK(missing.methods[0].dependencyUnavailable);CHECK(!missing.effective());
+   } else if(name=="digest-coverage-generation") {
+     adh_java_crypto_arm();reconcile(fixture_env());auto first=adh_java_crypto_digest_generation();CHECK(first>0);
+     adh_java_crypto_set_families(0);CHECK(adh_java_crypto_digest_generation()==0);
+     adh_java_crypto_set_families(ADH_CF_DIGEST);reconcile(fixture_env());CHECK(adh_java_crypto_digest_generation()>first);
+   } else if(name=="catalog") {
+     AdhCryptoRegistry other;auto rows=sample();std::reverse(rows.begin(),rows.end());rows.push_back(rows[0]);CHECK(!other.publish(rows,false));CHECK(other.catalog==g_registry.catalog);CHECK(other.methods.size()==21);
      CHECK(g_registry.publish(sample(),false));CHECK(g_registry.catalog.rfind("java-crypto/1:",0)==0);
    } else if(name=="cipher-dependencies"||name=="signature-dependencies"||name=="shared-family") {
      size_t i=find("javax.crypto.Cipher","doFinal");if(name=="signature-dependencies")i=find("java.security.Signature","sign");
@@ -102,11 +123,11 @@ int main(int argc,char**argv) {
      if(name=="worker-control-retry")control_failure=true;
      g_registry.set_running(true);reconcile(fixture_env());
      if(name=="worker-stop-race"||name=="worker-family-race") {CHECK(active_count()==0&&enables==0);}
-     else if(name=="worker-retry"){CHECK(!active_count());fail_install=false;reconcile(fixture_env());CHECK(active_count()==10);}
-     else if(name=="worker-control-retry"){reconcile(fixture_env());CHECK(active_count()==10);CHECK(installs==10);}
+     else if(name=="worker-retry"){CHECK(!active_count());fail_install=false;reconcile(fixture_env());CHECK(active_count()==21);}
+     else if(name=="worker-control-retry"){reconcile(fixture_env());CHECK(active_count()==21);CHECK(installs==21);}
      else {
-       CHECK(active_count()==10);int initial=installs;std::vector<int> ids;for(auto&m:g_registry.methods)ids.push_back(m.hookId);
-       if(name=="worker-id-reuse")for(int n=0;n<100;n++){CHECK(!adh_java_crypto_stop());CHECK(!active_count());g_registry.set_running(true);reconcile(fixture_env());CHECK(active_count()==10);CHECK(installs==initial);for(size_t i=0;i<ids.size();i++)CHECK(g_registry.methods[i].hookId==ids[i]);}
+       CHECK(active_count()==21);int initial=installs;std::vector<int> ids;for(auto&m:g_registry.methods)ids.push_back(m.hookId);
+       if(name=="worker-id-reuse")for(int n=0;n<100;n++){CHECK(!adh_java_crypto_stop());CHECK(!active_count());g_registry.set_running(true);reconcile(fixture_env());CHECK(active_count()==21);CHECK(installs==initial);for(size_t i=0;i<ids.size();i++)CHECK(g_registry.methods[i].hookId==ids[i]);}
        else if(name=="worker-wrong-owner"){fixture_wrong_owner(0);fixture_bridge(0)->active=false;reconcile(fixture_env());CHECK(!fixture_bridge(0)->active);CHECK(g_registry.methods[0].active==-1);}
        else if(name=="stop-no-jni"){env_available=false;CHECK(adh_java_crypto_stop()>0);env_available=true;CHECK(!adh_java_crypto_stop());CHECK(!active_count());}
        else {CHECK(!adh_java_crypto_stop());CHECK(!active_count()&&clears==1);}

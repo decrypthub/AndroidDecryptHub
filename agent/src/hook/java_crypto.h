@@ -13,6 +13,7 @@ extern "C" {
 
 struct AdhJavaCapturePermit { uint64_t epoch, generation; int enabled; };
 
+uint64_t adh_java_crypto_digest_generation(void);
 void adh_java_crypto_arm(void);
 void adh_java_crypto_set_families(unsigned families);
 int adh_java_crypto_stop(void); // 0 = all owned observation disabled and memo cleared

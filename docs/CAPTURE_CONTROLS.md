@@ -28,3 +28,13 @@ Web 设置收敛为 Hook 管理 / 显示过滤 / 界面偏好 / 高级。Hook �
 Manager 当前设备域用户路径、全部算法/工具与真实注入矩阵、最终无上下文独立体验、旧逻辑收尾及最终交付尚未完成，不得以本文件替代最终验收。
 
 预览复验的 9 项功能检查通过，但严格现场前后比较失败：原 `com.adh.sandbox` 的 TCP session 从 s_2zgr 变为 s_3lcx，PID 28885 / starttime 53704094 未变。两机 scope/endpoint/module 哈希、原 reverse 均相同，自有包与上传清理完成。报告保留 FAIL，不将功能成功冒充整个现场检查通过；此前无浏览器的修正版双机 9/9 报告严格现场比较通过。
+
+## MessageDigest 累计输入证据
+
+当前摘要 Hook 同时观察 `getInstance`、`update`、`reset`、`clone` 和全部 `digest` 重载；终结记录通过对象身份与计算周期关联输入，不使用 tid/时间邻近猜测。`digest()` 没有本次参数不意味着摘要输入为空；`digest(byte[] output,int offset,int length)` 的数组是输出。
+
+- `inputScope=digest-update-chain-before-call` / `java-rich/3`：调用前复制的累计已观察输入，`cryptoObjectId`/`cryptoFlowId` 区分对象/周期，`inputUpdateCount` 记录成功外层 update 次数。
+- `inputComplete` 只表示当前周期的生命周期覆盖；`inputTruncated`、`inputGap` 也必须一起检查。每对象仅保留最多1024B前缀，累计总量用十进制字符串 `inputTotalBytes`；不能用截断前缀重算完整摘要。
+- 启用/停用或覆盖代际变化、接入前已 update、异常、对象并发、状态淘汰与自定义 public 方法覆盖都可能造成缺口。缺口不伪装成已知空输入；未经过被 Hook 方法的调用仍是盲区。
+- `reset` / 成功终结开启新周期；同一对象内部的嵌套重载不重复累计。复制 ByteBuffer 不消费原 position，原方法只执行一次、返回值/异常不替换。Agent只采集，摘要一致性核验留给 Host。
+- 历史 `java-rich/2` 保留原“调用返回后参数采样”语义，不能补回当时未采集的字节；这里是历史数据读取，不是旧执行协议回退。Mac/Cipher 的分段状态不在本次 MessageDigest 修复范围。

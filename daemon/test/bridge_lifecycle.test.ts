@@ -1,3 +1,4 @@
+import {readdirSync} from 'node:fs';
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,mkdtempSync,rmSync,readFileSync} from 'node:fs';
@@ -19,7 +20,7 @@ const source=process.env.ADH_BRIDGE_SOURCE||fileURLToPath(new URL('../../agent/j
 const fixture=fileURLToPath(new URL('./fixtures/HookBridgeLifecycleFixture.java',import.meta.url));
 const header=process.env.ADH_BRIDGE_HEADER||fileURLToPath(new URL('../../agent/src/hook/adh_java_hook_bridge_dex.h',import.meta.url));
 const dex=process.env.ADH_BRIDGE_DEX||fileURLToPath(new URL('../../agent/src/hook/adh_java_hook_bridge.dex',import.meta.url));
-const compilation=dir?spawnSync(javac,['-source','8','-target','8','-Xlint:-options','-d',dir,source,fixture],{encoding:'utf8',windowsHide:true,timeout:30000}):null;
+const compilation=dir?spawnSync(javac,['-source','8','-target','8','-Xlint:-options','-d',dir,...readdirSync(resolve(source,'..')).filter(n=>n.endsWith('.java')).map(n=>resolve(source,'..',n)),fixture],{encoding:'utf8',windowsHide:true,timeout:30000}):null;
 after(()=>{
   if(!dir)return;
   const absolute=resolve(dir);

@@ -45,7 +45,12 @@ struct AdhCryptoRegistry {
                 m.cls == "java.security.Signature" && m.method == "verify" ? "initVerify" : nullptr;
             if (init) for (size_t j = 0; j < methods.size(); j++)
                 if (methods[j].cls == m.cls && methods[j].method == init) m.dependencies |= UINT64_C(1) << j;
-            m.dependencyUnavailable = init && !m.dependencies;
+            if(m.cls=="java.security.MessageDigest"&&m.method=="digest") {
+                for(size_t j=0;j<methods.size();j++)if(methods[j].cls==m.cls&&j!=i)m.dependencies|=UINT64_C(1)<<j;
+                bool update=false,reset=false,factory=false;
+                for(const auto &helper:methods)if(helper.cls==m.cls){update|=helper.method=="update";reset|=helper.method=="reset";factory|=helper.method=="getInstance";}
+                m.dependencyUnavailable=!update||!reset||!factory;
+            } else m.dependencyUnavailable = init && !m.dependencies;
             const std::string row=m.id+":"+std::to_string(m.mode)+":"+std::to_string(m.families)+":"+std::to_string(m.dependencies)+"\n";
             for (unsigned char c : row) { digest ^= c; digest *= UINT64_C(1099511628211); }
         }
