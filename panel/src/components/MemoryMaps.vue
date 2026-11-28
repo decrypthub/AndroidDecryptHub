@@ -139,6 +139,11 @@ function selectRegion(r: MapsRegion) {
     }
   });
 }
+function closeDetail() {
+  selected.value = null;
+  hexdump.value = ''; previewBase.value = null; previewBytes.value = 0;
+  lastDump.value = null; actionStatus.value = '';
+}
 
 function useWhole() {
   if (!selected.value) return;
@@ -327,9 +332,10 @@ async function load() {
     }
     mapBaseline.current = { session: props.session, rows: now };
 
-    if (selected.value && !rows.some((x) => x.start === selected.value!.start && x.path === selected.value!.path)) {
-      selected.value = null;
-      hexdump.value = '';
+    if (selected.value) {
+      const current = rows.find((x) => x.start === selected.value!.start && x.path === selected.value!.path);
+      if (current) selected.value = current;
+      else closeDetail();
     }
   } catch (e) {
     if (token !== loadToken) return;
@@ -391,7 +397,7 @@ const EMPTY_HINT = computed(() => {
               :class="{ selected: selected && selected.start === r.start && selected.path === r.path }"
               @click="selectRegion(r)" @keydown.enter.prevent="selectRegion(r)" @keydown.space.prevent="selectRegion(r)">
               <td><span v-if="newStarts.has(r.start)" class="mem-new" title="新增区域">+</span></td>
-              <td class="mono mem-range">{{ r.start }}</td><td class="mono numeric">{{ fmtSize(r.size) }}</td><td class="mono" :class="permClass(r)">{{ r.perms }}</td><td class="mem-path" :title="r.path || '(匿名映射)'">{{ r.path || '(匿名映射)' }}</td>
+              <td class="mono mem-range">{{ r.start }}</td><td class="mono numeric">{{ fmtSize(r.size) }}</td><td class="mono" :class="permClass(r)">{{ r.perms }}</td><td class="mem-path" :title="r.path || '(匿名映射)'"><span>{{ r.path || '(匿名映射)' }}</span><small v-if="selected" class="mem-compact-meta">{{ r.perms }} · {{ fmtSize(r.size) }}</small></td>
             </tr></tbody>
           </table>
           <n-empty v-if="!pageRows.length && !loading" class="mem-empty" :description="error ? '内存映射不可用' : EMPTY_HINT" />
@@ -402,7 +408,8 @@ const EMPTY_HINT = computed(() => {
         </footer>
       </section>
       <aside v-if="selected" ref="detailEl" class="mem-right" aria-label="选中区域与转储">
-        <header class="mem-detail-head"><h3>区域详情</h3><n-button text size="small" aria-label="关闭区域详情" @click="selected = null; hexdump = ''; lastDump = null; actionStatus = ''"><template #icon><n-icon :component="CloseOutline" /></template></n-button></header>
+        <div class="capture-detail-nav"><n-button quaternary size="small" aria-label="关闭区域详情" @click="closeDetail">‹ 返回列表</n-button></div>
+        <header class="mem-detail-head"><h3>区域详情</h3></header>
         <div class="mem-detail-body">
           <div class="mem-right-head"><n-tag size="small" :bordered="false" class="mono">{{ selected.perms }}</n-tag><span class="mono">{{ fmtSize(selected.size) }}</span></div>
           <dl class="mem-facts"><dt>起始</dt><dd class="mono">{{ selected.start }}</dd><dt>结束</dt><dd class="mono">{{ selected.end }}</dd><dt>偏移</dt><dd class="mono">{{ compactOffset(selected.offset) }}</dd><dt>路径</dt><dd class="mono mem-detail-path">{{ selected.path || '(匿名映射)' }}</dd></dl>
@@ -427,7 +434,7 @@ const EMPTY_HINT = computed(() => {
 .mem-meta{margin-left:auto;color:var(--muted);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .mem-error{margin:10px 20px;width:auto;flex:none}
 .mem-main{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-height:0;min-width:0;overflow:hidden}
-.mem-main.with-detail{grid-template-columns:minmax(0,1fr) 320px}
+.mem-main.with-detail{grid-template-columns:minmax(260px,.8fr) minmax(360px,1.2fr)}
 .mem-left{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
 .mem-scroll{flex:1;min-height:0;overflow:auto}
 .mem-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12px}
@@ -439,6 +446,12 @@ const EMPTY_HINT = computed(() => {
 .w-new{width:26px}.w-range{width:142px}.w-size{width:82px}.w-perm{width:64px}.mem-table th:first-child,.mem-table td:first-child{padding:0 0 0 12px}.mem-new{color:var(--green);font-weight:600;font-size:14px}
 .mem-empty{padding:80px 20px}.mem-pager{flex:none;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 16px;border-top:1px solid var(--line-soft);color:var(--muted);font-size:11px}
 .mem-right{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:auto;background:var(--bg);border-left:1px solid var(--line-soft)}
+.mem-right .capture-detail-nav{display:flex;align-items:center;flex:none;padding:10px 15px;border-bottom:1px solid var(--line-soft);background:var(--surface)}
+.mem-compact-meta{display:block;font-family:var(--sans);font-size:10px;color:var(--muted);margin-top:5px}
+.mem-path>span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.with-detail .mem-table :is(col,th,td):is(:first-child,:nth-child(3),:nth-child(4)){display:none}
+.with-detail .mem-table .w-range{width:140px}.with-detail .mem-table th,.with-detail .mem-table td{padding-block:12px}
+.with-detail .mem-table{min-width:0!important}
 .mem-detail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line-soft)}.mem-detail-head h3{font-size:13px;font-weight:500;margin:0}
 .mem-detail-body{display:flex;flex-direction:column;gap:16px;padding:16px}.mem-right-head{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted)}
 .mem-facts{display:grid;grid-template-columns:32px minmax(0,1fr);gap:10px 12px;margin:0;font-size:11px}.mem-facts dt{color:var(--muted)}.mem-facts dd{margin:0;overflow-wrap:anywhere;color:var(--ink-2)}.mem-detail-path{line-height:1.7}
@@ -447,6 +460,7 @@ const EMPTY_HINT = computed(() => {
 .mem-hex-wrap{display:flex;flex-direction:column;gap:10px;min-width:0;border-top:1px solid var(--line-soft);padding-top:16px}.mem-hex-head{display:flex;justify-content:space-between;font-size:12px}.mem-hex-head b{font-weight:500}.mem-hex-head span{color:var(--muted)}.mem-hex-nav{display:flex;gap:8px}
 .mem-hex{max-height:320px;overflow:auto;margin:0;padding:10px;border:1px solid var(--line-soft);border-radius:6px;background:var(--surface);color:var(--ink-2);white-space:pre;font:11px/1.65 var(--mono)}
 .perm-hot{color:var(--amber)}.perm-anon-exec{color:var(--green)}
-@container memory (max-width:780px){.mem-main.with-detail{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(200px,1fr) minmax(0,.9fr)}.mem-right{border-left:0;border-top:1px solid var(--line-soft)}.mem-detail-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.mem-facts,.mem-hex-wrap,.mem-note{grid-column:1/-1}.mem-right-head{grid-column:1/-1}.mem-meta{display:none}.mem-pager{padding:10px 12px}}
+@container memory (max-width:780px){.mem-meta{display:none}.mem-pager{padding:10px 12px}.mem-main.with-detail{grid-template-columns:minmax(220px,.8fr) minmax(300px,1.2fr)}}
+@container memory (max-width:540px){.mem-main.with-detail{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(180px,.8fr) minmax(0,1.2fr)}.mem-right{border-left:0;border-top:1px solid var(--line-soft)}}
 @media(max-width:760px){.mem-toolbar{padding:12px;gap:8px}.mem-filterbar{padding:8px 12px}.mem-search{flex-basis:100%}.mem-sort{flex:1}.mem-min-size{flex:1}.mem-scroll .mem-table{min-width:540px}.mem-read-time{display:none}}
 </style>

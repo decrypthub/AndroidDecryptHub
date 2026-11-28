@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from 'vue';
-import { store, liveSession, selectedIdentity } from '../store';
+import { store, liveSession, selectedIdentity, toast } from '../store';
+import { copyText } from '../user_actions';
 import { unpackRun, unpackInventory, unpackHistory, getDumpEvents, unpackPullSo, unpackDumpSoOne, dumpDownloadUrl, moduleWatch } from '../api';
 import type { ApiScope, ModuleLoadRec } from '../api';
 import { unpackFeedback } from '../unpack_feedback';
 import { fmtSize, fmtTime } from '../capview';
 import MemoryMaps from './MemoryMaps.vue';
 import { NTabs, NTab, NCollapse, NCollapseItem, NAlert } from 'naive-ui';
-import { SearchOutline, RefreshOutline, DownloadOutline, CodeSlashOutline } from '@vicons/ionicons5';
+import { SearchOutline, RefreshOutline, DownloadOutline, CodeSlashOutline, CopyOutline } from '@vicons/ionicons5';
 
 // 三块内容是一件事的三个面：脱壳产物、模块（SO）、地址空间。
 // 共享工作区；二级导航不再重复占用左侧栏，长列表在各自内容区滚动。
@@ -48,6 +49,21 @@ const filteredSo = computed(() => {
   const rows = (soTab.value === 'loaded' ? loaded.value : packaged.value).map(m => ({ ...m, ...soExports.value[soExportKey(m)] }));
   return query ? rows.filter(m => `${m.name ?? ''} ${m.path ?? ''} ${m.base ?? ''}`.toLowerCase().includes(query)) : rows;
 });
+const selectedSoKey = ref<string | null>(null);
+const soRowKey = (item: SoItem) => JSON.stringify([soTab.value, item.path || '', item.base || '', item.name || '']);
+const soDetail = computed(() => filteredSo.value.find(item => soRowKey(item) === selectedSoKey.value) ?? null);
+function selectSo(item: SoItem) {
+  const key = soRowKey(item);
+  if (filteredSo.value.some(row => soRowKey(row) === key)) selectedSoKey.value = key;
+}
+function closeSoDetail() { selectedSoKey.value = null; }
+watch(soTab, closeSoDetail);
+watch(filteredSo, rows => { if (selectedSoKey.value && !rows.some(row => soRowKey(row) === selectedSoKey.value)) closeSoDetail(); });
+async function copyDetailValue(value?: string) {
+  if (!value) return;
+  try { await copyText(value); toast('已复制'); }
+  catch (error) { toast(`复制失败：${error instanceof Error ? error.message : String(error)}`); }
+}
 
 // ---- so 加载监视（dlopen / android_dlopen_ext） ----
 const watching = ref(false);
@@ -116,6 +132,8 @@ async function refreshRecords() {
 interface RecRow {
   key: string; at: number; kind: string; label: string; sub?: string;
   size?: number; sha?: string; name?: string;
+  runId?: string; processes?: number; files?: UnpackRunFile[];
+  metadata?: Record<string, unknown>;
 }
 interface UnpackRunFile { sha256?: string; name?: string; size?: number; carrier?: boolean }
 interface UnpackRun {
@@ -141,6 +159,7 @@ const recRows = computed<RecRow[]>(() => {
         sub: names.length ? `${names.slice(0, 2).join('、')}${names.length > 2 ? ` 等 ${names.length} 个文件` : ''}` : undefined,
         size: r.size, sha: r.bundleSha256,
         name: `${store.chosenPkg || 'unpack'}-${runId}-bundle.zip`,
+        runId, processes: r.processes, files,
       });
     } else {
       for (const f of files) {
@@ -149,6 +168,7 @@ const recRows = computed<RecRow[]>(() => {
           label: base(f.name) || `${(f.sha256 ?? '').slice(0, 8)}.dex`,
           sub: runId ? `脱壳 ${runId}` : undefined,
           size: f.size, sha: f.sha256, name: base(f.name) || undefined,
+          runId, processes: r.processes, files: [f],
         });
       }
     }
@@ -169,6 +189,7 @@ const recRows = computed<RecRow[]>(() => {
         label: `内存转储 ${size ? fmtSize(size) : ''}`.trim() + (addr ? ` @ 0x${addr}` : ''),
         sub: base(path).replace(/\.bin$/i, '') || undefined,
         size, sha, name: base(path) ? `${base(path).replace(/\.bin$/, '')}-${sha.slice(0, 8)}.bin` : undefined,
+        metadata: r,
       });
       continue;
     }
@@ -178,6 +199,7 @@ const recRows = computed<RecRow[]>(() => {
       kind: kind === 'so' ? 'SO' : kind === 'dex' ? 'DEX' : kind === 'zip' ? 'ZIP' : (kind || '转储').toUpperCase(),
       label, size, sha,
       name: `${sha.slice(0, 12)}.${kind || 'bin'}`,
+      metadata: r,
     });
   }
   rows.sort((a, b) => b.at - a.at);
@@ -191,6 +213,13 @@ const filteredRecords = computed(() => {
 });
 const recordKinds = computed(() => [{ label: '全部类型', value: 'all' },
   ...[...new Set(recRows.value.map(r => r.kind))].map(kind => ({ label: kind, value: kind }))]);
+const selectedRecordKey = ref<string | null>(null);
+const recordDetail = computed(() => filteredRecords.value.find(row => row.key === selectedRecordKey.value) ?? null);
+function selectRecord(row: RecRow) {
+  if (filteredRecords.value.some(item => item.key === row.key)) selectedRecordKey.value = row.key;
+}
+function closeRecordDetail() { selectedRecordKey.value = null; }
+watch(filteredRecords, rows => { if (selectedRecordKey.value && !rows.some(row => row.key === selectedRecordKey.value)) closeRecordDetail(); });
 
 async function run(forceRestart = false, target = snapshotTarget()) {
   if (!target.package || running.value || statusKind.value === 'unknown') return;
@@ -287,13 +316,14 @@ onUnmounted(() => {
   clearInterval(poll);
 });
 watch(() => targetKey(), () => {
+  closeRecordDetail(); closeSoDetail();
   recordQuery.value = ''; recordKind.value = 'all'; soQuery.value = ''; soStatus.value = ''; soStatusKind.value = 'info'; soExport.value = null; soExports.value = {};
   restartTarget.value = null; statusDetails.value = []; statusKind.value = 'info';
   status.value = running.value ? '原目标的脱壳请求仍在进行，切换不会自动取消；结果保留在原 APP 记录中。' : '';
   records.value = []; history.value = [];
   void refreshRecords(); void refreshInventory();
 });
-watch(sid, () => { soExports.value = {}; soExport.value = null; soStatus.value = ''; soStatusKind.value = 'info'; void refreshInventory(); void refreshWatch(); });
+watch(sid, () => { closeSoDetail(); soExports.value = {}; soExport.value = null; soStatus.value = ''; soStatusKind.value = 'info'; void refreshInventory(); void refreshWatch(); });
 const paneEl = ref<HTMLElement | null>(null);
 watch(section, (s) => {
   // 三段内容高低差很大（记录表可以很长，内存表有滚动区）：切段后回到顶部，
@@ -327,21 +357,33 @@ watch(section, (s) => {
         <div><strong>{{ status }}</strong><ul v-if="statusDetails.length"><li v-for="detail in statusDetails" :key="detail">{{ detail }}</li></ul></div>
         <n-button v-if="restartTarget" size="small" :disabled="running" @click="restartAndRun">重启此 APP 并脱壳</n-button>
       </div>
-      <div class="artifact-table-scroll">
+      <div class="artifact-split" :class="{ 'detail-open': !!recordDetail }">
+      <div class="artifact-list-pane"><div class="artifact-table-scroll">
         <table class="artifact-table" aria-label="导出记录">
           <colgroup><col class="col-time"><col class="col-kind"><col><col class="col-size"><col class="col-action"></colgroup>
           <thead><tr><th>时间</th><th>类型</th><th>产物</th><th class="numeric">大小</th><th class="action-cell">操作</th></tr></thead>
-          <tbody><tr v-for="r in filteredRecords" :key="r.key">
+          <tbody><tr v-for="r in filteredRecords" :key="r.key" tabindex="0" :aria-selected="selectedRecordKey === r.key" :class="{ selected: selectedRecordKey === r.key }" @click="selectRecord(r)" @keydown.enter.prevent="selectRecord(r)" @keydown.space.prevent="selectRecord(r)">
             <td class="artifact-time">{{ fmtTime(r.at) }}</td>
             <td><n-tag size="small" :bordered="false">{{ r.kind }}</n-tag></td>
-            <td class="artifact-name"><strong>{{ r.label }}</strong><small v-if="r.sub" :title="r.sub">{{ r.sub }}</small></td>
+            <td class="artifact-name"><strong>{{ r.label }}</strong><small v-if="r.sub" :title="r.sub">{{ r.sub }}</small><span v-if="recordDetail" class="artifact-compact-meta">{{ r.kind }} · {{ fmtTime(r.at) }} · {{ fmtSize(r.size) }}</span></td>
             <td class="numeric">{{ fmtSize(r.size) }}</td>
-            <td class="action-cell"><n-button v-if="r.sha" tag="a" :href="dumpDownloadUrl(r.sha, r.name)" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载</n-button><span v-else class="muted">—</span></td>
+            <td class="action-cell" @click.stop @keydown.stop><n-button v-if="r.sha" tag="a" :href="dumpDownloadUrl(r.sha, r.name)" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载</n-button><span v-else class="muted">—</span></td>
           </tr></tbody>
         </table>
         <n-empty v-if="!filteredRecords.length" class="artifact-empty" :description="recRows.length ? '没有匹配的导出记录' : '暂无导出记录'"><template v-if="!recRows.length" #extra><n-button size="small" :disabled="running || !store.chosenPkg || statusKind === 'unknown'" @click="run()">导出已加载 DEX</n-button></template></n-empty>
       </div>
       <footer class="artifact-footer"><span>共 {{ recRows.length }} 条导出记录</span></footer>
+      </div>
+      <section v-if="recordDetail" class="capture-detail-shell artifact-detail-pane" aria-label="导出记录详情">
+        <div class="capture-detail-nav"><n-button quaternary size="small" aria-label="关闭导出记录详情" @click="closeRecordDetail">‹ 返回列表</n-button></div>
+        <div class="artifact-detail-body">
+          <header class="artifact-detail-heading"><n-tag size="small" :bordered="false">{{ recordDetail.kind }}</n-tag><h2>{{ recordDetail.label }}</h2><span>{{ fmtTime(recordDetail.at) }}</span></header>
+          <div class="artifact-detail-actions"><n-button v-if="recordDetail.sha" tag="a" :href="dumpDownloadUrl(recordDetail.sha, recordDetail.name)" size="small"><template #icon><n-icon :component="DownloadOutline" /></template>{{ recordDetail.kind === '脱壳包' ? '下载 ZIP' : '下载产物' }}</n-button><n-button v-if="recordDetail.sha" text size="small" @click="copyDetailValue(recordDetail.sha)"><template #icon><n-icon :component="CopyOutline" /></template>复制 SHA-256</n-button></div>
+          <dl class="artifact-detail-facts"><dt>大小</dt><dd>{{ fmtSize(recordDetail.size) }}</dd><template v-if="recordDetail.runId"><dt>运行编号</dt><dd class="mono">{{ recordDetail.runId }}</dd></template><template v-if="recordDetail.processes !== undefined"><dt>进程数</dt><dd>{{ recordDetail.processes }}</dd></template><template v-if="recordDetail.metadata?.addr"><dt>地址</dt><dd class="mono">{{ recordDetail.metadata.addr }}</dd></template><template v-if="recordDetail.metadata?.requestedSize !== undefined"><dt>请求大小</dt><dd>{{ fmtSize(Number(recordDetail.metadata.requestedSize)) }}</dd></template><template v-if="recordDetail.metadata?.complete !== undefined"><dt>读取结果</dt><dd>{{ recordDetail.metadata.complete ? '完整' : '不完整' }}</dd></template><template v-if="recordDetail.metadata?.source"><dt>来源</dt><dd>{{ recordDetail.metadata.source }}</dd></template><template v-if="recordDetail.metadata?.note"><dt>备注</dt><dd>{{ recordDetail.metadata.note }}</dd></template><dt>SHA-256</dt><dd class="mono artifact-sha">{{ recordDetail.sha || '—' }}</dd></dl>
+          <section v-if="recordDetail.files?.length" class="artifact-file-section" aria-label="DEX 文件详情"><h3>DEX 文件 <span>{{ recordDetail.files.length }}</span></h3><ul class="artifact-file-list"><li v-for="file in recordDetail.files" :key="file.sha256 || file.name"><div class="artifact-file-head"><strong class="mono">{{ base(file.name) || '未命名 DEX' }}</strong><n-button v-if="file.sha256" tag="a" :href="dumpDownloadUrl(file.sha256, base(file.name))" text size="small" :aria-label="`下载 ${base(file.name)}`"><template #icon><n-icon :component="DownloadOutline" /></template>下载</n-button></div><span class="artifact-file-meta">{{ fmtSize(file.size) }}<template v-if="file.carrier !== undefined"> · {{ file.carrier ? '载体 DEX' : 'DEX' }}</template></span><code>{{ file.name }}</code><code class="artifact-sha">{{ file.sha256 }}</code></li></ul></section>
+        </div>
+      </section>
+      </div>
     </section>
 
     <section v-else-if="section === 'so'" class="artifact-panel" aria-label="SO 模块">
@@ -359,7 +401,8 @@ watch(section, (s) => {
       </div>
       <n-alert v-if="invError" type="warning" :show-icon="false" class="artifact-inline-alert">{{ invError }}</n-alert>
       <div v-if="soStatus" class="artifact-so-status" :data-kind="soStatusKind" :role="soStatusKind === 'error' || soStatusKind === 'unknown' ? 'alert' : 'status'"><span>{{ soStatus }}</span><n-button v-if="soExport" tag="a" :href="dumpDownloadUrl(soExport.sha256, soExport.name)" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载 {{ soExport.name }}</n-button></div>
-      <div class="artifact-table-scroll">
+      <div class="artifact-split" :class="{ 'detail-open': !!soDetail }">
+      <div class="artifact-list-pane"><div class="artifact-table-scroll">
         <n-collapse v-if="soTab === 'loaded' && (watching || loadEvents.length)" class="artifact-load-events">
           <n-collapse-item :title="`加载事件 · ${loadEvents.length}`" name="events">
             <table class="artifact-table" aria-label="SO 加载事件"><colgroup><col class="col-time"><col><col class="col-address"><col class="col-size"></colgroup>
@@ -372,12 +415,12 @@ watch(section, (s) => {
         <table class="artifact-table" aria-label="SO 清单">
           <colgroup><col><col class="col-address" v-if="soTab === 'loaded'"><col class="col-kind"><col class="col-size"><col class="col-action"></colgroup>
           <thead><tr><th>模块 / 路径</th><th v-if="soTab === 'loaded'">基址</th><th>状态</th><th class="numeric">大小</th><th class="action-cell">操作</th></tr></thead>
-          <tbody><tr v-for="m in filteredSo" :key="m.path ?? m.name">
-            <td class="artifact-name"><strong class="mono">{{ m.name || base(m.path) }}</strong><small class="mono" v-if="m.path" :title="m.path">{{ m.path }}</small></td>
+          <tbody><tr v-for="m in filteredSo" :key="soRowKey(m)" tabindex="0" :aria-selected="selectedSoKey === soRowKey(m)" :class="{ selected: selectedSoKey === soRowKey(m) }" @click="selectSo(m)" @keydown.enter.prevent="selectSo(m)" @keydown.space.prevent="selectSo(m)">
+            <td class="artifact-name"><strong class="mono">{{ m.name || base(m.path) }}</strong><small class="mono" v-if="m.path" :title="m.path">{{ m.path }}</small><span v-if="soDetail" class="artifact-compact-meta">{{ fmtSize(m.savedSize ?? m.size) }} · {{ m.sha256 ? '已导出' : soTab === 'loaded' ? '内存中' : '未提取' }}</span></td>
             <td v-if="soTab === 'loaded'" class="mono artifact-address">{{ m.base || '—' }}</td>
             <td><span :class="m.sha256 ? 'artifact-saved' : 'muted'">{{ m.sha256 ? '已导出' : soTab === 'loaded' ? '内存中' : '未提取' }}</span></td>
             <td class="numeric">{{ fmtSize(m.savedSize ?? m.size) }}</td>
-            <td class="action-cell">
+            <td class="action-cell" @click.stop @keydown.stop>
               <n-button v-if="m.sha256" tag="a" :href="dumpDownloadUrl(m.sha256, m.name || base(m.path))" text size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载</n-button>
               <n-button v-else-if="soTab === 'loaded'" size="tiny" :disabled="soBusy || soStatusKind === 'unknown' || !m.base || !sid" @click="dumpOne(m)">转储</n-button>
               <n-button v-else size="tiny" :disabled="soBusy || soStatusKind === 'unknown' || !m.path" @click="pullSo(m)">提取</n-button>
@@ -387,6 +430,16 @@ watch(section, (s) => {
         <n-empty v-if="!filteredSo.length" class="artifact-empty" :description="soQuery ? '没有匹配的 SO' : soTab === 'loaded' ? '暂无已加载的应用 SO' : '包内 / 私有目录暂无 SO'" />
       </div>
       <footer class="artifact-footer"><span>{{ soTab === 'loaded' ? '已加载' : '包内 / 私有目录' }} · {{ filteredSo.length }} / {{ soTab === 'loaded' ? loaded.length : packaged.length }} 个模块</span><span v-if="invMs">读取 {{ Math.round(invMs) }}ms</span></footer>
+      </div>
+      <section v-if="soDetail" class="capture-detail-shell artifact-detail-pane" aria-label="SO 详情">
+        <div class="capture-detail-nav"><n-button quaternary size="small" aria-label="关闭 SO 详情" @click="closeSoDetail">‹ 返回列表</n-button></div>
+        <div class="artifact-detail-body">
+          <header class="artifact-detail-heading"><n-tag size="small" :bordered="false">{{ soTab === 'loaded' ? '已加载 SO' : '包内 / 私有目录 SO' }}</n-tag><h2 class="mono">{{ soDetail.name || base(soDetail.path) }}</h2><span>{{ soDetail.sha256 ? '已导出' : soTab === 'loaded' ? '内存中' : '未提取' }}</span></header>
+          <div class="artifact-detail-actions"><n-button v-if="soDetail.sha256" tag="a" :href="dumpDownloadUrl(soDetail.sha256, soDetail.name || base(soDetail.path))" size="small"><template #icon><n-icon :component="DownloadOutline" /></template>下载 SO</n-button><n-button v-else-if="soTab === 'loaded'" size="small" :disabled="soBusy || soStatusKind === 'unknown' || !soDetail.base || !sid" :loading="soBusy" @click="dumpOne(soDetail)">转储此模块</n-button><n-button v-else size="small" :disabled="soBusy || soStatusKind === 'unknown' || !soDetail.path" :loading="soBusy" @click="pullSo(soDetail)">提取此文件</n-button><n-button v-if="soDetail.path" text size="small" @click="copyDetailValue(soDetail.path)"><template #icon><n-icon :component="CopyOutline" /></template>复制路径</n-button></div>
+          <dl class="artifact-detail-facts"><dt>路径</dt><dd class="mono">{{ soDetail.path || '—' }}</dd><template v-if="soTab === 'loaded'"><dt>基址</dt><dd class="mono">{{ soDetail.base || '—' }}</dd><dt>映射大小</dt><dd>{{ fmtSize(soDetail.size) }}</dd></template><dt>{{ soDetail.sha256 ? '产物大小' : '文件大小' }}</dt><dd>{{ fmtSize(soDetail.savedSize ?? soDetail.size) }}</dd><template v-if="soDetail.sha256"><dt>SHA-256</dt><dd class="mono artifact-sha">{{ soDetail.sha256 }}</dd></template></dl>
+        </div>
+      </section>
+      </div>
     </section>
 
     <section v-else class="artifact-panel artifact-memory" aria-label="内存映射"><MemoryMaps :session="sid" /></section>
@@ -399,6 +452,22 @@ watch(section, (s) => {
 .artifact-nav :deep(.n-tabs-nav__suffix){margin-left:auto}
 .artifact-nav :deep(.n-tabs-nav .n-tabs-tab){padding-block:16px}
 .artifact-panel{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.artifact-split{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-width:0;min-height:0;overflow:hidden;container:artifact-split / inline-size}
+.artifact-split.detail-open{grid-template-columns:minmax(260px,.8fr) minmax(360px,1.2fr)}
+.artifact-list-pane{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.artifact-detail-pane{display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid var(--line);background:var(--bg);overflow:hidden}
+.artifact-detail-pane .capture-detail-nav{display:flex;align-items:center;flex:none;border-bottom:1px solid var(--line-soft);padding:10px 15px}
+.artifact-detail-body{flex:1;min-height:0;overflow:auto;padding:20px 22px 28px}
+.artifact-detail-heading{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.artifact-detail-heading h2{width:100%;font-family:var(--sans);font-size:20px;font-weight:600;line-height:1.5;margin:4px 0;overflow-wrap:anywhere}.artifact-detail-heading h2.mono{font-family:var(--mono);font-size:17px}.artifact-detail-heading>span{font-size:11px;color:var(--muted)}
+.artifact-detail-actions{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin:18px 0 22px}
+.artifact-detail-facts{display:grid;grid-template-columns:72px minmax(0,1fr);gap:14px 16px;font-size:12px;line-height:1.7;margin:0}.artifact-detail-facts dt{color:var(--muted)}.artifact-detail-facts dd{margin:0;min-width:0;overflow-wrap:anywhere}.artifact-sha{overflow-wrap:anywhere;font-size:11px;line-height:1.7}
+.artifact-file-section{margin-top:28px}.artifact-file-section h3{font-size:13px;font-weight:600;margin:0 0 12px}.artifact-file-section h3 span{color:var(--muted);font-weight:400;margin-left:6px}.artifact-file-list{list-style:none;padding:0;margin:0}.artifact-file-list li{padding:14px 0;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:6px}.artifact-file-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.artifact-file-head strong{font-weight:500;overflow-wrap:anywhere}.artifact-file-meta,.artifact-file-list code{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.artifact-compact-meta{display:block;color:var(--muted);font-size:10px;margin-top:6px;font-variant-numeric:tabular-nums}
+.artifact-split .artifact-table tbody tr{cursor:pointer}.artifact-split .artifact-table tbody tr.selected{background:var(--surface-2);box-shadow:inset 2px 0 0 var(--ink)}
+.detail-open .artifact-table{min-width:0}.detail-open .artifact-table col{width:auto}
+.detail-open .artifact-table[aria-label="导出记录"] :is(col,td,th):not(:nth-child(3)),.detail-open .artifact-table[aria-label="SO 清单"] :is(col,td,th):not(:first-child){display:none}
+.detail-open .artifact-table th,.detail-open .artifact-table td{padding:14px 18px!important}.detail-open .artifact-table col{width:auto!important}
+@container artifact-split (max-width:640px){.artifact-detail-body{padding:16px}.artifact-detail-facts{grid-template-columns:64px minmax(0,1fr)}}
 .artifact-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:14px 20px;border-bottom:1px solid var(--line-soft)}
 .artifact-search{flex:1;min-width:180px;max-width:440px}.artifact-kind{width:126px}
 .artifact-summary{color:var(--muted);font-size:11px;white-space:nowrap}.artifact-toolbar-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
@@ -421,4 +490,6 @@ watch(section, (s) => {
 .artifact-so-status{display:flex;align-items:center;flex-wrap:wrap;gap:12px}.artifact-so-status[data-kind="success"]{color:var(--green)}.artifact-so-status[data-kind="error"],.artifact-so-status[data-kind="unknown"]{color:var(--amber)}
 @media(max-width:760px){.artifact-toolbar{padding:12px;gap:8px}.artifact-nav{padding:0 12px}.artifact-sourcebar{padding:10px 12px}.artifact-summary{display:none}.artifact-search{min-width:160px}.artifact-table .col-address{width:108px}.artifact-table .col-kind{width:74px}.artifact-table th,.artifact-table td{padding:10px 8px}.artifact-table th:first-child,.artifact-table td:first-child{padding-left:12px}.artifact-table th:last-child,.artifact-table td:last-child{padding-right:12px}.artifact-feedback{padding:10px 12px;flex-wrap:wrap}.artifact-footer{padding-inline:12px}}
 @media(max-width:480px){.artifact-toolbar-actions{width:100%;justify-content:flex-end}.artifact-kind{width:110px}.artifact-table{min-width:520px}.artifact-sourcebar .n-radio-group{max-width:100%}}
+@media(max-width:700px){.artifact-split.detail-open{grid-template-columns:minmax(220px,.85fr) minmax(280px,1.15fr)}.detail-open .artifact-table th,.detail-open .artifact-table td{padding-inline:12px!important}.artifact-detail-body{padding:16px}}
+@media(max-width:560px){.artifact-split.detail-open{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(160px,.8fr) minmax(0,1.2fr)}.artifact-detail-pane{border-left:0;border-top:1px solid var(--line)}.detail-open .artifact-table{min-width:0}}
 </style>
