@@ -88,7 +88,7 @@ class AgentCapabilitiesTest {
         val f = Fixture()
         val methods = f.operations.capabilities().getJSONObject("methods")
         assertEquals("read", methods.getString("agent.routes")); assertEquals("read", methods.getString("agent.request.read"))
-        assertFalse(methods.has("agent.request.write"))
+        assertEquals("write", methods.getString("agent.request.write")) // Device broker; each legacy Agent still negotiates safe reads only.
         val routes = f.routes(); assertEquals(1, routes.getJSONArray("routes").length()); assertTrue(routes.getBoolean("complete")); assertFalse(routes.getBoolean("writeSupported"))
         val advertised = routes.getJSONArray("routes").getJSONObject(0).getJSONArray("readOps")
         assertEquals(setOf("ping", "maps", "read", "list_dir", "read_file"), (0 until advertised.length()).map { advertised.getString(it) }.toSet())
@@ -130,12 +130,12 @@ class AgentCapabilitiesTest {
         assertEquals(0, f.connects); assertEquals(0, f.dispatches)
     }
 
-    @Test fun mutationsActionOperationsAndPopQueuesAreNotReadsAndAreNotAdvertisedAsWrites() {
+    @Test fun mutationsAndPopQueuesStayOutsideSafeReadsAndWritesRequireExplicitControllerProof() {
         val f = Fixture(); val params = f.params(); f.connects = 0
         for (op in listOf("write", "native_hook", "qbdi_trace", "capture_start", "capture_stop", "capture_drain", "qbdi_read", "mem_backend", "compat_probe", "java_call")) {
             f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.request.read", JSONObject(params.toString()).put("op", op)) }
         }
-        f.fault("UNSUPPORTED_METHOD") { f.operations.write("agent.request.write", params, "never-reserved", 0, TEST_WRITER, 1000) }
+        f.fault("INVALID_ARGUMENT") { f.operations.write("agent.request.write", params, "never-reserved", 0, TEST_WRITER, 1000) }
         assertEquals(0, f.connects); assertEquals(0, f.dispatches); assertEquals(0L, f.operations.revision())
     }
 
@@ -192,7 +192,7 @@ class AgentCapabilitiesTest {
                     assertTrue(result.getJSONObject("response").getBoolean("ok"))
                     val error = runCatching { client.read("agent.request.read", JSONObject().put("target", target).put("op", "capture_drain").put("args", JSONObject())) }.exceptionOrNull() as DeviceClientFault
                     assertEquals("UNSUPPORTED_AGENT_OPERATION", error.code); assertFalse(error.uncertain)
-                    assertFalse(client.capabilities.getJSONObject("methods").has("agent.request.write"))
+                    assertEquals("write", client.capabilities.getJSONObject("methods").getString("agent.request.write"))
                 }
             }
             done.get(2, TimeUnit.SECONDS); worker.shutdownNow()

@@ -1,0 +1,37 @@
+package com.adh.core
+
+import org.json.JSONObject
+
+/** Explicit local/USB SDK over the SAME DeviceClient used remotely; never opens Agent sockets. */
+class RuntimeController private constructor(private val client: DeviceClient, target: JSONObject, private val handle: String, private var renewalVersion: String) {
+    private val runtimeTarget = JSONObject(target.toString())
+    private fun request() = JSONObject().put("target", JSONObject(runtimeTarget.toString())).put("handle", handle)
+
+    fun read(op: String, args: JSONObject = JSONObject()): JSONObject = client.read("agent.request.controlledRead", request().put("op", op).put("args", args))
+    fun write(op: String, args: JSONObject, operationId: String, expectedRevision: Long, budgetMs: Long = 10_000): JSONObject =
+        client.write("agent.request.write", request().put("op", op).put("args", args), operationId, expectedRevision, budgetMs)
+
+    fun renew(operationId: String, expectedRevision: Long, leaseMs: Int = AgentControl.DEFAULT_LEASE_MS): JSONObject {
+        AgentControl.lease(leaseMs)
+        val record = client.write("agent.controller.renew", request().put("leaseMs", leaseMs).put("expectedRenewalVersion", renewalVersion), operationId, expectedRevision, 10_000)
+        val controller = successful(record).getJSONObject("response").getJSONObject("controller")
+        renewalVersion = AgentControl.sequence(controller.get("renewalVersion"))
+        return record
+    }
+    fun release(operationId: String, expectedRevision: Long, expectedControllerVersion: String): JSONObject = client.write("agent.controller.release",
+        request().put("expectedControllerVersion", AgentControl.sequence(expectedControllerVersion)).put("cleanup", "owned-only"), operationId, expectedRevision, 10_000)
+
+    companion object {
+        private fun successful(record: JSONObject): JSONObject {
+            if (record.optString("state") != "succeeded") throw DeviceClientFault(record.optString("code", "UNKNOWN_EXECUTION"), "controller transition not confirmed; inspect original operation", record.optString("state") == "unknown", record.optString("operationId"))
+            return record.getJSONObject("result")
+        }
+        fun claim(client: DeviceClient, target: JSONObject, operationId: String, expectedRevision: Long, expectedControllerVersion: String, leaseMs: Int = AgentControl.DEFAULT_LEASE_MS): RuntimeController {
+            AgentControl.lease(leaseMs)
+            val record = client.write("agent.controller.claim", JSONObject().put("target", target).put("leaseMs", leaseMs).put("expectedControllerVersion", AgentControl.sequence(expectedControllerVersion)), operationId, expectedRevision, 10_000)
+            val controller = successful(record).getJSONObject("response").getJSONObject("controller")
+            check(!controller.has("leaseToken")) { "raw Agent token must not enter a client" }
+            return RuntimeController(client, target, AgentControl.handle(controller.get("handle")), AgentControl.sequence(controller.get("renewalVersion")))
+        }
+    }
+}

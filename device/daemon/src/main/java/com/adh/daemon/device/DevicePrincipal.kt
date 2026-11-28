@@ -26,7 +26,7 @@ internal class DevicePrincipal internal constructor(
         .also { if (grantId != null) it.put("sourceGrant", grantId) }
 
     companion object {
-        private val management = setOf("early.stage", "early.revoke", "hooks.migration.apply", "hooks.migration.rollback", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke", "operations.resolve")
+        private val management = setOf("early.stage", "early.revoke", "hooks.migration.apply", "hooks.migration.rollback", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke", "operations.resolve", "agent.controller.recover")
         fun permission(method: String): String = when {
             method in management -> "manage"
             method in DeviceRpc.WRITE_METHODS -> "write"

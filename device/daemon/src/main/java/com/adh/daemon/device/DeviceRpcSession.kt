@@ -45,7 +45,8 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
             return value.put("deniedMethods", denied).put("connection", JSONObject().put("transport", if (pairings == null) "adb" else "lan").put("grantId", grantId ?: JSONObject.NULL))
         }
         DeviceRpc.write(output, DeviceRpc.response(helloId, operations.identity.signHello(helloId, nonce, operations.read("device.info", principal = principal), capabilities())))
-        while (true) {
+        var selectedPlane: String? = null
+        try { while (true) {
             val request = DeviceRpc.read(input) ?: return
             val received = System.nanoTime()
             var id = "invalid"
@@ -55,6 +56,11 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
                 val identity = operations.identity
                 if (target.optString("deviceId") != identity.deviceId || target.optString("bootId") != identity.bootId || target.optString("daemonInstanceId") != identity.instanceId) throw DeviceFault("TARGET_CHANGED", "device/boot/daemon generation differs")
                 val method = request.getString("method")
+                if (method !in setOf("device.info", "device.capabilities", "device.state")) {
+                    val plane = if (method.startsWith("agent.bulk.")) "bulk" else "control"
+                    if (selectedPlane != null && selectedPlane != plane) throw DeviceFault("BULK_CONNECTION_REQUIRED", "bulk and control require independent authenticated Device connections")
+                    selectedPlane = plane
+                }
                 val arguments = request.optJSONObject("params") ?: JSONObject()
                 val result = when (method) {
                     in DeviceRpc.READ_METHODS -> operations.read(method, arguments, principal = principal).let { if (method == "device.capabilities") capabilities().put("stateRevision", it.getLong("stateRevision")) else it }
@@ -73,7 +79,7 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
             catch (_: org.json.JSONException) { DeviceRpc.failure(id, "INVALID_ARGUMENT", "missing or malformed device RPC field") }
             catch (_: Exception) { DeviceRpc.failure(id, "DEVICE_UNAVAILABLE", "device request could not be confirmed", true) }
             DeviceRpc.write(output, reply)
-        }
+        } } finally { operations.disconnected(principal) }
     }
     private fun validEnvelope(value: JSONObject): String {
         require(value.optString("protocol") == DeviceRpc.PROTOCOL)

@@ -3,6 +3,8 @@ package com.adh.daemon.device
 import com.adh.core.AgentFrame
 import com.adh.core.AgentEvents
 import com.adh.core.AgentRuntime
+import com.adh.core.AgentControl
+import com.adh.core.AgentBulk
 import com.adh.core.ScopeJson
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,6 +18,7 @@ internal interface AgentConnection : AutoCloseable {
 internal fun interface AgentConnector {
     /** Implementations must verify kernel socket peer PID/UID and bound I/O before returning. */
     fun connect(process: JSONObject, timeoutMs: Int): AgentConnection
+    fun connectBulk(process: JSONObject, timeoutMs: Int): AgentConnection = throw DeviceFault("UNSUPPORTED_METHOD", "independent Agent bulk connector is unavailable")
 }
 
 internal fun interface AgentPackageVerifier {
@@ -31,16 +34,20 @@ internal class AgentCapabilities(
     private val connector: AgentConnector,
     private val packages: AgentPackageVerifier,
 ) {
-    val methods = setOf("agent.routes", "agent.request.read", "agent.events.read")
+    val methods = setOf("agent.routes", "agent.request.read", "agent.events.read") + AgentControl.METHODS + AgentBulk.READ_METHODS
+    private val controllers = AgentControllers(::controllerRequest)
+    private val bulkSlots = java.util.concurrent.Semaphore(2)
     init { operations.agents = this }
 
-    fun execute(method: String, params: JSONObject): JSONObject {
+    fun execute(method: String, params: JSONObject, principal: DevicePrincipal? = null): JSONObject {
         AgentRequests.validate(method, params)
         return when (method) {
             "agent.routes" -> routes(params.getString("package"))
             "agent.request.read" -> request(params)
             "agent.events.read" -> request(params, events = true)
-            else -> throw DeviceFault("UNSUPPORTED_METHOD", "Agent write capability requires controller ownership and is not implemented")
+            "agent.bulk.events" -> bulkEvents(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated bulk context required"))
+            in AgentControl.READ_METHODS -> controllers.read(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated controller context required"))
+            else -> throw DeviceFault("UNSUPPORTED_METHOD", "Agent writes require the shared durable Device operation path")
         }
     }
 
@@ -49,7 +56,7 @@ internal class AgentCapabilities(
     }
 
     private fun metadata(): JSONObject = JSONObject().put("protocol", AgentRuntime.PROTOCOL).put("readOnly", true).put("writeSupported", false)
-        .put("unsupportedMethod", "agent.request.write").put("unsupportedReason", "controller lease is not implemented; writes and destructive POP queues are unavailable; events use a bounded stateless mirror")
+        .put("controllerProtocol", AgentControl.PROTOCOL).put("unsupportedReason", "legacy Agents without a negotiated controller remain safe-read only; POP is not a new-consumer source")
         .put("maxRoutes", AgentRuntime.MAX_ROUTES).put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES)
 
     private fun verifyProcess(target: JSONObject): JSONObject {
@@ -86,7 +93,35 @@ internal class AgentCapabilities(
         val route = JSONObject().put("target", JSONObject(actual.toString()).put("deviceId", operations.identity.deviceId).put("bootId", operations.identity.bootId).put("agentInstanceId", instance))
             .put("protocol", AgentRuntime.PROTOCOL).put("readOps", JSONArray(allowed.sorted())).put("limits", JSONObject(limits.toString())).put("writeSupported", false)
         hello.optJSONObject("events")?.takeIf { AgentEvents.negotiated(it) }?.let { route.put("events", JSONObject(it.toString())) }
+        hello.optJSONObject("controller")?.takeIf { AgentControl.manifest(it) }?.let { route.put("controller", JSONObject(it.toString())).put("writeSupported", true) }
+        hello.optJSONObject("bulk")?.takeIf { it.optString("protocol") == AgentBulk.PROTOCOL }?.let { route.put("bulk", JSONObject(it.toString())) }
         return route
+    }
+
+    private fun bulkEvents(params: JSONObject, principal: DevicePrincipal): JSONObject {
+        val target = params.getJSONObject("target"); val actual = verifyProcess(target)
+        principal.authorize("agent.bulk.events")
+        if (!bulkSlots.tryAcquire()) throw DeviceFault("BULK_BUSY", "bounded bulk workers are busy; control capacity remains available")
+        try {
+            connector.connectBulk(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+                val hello = connection.hello
+                if (hello.optString("protocol") != AgentBulk.PROTOCOL || hello.optString("t") !in setOf("bulkHello", "runtimeHello")) throw DeviceFault("UNSUPPORTED_AGENT_PROTOCOL", "independent bulk hello is not negotiated")
+                if (listOf("package", "process", "starttimeTicks", "agentInstanceId").any { hello.opt(it) !is String } || listOf("pid", "uid").any { hello.opt(it) !is Int && hello.opt(it) !is Long }) throw DeviceFault("AGENT_INVALID_REPLY", "bulk identity field types differ")
+                for (key in listOf("package", "process", "pid", "uid", "starttimeTicks", "agentInstanceId")) if (hello.opt(key)?.toString() != target.get(key).toString()) throw DeviceFault("TARGET_CHANGED", "bulk Agent generation differs")
+                verifyProcess(target); principal.authorize("agent.bulk.events")
+                val id = UUID.randomUUID().toString()
+                val command = JSONObject().put("t", "cmd").put("id", id).put("op", "events_read").put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
+                    .put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") })
+                val reply = connection.request(command)
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != "events_read" || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > AgentBulk.MAX_BYTES)
+                    throw DeviceFault("AGENT_INVALID_REPLY", "bulk page identity or byte cap differs")
+                AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
+                verifyProcess(target); principal.authorize("agent.bulk.events")
+                return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentBulk.PROTOCOL).put("response", reply).put("ok", reply.getBoolean("ok"))
+            }
+        } catch (error: DeviceFault) { throw error }
+        catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "bulk page unconfirmed; cursor not acknowledged and no fallback") }
+        finally { bulkSlots.release() }
     }
 
     private fun routes(pkg: String): JSONObject {
@@ -111,7 +146,8 @@ internal class AgentCapabilities(
             } catch (error: DeviceFault) { unavailable.put(JSONObject().put("pid", row.getInt("pid")).put("code", error.code)) }
             catch (_: Exception) { unavailable.put(JSONObject().put("pid", row.getInt("pid")).put("code", "AGENT_UNAVAILABLE")) }
         }
-        return metadata().put("routes", routes).put("unavailable", unavailable).put("package", pkg)
+        val writable = (0 until routes.length()).any { routes.getJSONObject(it).optBoolean("writeSupported") }
+        return metadata().put("routes", routes).put("unavailable", unavailable).put("package", pkg).put("writeSupported", writable).put("readOnly", !writable)
             .put("complete", snapshot.getBoolean("complete") && snapshot.getInt("total") <= AgentRuntime.MAX_ROUTES && unavailable.length() == 0)
             .put("totalProcesses", snapshot.getInt("total"))
     }
@@ -153,5 +189,59 @@ internal class AgentCapabilities(
         } catch (error: DeviceFault) { throw error }
         catch (_: java.net.SocketTimeoutException) { throw DeviceFault("AGENT_TIMEOUT", "Agent read exceeded budget; no retry or fallback") }
         catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "Agent read could not be confirmed; no retry or fallback") }
+    }
+
+    fun prepareWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
+        AgentRequests.validate(method, params)
+        verifyProcess(params.getJSONObject("target"))
+        return controllers.prepare(method, params, principal, operationId)
+    }
+    fun renew(params: JSONObject, principal: DevicePrincipal, operationId: String): JSONObject {
+        AgentRequests.validate("agent.controller.renew", params)
+        verifyProcess(params.getJSONObject("target"))
+        return controllers.renew(params, principal, operationId)
+    }
+    fun operation(params: JSONObject, principal: DevicePrincipal, record: JSONObject): JSONObject {
+        AgentRequests.validate("agent.operations.get", params)
+        return controllers.operation(params, principal, record)
+    }
+    fun disconnected(principal: DevicePrincipal) = controllers.disconnected(principal)
+    fun requireControllerOwner(params: JSONObject, principal: DevicePrincipal): String {
+        AgentRequests.target(params.getJSONObject("target"))
+        verifyProcess(params.getJSONObject("target"))
+        return controllers.requireOwner(params, principal)
+    }
+
+    private fun controllerRequest(target: JSONObject, op: String, fields: JSONObject, principal: DevicePrincipal, effect: Boolean): JSONObject {
+        val actual = verifyProcess(target)
+        val permission = when (op) {
+            "controller_acquire" -> "agent.controller.claim"
+            "controller_recover" -> "agent.controller.recover"
+            "controller_revoke" -> "agent.controller.release"
+            "controller_renew" -> "agent.controller.renew"
+            "controller_dispatch" -> if (effect) "agent.request.write" else "agent.request.controlledRead"
+            "operation_get" -> "agent.operations.get"
+            else -> "agent.controller.status"
+        }
+        var sent = false
+        try {
+            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+                val route = hello(connection, actual, target.getString("agentInstanceId"))
+                if (!route.has("controller")) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Runtime controller protocol is not negotiated; no fallback")
+                principal.authorize(permission)
+                verifyProcess(target)
+                val id = UUID.randomUUID().toString()
+                val command = JSONObject(fields.toString()).put("t", "cmd").put("id", id).put("op", op)
+                    .put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") })
+                sent = true
+                val reply = connection.request(command)
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean)
+                    throw DeviceFault("AGENT_INVALID_REPLY", "Runtime controller acknowledgement differs", effect)
+                principal.authorize(permission)
+                verifyProcess(target)
+                return reply
+            }
+        } catch (error: DeviceFault) { if (effect && sent && !error.uncertain) throw DeviceFault(error.code, error.message, true); throw error }
+        catch (_: Exception) { throw DeviceFault(if (effect && sent) "UNKNOWN_EXECUTION" else "AGENT_UNAVAILABLE", "Runtime reply unconfirmed; no reconnect, fallback or replay", effect && sent) }
     }
 }

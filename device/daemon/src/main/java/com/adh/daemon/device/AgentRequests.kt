@@ -2,6 +2,8 @@ package com.adh.daemon.device
 
 import com.adh.core.AgentRuntime
 import com.adh.core.AgentEvents
+import com.adh.core.AgentControl
+import com.adh.core.AgentBulk
 import com.adh.core.PackageControl
 import org.json.JSONObject
 
@@ -17,6 +19,12 @@ internal object AgentRequests {
 
     fun validate(method: String, params: JSONObject) {
         try {
+            if (method in AgentControl.METHODS) { control(method, params); return }
+            if (method == "agent.bulk.events") {
+                require(params.keys().asSequence().toSet() == setOf("target", "afterSeq", "limit"))
+                target(params.getJSONObject("target")); AgentEvents.sequence(params.get("afterSeq")); require(integer(params.get("limit"), 1, AgentBulk.MAX_PAGE.toLong()))
+                return
+            }
             if (method == "agent.routes") {
                 require(params.keys().asSequence().toSet() == setOf("package") && PackageControl.mayControl(params.getString("package")))
                 return
@@ -50,5 +58,34 @@ internal object AgentRequests {
             }
         } catch (error: DeviceFault) { throw error }
         catch (_: Exception) { throw DeviceFault("INVALID_ARGUMENT", "explicit bounded Agent target/op/args required; nothing dispatched") }
+    }
+
+    fun target(target: JSONObject) = validate("agent.request.read", JSONObject().put("target", target).put("op", "ping").put("args", JSONObject()))
+
+    private fun control(method: String, params: JSONObject) {
+        val required = when (method) {
+            "agent.controller.status" -> setOf("target")
+            "agent.operations.get" -> setOf("target", "operationId")
+            "agent.controller.claim" -> setOf("target", "leaseMs", "expectedControllerVersion")
+            "agent.controller.renew" -> setOf("target", "handle", "leaseMs", "expectedRenewalVersion")
+            "agent.controller.release" -> setOf("target", "handle", "expectedControllerVersion", "cleanup")
+            "agent.controller.recover" -> setOf("target", "observedControllerVersion", "acknowledge", "disposition", "leaseMs")
+            else -> setOf("target", "handle", "op", "args")
+        }
+        require(params.keys().asSequence().toSet() == required)
+        target(params.getJSONObject("target"))
+        if (params.has("handle")) AgentControl.handle(params.get("handle"))
+        if (params.has("leaseMs")) AgentControl.lease(params.get("leaseMs"))
+        for (key in listOf("expectedControllerVersion", "observedControllerVersion", "expectedRenewalVersion")) if (params.has(key)) AgentControl.sequence(params.get(key))
+        if (params.has("cleanup")) require(params.getString("cleanup") == "owned-only")
+        if (params.has("acknowledge")) require(params.get("acknowledge") == true && params.getString("disposition") in setOf("retain", "cleanup"))
+        if (params.has("operationId")) require(Regex("[A-Za-z0-9_-]{1,128}").matches(params.getString("operationId")))
+        if (params.has("op")) {
+            val op = params.getString("op"); require(Regex("[a-z][a-z0-9_]{0,63}").matches(op) && !op.startsWith("controller_"))
+            val args = params.getJSONObject("args")
+            val reserved = setOf("t", "id", "op", "target", "principalId", "controllerId", "epoch", "leaseToken", "operationId", "operationSeq", "intentFingerprint", "command")
+            require(args.keys().asSequence().none { it in reserved })
+            require(params.toString().toByteArray(Charsets.UTF_8).size <= 60 * 1024)
+        }
     }
 }

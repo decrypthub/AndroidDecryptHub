@@ -5,6 +5,7 @@ import android.net.LocalSocketAddress
 import android.os.Process
 import com.adh.core.AgentFrame
 import com.adh.core.AgentRuntime
+import com.adh.core.AgentBulk
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -12,6 +13,10 @@ import java.util.concurrent.TimeUnit
 /** Direct phone-local Agent transport. Never opens a Host connection or runs a shell. */
 internal class AndroidAgentConnector : AgentConnector {
     override fun connect(process: JSONObject, timeoutMs: Int): AgentConnection {
+        return connection(process, timeoutMs, false)
+    }
+    override fun connectBulk(process: JSONObject, timeoutMs: Int): AgentConnection = connection(process, timeoutMs, true)
+    private fun connection(process: JSONObject, timeoutMs: Int, bulk: Boolean): AgentConnection {
         check(Process.myUid() == Process.ROOT_UID) { "Agent local transport requires root" }
         require(timeoutMs in 1..AgentRuntime.REQUEST_BUDGET_MS)
         val socket = LocalSocket()
@@ -19,7 +24,7 @@ internal class AndroidAgentConnector : AgentConnector {
         // Close the entire connection at the wall-clock deadline; never reconnect or replay.
         val deadline = deadlines.schedule({ runCatching { socket.close() } }, timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         try {
-            val name = AgentRuntime.socketName(process.getInt("pid"), process.getString("starttimeTicks"))
+            val name = if (bulk) AgentBulk.socketName(process.getInt("pid"), process.getString("starttimeTicks")) else AgentRuntime.socketName(process.getInt("pid"), process.getString("starttimeTicks"))
             socket.connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
             val peer = socket.peerCredentials
             if (peer.pid != process.getInt("pid") || peer.uid != process.getInt("uid")) throw DeviceFault("TARGET_CHANGED", "Agent socket kernel peer identity differs")
@@ -30,7 +35,7 @@ internal class AndroidAgentConnector : AgentConnector {
                 override fun request(command: JSONObject): JSONObject {
                     val limit = hello.getJSONObject("limits").getInt("maxRequestBytes")
                     AgentFrame.write(socket.outputStream, command, minOf(limit, AgentFrame.MAX_REQUEST_BYTES))
-                    return readAgentReply(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), AgentFrame.MAX_RESPONSE_BYTES))
+                    return readAgentReply(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), if (bulk) AgentBulk.MAX_BYTES else AgentFrame.MAX_RESPONSE_BYTES))
                 }
                 override fun close() { deadline.cancel(false); socket.close() }
             }
