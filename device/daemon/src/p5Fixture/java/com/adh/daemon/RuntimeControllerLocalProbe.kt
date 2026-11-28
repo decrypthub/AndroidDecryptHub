@@ -31,12 +31,26 @@ object RuntimeControllerLocalProbe {
                 val written = controller.write(request.getString("op"), request.getJSONObject("args"), ids.getString("write"), client.stateRevision)
                 check(written.getString("state") == "succeeded") { "fixture effect not confirmed: ${written.optString("code")}" }
                 val read = request.optJSONObject("read")?.let { controller.read(it.getString("op"), it.getJSONObject("args")) }
+                fun confirmedRead(value: JSONObject?) {
+                    if (value == null) return
+                    val outer = value.getJSONObject("response")
+                    check(outer.getBoolean("ok") && outer.getJSONObject("response").getBoolean("ok")) { "held-controller readback was not confirmed" }
+                }
+                confirmedRead(read)
                 val renewed = controller.renew(ids.getString("renew"), client.stateRevision)
+                val restored = request.optJSONObject("restore")?.let {
+                    controller.write(it.getString("op"), it.getJSONObject("args"), ids.getString("restore"), client.stateRevision).also { record ->
+                        check(record.getString("state") == "succeeded") { "fixture restoration was not confirmed: ${record.optString("code")}" }
+                    }
+                }
+                val restoreRead = if (restored != null) request.optJSONObject("read")?.let { controller.read(it.getString("op"), it.getJSONObject("args")) } else null
+                confirmedRead(restoreRead)
                 val current = client.read("agent.controller.status", JSONObject().put("target", target))
                 val version = current.getJSONObject("response").getJSONObject("controller").getString("controllerVersion")
                 val released = controller.release(ids.getString("release"), client.stateRevision, version)
                 JSONObject().put("ok", released.optString("state") == "succeeded").put("computerHostUsed", false).put("sdk", "RuntimeController/TrustedLocalDeviceClient")
-                    .put("target", target).put("before", before).put("write", written).put("read", read ?: JSONObject.NULL).put("renew", renewed).put("release", released)
+                    .put("target", target).put("before", before).put("write", written).put("read", read ?: JSONObject.NULL).put("renew", renewed)
+                    .put("restore", restored ?: JSONObject.NULL).put("restoreRead", restoreRead ?: JSONObject.NULL).put("release", released)
             }
         } catch (error: Exception) {
             JSONObject().put("ok", false).put("computerHostUsed", false).put("code", (error as? DeviceClientFault)?.code ?: error.javaClass.simpleName).put("message", error.message.orEmpty())
