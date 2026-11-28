@@ -61,6 +61,11 @@ test('board clears stale capture proof immediately on a confirmed connection clo
 function fileModel(list,read=async()=>({text:'known bytes',b64:Buffer.from('known bytes').toString('base64')})){
   return setupComponent('FilesPanel.vue',{}, {store:Vue.reactive({chosenPkg:pkg,selectedDeviceKey:'phone'}),fsList:list,fsRead:read,perfMs:()=>1,fmtSize:n=>String(n)});
 }
+test('missing authoritative Runtime snapshot is unknown, never a false stopped state or enabled write switch',async()=>{
+  const store=Vue.reactive({chosenPkg:pkg,selectedDeviceKey:key('new-connection'),settingsOpen:false,wsState:'live',devices:[{key:key('new-connection'),deviceId,connectionId:'new-connection',serial:'test-phone',rpc:true,online:true}]}),sessions=Vue.ref([session('new-connection')]);let writes=0;
+  const c=setupComponent('BoardCaptureControl.vue',{kind:'crypto'},{store,appSessions:sessions,selectedSerial:()=> 'test-phone',getCaptureControls:async()=>({config:activeView().config,controller:{heldByThisHost:false}}),setBoardCapture:async()=>{writes++;},...boards});
+  try{await settle();assert.equal(c.state.value.uncertain,true);assert.equal(c.disabled.value,true);assert.match(c.hint.value,/运行时控制权.*状态未确认/);await c.toggle(false);assert.equal(writes,0);}finally{c.dispose();}
+});
 for(const thrown of [false,true])test(`failed directory navigation restores the proven path and labels retained content (throw=${thrown})`,async()=>{
   const root=`/data/data/${pkg}/files`,missing=root+'/ADH_MISSING',calls=[];
   const c=fileModel(async(_pkg,p)=>{calls.push(p);if(p===missing){if(thrown)throw Error('fixed-FD file operation failed (2); no shell fallback');return{error:'fixed-FD file operation failed (2); no shell fallback'};}return{entries:[{name:'known.txt',type:'f'}]};});
