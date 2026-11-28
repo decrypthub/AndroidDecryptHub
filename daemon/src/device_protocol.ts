@@ -88,6 +88,8 @@ export function deviceFrame(value:unknown):Buffer {const data=Buffer.from(JSON.s
 export class DeviceRpcClient {
   readonly stream:Duplex;
   private pending=new Map<string,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>;write:boolean}>();
+  /** Local transport scheduling only; no wire field or authority. */
+  get pendingCount(){return this.pending.size;}
   private buffer=Buffer.alloc(0);private dead=false;
   constructor(stream:Duplex,onClose:()=>void=()=>{}) {
     this.stream=stream;
