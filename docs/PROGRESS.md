@@ -1,5 +1,14 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 全局 Zygisk 载荷更新与真实注入闭环
+
+- 按用户追加指令，把全局模块中的 libadh_agent.so 原子热更新为修复提交 5019d15 的同一构建，SHA256 02401190b89b315df2376113de6928790c040afb8ce0530abea92fd01d435a45。保持现有 2.0.0 版本配对；这是开发载荷热更新，不打 bundle、不刷模块安装器或发布 Release。Zygisk 加载器、Device/Manager、collector、策略与作用域字节不变。
+- 自有 com.adh.sandbox 使用同签名、同包名的外部验收 APK：ZIP 完全不含 Agent，dexdump 核对编译后的 MainActivity 没有 loadLibrary 调用，也没有 App 内 DigestInputCapture 实现。作用域始终开启；没有临时取消注入，没有手动 dlopen Agent，没有采用沙盒 nReport 自报作为证据。
+- 同一个平台 Provider 用例，两次 update（数组片段+ByteBuffer）后调用无参 digest()：真实 BASELINE 旧载荷6203b5fb/31个Java方法/3个摘要方法，记录#10418输入缺失（exit1）；MODIFIED 新载荷/40个Java方法/12个摘要方法，#10548关联完整24B（exit0）；执行原四角色 ROLLBACK.sh --global-zygisk 在独立副本恢复旧字节，再部署该副本并冷起沙盒，#10698再次缺输入（exit1）；重施后#10860再次完整（exit0）。五次均从进程 /proc/PID/map_files 读取实际 memfd backing ELF，其全文件SHA与对应模块载荷一致，不只检查磁盘路径或模块自报版本。
+- 用例固定输入 ADH_SHA1_UPDATE_CHAIN_v1，SHA-1 均为82e83b6ef160684bcdb718f7c9da3a650792b9c8；新记录的对象/周期、2次update、inputComplete=true、inputGap=false、inputTruncated=false与Host重算对上。最后精确恢复日常沙盒原APK（7f4a9a48…），再次经Device/CAS冷起并验 digest(out,3,32)：#11008仍是24B→20B完整输入链，实际注入memfd仍匹配新载荷。页面留在真实无参digest()记录#10860。
+- 未重启手机、Zygote 或 Device Daemon，只控制自有沙盒生命周期；当前沙盒父Zygote的启动ticks早于首条baseline进程，原boot与Device代际未变。原unknown的规范化SHA保留，五条新验收记录逐条核对SQLite。滚动logcat未保留逐PID启动行，未用无PID的root决策日志代替精确来源证明；来源证明来自无自加载编译APK和每轮实际memfd字节。
+- 主目录Host全量981/981、0跳过，typecheck通过。Native代码与面板代码未改，不重复上一轮274项面板与Native构建门禁。外部证据与同一四角色继续扩展在 ADH/_live/input-chain-and-rail-20261128/fix-c7uo7j3r/zygisk-global-qc7n3o8y；交付修改包额外包含 deployment/global-zygisk/libadh_agent.so，编译产物不进Git。未公开推送或发版。
+
 ## 2026-11-28 侧栏图标居中与 MessageDigest 输入链
 
 - 仍使用 Naive UI NButton/NIcon；折叠栏的按钮内容与 rail-line 被自定义 CSS 撑满，但内层行未居中。完整样式链中的计数本来已隐藏，不能归因于计数挤占。新增局部 justify-content:center，实际五个导航图标由左偏 18.5px 变为 0，设置/折叠维持 0；展开标签/计数正常，800px 自动隐藏标签场景也居中且无页面横向溢出。
