@@ -69,11 +69,11 @@ async function adb(args: string[], timeoutMs = 20_000): Promise<{ ok: boolean; s
 
 function bridgeChannel(): ControlChannel {
   return {
-    async state() { const serial = deviceSerial(); return serial ? deviceState(serial) : null; },
-    async processes(pkg) { const serial = deviceSerial(); return serial ? deviceProcesses(serial, pkg) : null; },
+    async state() { const serial = deviceSerial(); return deviceState(serial); },
+    async processes(pkg) { const serial = deviceSerial(); return deviceProcesses(serial, pkg); },
     async control(pkg, action, expected, revision) {
       const serial = deviceSerial();
-      return serial ? deviceProcessControl(serial, pkg, action, expected, revision) : null;
+      return deviceProcessControl(serial, pkg, action, expected, revision);
     },
   };
 }

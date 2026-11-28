@@ -1,3 +1,4 @@
+import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
 import { checkpoint, detached, trackedEffect } from './execution_context.ts';
 // The web switcher lists the packages checked in the phone's injection scope
 // (/data/adb/adh/scope.json). That file is root-only; adb is how the host reads it.
@@ -11,7 +12,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { shQuote } from './sandbox_fs.ts';
-import { deviceScopeGet, deviceScopeReplace, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
+import { deviceApplications, callDeviceCapability, deviceScopeGet, deviceScopeReplace, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
 
 const execFileP = promisify(execFile);
 const SCOPE_PATH = '/data/adb/adh/scope.json';
@@ -59,11 +60,13 @@ function adbBase(serial = deviceSerial()): string[] {
 }
 
 async function adbShell(command: string): Promise<string> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await trackedEffect(() => adbExec([...adbBase(), 'shell', command], { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }));
   return String(stdout ?? '');
 }
 
 async function adbOut(command: string): Promise<Buffer> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await trackedEffect(() => adbExecBuffer([...adbBase(), 'exec-out', command], { timeout: 30000, maxBuffer: 80 * 1024 * 1024 }));
   return stdout;
 }
@@ -119,6 +122,8 @@ function storedZip(files: { name: string; data: Buffer }[]): Buffer {
 }
 
 async function resolveLabel(pkg: string): Promise<string> {
+  if(!legacyDeviceCompatibility()){const metadata=await callDeviceCapability('applications.metadata',{package:pkg});return String(metadata.label||pkg);}
+
   const aapt = findAapt();
   if (!aapt) return pkg;
   const listed = await adbShell(`pm path ${pkg}`);
@@ -316,7 +321,8 @@ export async function scopedApps(now = Date.now()): Promise<{ apps: ScopedApp[];
   let cache=getCache();
   if (!cache || now - cache.at >= CACHE_MS) {
     try {
-      const stdout = await adbShell(`su -c 'cat ${SCOPE_PATH}'`);
+      const snapshot=await rpcScopeGet();
+      const stdout=snapshot?.document?JSON.stringify(snapshot.document):await adbShell(`su -c 'cat ${SCOPE_PATH}'`);
       cache = { at: now, packages: parseScopePackages(stdout), error: null };
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -383,12 +389,12 @@ const scopeIO: ScopeIO = {
 // daemon is unreachable. RPC failure replies surface real codes (STALE_SCOPE…).
 async function rpcScopeGet(): Promise<any | null> {
   const serial = deviceSerial();
-  return serial ? deviceScopeGet(serial).catch(() => null) : null;
+  return deviceScopeGet(serial).catch(error=>{if(legacyDeviceCompatibility())return null;throw error;});
 }
 
 /** Full scope.json (packages + version/mode), read through root. Never throws: errors are reported. */
 export async function readScopeFile(): Promise<ScopeFile> {
-  const snap = await rpcScopeGet();
+  let snap:any;try{snap=await rpcScopeGet();}catch(error){return {packages:[],version:2,mode:'allowlist',error:(error as Error).message};}
   if (snap?.document && typeof snap.document === 'object') {
     const doc = snap.document;
     return {
@@ -443,9 +449,11 @@ export function mergeScope(current: string[], op: { add?: unknown[]; remove?: un
 export async function packageInstalled(pkg: string): Promise<boolean> {
   if (!PKG_RE.test(pkg)) return false;
   try {
+    if(!legacyDeviceCompatibility())return (await deviceApplications(deviceSerial()))?.some(app=>app.p===pkg)===true;
     const out = await adbShell(`pm path ${pkg}`);
     return /^package:/m.test(out);
-  } catch {
+  } catch(error) {
+    if(!legacyDeviceCompatibility())throw error;
     return false;
   }
 }
@@ -461,7 +469,7 @@ export async function writeScopePackages(
   io: ScopeIO = scopeIO,
 ): Promise<{ ok: boolean; packages: string[]; error?: string }> {
   const clean = [...new Set(packages.map((p) => p.trim()).filter((p) => PKG_RE.test(p) && p !== MANAGER_PKG))];
-  const snap = io === scopeIO ? await rpcScopeGet() : null;
+  let snap:any;try{snap=io===scopeIO?await rpcScopeGet():null;}catch(error){return {ok:false,packages:clean,error:(error as Error).message};}
   if (snap?.document && typeof snap.scopeRevision === 'string' && Number.isSafeInteger(snap.stateRevision)) {
     try {
       const next = scopeWithPackages(JSON.stringify(snap.document), clean, meta);

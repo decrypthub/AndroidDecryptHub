@@ -1,3 +1,4 @@
+import {requireLegacyDeviceCompatibility,legacyDeviceCompatibility} from './legacy_device.ts';
 import { createHash } from 'node:crypto';
 import { adbExecBuffer } from './adb_wire.ts';
 import { catalogIcon, ensureCatalogIdentity } from './app_catalog.ts';
@@ -26,6 +27,7 @@ function adbBase(serial = deviceSerial()): string[] {
 }
 
 async function adbOut(command: string, serial?: string): Promise<Buffer> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await adbExecBuffer([...adbBase(serial), 'exec-out', command], { timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
   return stdout;
 }
@@ -482,7 +484,7 @@ async function resolveIcon(pkg: string, serial = deviceSerial()): Promise<Packag
   }
   // Host APK parsing is a diagnostic fallback, not the product path: it
   // reimplements Android resource resolution through repeated adb+su reads.
-  if (process.env.ADH_ICON_HOST_FALLBACK !== '1') {
+  if (!legacyDeviceCompatibility()) {
     if (channelDown) throw iconUnavailable();
     return null;
   }

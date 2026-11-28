@@ -1,3 +1,4 @@
+import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
 import { adbExec } from './adb_wire.ts';
 import { apkBadging, applicationLabel, pickBadgingIcon } from './scope_list.ts';
 import { deviceApplications, deviceSerial ,deviceAdbPrefix} from './device_bridge.ts';
@@ -29,6 +30,7 @@ function adbBase(serial = deviceSerial()): string[] {
 }
 
 async function adbShell(command: string, serial = deviceSerial()): Promise<string> {
+  requireLegacyDeviceCompatibility();
   const { stdout } = await adbExec([...adbBase(serial), 'shell', command], { timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
   return String(stdout ?? '');
 }
@@ -71,6 +73,11 @@ function runningPackages(ps: string, focus: string): Map<string, '' | 'backgroun
 }
 
 async function readRunningState(serial = deviceSerial()): Promise<Map<string, '' | 'background' | 'foreground'>> {
+  if(!legacyDeviceCompatibility()){
+    const apps=await deviceApplications(serial);const out=new Map<string,''|'background'|'foreground'>();
+    for(const a of apps??[]){const running=a.running??a.r;if(running==='foreground'||running==='background')out.set(a.p,running);}
+    return out;
+  }
   const [processes, activity] = await Promise.all([
     adbShell('ps -A', serial),
     adbShell('dumpsys activity activities', serial),
@@ -91,9 +98,9 @@ async function refreshRunningState(serial = deviceSerial()): Promise<void> {
 
 async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
   const active = serial === deviceSerial();
-  const rpcApps = serial ? await deviceApplications(serial).catch(() => null) : null;
+  const rpcApps = await deviceApplications(serial).catch(error=>{if(legacyDeviceCompatibility())return null;throw error;});
   if (rpcApps) {
-    const running = await readRunningState(serial).catch(() => new Map<string, '' | 'background' | 'foreground'>());
+    const running = new Map<string, ''|'background'|'foreground'>(rpcApps.filter(a=>['foreground','background'].includes(a.running??a.r)).map(a=>[a.p,a.running??a.r]));
     if (active) for (const app of rpcApps) if (app?.p && PKG_RE.test(app.p)) labels.set(app.p, app.l || app.p);
     const rows = rpcApps
       .filter(app => app?.p && PKG_RE.test(app.p))
@@ -109,6 +116,7 @@ async function refreshList(serial = deviceSerial()): Promise<Listed[]> {
     }
     return rows;
   }
+  requireLegacyDeviceCompatibility();
   const runningRead = readRunningState(serial).catch(() => new Map<string, '' | 'background' | 'foreground'>());
   const [user, system, manager] = await Promise.all([
     adbShell('pm list packages -f -3', serial),

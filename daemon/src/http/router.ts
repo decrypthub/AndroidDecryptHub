@@ -1,3 +1,4 @@
+import {withTrustedPanelIntent} from '../panel_intent.ts';
 import {assertRequestedTarget} from '../agent_scope.ts';
 import type http from 'node:http';
 
@@ -64,7 +65,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
       }
       if(localObserver&&route.path==='/api/apps/control'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
         res.setHeader('cache-control','no-store');
-        return await route.handler();
+        return await withTrustedPanelIntent(['process.control'],()=>route.handler());
       }
       if(localObserver&&route.path==='/api/capture/families'&&observerHost(req.headers.host)&&
           (req.method==='GET'||req.method==='POST'&&sameOrigin)){
@@ -82,7 +83,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
       if(localObserver&&route.path==='/api/scope'&&observerHost(req.headers.host)&&
           (req.method==='GET'||req.method==='POST'&&sameOrigin)){
         res.setHeader('cache-control','no-store');
-        return await route.handler();
+        return await withTrustedPanelIntent(['scope.replace','scope.patch'],()=>route.handler());
       }
       // Standalone local file browser: one explicitly granted text file, never a managed Agent action.
       if(localObserver?.fileBrowserOnly&&route.path===OWN_APP_FILES_ROUTE&&req.method==='POST'&&
