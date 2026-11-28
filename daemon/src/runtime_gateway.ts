@@ -7,9 +7,11 @@ import {callDeviceCapability,requireDeviceConnection} from './device_bridge.ts';
 import {DeviceError,canonicalUint64,validateRuntimeAgentParams,type RuntimeAgentTarget} from './device_protocol.ts';
 import {executionContext,checkpoint} from './execution_context.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
+import {callDeviceDataCapability,openDeviceDataConnection} from './device_data.ts';
 
 type Controller={handle:string;epoch:string;version:string;renewalVersion:string;expiresAt:number;hostEpoch:number;controlEpoch:number;unknown?:boolean;timer?:ReturnType<typeof setInterval>};
 const controllers=new Map<string,Controller>(),queues=new Map<string,Promise<unknown>>();
+const dataTickets=new Map<string,{ticket:string;expiresAt:number}>();
 const safeReads=new Set(['ping','maps','read','list_dir','read_file']);
 const reserved=new Set(['t','id','op','target','principalId','controllerId','epoch','leaseToken','operationId','operationSeq','intentFingerprint','command']);
 const targetEqual=(a:RuntimeAgentTarget,b:RuntimeAgentTarget)=>Object.keys(b).every(k=>a?.[k]===b[k]);
@@ -45,6 +47,8 @@ async function contextVersions(session:AgentSession){
 async function mutate(method:string,params:any,session:AgentSession,budget:number){
   const ctx=executionContext.getStore();
   if(!ctx?.operationId||ctx.connectionOnly||ctx.securityOnly)throw new DeviceError('OPERATION_REQUIRED','runtime effects require the shared Host operation owner');
+  const {getOperations}=await import('./operation_host.ts');
+  if(getOperations().getOperation(ctx.operationId).mode!=='write')throw new DeviceError('OPERATION_REQUIRED','an analysis/read operation cannot dispatch a controller-only effect; observe and submit a write intent');
   checkpoint(session.sessionId);
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','not an authenticated runtime route');
   // This read observes the version for this exact step. A rejected CAS is never retried/refreshed.
@@ -87,15 +91,65 @@ export async function claimRuntimeController(sid:string):Promise<any>{
 }
 export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true};}
 export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);}
+/** Trusted Host-only delegation. Never serialize this return value into a task, UI or MCP. */
+export async function getRuntimeControllerDelegation(sid:string):Promise<{target:Readonly<RuntimeAgentTarget>;handle:string;epoch:string;base:DeviceConnection}>{
+  const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','authenticated runtime session required');
+  return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{
+    await verifyAgentBinding(s);const owner=await ensureController(s,15000);return{target:r.target,handle:owner.handle,epoch:owner.epoch,base:getDevices().connectionFor({deviceId:r.target.deviceId,connectionId:r.connectionId})};
+  });
+}
+export async function callRuntimeOwnedDevice(method:string,args:Record<string,unknown>,sid:string,budgetMs=15000):Promise<any>{
+  if(Object.hasOwn(args,'handle')||Object.hasOwn(args,'target'))throw new DeviceError('INVALID_ARGUMENT','owned Device call cannot override its runtime delegation');
+  const d=await getRuntimeControllerDelegation(sid),s=sessions.get(sid)!,r=s.route!;
+  if(r.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','runtime route changed');
+  return withDeviceScope({deviceId:d.target.deviceId,connectionId:r.connectionId,package:d.target.package,session:sid,...(r.serial?{serial:r.serial}:{})},()=>mutate(method,{...args,target:d.target,handle:d.handle},s,budgetMs));
+}
+export async function readRuntimeOwnedBulk(sid:string,source:'file'|'trace',resourceId:string,fields:Record<string,unknown>,budgetMs=15000):Promise<any>{
+  const s=sessions.get(sid),r=s?.route,owner=controllers.get(sid);
+  if(!s||r?.kind!=='device-runtime'||!owner||owner.unknown||owner.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_REQUIRED','owned bulk reads require this Host current controller, never a borrowed handle');
+  return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:r.target.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{
+  const version=await contextVersions(s);if(version.epoch!==owner.controlEpoch||version.hostEpoch!==owner.hostEpoch)throw new DeviceError('STALE_CONTROL','Host control changed before bulk authorization');
+  const base=getDevices().connectionFor({deviceId:r.target.deviceId,connectionId:r.connectionId}),data=await openDeviceDataConnection(base);
+  const key=JSON.stringify([sid,source,resourceId,data.id]);let ticket=dataTickets.get(key);
+  const identity=source==='file'?{transferId:resourceId}:{traceId:resourceId};
+  const authorize=async()=>{
+    const result=await callDeviceCapability('agent.bulk.authorize',{target:r.target,handle:owner.handle,source,...identity},r.serial,{budgetMs});
+    if(!targetEqual(result?.target,r.target)||!/^[a-f0-9]{64}$/.test(result?.dataTicket??'')||!Number.isInteger(result.expiresInMs)||result.expiresInMs<1||result.expiresInMs>30000)throw new DeviceError('AGENT_INVALID_REPLY','bulk authorization ticket is invalid');
+    ticket={ticket:result.dataTicket,expiresAt:Date.now()+result.expiresInMs};if(dataTickets.size>=128)dataTickets.delete(dataTickets.keys().next().value!);dataTickets.set(key,ticket);
+  };
+  if(!ticket||ticket.expiresAt<=Date.now()+1000)await authorize();
+  for(let attempt=0;attempt<2;attempt++){
+    try{return checkedResponse(await callDeviceDataCapability('agent.bulk.read',{...fields,target:r.target,source,...identity,dataTicket:ticket!.ticket},base,budgetMs),r.target);}
+    catch(error){if(attempt||!['DATA_TICKET_EXPIRED','DATA_BUDGET_EXHAUSTED'].includes((error as {code?:string}).code??''))throw error;dataTickets.delete(key);await authorize();}
+  }
+  throw new DeviceError('DATA_TICKET_EXPIRED','read delegation could not be renewed');
+  });
+}
 export async function sendRuntimeCommand(session:AgentSession,op:string,args:Record<string,unknown>,timeoutMs:number):Promise<any>{
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','not a Device runtime session');
   if(!op||Object.keys(args).some(k=>reserved.has(k)))throw new DeviceError('INVALID_ARGUMENT','command args cannot override the runtime/controller envelope');
-  if(op==='capture_drain'||op==='events_read'||op==='qbdi_read'&&args.release!==false)throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','shared POP/release is explicit legacy only; use independent bulk data');
+  if(op==='capture_drain'||op==='events_read')throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','shared POP is explicit legacy only; use independent bulk data');
+  if(op==='qbdi_read'&&args.release!==true&&args.release!=='true')args={...args,release:false};
   const requestBytes=Buffer.byteLength(JSON.stringify({target:route.target,op,args}));
   if(requestBytes>Math.min(Number(session.caps?.limits?.maxRequestBytes)||65536,65536))throw new DeviceError('FRAME_LIMIT','runtime command exceeds negotiated request budget');
   const run=async()=>withDeviceScope({deviceId:route.target.deviceId,connectionId:route.connectionId,package:route.target.package,session:session.sessionId,...(route.serial?{serial:route.serial}:{})},async()=>{
     await verifyAgentBinding(session);checkpoint(session.sessionId);const budget=Math.max(1,Math.min(60000,timeoutMs,executionContext.getStore()?.remainingMs?.()??60000));
-    if(safeReads.has(op))return checkedResponse(await callDeviceCapability('agent.request.read',{target:route.target,op,args},route.serial,{budgetMs:budget}),route.target);
+    if(op==='qbdi_read'&&args.release===false){
+      const traceId=String(args.traceId??''),offset=String(args.offset??0),limit=Number(args.limit??128);
+      if(!canonicalUint64(traceId)||!canonicalUint64(offset)||!Number.isInteger(limit)||limit<1||limit>128)throw new DeviceError('INVALID_ARGUMENT','trace bulk requires an explicit trace id, offset and limit 1..128');
+      const reply=await readRuntimeOwnedBulk(session.sessionId,'trace',traceId,{offset,limit},budget);
+      const numeric=(v:unknown)=>{const n=Number(v);if(!Number.isSafeInteger(n)||n<0)throw new DeviceError('AGENT_INVALID_REPLY','legacy trace adapter cannot round a uint64 value');return n;};
+      return {...reply,op:'qbdi_read',sourceOp:'bulk_read',traceId:numeric(reply.traceId),offset:numeric(reply.offset),total:numeric(reply.total),nextOffset:numeric(reply.nextOffset)};
+    }
+    if(safeReads.has(op)){
+      if(!session.caps?.ops?.includes(op))throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','Agent did not advertise this safe read');
+      if(op==='read'&&session.controller?.protocol==='adh.controller/1'){
+        const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
+        const reply=checkedResponse(await callDeviceDataCapability('agent.bulk.read',{target:route.target,source:'memory',addr:args.addr,size:args.size},base,budget),route.target);
+        return {...reply,op:'read',sourceOp:'bulk_read'};
+      }
+      return checkedResponse(await callDeviceCapability('agent.request.read',{target:route.target,op,args},route.serial,{budgetMs:budget}),route.target);
+    }
     if(!session.controller?.controlledOps?.includes(op))throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','Agent did not advertise this controlled operation');
     const pure=runtimeControlledRead(session,op,args);
     let owner=controllers.get(session.sessionId);

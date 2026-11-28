@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { NAlert, NModal, NVirtualList } from 'naive-ui';
 import { SearchOutline } from '@vicons/ionicons5';
-import { store, choosePackage, refreshScope } from '../store';
+import { store, choosePackage, refreshScope, matchesSelectedDevice } from '../store';
 import { appIconUrl, scopeAdd, scopeRemove, appControl, observePackage, type AppInfo } from '../api';
 
 const props = defineProps<{ show: boolean }>();
@@ -36,7 +36,7 @@ const chosenInitial = computed(() => (chosenLabel.value[0] ?? '?'));
 const itemInitial = (label?: string, pkg?: string) => ((label || pkg || '?')[0] ?? '?');
 const onlinePackages = computed(() => {
   const serial=iconSerial.value;
-  return new Set([...store.sessions.values()].filter(s=>s.online&&!!serial&&s.deviceBinding?.serial===serial).map(s=>s.package));
+  return new Set([...store.sessions.values()].filter(s=>s.online&&matchesSelectedDevice(s.deviceBinding)).map(s=>s.package));
 });
 watch(() => props.show, open => {
   if(open){q.value='';tab.value=store.scope.size?'injected':'user';toastMsg.value='';}

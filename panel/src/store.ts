@@ -11,6 +11,7 @@ export interface DeviceAgent { online: boolean; pid: number; sessionId: string; 
 
 export interface DeviceView {
   key: string; serial: string; model: string; state: string;
+  deviceId?:string;connectionId?:string;transport?:'adb'|'lan';
   link: string; observed?: string; online: boolean | null; failed?: boolean;
   appSession?: string | null;
   // adh.device/1 RPC 通道在线（或有建立中的连接），只有真实 transport 行才带这个字段
@@ -26,7 +27,7 @@ export interface DeviceView {
 }
 
 /** 面板本地设备清单（localStorage）：只存显示名/默认/记住时间，权威状态一律来自 daemon。 */
-export interface DevicePref { name?: string; default?: boolean; rememberedAt?: number; lastSeenAt?: number }
+export interface DevicePref { name?: string; default?: boolean; rememberedAt?: number; lastSeenAt?: number;deviceId?:string;serial?:string }
 
 // 本地设备清单的存储键必须早于 store 初始化：loadDevicePrefs 在 reactive(store) 里同步调用，
 // 键放在后面会落进 TDZ，被 catch 吞成空对象（命名/默认在刷新后丢失）。
@@ -79,29 +80,36 @@ export const store = reactive({
   settingsOpen:false,
   deviceDialogOpen:false,
   backendStatus:'checking' as 'checking'|'ready'|'incompatible'|'unavailable',
-  hookSource: null as null | {serial:string;package:string;methodId?:string;recordId?:number;session?:string;feature?:string;returnView:'cc'|'sy'|'nt'},
+  hookSource: null as null | {serial:string;deviceId?:string;package:string;methodId?:string;recordId?:number;session?:string;feature?:string;returnView:'cc'|'sy'|'nt'},
 });
 
 // Target selection belongs to this tab. Historical captures carry their own immutable proof.
 export function selectedSerial():string{return store.devices.find(d=>d.key===store.selectedDeviceKey)?.serial??'';}
-export function targetKey():string{return selectedSerial()+'\n'+store.chosenPkg;}
-A.setApiScopeProvider(()=>({serial:selectedSerial()||undefined,package:store.chosenPkg||undefined}));
+export function selectedIdentity():A.ApiScope{const d=store.devices.find(d=>d.key===store.selectedDeviceKey);return{serial:d?.serial||undefined,deviceId:d?.deviceId,connectionId:d?.connectionId};}
+export function selectedStorageKey():string{const d=store.devices.find(d=>d.key===store.selectedDeviceKey);return d?.deviceId??d?.serial??'';}
+export function targetKey():string{return selectedStorageKey()+'\n'+store.chosenPkg;}
+A.setApiScopeProvider(()=>({...selectedIdentity(),package:store.chosenPkg||undefined}));
+export function matchesSelectedDevice(binding?:A.DeviceBinding):boolean{const d=selectedIdentity();return d.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===d.deviceId:!!d.serial&&binding?.serial===d.serial;}
 export function belongsToApp(c:A.Cap):boolean{
-  const serial=selectedSerial();
-  return !!serial&&!!store.chosenPkg&&c.deviceBinding?.serial===serial&&c.package===store.chosenPkg;
+  return !!selectedStorageKey()&&!!store.chosenPkg&&matchesSelectedDevice(c.deviceBinding)&&c.package===store.chosenPkg;
 }
 function stampSession(s: A.Session) {
   if (s.sessionId && s.package) store.sessionPkg.set(s.sessionId, s.package);
 }
 
 // ---- 记录（按板块独立限额淘汰，防止高频加解密把网络/系统记录挤空）----
-function cacheCaptureBatch(rows:A.Cap[]){const groups=new Map<string,{scope:{serial:string;package:string;kind:string};generation:string;rows:any[]}>();for(const c of rows){if(!c.captureGeneration||!c.deviceBinding?.serial||!c.package)continue;const scope={serial:c.deviceBinding.serial,package:c.package,kind:c.category==='net'?'net-raw':bucketOf(c.category)},key=JSON.stringify([scope,c.captureGeneration]);let g=groups.get(key);if(!g){g={scope,generation:c.captureGeneration,rows:[]};groups.set(key,g);}g.rows.push({...c,order:c.id});}for(const g of groups.values())void cacheLogRows(g.scope,g.generation,g.rows);}
+function cacheCaptureBatch(rows:A.Cap[]){
+ const groups=new Map<string,{scope:{serial:string;package:string;kind:string};generation:string;rows:any[]}>();
+ for(const c of rows){const deviceKey=c.deviceBinding?.kind==='device-runtime'?c.deviceBinding.deviceId:c.deviceBinding?.serial;if(!c.captureGeneration||!deviceKey||!c.package)continue;
+  const scope={serial:deviceKey,package:c.package,kind:c.category==='net'?'net-raw':bucketOf(c.category)},key=JSON.stringify([scope,c.captureGeneration]);let g=groups.get(key);if(!g){g={scope,generation:c.captureGeneration,rows:[]};groups.set(key,g);}g.rows.push({...c,order:c.id});
+ }for(const g of groups.values())void cacheLogRows(g.scope,g.generation,g.rows);
+}
 let captureReadEpoch=0;
 const queuedCaptures=new Map<number,A.Cap>();let queuedFlush:ReturnType<typeof setTimeout>|null=null;
 /** Batch WS notifications; collection/persistence continue independently of DOM refresh. */
 export function queueCapture(c:A.Cap){if(!belongsToApp(c))return;queuedCaptures.set(c.id,c);if(queuedFlush!==null)return;queuedFlush=setTimeout(()=>{queuedFlush=null;const byId=new Map(store.capItems.map(c=>[c.id,c])),added={crypto:0,system:0,net:0};for(const c of queuedCaptures.values()){if(!belongsToApp(c))continue;if(!byId.has(c.id))added[bucketOf(c.category)]++;byId.set(c.id,c);}cacheCaptureBatch([...queuedCaptures.values()]);queuedCaptures.clear();const counts={crypto:0,system:0,net:0},kept:A.Cap[]=[];for(const c of [...byId.values()].sort((a,b)=>b.id-a.id)){const key=bucketOf(c.category);if(++counts[key]<=BUCKET_LIMIT)kept.push(c);else store.capHasOlder[key]=true;}store.capItems=kept.reverse();for(const k of ['crypto','system','net'] as const)store.capTotal[k]+=added[k];},100);}
 export function capPush(c: A.Cap) {
-  if(belongsToApp(c)&&c.captureGeneration)void cacheLogRows({serial:selectedSerial(),package:store.chosenPkg,kind:c.category==='net'?'net-raw':bucketOf(c.category)},c.captureGeneration,[{...c,order:c.id}]);
+  if(belongsToApp(c)&&c.captureGeneration)void cacheLogRows({serial:selectedStorageKey(),package:store.chosenPkg,kind:c.category==='net'?'net-raw':bucketOf(c.category)},c.captureGeneration,[{...c,order:c.id}]);
   if(!belongsToApp(c))return;
   if (c.sessionId && c.package) store.sessionPkg.set(c.sessionId, c.package);
   const fresh=!store.capItems.some(x=>x.id===c.id);
@@ -186,7 +194,7 @@ export async function syncCapScope() {
   lastLoadedPkg=key;
   store.capItems=[];store.capLatest=0;store.capDropped=0;store.capComplete=true;
   store.capTotal={crypto:0,system:0,net:0};store.capHasOlder={crypto:false,system:false,net:false};
-  if(!selectedSerial()||!store.chosenPkg){store.capLoading=false;return;}
+  if(!selectedStorageKey()||!store.chosenPkg){store.capLoading=false;return;}
   await capLoad();
 }
 
@@ -202,6 +210,8 @@ export function loadDevicePrefs(): Record<string, DevicePref> {
       out[key] = {
         ...(typeof row.name === 'string' && row.name.trim() ? { name: row.name.trim().slice(0, 40) } : {}),
         ...(row.default === true ? { default: true } : {}),
+        ...(typeof row.deviceId==='string'&&/^[a-f0-9-]{36}$/i.test(row.deviceId)?{deviceId:row.deviceId}:{}),
+        ...(typeof row.serial==='string'&&row.serial.length<=200?{serial:row.serial}:{}),
         ...(typeof row.rememberedAt === 'number' && Number.isFinite(row.rememberedAt) ? { rememberedAt: row.rememberedAt } : {}),
         ...(typeof row.lastSeenAt === 'number' && Number.isFinite(row.lastSeenAt) ? { lastSeenAt: row.lastSeenAt } : {}),
       };
@@ -230,16 +240,17 @@ function persistDevicePrefs(mode: 'merge' | 'remove' = 'merge', removedKey?: str
 export function devicePref(key: string): DevicePref { return store.devicePrefs[key] ?? {}; }
 /** 显示名：用户命名优先，其次型号，最后串号。 */
 export function deviceLabel(d: DeviceView): string {
-  const label=d.name||d.model||d.serial;
+  const label=d.name||d.model||d.serial||d.deviceId||'Android';
   const duplicates=store.devices.filter(other=>(other.name||other.model||other.serial)===label&&other.serial!==d.serial);
   if(!duplicates.length)return label;
-  const tail=d.serial.slice(-4),suffix=duplicates.some(other=>other.serial.slice(-4)===tail)?d.serial:tail;
+  const identity=d.serial||d.deviceId||d.key,tail=identity.slice(-4),suffix=duplicates.some(other=>(other.serial||other.deviceId||other.key).slice(-4)===tail)?identity:tail;
   return `${label} · ${suffix}`;
 }
 export function rememberDevice(key: string, name?: string) {
   const current = devicePref(key);
+  const device=store.devices.find(d=>d.key===key);
   const clean = (name ?? '').trim().slice(0, 40);
-  store.devicePrefs[key] = { ...current, ...(clean ? { name: clean } : {}), rememberedAt: current.rememberedAt ?? Date.now() };
+  store.devicePrefs[key] = { ...current, ...(clean ? { name: clean } : {}), ...(device?.deviceId?{deviceId:device.deviceId,serial:device.serial}:{}),rememberedAt: current.rememberedAt ?? Date.now() };
   persistDevicePrefs();
   void refreshDevices();
 }
@@ -274,6 +285,17 @@ export async function refreshDevices() {
       net: t.net === true || String(t.serial ?? '').includes(':'),
       agent: t.agent && typeof t.agent === 'object' ? (t.agent as DeviceAgent) : null,
     }));
+    // Authenticated installation/connection identities are not ADB serial aliases. In particular
+    // paired LAN has no serial; retain that fact while still rendering the existing device card.
+    for(const raw of r.devices as Array<Record<string,any>>??[]){
+      const links=(raw.connections??[]).filter((c:any)=>c.identityVerified===true&&c.online===true);
+      if(!links.length&&!live.some(d=>d.deviceId===raw.deviceId))live.push({key:String(raw.deviceId),deviceId:String(raw.deviceId),serial:'',model:String(raw.lastKnown?.info?.model??'Android'),state:'disconnected',link:'',online:false,rpc:false});
+      for(const c of links){
+        const serial=typeof c.serial==='string'?c.serial:'',old=serial?live.findIndex(d=>d.serial===serial):-1;
+        const row:DeviceView={...(old>=0?live[old]:{}),key:String(raw.deviceId)+':'+String(c.connectionId),deviceId:String(raw.deviceId),connectionId:String(c.connectionId),transport:c.transport,serial,model:String(raw.lastKnown?.info?.model??(old>=0?live[old].model:'Android')),state:'device',link:c.transport==='lan'?'lan-tls':c.adbLink??'usb',net:c.transport==='lan'||c.adbLink==='adb-tcp',online:true,rpc:true};
+        if(old>=0)live.splice(old,1,row);else live.push(row);
+      }
+    }
     store.localUsb = usb;
     // 本地观察模式：transports 为空时 localUsb 自己当设备行
     if (usb && !live.length) {
@@ -302,8 +324,8 @@ export async function refreshDevices() {
       }
     }
     for (const [key, pref] of Object.entries(store.devicePrefs)) {
-      if (!pref.rememberedAt || live.some(d => d.key === key)) continue;
-      live.push({ key, serial: key, model: '', state: 'disconnected', link: '', online: false, rpc: false,
+      if (!pref.rememberedAt || live.some(d => d.key === key||!!pref.deviceId&&d.deviceId===pref.deviceId)) continue;
+      live.push({ key, deviceId:pref.deviceId,serial:pref.serial??(pref.deviceId?'':key), model: '', state: 'disconnected', link: '', online: false, rpc: false,
         net: key.includes(':'), name: pref.name, remembered: true, seenAt: pref.lastSeenAt });
     }
     store.devices = live;
@@ -328,25 +350,32 @@ export function selectDevice(key: string) {
   const dev = store.devices.find(d => d.key === key);
   store.chosenPkg=chosenByDevice.get(key)??dev?.observed??'';
   store.apps=[];store.appsError='';store.scope=new Set();
-  void refreshApps();void refreshScope();
+  void refreshApps();void refreshScope();void refreshSessions();
   void syncCapScope();
 }
 
 export function choosePackage(pkg: string) {
   if (store.chosenPkg === pkg) return;
   store.chosenPkg = pkg;
+  void refreshSessions();
   void syncCapScope();
 }
 
 // ---- 应用列表：失败保旧值（scope 涉及手机 su 读盘，只在打开应用弹窗或设置页时拉取）----
 export async function refreshScope() {
-  const key=targetKey();store.scopeReady=false;store.scopeError='';if(!selectedSerial())return;
+  const key=targetKey();store.scopeReady=false;store.scopeError='';if(!selectedStorageKey())return;
   try{const s=await A.getScope();if(targetKey()!==key)return;if(!s.ok)throw new Error(s.error||'设备未确认注入范围');store.scope=new Set(s.packages);store.scopeReady=true;}
   catch(e){if(targetKey()===key)store.scopeError=(e as Error).message||'注入范围读取失败';}
 }
 
+export async function refreshSessions(){
+  const key=targetKey(),identity=selectedIdentity(),pkg=store.chosenPkg;if(!selectedStorageKey()||!pkg)return;
+  try{const rows=await A.getAgents(pkg);if(key!==targetKey())return;for(const s of rows){if(s.package===pkg&&(!identity.deviceId||s.deviceBinding?.deviceId===identity.deviceId)){store.sessions.set(s.sessionId,s);stampSession(s);}}}
+  catch{/* A failed discovery keeps the prior snapshot; it is not proof the Agent disappeared. */}
+}
+
 export async function refreshApps() {
-  const key=targetKey();if(!selectedSerial())return;
+  const key=targetKey();if(!selectedStorageKey())return;
   try {
     const r = await A.getApps();
     if(targetKey()!==key)return;
@@ -403,13 +432,14 @@ export function connectWs() {
         if (d) queueCapture(d as unknown as A.Cap);
         break;
       case 'data.cleared':
+        if(d?.deviceId&&d.deviceId!==selectedIdentity().deviceId)break;
         if(d?.serial&&d.serial!==selectedSerial())break;
         if(d?.package&&d.package!==store.chosenPkg)break;
         if(d?.what&&d.what!=='captures')break;
         captureReadEpoch++;store.capLoading=false;for(const kind of ['crypto','system','net'] as const)if(!d?.kind||d.kind===kind){store.capTotal[kind]=0;store.capHasOlder[kind]=false;}
         for(const [id,c]of queuedCaptures)if(!d?.kind||bucketOf(c.category)===d.kind)queuedCaptures.delete(id);
         store.capItems=store.capItems.filter(c=>d?.kind&&bucketOf(c.category)!==d.kind);store.capDropped=0;
-        if(d?.generation)for(const kind of d.kind?[String(d.kind),...(d.kind==='net'?['net-raw']:[])]:['crypto','system','net','net-raw'])void clearCachedScope({serial:selectedSerial(),package:store.chosenPkg,kind},String(d.generation));
+        if(d?.generation)for(const kind of d.kind?[String(d.kind),...(d.kind==='net'?['net-raw']:[])]:['crypto','system','net','net-raw'])void clearCachedScope({serial:selectedStorageKey(),package:store.chosenPkg,kind},String(d.generation));
         window.dispatchEvent(new CustomEvent('adh:capture-clear',{detail:d}));
         break;
       case 'devices.changed':
@@ -435,7 +465,7 @@ export function startPolling() {
   void capLoad();
   setInterval(() => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    void refreshDevices();void refreshNavCounts();
+    void refreshDevices();void refreshNavCounts();void refreshSessions();
     if(store.backendStatus!=='ready')void checkPanelProtocol();
   }, 12000);
   setInterval(() => {
@@ -453,7 +483,7 @@ export function startPolling() {
 }
 
 export const appSessions = computed(() =>
-  [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&s.deviceBinding?.serial===selectedSerial()));
+  [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&matchesSelectedDevice(s.deviceBinding)));
 export const liveSession = computed(()=>{
   const online=appSessions.value.filter(s=>s.online),main=online.filter(s=>s.process===s.package);
   const rows=main.length?main:online;

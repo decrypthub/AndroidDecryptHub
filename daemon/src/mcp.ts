@@ -156,7 +156,10 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
     if (a.action === 'stop') return stopRootWatch(a.id);
     throw new Error('root_watch action must be prepare/start/status/read/stop');
   } },
-  { name: 'process_list', description: 'List connected target agent sessions. Choose the intended package/process explicitly, then call capabilities with its sessionId. Reselect after reconnect. New users can query analysis_guide(topic=start) without a session.', inputSchema: { type: 'object', properties: {} }, handler: async () => [...sessions.values()] },
+  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or list known sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
+    const {refreshRuntimeTarget}=await import('./service.ts'),{withDeviceScope,scopeSessionRows}=await import('./agent_scope.ts');
+    return withDeviceScope({...(a.deviceId?{deviceId:a.deviceId}:{}),...(a.connectionId?{connectionId:a.connectionId}:{}),...(a.package?{package:a.package}:{})},async()=>{if(a.package)await refreshRuntimeTarget(a.package);return scopeSessionRows([...sessions.values()]);});
+  } },
   { name: 'backends', description: 'Injection-backend matrix: sessions by entry + device-side Zygisk pointers. Pass session to classify which paths are really loaded (zygisk / self_load). Frida Gadget is not a product backend.', inputSchema: { type: 'object', properties: { session: S } }, handler: async (a) => { const m = backendMatrix(); return a.session ? { ...m, sessionBackends: await classifySession(a.session) } : m; } },
   { name: 'dumps_list', description: 'List captured dump artifacts (dex/so/region)', inputSchema: { type: 'object', properties: {} }, handler: async () => [...dumps.values()] },
   { name: 'compat_probe', description: 'Self-assess agent env + injection footprint: tracer/seccomp/backends/exec/anon/rwx', inputSchema: { type: 'object', properties: { session: S } }, handler: (a) => agentCmd(a.session, 'compat_probe') },

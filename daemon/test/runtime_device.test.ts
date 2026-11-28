@@ -26,13 +26,14 @@ async function fixture(methods:Record<string,string>={'agent.routes':'read','age
   return {devices,frames,adb,stream,call,close(){devices.close();rmSync(root,{recursive:true,force:true});}};
 }
 
-test('M1/M1E device runtime methods are read-only; writes cannot be disguised as a read',()=>{
+test('M1/M1E reads remain reads while M2 writes cannot be disguised by a client read label',()=>{
   for(const method of ['agent.routes','agent.request.read','agent.events.read']){
     assert.equal(deviceMethodMode(method),'read');
     assert.equal(describeTool('devices',{action:'call',deviceId:target.deviceId,method}).mode,'read');
   }
-  assert.throws(()=>deviceMethodMode('agent.request.write'),(e:any)=>e.code==='UNSUPPORTED_METHOD');
-  assert.throws(()=>describeTool('devices',{action:'call',method:'agent.request.write',mode:'read'}),(e:any)=>e.code==='UNSUPPORTED_METHOD');
+  assert.equal(deviceMethodMode('agent.request.write'),'write');
+  assert.equal(describeTool('devices',{action:'call',method:'agent.request.write',mode:'read'}).mode,'write');
+  assert.throws(()=>validateRuntimeAgentParams('agent.request.write',{...params(),handle:'forged'},target),(e:any)=>e.code==='INVALID_ARGUMENT');
 });
 
 test('runtime envelopes require an explicit app and every observed process-generation field',()=>{

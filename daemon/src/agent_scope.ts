@@ -80,8 +80,8 @@ export function selectAgentSession<T extends ScopedSession>(rows:T[],options:{pa
 export function freezeDeviceBinding(binding:AgentDeviceBinding):Readonly<AgentDeviceBinding>{
   return Object.freeze({...binding,...(binding.kind==='device-runtime'?{target:Object.freeze({...binding.target})}:{}),process:Object.freeze({...binding.process})});
 }
-export function captureDeviceKey(binding?:Readonly<AgentDeviceBinding>):string|undefined{return binding?.serial??(binding?.kind==='device-runtime'?binding.deviceId:undefined);}
-export function captureScopeKey():string|undefined{return deviceRequestScope()?.serial??deviceRequestScope()?.deviceId;}
+export function captureDeviceKey(binding?:Readonly<AgentDeviceBinding>):string|undefined{return binding?.kind==='device-runtime'?binding.deviceId:binding?.serial;}
+export function captureScopeKey():string|undefined{return deviceRequestScope()?.deviceId??deviceRequestScope()?.serial;}
 export function captureMatchesDevice(entry:{deviceBinding?:Readonly<AgentDeviceBinding>},serial=deviceRequestScope()?.serial):boolean {
   const deviceId=deviceRequestScope()?.deviceId;
   return (!serial||entry.deviceBinding?.serial===serial)&&(!deviceId||entry.deviceBinding?.kind==='device-runtime'&&entry.deviceBinding.deviceId===deviceId);

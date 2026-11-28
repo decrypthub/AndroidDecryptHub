@@ -126,7 +126,7 @@ async function loadInfo(d: DeviceView | null) {
   const token = ++infoToken;
   if (!d || !isOnline(d)) { info.value = null; return; }
   try {
-    const r = await getDeviceInfo(d.serial);
+    const r = await getDeviceInfo(d.serial,d);
     if (token === infoToken) info.value = r.ok && r.info ? r.info : null;
   } catch {
     if (token === infoToken) info.value = null;
@@ -158,7 +158,7 @@ async function reconnect(d: DeviceView) {
   busy.value = d.key;
   const label = deviceLabel(d);
   try {
-    const r = await reconnectDevice(d.serial);
+    const r = await reconnectDevice(d.serial,d);
     if (r.ok) {
       const detailText = r.agent
         ? `agent ${r.agent.online ? '已连上' : '仍离线'} · ${r.agent.waitedMs}ms`
@@ -305,7 +305,7 @@ onBeforeUnmount(() => { infoToken++; });
               @keyup.enter="saveRename" @keyup.esc="renaming = false" @blur="saveRename" />
             <div v-else class="dev-summary-title">
               <strong>{{ deviceLabel(current) }}</strong>
-              <span class="dev-serial">{{ current.serial }}</span>
+              <span class="dev-serial">{{ current.serial || current.deviceId }}</span>
             </div>
             <span class="dev-summary-sub">{{ currentStatus }}</span>
           </div>

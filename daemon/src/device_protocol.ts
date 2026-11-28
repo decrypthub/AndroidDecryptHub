@@ -7,8 +7,9 @@ import { OperationError } from './execution_context.ts';
 export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','host.get','operations.get','operations.reconcile','runtime.diagnostics','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read']);
-export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
+export const DEVICE_DATA_METHODS=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','host.get','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','legacy.icon','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
+export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','host.set','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
 export function deviceFail(code:string,message:string,uncertain=false):never{throw new DeviceError(code,message,uncertain);}
@@ -46,7 +47,18 @@ export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<De
   if(method==='agent.controller.renew'){exact(['target','handle','leaseMs','expectedRenewalVersion']);handle();lease();if(!canonicalUint64(params.expectedRenewalVersion))deviceFail('INVALID_ARGUMENT','observed renewal version required');return;}
   if(method==='agent.controller.release'){exact(['target','handle','expectedControllerVersion','cleanup']);handle();if(!canonicalUint64(params.expectedControllerVersion)||params.cleanup!=='owned-only')deviceFail('INVALID_ARGUMENT','release requires observed version and owned-only cleanup');return;}
   if(method==='agent.controller.recover'){if(!canonicalUint64(params.observedControllerVersion)||params.acknowledge!==true)deviceFail('INVALID_ARGUMENT','recovery requires observed version and explicit acknowledgement');return;}
-  if(method==='agent.bulk.read')return; // The negotiated source DTO is checked by the dedicated bulk adapter.
+  if(method==='agent.bulk.authorize'){
+    handle();const source=params.source;exact(['target','handle','source',source==='file'?'transferId':'traceId']);
+    if(source!=='file'&&source!=='trace'||source==='file'&&!/^[a-f0-9]{64}$/.test(params.transferId)||source==='trace'&&!canonicalUint64(params.traceId))deviceFail('INVALID_ARGUMENT','bulk authorization requires an exact file or trace source');return;
+  }
+  if(method==='agent.bulk.read'){
+    if(params.source==='memory'){
+      exact(['target','source','addr','size']);if(typeof params.addr!=='string'||!/^(?:0x)?[a-f0-9]{1,16}$/i.test(params.addr)||!Number.isInteger(params.size)||params.size<1||params.size>65536)deviceFail('INVALID_ARGUMENT','memory bulk requires a hex address and 1..65536 bytes');
+    }else if(params.source==='file'||params.source==='trace'){
+      const file=params.source==='file';exact(['target','source','dataTicket','offset',...(file?['transferId','size']:['traceId','limit'])]);
+      if(!/^[a-f0-9]{64}$/.test(params.dataTicket??'')||!canonicalUint64(params.offset)||file&&(!/^[a-f0-9]{64}$/.test(params.transferId??'')||!Number.isInteger(params.size)||params.size<1||params.size>65536)||!file&&(!canonicalUint64(params.traceId)||!Number.isInteger(params.limit)||params.limit<1||params.limit>128))deviceFail('INVALID_ARGUMENT','bulk file/trace source requires a bounded offset and data ticket');
+    }else deviceFail('UNSUPPORTED_SOURCE','bulk source was not negotiated');return;
+  }
   if(method==='agent.request.controlledRead'||method==='agent.request.write'){exact(['target','handle','op','args']);handle();}
   else exact(['target','op','args']);
   if(typeof params.op!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(params.op)||!params.args||typeof params.args!=='object'||Array.isArray(params.args))deviceFail('INVALID_ARGUMENT','runtime read requires an explicit op and args object');

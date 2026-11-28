@@ -5,7 +5,7 @@ import {AdbDeviceTransport} from './transport/adb_device.ts';
 import {LanDeviceTransport,type LanEnrollment} from './transport/lan_device.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {DeviceClientIdentity} from './device_client_identity.ts';
-import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,type DevicePeer} from './device_protocol.ts';
+import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,DEVICE_DATA_METHODS,type DevicePeer} from './device_protocol.ts';
 import {checkpoint,executionContext} from './execution_context.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;pairing?:LanEnrollment;lanEndpoint?:{address:string;port:number}}
@@ -15,6 +15,9 @@ export class Devices {
   readonly clientIdentity:DeviceClientIdentity;readonly lan:LanDeviceTransport;
   private records:Record<string,DeviceRecord>={};
   private connections=new Map<string,DeviceConnection>();
+  private dataChannels=new Map<DeviceConnection,Promise<DeviceConnection>>();
+  private dataClosing=new WeakMap<DeviceConnection,ReturnType<DeviceConnection['close']>>();
+  private closeData(data:DeviceConnection){let job=this.dataClosing.get(data);if(!job){job=data.close();this.dataClosing.set(data,job);}return job;}
   constructor(file:string,adapter=new AdbDeviceTransport(),generationChanged:(deviceId:string)=>void=()=>{},lan=new LanDeviceTransport()) {
     this.file=file;this.adapter=adapter;this.generationChanged=generationChanged;
     this.clientIdentity=new DeviceClientIdentity(join(dirname(file),'device-client.json'));this.lan=lan;
@@ -107,7 +110,18 @@ export class Devices {
   }
   /** Independently authenticated read/data stream, intentionally not a selectable control handle. */
   async openDataConnection(selector:{deviceId:string;connectionId:string}):Promise<DeviceConnection> {
-    const base=this.connectionFor(selector);let data:DeviceConnection;
+    const base=this.connectionFor(selector);let job=this.dataChannels.get(base);
+    if(!job){
+      job=this.openFreshDataConnection(base);this.dataChannels.set(base,job);
+      job.then(data=>{
+        data.rpc.stream.once('close',()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+        base.rpc.stream.once('close',()=>{void this.closeData(data).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+      },()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+    }
+    const data=await job;if(data.rpc.stream.destroyed)deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');return data;
+  }
+  private async openFreshDataConnection(base:DeviceConnection):Promise<DeviceConnection>{
+    let data:DeviceConnection;
     if(base.transport==='adb')data=await this.adapter.connect(base.serial!,base.transportId,undefined,base.usbMode??'forward');
     else{
       const record=this.records[base.peer.deviceId];if(!record?.pairing)deviceFail('DEVICE_NOT_PAIRED','data stream requires the existing explicit LAN pairing');
@@ -135,7 +149,7 @@ export class Devices {
     if(mode==='write'){
       if(!ctx?.operationId)deviceFail('OPERATION_REQUIRED','device mutations must enter the shared Host operation coordinator');
       if(ctx.connectionOnly)deviceFail('OPERATION_REQUIRED','connection recovery cannot dispatch device mutations');
-      if(ctx.securityOnly&&!(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false))deviceFail('OPERATION_REQUIRED','quarantined security control can only revoke grants/cache or disable LAN');
+      if(ctx.securityOnly&&!(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'))deviceFail('OPERATION_REQUIRED','quarantined security control can only revoke grants/cache, disable LAN or stop an exact owned rootWatch');
       if(ctx.resource!=='device:'+args.deviceId)deviceFail('TARGET_CHANGED','Host operation is bound to another resource; no cross-device dispatch');
       if(args.bootId!==c.peer.bootId||args.daemonInstanceId!==c.peer.daemonInstanceId)deviceFail('TARGET_CHANGED','send the observed device bootId and daemonInstanceId; no automatic rebinding');
       if(!Number.isSafeInteger(args.expectedDeviceRevision)||args.expectedDeviceRevision < 0)deviceFail('DEVICE_VERSION_REQUIRED','send the observed device stateRevision');
@@ -146,13 +160,21 @@ export class Devices {
     const meta=mode==='write'?{operationId:ctx!.operationId,expectedRevision:args.expectedDeviceRevision,actor:ctx!.principalRole,budgetMs:budget}:undefined;
     const effect=mode==='write'?ctx?.dispatched({kind:'device',action:args.method}):undefined;
     try{
-      const result=await c.rpc.request(args.method,args.params||{},target,meta,budget);
+      const data=mode==='read'&&DEVICE_DATA_METHODS.has(args.method)?await this.openDataConnection({deviceId:c.peer.deviceId,connectionId:c.id}):undefined;
+      if(data&&(data.peer.capabilities.deniedMethods?.includes(args.method)||data.peer.capabilities.methods[args.method]!=='read'))deviceFail('PERMISSION_DENIED','independent data connection does not grant this read');
+      const result=await (data?.rpc??c.rpc).request(args.method,args.params||{},target,meta,budget);
       const uncertain=result.state==='unknown'||result.uncertain===true;
       if(mode==='write')ctx?.acknowledged(uncertain,effect,result.state==='failed');
       return {ok:!uncertain&&result.state!=='failed'&&result.ok!==false,deviceId:c.peer.deviceId,bootId:c.peer.bootId,connectionId:c.id,result,
         ...(args.method==='agent.events.read'&&result.ok===false?{...(typeof result.code==='string'?{code:result.code}:{}),...(typeof result.error==='string'?{error:result.error}:{})}:{}),
         ...(uncertain?{code:'UNKNOWN_EXECUTION',uncertain:true}:{}),...(result.state==='failed'?{code:result.code||'DEVICE_OPERATION_FAILED'}:{})};
     }catch(error){if(mode==='write')ctx?.acknowledged((error as any).uncertain===true,effect,true);throw error;}
+  }
+  async closeAll(){
+    const data=await Promise.all([...this.dataChannels.values()].map(job=>job.catch(()=>undefined))),results=[];
+    for(const c of data)if(c)results.push(await this.closeData(c));
+    for(const c of this.connections.values())results.push(await c.close());
+    this.connections.clear();this.dataChannels.clear();return results;
   }
   close(){for(const c of this.connections.values())c.rpc.close();this.connections.clear();}
 }

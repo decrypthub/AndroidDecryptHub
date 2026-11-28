@@ -4,7 +4,9 @@ import {markCaptureIdsDeleted} from '../capture_persist.ts';
 import {richCaptureEvidence,retainedByteEvidence} from '../capture_origin.ts';
 import {captureControlAction} from '../capture_controls.ts';
 import {getOperations} from '../operation_host.ts';
-import {captureMatchesScope,deviceRequestScope,assertRequestedTarget} from '../agent_scope.ts';
+import {captureMatchesScope,deviceRequestScope,assertRequestedTarget,captureScopeKey,scopeSessionRows,withDeviceScope} from '../agent_scope.ts';
+import {legacyDeviceCompatibility} from '../legacy_device.ts';
+import {hasTrustedPanelIntent} from '../panel_intent.ts';
 ﻿import { patchAppCaptureFamily, patchSettings, settingsHttpStatus } from '../settings_service.ts';
 import { HOST_VERSION } from '../version.ts';
 import { maintainData } from '../maintenance.ts';
@@ -26,7 +28,7 @@ import { coldStartPackage, runningPid, startPackage, stopPackage } from '../app_
 import { currentLocalObserver, noteObservedPid } from '../local_observer.ts';
 import { readPackageIcon } from '../package_icon.ts';
 import { analyzePackage } from '../app_analyze.ts';
-import { listCaptureArmProtected } from '../service.ts';
+import { listCaptureArmProtected,refreshRuntimeTarget } from '../service.ts';
 import { readAppCatalog } from '../app_catalog.ts';
 import { deletedCaptureIds, findPersistedCaptureById, markCaptureDeleted, queryPersistedCapturesPage } from '../capture_persist.ts';
 import {
@@ -80,7 +82,8 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const iconVersion = (url.searchParams.get('v') || '').slice(0, 80);
       if (serial && !/^[A-Za-z0-9_-]+$/.test(serial)) return send(400, { ok: false, error: '无效的设备序列号' });
       try {
-        const icon = await readPackageIcon(pkg, serial, iconVersion);
+        const deviceId=url.searchParams.get('deviceId')||undefined,connectionId=url.searchParams.get('connectionId')||undefined;
+        const icon = await withDeviceScope({...deviceRequestScope(),...(deviceId?{deviceId}:{}),...(connectionId?{connectionId}:{})},()=>readPackageIcon(pkg, serial, iconVersion));
         if (!icon) return send(404, { ok: false, error: '没有图标' });
         const headers = { etag: icon.etag, 'cache-control': iconVersion ? 'private, max-age=86400, immutable' : 'private, max-age=60', 'access-control-allow-origin': '*' };
         if (req.headers['if-none-match'] === icon.etag) {
@@ -110,7 +113,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       return send(200, result);
     } },
     { path: '/api/apps', handler: async () => {
-      if(!localObserver&&deviceRequestScope()?.serial){
+      if(!localObserver&&(deviceRequestScope()?.serial||deviceRequestScope()?.deviceId)){
         try{return send(200,{apps:await readAppCatalog(deviceRequestScope()!.serial),error:null,inventory:true,capture:false});}
         catch(e){return send(502,{apps:[],error:(e as Error).message});}
       }
@@ -150,7 +153,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     { method: 'POST', path: '/api/scope', handler: async () => {
       let body: any;
       try { body = JSON.parse((await readBody(req)) || '{}'); } catch { return send(400, { error: 'bad json' }); }
-      if (localObserver) {
+      if (localObserver||hasTrustedPanelIntent('scope.replace')) {
         const op = scopePanelOp(body);
         if ('error' in op) return send(400, { ok: false, error: op.error });
         if (!(await packageInstalled(op.package))) return send(404, { ok: false, error: '手机上没有这个应用' });
@@ -193,7 +196,8 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     { path: '/health', handler: () => send(200, {
       ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION, panelProtocol:1,
       agents: sessions.size, uptime: process.uptime(), mcpTools: MCP_TOOLS.length, web: webUrls(),
-      agent: { port: AGENT_PORT },
+      agent: { port: legacyDeviceCompatibility()?AGENT_PORT:null,transport:legacyDeviceCompatibility()?'legacy-compat':'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
+      compatibility:{legacyDevice:legacyDeviceCompatibility(),implicitFallback:false},
       apps: [...sessions.values()].map(s => ({
         package: s.package, pid: s.pid, sessionId: s.sessionId, online: s.online,
       })),
@@ -213,21 +217,21 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const fromTs = fromTsRaw ? Number(fromTsRaw) : null;
       const toTs = toTsRaw ? Number(toTsRaw) : null;
       if(url.searchParams.get('history')==='1'){
-        const scope=deviceRequestScope();if(!scope?.serial||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
+        const scope=deviceRequestScope();if(!captureScopeKey()||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
         const beforeRaw=url.searchParams.get('beforeId'),before=beforeRaw?Number(beforeRaw):null,limit=Math.max(1,Math.min(Number(url.searchParams.get('limit'))||300,1000));
-        const page=captureHistory.page({serial:scope.serial,package:pkg,kind:'net',beforeId:before,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,fromTs,toTs,limit:Math.min(10000,limit*4)}),ids=new Set(page.items.map(c=>c.id));
-        const context=page.items.length?captureHistory.neighbors(scope.serial,pkg,'net',page.items[0].id,page.items.at(-1)!.id,url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):undefined):[];
+        const page=captureHistory.page({serial:captureScopeKey()!,package:pkg,kind:'net',beforeId:before,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,fromTs,toTs,limit:Math.min(10000,limit*4)}),ids=new Set(page.items.map(c=>c.id));
+        const context=page.items.length?captureHistory.neighbors(captureScopeKey()!,pkg,'net',page.items[0].id,page.items.at(-1)!.id,url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):undefined):[];
         const chunks=[...context,...page.items].sort((a,b)=>a.id-b.id).map(c=>({id:c.id,sessionId:c.sessionId,func:c.func,hex:c.hex,inl:c.inl,tsNs:c.tsNs,ts:c.ts,conn:c.conn}));
         const assembled=assembleHttpExchanges(chunks),sub=new Map<number,number>();
         const exchanges=assembled.exchanges.filter(ex=>ids.has(Math.min(...ex.captureIds))).map(ex=>{const anchor=Math.min(...ex.captureIds),i=sub.get(anchor)??0;sub.set(anchor,i+1);return {...ex,id:ex.sessionId+':'+ex.conn+':'+anchor+':'+i,order:anchor,displayId:captureHistory.find(anchor)?.displayId??anchor,captureGeneration:page.generation};});
-        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial,package:pkg},panelProtocol:1,note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
+        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,package:pkg},panelProtocol:1,note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
       }
       // 全量重组一次要几秒（hex 解码 + 解压 + HPACK），面板每 5s 轮询一次。
       // 记录只追加不可变：net 条数 + 最后一条 net id 没变就直接回缓存。
       let netCount = 0, lastNetId = 0;
       for (const c of captures) if (c.category === 'net') { netCount++; lastNetId = c.id; }
       const stamp = `${netCount}:${lastNetId}`;
-      const key = `${deviceRequestScope()?.serial??''}\n${deviceRequestScope()?.package??''}\n${session ?? ''}\n${pkg ?? ''}\n${fromTs ?? ''}\n${toTs ?? ''}`;
+      const key = `${captureScopeKey()??''}\n${deviceRequestScope()?.package??''}\n${session ?? ''}\n${pkg ?? ''}\n${fromTs ?? ''}\n${toTs ?? ''}`;
       const hit = exchangeCache.get(key);
       if (hit && hit.stamp === stamp) return send(200, hit.value);
 
@@ -257,7 +261,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         id: c.id, sessionId: c.sessionId, func: c.func, hex: c.hex, inl: c.inl,
         tsNs: c.tsNs, ts: c.ts, conn: c.conn,
       }));
-      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,package:pkg??deviceRequestScope()?.package??null},panelProtocol:1};
+      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,deviceId:deviceRequestScope()?.deviceId??null,package:pkg??deviceRequestScope()?.package??null},panelProtocol:1};
       exchangeCache.set(key, { stamp, value });
       if (exchangeCache.size > 8) {
         const oldest = exchangeCache.keys().next().value;
@@ -269,10 +273,10 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     // GET /api/captures?package=&session=&category=&since=&beforeId=&fromTs=&toTs=&q=&limit=
     { path: '/api/captures', handler: () => {
       if(url.searchParams.get('history')==='1'){
-        const scope=deviceRequestScope(),pkg=url.searchParams.get('package');if(!scope?.serial||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
+        const scope=deviceRequestScope(),pkg=url.searchParams.get('package');if(!captureScopeKey()||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
         const cat=url.searchParams.get('category')||'crypto',kind=cat==='net'?'net':cat==='crypto'?'crypto':'system';
-        const page=captureHistory.page({serial:scope.serial,package:pkg,kind,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,beforeId:url.searchParams.has('beforeId')?Number(url.searchParams.get('beforeId')):null,since:Number(url.searchParams.get('since'))||0,fromTs:url.searchParams.has('fromTs')?Number(url.searchParams.get('fromTs')):null,toTs:url.searchParams.has('toTs')?Number(url.searchParams.get('toTs')):null,q:url.searchParams.get('q')||'',category:cat==='file'||cat==='system'?cat:undefined,limit:Number(url.searchParams.get('limit'))||300});
-        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial,package:pkg},panelProtocol:1,matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
+        const page=captureHistory.page({serial:captureScopeKey()!,package:pkg,kind,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,beforeId:url.searchParams.has('beforeId')?Number(url.searchParams.get('beforeId')):null,since:Number(url.searchParams.get('since'))||0,fromTs:url.searchParams.has('fromTs')?Number(url.searchParams.get('fromTs')):null,toTs:url.searchParams.has('toTs')?Number(url.searchParams.get('toTs')):null,q:url.searchParams.get('q')||'',category:cat==='file'||cat==='system'?cat:undefined,limit:Number(url.searchParams.get('limit'))||300});
+        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,package:pkg},panelProtocol:1,matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
       }
       const since = Number(url.searchParams.get('since') ?? 0);
       const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? 200), 10000));
@@ -391,11 +395,11 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         try { body = JSON.parse(await readBody(req) || '{}'); } catch { return send(400, { ok: false, error: 'bad json' }); }
         if(url.pathname==='/api/captures/clear'&&body?.action==='clear-board'){
           const scope=deviceRequestScope(),pkg=url.searchParams.get('package')||'',kind=(body as any).kind;
-          if(!scope?.serial||!pkg||scope.package!==pkg||!['crypto','system','net'].includes(kind))return send(409,{error:'清理需要明确的设备、应用与板块'});
+          if(!captureScopeKey()||!pkg||scope.package!==pkg||!['crypto','system','net'].includes(kind))return send(409,{error:'清理需要明确的设备、应用与板块'});
           if(captureArchiveError)return send(503,{error:'归档写入异常，先修复存储后再清理：'+captureArchiveError});
-          const cleared=captureHistory.clear(scope.serial,pkg,kind);markCaptureIdsDeleted(DATA_DIR,pkg,cleared.ids);
+          const cleared=captureHistory.clear(captureScopeKey()!,pkg,kind);markCaptureIdsDeleted(DATA_DIR,pkg,cleared.ids);
           for(let i=captures.length-1;i>=0;i--)if(captureMatchesScope(captures[i])&&historyKind(captures[i].category)===kind)captures.splice(i,1);
-          exchangeCache.clear();broadcast('data.cleared',{what:'captures',serial:scope.serial,package:pkg,kind,generation:cleared.generation});
+          exchangeCache.clear();broadcast('data.cleared',{what:'captures',serial:scope.serial,deviceId:scope.deviceId,package:pkg,kind,generation:cleared.generation});
           return send(200,{ok:true,generation:cleared.generation,removed:cleared.ids.length,kind});
         }
         if (body?.action !== 'delete') return send(400, { ok: false, error: '未知操作' });
@@ -479,7 +483,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const pkg = String(body.package || '').trim();
       const errors: string[] = [];
       assertRequestedTarget(undefined,pkg);
-      if(deviceRequestScope()?.serial&&what!=='captures')return send(409,{error:'事件和产物尚不支持按设备安全清理，请使用明确的全局维护入口'});
+      if(captureScopeKey()&&what!=='captures')return send(409,{error:'事件和产物尚不支持按设备安全清理，请使用明确的全局维护入口'});
       if (!['captures', 'events', 'dumps'].includes(what)) return send(400, { error: 'what 必须是 captures|events|dumps' });
       localEffect(() => {
         if (what === 'captures') {
@@ -499,7 +503,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
           }
         }
       });
-      broadcast('data.cleared', { what, package: pkg || undefined, serial:deviceRequestScope()?.serial });
+      broadcast('data.cleared', { what, package: pkg || undefined, serial:deviceRequestScope()?.serial,deviceId:deviceRequestScope()?.deviceId });
       if (errors.length) { log(`[data/clear] ${what} 部分磁盘删除失败:`, errors.join('; ')); return send(500, { error: `内存索引已清，但磁盘删除失败(${errors.length}项)`, cleared: what, errors, stats: configStats() }); }
       return send(200, { ok: true, cleared: what, package: pkg || undefined, stats: configStats() });
     } },
@@ -524,7 +528,11 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const base = baseFromHost(req.headers.host) ?? webUrls().lan[0] ?? webUrls().local;
       return send(200, mcpOnboarding(base, { package: rawPkg || undefined }));
     } },
-    { path: '/api/agents', handler: () => send(200, [...sessions.values()]) },
+    { path: '/api/agents', handler: async () => {
+      const pkg=url.searchParams.get('package')||deviceRequestScope()?.package;
+      if(pkg&&!legacyDeviceCompatibility())await refreshRuntimeTarget(pkg);
+      return send(200,scopeSessionRows([...sessions.values()]));
+    } },
     { path: '/api/backends', handler: () => send(200, backendMatrix()) },
     { path: '/api/agents/', prefix: true, handler: () => {
       const s = sessions.get(url.pathname.split('/')[3]);

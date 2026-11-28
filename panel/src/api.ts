@@ -1,13 +1,16 @@
-export interface DeviceBinding {serial:string;transportId:string;leaseId:string;process:{pid:number;uid:number;starttimeTicks:string;name:string}}
-let scopeProvider:()=>{serial?:string;package?:string}=()=>({});
+export interface DeviceBinding {kind?:'usb-route'|'device-runtime';serial?:string;deviceId?:string;connectionId?:string;transportId?:string;leaseId?:string;target?:{deviceId:string;bootId:string;agentInstanceId:string};process:{pid:number;uid:number;starttimeTicks:string;name:string}}
+export interface ApiScope {serial?:string;package?:string;deviceId?:string;connectionId?:string}
+let scopeProvider:()=>ApiScope=()=>({});
 export function setApiScopeProvider(provider:typeof scopeProvider){scopeProvider=provider;}
-export function scopeHeaders(path:string,headers?:HeadersInit,explicit?:{serial?:string;package?:string}):Headers{
+export function scopeHeaders(path:string,headers?:HeadersInit,explicit?:ApiScope):Headers{
   const h=new Headers(headers);
   // Global inventory must remain reachable when the selected phone has gone away.
   if(path==='/health'||path.startsWith('/api/devices?action='))return h;
-  const scope=explicit??scopeProvider();
+  const selected=scopeProvider(),scope=explicit?{...(!explicit.serial||explicit.serial===selected.serial?selected:{}),...explicit}:selected;
   if(scope.serial&&!h.has('x-adh-device-serial'))h.set('x-adh-device-serial',scope.serial);
   if(scope.package&&!h.has('x-adh-package'))h.set('x-adh-package',scope.package);
+  if(scope.deviceId&&!h.has('x-adh-device-id'))h.set('x-adh-device-id',scope.deviceId);
+  if(scope.connectionId&&!h.has('x-adh-connection-id'))h.set('x-adh-connection-id',scope.connectionId);
   return h;
 }
 // 端点封装 + 统一耗时统计。面板所有请求走 api()，自动进 perfStat。
@@ -119,9 +122,10 @@ export interface DeviceInfo {
   ramBytes: number; storageFreeBytes: number; storageTotalBytes: number;
   screen: string; battery: number | null;
 }
-export const getDeviceInfo = (serial: string) =>
-  api<{ ok: boolean; info?: DeviceInfo; error?: string }>(`/api/devices?action=info&serial=${encodeURIComponent(serial)}`);export const getHealth = () => api<{ ok: boolean; version?: string; panelProtocol?:number }>('/health');
+export const getDeviceInfo = (serial: string,identity?:ApiScope) =>
+  api<{ ok: boolean; info?: DeviceInfo; error?: string }>('/api/devices?'+new URLSearchParams({action:'info',...(serial?{serial}:{}),...(identity?.deviceId?{deviceId:identity.deviceId}:{}),...(identity?.connectionId?{connectionId:identity.connectionId}:{})}));export const getHealth = () => api<{ ok: boolean; version?: string; panelProtocol?:number }>('/health');
 export const getApps = () => api<{ ok: boolean; apps: AppInfo[]; error?: string; capture?: { enabled: boolean }; captureByPackage?: Record<string, unknown>; localObservation?: Record<string, unknown> }>('/api/apps');
+export const getAgents = (pkg:string) => api<Session[]>('/api/agents?package='+encodeURIComponent(pkg));
 export const getScope = () => api<{ ok: boolean; packages: string[];error?:string }>('/api/scope');
 const scopeChange=(pkg:string,add:boolean,serial?:string)=>api('/api/scope',{method:'POST',headers:scopeHeaders('/api/scope',{'content-type':'application/json','x-adh-package':pkg},serial?{serial,package:pkg}:undefined),body:JSON.stringify(add?{add:[pkg]}:{remove:[pkg]})});
 export const scopeAdd = (pkg: string,serial?:string) => scopeChange(pkg,true,serial);
@@ -170,7 +174,7 @@ async function deviceActionRaw(body: unknown, timeoutMs = 25000): Promise<Reconn
   if (!data || typeof data !== 'object') throw new Error(`${res.status} ${res.statusText}`);
   return { ...data, ok: data.ok === true && res.ok };
 }
-export const reconnectDevice = (serial: string) => deviceActionRaw({ action: 'reconnect', serial });
+export const reconnectDevice = (serial: string,identity?:ApiScope) => deviceActionRaw({ action: 'reconnect', ...(serial?{serial}:{}),...(identity?.deviceId?{deviceId:identity.deviceId}:{}),...(identity?.connectionId?{connectionId:identity.connectionId}:{}) });
 export const adbConnectDevice = (address: string) => deviceActionRaw({ action: 'adb-connect', address });
 
 export interface CapturesQuery {
@@ -303,18 +307,20 @@ export interface ModuleLoadRec {
   path?: string; handle?: string; base?: string; size?: number; mapped?: boolean;
   at?: number; captureId?: number; unparsed?: string;
 }
-export const appIconUrl = (pkg: string, serial?: string, version?: unknown) =>
-  `/api/apps/icon?package=${encodeURIComponent(pkg)}${serial ? `&serial=${encodeURIComponent(serial)}` : ''}${version ? `&v=${encodeURIComponent(String(version))}` : ''}`;
+export const appIconUrl = (pkg: string, serial?: string, version?: unknown) =>{
+  const selected=scopeProvider(),identity=!serial||serial===selected.serial?selected:{};
+  return '/api/apps/icon?'+new URLSearchParams({package:pkg,...(serial?{serial}:{}),...(identity.deviceId?{deviceId:identity.deviceId}:{}),...(identity.connectionId?{connectionId:identity.connectionId}:{}),...(version?{v:String(version)}:{})});
+};
 export const getConfig = () => api<{ settings?: { capture?: { retain?: number; maxAgeDays?: number }; ui?: { displayCap?: number } } }>('/api/config');
 
-export interface CaptureControlsView {ok:boolean;serial:string;package:string;session:string|null;revision:number;config:any;history:any[];lastApplied:any;pending:boolean;foreignOwner:boolean;runtime:any;catalogs:any;control:{revision:number;epoch:number;hostEpoch:number;resource:string};saveControl?:{revision:number;epoch:number;hostEpoch:number;resource:string};lastIntent?:any}
-export const getCaptureControls=(serial:string,pkg:string,session?:string)=>api<CaptureControlsView>('/api/capture/controls?'+new URLSearchParams({serial,package:pkg,...(session?{session}:{})}),{headers:{'x-adh-device-serial':serial,'x-adh-package':pkg}});
-export async function writeCaptureControls(view:CaptureControlsView,action:'discover'|'save'|'apply'|'board',config?:unknown,confirmRisk=false){
+export interface CaptureControlsView {ok:boolean;serial?:string;deviceId?:string;connectionId?:string;deviceKey?:string;package:string;session:string|null;revision:number;config:any;history:any[];lastApplied:any;pending:boolean;foreignOwner:boolean;controller?:{required?:boolean;unknown?:boolean};runtime:any;catalogs:any;control:{revision:number;epoch:number;hostEpoch:number;resource:string};saveControl?:{revision:number;epoch:number;hostEpoch:number;resource:string};lastIntent?:any}
+export const getCaptureControls=(serial:string|undefined,pkg:string,session?:string,identity?:ApiScope)=>api<CaptureControlsView>('/api/capture/controls?'+new URLSearchParams({...(serial?{serial}:{}),package:pkg,...(session?{session}:{})}),{headers:scopeHeaders('/api/capture/controls',undefined,{...identity,...(serial?{serial}:{}),package:pkg})});
+export async function writeCaptureControls(view:CaptureControlsView,action:'claim'|'discover'|'save'|'apply'|'board',config?:unknown,confirmRisk=false){
  const control=action==='save'?(view.saveControl??view.control):view.control;
- const body={action,serial:view.serial,package:view.package,...(view.session?{session:view.session}:{}),expectedRevision:view.revision,runtimeToken:view.runtime?.token,config,confirmRisk,
+ const body={action,...(view.serial?{serial:view.serial}:{}),...(view.deviceId?{deviceId:view.deviceId}:{}),...(view.connectionId?{connectionId:view.connectionId}:{}),package:view.package,...(view.session?{session:view.session}:{}),expectedRevision:view.revision,runtimeToken:view.runtime?.token,config,confirmRisk,
  _operation:{expectedRevision:control.revision,controlEpoch:control.epoch,hostEpoch:control.hostEpoch,idempotencyKey:operationId(),timeoutMs:45000}};
  // Use the frozen view's target even if the user changes tabs before the request begins.
- return postDetail<any>('/api/capture/controls',body,50000,{'x-adh-device-serial':view.serial,'x-adh-package':view.package});
+ return postDetail<any>('/api/capture/controls',body,50000,scopeHeaders('/api/capture/controls',undefined,{serial:view.serial,deviceId:view.deviceId,connectionId:view.connectionId,package:view.package}));
 }
 
 // randomUUID is secure-context-only in browsers; LAN HTTP still supports getRandomValues.

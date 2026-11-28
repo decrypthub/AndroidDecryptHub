@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {NPopover} from 'naive-ui';
 import {computed,reactive,ref,shallowRef,watch,onMounted,onUnmounted,onActivated,onDeactivated,nextTick,onScopeDispose} from 'vue';
-import {store,belongsToApp,capRemoveWhere,capDisplayCap,DISPLAY_CAPS,panelDisplay,savePanelDisplay,toast} from '../store';
+import {store,belongsToApp,capRemoveWhere,capDisplayCap,DISPLAY_CAPS,panelDisplay,savePanelDisplay,toast,selectedStorageKey,matchesSelectedDevice} from '../store';
 import {downloadBlob} from '../user_actions';
 import {createCaptureExport} from '../capture_export';
 import {getCaptures,getExchanges,getCaptureDetail,clearCaptureBoard,type Cap} from '../api';
@@ -25,7 +25,7 @@ const LIST_ID:Record<string,string>={crypto:'cc-list',system:'sy-list',net:'nt-l
 const CAT_BY_SEL:Record<number,CatKey>={0:'digest',1:'hmac',2:'sym',3:'asym',4:'aead'},SYS_KINDS:Array<[string,string]>=[['all','全部活动'],['system','系统调用'],['file','文件读写']];
 const searchPlaceholder=computed(()=>props.kind==='crypto'?'搜索 #序号、算法、Hook 或输入内容':'搜索 #序号、操作、Hook 或输入内容');
 const identity=()=>store.selectedDeviceKey+'\n'+store.chosenPkg+'\n'+props.kind;
-const scope=()=>({serial:store.devices.find(d=>d.key===store.selectedDeviceKey)?.serial||'',package:store.chosenPkg,kind:props.kind});
+const scope=()=>({serial:selectedStorageKey(),package:store.chosenPkg,kind:props.kind});
 const panelCats=()=>props.kind==='crypto'?['crypto']:props.kind==='net'?['net']:['system','file'];
 const serverCategory=()=>props.kind==='crypto'?'crypto':props.kind==='net'?'net':filter.kind==='all'?'system,file':filter.kind;
 const matchesPanel=(c:Cap)=>panelCats().includes(c.category)&&(props.kind!=='system'||filter.kind==='all'||c.category===filter.kind);
@@ -86,7 +86,7 @@ function searchShortcut(e:KeyboardEvent){
 }
 async function loadEarlier(){moreOpen.value=false;await prevPage();}
 function onPageCapChange(value:number){if(DISPLAY_CAPS.includes(value)){savePanelDisplay({...panelDisplay,limit:value});}}
-async function selectRow(c:Cap){const target=identity(),g=generation.value,cacheScope=scope();sel.value=c.id;selExchange.value=null;selDetail.value={_loading:true};try{let d:any;try{d=await getCaptureDetail(c.id,store.chosenPkg);if(d.id!==c.id||d.deviceBinding?.serial!==cacheScope.serial||d.package!==cacheScope.package)throw new Error('详情归属不一致');void saveCachedDetail(cacheScope,g,c.id,d);}catch(e){d=await readCachedDetail(cacheScope,g,c.id);if(!d)throw e;}if(target===identity()&&g===generation.value&&sel.value===c.id)selDetail.value=d;}catch{if(target===identity()&&sel.value===c.id)selDetail.value={_error:'Host和浏览器均没有此记录的已保留详情',cap:c};}}
+async function selectRow(c:Cap){const target=identity(),g=generation.value,cacheScope=scope();sel.value=c.id;selExchange.value=null;selDetail.value={_loading:true};try{let d:any;try{d=await getCaptureDetail(c.id,store.chosenPkg);if(d.id!==c.id||!matchesSelectedDevice(d.deviceBinding)||d.package!==cacheScope.package)throw new Error('详情归属不一致');void saveCachedDetail(cacheScope,g,c.id,d);}catch(e){d=await readCachedDetail(cacheScope,g,c.id);if(!d)throw e;}if(target===identity()&&g===generation.value&&sel.value===c.id)selDetail.value=d;}catch{if(target===identity()&&sel.value===c.id)selDetail.value={_error:'Host和浏览器均没有此记录的已保留详情',cap:c};}}
 function selectExchange(ex:Exchange){sel.value=ex.id;selDetail.value=null;selExchange.value=ex;}
 function closeDetail(){sel.value=null;selDetail.value=null;selExchange.value=null;}async function onCapDeleted(id:number){request++;pageLoading.value=false;const pending=removeCachedRow(scope(),generation.value,id);capRemoveWhere(c=>c.id===id);capModel.remove(id);loaded.value=[...capModel.items];if(frozenCaptures.value)frozenCaptures.value=frozenCaptures.value.filter(c=>c.id!==id);closeDetail();await pending;}
 const exportBusy=ref(false);

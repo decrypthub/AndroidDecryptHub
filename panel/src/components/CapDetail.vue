@@ -17,15 +17,15 @@ const ioTab = ref<'in' | 'out'>('in');
 const fmtIn = ref<FmtMode>('auto');
 const fmtOut = ref<FmtMode>('auto');
 const sourceBusy=ref(false);
-const hasHookSource=computed(()=>(c.value.source==='native'||c.value.source==='java'&&!!c.value.captureMethodId&&c.value.javaTargetTruncated===false)&&!!c.value.deviceBinding?.serial&&!!c.value.package&&!String(c.value.func).startsWith('NATIVE_HOOK'));
+const hasHookSource=computed(()=>(c.value.source==='native'||c.value.source==='java'&&!!c.value.captureMethodId&&c.value.javaTargetTruncated===false)&&!!(c.value.deviceBinding?.deviceId||c.value.deviceBinding?.serial)&&!!c.value.package&&!String(c.value.func).startsWith('NATIVE_HOOK'));
 async function openHookSource(){
  if(sourceBusy.value||!hasHookSource.value)return;
- const record=c.value,serial=record.deviceBinding!.serial,pkg=record.package!,deviceKey=store.selectedDeviceKey;
+ const record=c.value,serial=record.deviceBinding!.serial||'',pkg=record.package!,deviceKey=store.selectedDeviceKey;
  sourceBusy.value=true;
- try{const session=captureHookSession(record,[...store.sessions.values()]);const control=await getCaptureControls(serial,pkg,session||undefined);if(store.selectedDeviceKey!==deviceKey||store.chosenPkg!==pkg)return;
+ try{const session=captureHookSession(record,[...store.sessions.values()]);const control=await getCaptureControls(serial,pkg,session||undefined,record.deviceBinding);if(store.selectedDeviceKey!==deviceKey||store.chosenPkg!==pkg)return;
   const method=captureHookMethod(record,control.catalogs?.methods??[]);if(!method){toast('此记录没有可精确定位的受控方法；未猜测来源');return;}
   const returnView=store.view==='sy'?'sy':store.view==='nt'?'nt':'cc';
-  store.hookSource={serial,package:pkg,methodId:method.id,recordId:record.id,session,returnView};store.view='settings';
+  store.hookSource={serial,deviceId:record.deviceBinding?.deviceId,package:pkg,methodId:method.id,recordId:record.id,session,returnView};store.view='settings';
  }catch(error){toast('无法读取 Hook 目录：'+(error as Error).message);}finally{sourceBusy.value=false;}
 }
 const confirmDelete = ref(false);

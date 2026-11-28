@@ -1,11 +1,12 @@
-import {assertRequestedTarget} from '../agent_scope.ts';
-import {deviceAction} from '../device_host.ts';
+import {assertRequestedTarget,deviceRequestScope,withDeviceScope} from '../agent_scope.ts';
+import {deviceAction,getDevices} from '../device_host.ts';
+import {legacyDeviceCompatibility} from '../legacy_device.ts';
 import {readBody,sessions} from '../state.ts';
 import {demoApiRequest,currentLocalObserver,localObserverHost,OWN_APP_FILES_ROUTE,OWN_DEMO_API_ROUTE,retargetObserver} from '../local_observer.ts';
 import {hasIndependentDemoFiles,localUsbLink,localUsbView} from '../local_usb_status.ts';
 import {changeDemoApi,DemoApiError} from '../demo_api_observer.ts';
 import {AppFilesError,readOwnedAppFiles,saveOwnedAppText} from '../owned_app_files.ts';
-import {connectDevice,deviceRpcLive,dropDevice} from '../device_bridge.ts';
+import {connectDevice,deviceRpcLive,dropDevice,callDeviceCapability} from '../device_bridge.ts';
 import {connectNetDevice,reconnectDevice} from '../device_actions.ts';
 import {parseAdbDevices,realAdbRunner,type AdbRunner} from '../transport/adb_device.ts';
 import type {Route,RouteContext} from './types.ts';
@@ -80,10 +81,16 @@ export function deviceRoutes({req,url,send}:RouteContext,deps:{run?:AdbRunner;ob
   const online=()=>!!localObserver&&[...sessions.values()].some(s=>
     s.online&&s.package===localObserver.package&&s.deviceBinding?.serial===localObserver.usbSerial);
   return [{path:'/api/devices',handler:async()=>{
-  if(req.method==='GET' && url.searchParams.get('action')==='info'&&url.searchParams.has('serial')){
+  if(req.method==='GET' && url.searchParams.get('action')==='info'){
     const serial=String(url.searchParams.get('serial')||'').trim();
-    if(!serial) return send(400,{ok:false,error:'缺少设备串号。'});
     try{
+      if(!legacyDeviceCompatibility()){
+        const deviceId=url.searchParams.get('deviceId')||undefined,connectionId=url.searchParams.get('connectionId')||undefined;
+        const raw=await withDeviceScope({...(serial?{serial}:{}),...(deviceId?{deviceId}:{}),...(connectionId?{connectionId}:{})},()=>callDeviceCapability('device.metrics',{},serial||undefined));
+        const info={...raw,ramFreeBytes:raw.availableRamBytes,screen:raw.display?.width&&raw.display?.height?raw.display.width+'x'+raw.display.height:'',battery:raw.battery?.percent??null};
+        return send(200,{ok:true,info});
+      }
+      if(!serial)return send(400,{ok:false,error:'缺少设备串号。'});
       return send(200,{ok:true,info:await readDeviceInfo(serial,runAdb)});
     }catch(e){
       return send(502,{ok:false,error:(e as Error).message});
@@ -109,6 +116,24 @@ export function deviceRoutes({req,url,send}:RouteContext,deps:{run?:AdbRunner;ob
     const run:AdbRunner=devs?(args,opts)=>args.join(' ')==='devices -l'?Promise.resolve(devs):runAdb(args,opts):runAdb;
     const registered=localObserver?{devices:[]}:await(deps.list??(()=>deviceAction({action:'list'})))();
     return send(200,{...registered,ok:true,transports,localUsb:localObserver?await localUsbView(localObserver,online(),run):null});
+  }
+  if(!legacyDeviceCompatibility()&&req.method==='POST'){
+    const args=JSON.parse(await readBody(req)||'{}'),scope=deviceRequestScope(),serial=typeof args.serial==='string'?args.serial:scope?.serial;
+    const selector={...(args.deviceId||scope?.deviceId?{deviceId:args.deviceId||scope?.deviceId}:{}),...(args.connectionId||scope?.connectionId?{connectionId:args.connectionId||scope?.connectionId}:{}),...(serial?{serial}:{})};
+    const devices=getDevices();
+    if(args.action==='disconnect'){
+      const c=devices.connectionFor(selector);return send(200,{ok:true,deviceId:c.peer.deviceId,connectionId:c.id,dropped:true,...await devices.disconnect(c.peer.deviceId,c.id)});
+    }
+    if(args.action==='reconnect'){
+      let c;try{c=devices.connectionFor(selector);}catch(error){
+        if((error as {code?:string}).code!=='DEVICE_OFFLINE')throw error;
+        const connected=serial?await devices.connect(serial,undefined,selector.deviceId):selector.deviceId?await devices.connectLan(selector.deviceId):null;
+        if(!connected)return send(409,{ok:false,error:'需要明确设备身份或USB串号'});c=devices.connectionFor({deviceId:connected.deviceId,connectionId:connected.connectionId});
+      }
+      return send(200,{ok:true,deviceId:c.peer.deviceId,connectionId:c.id,serial:c.serial,link:c.transport==='lan'?null:c.adbLink??'usb',rpc:true,reverse:'skipped',warnings:[],elapsedMs:0});
+    }
+    if(args.action==='adb-connect'){const r=await connectNetDevice(String(args.address??''));return send(r.ok?200:502,r);}
+    return send(200,await deviceAction(args));
   }
   // Panel device management on the local USB entry: connect/disconnect the RPC
   // channel, or move the observation binding to another USB device+app.

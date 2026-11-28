@@ -1,7 +1,7 @@
 import {inputContentPreview} from './crypto_view.ts';
 import {jsonlScanStats,scanJsonlSync} from './jsonl_stream.ts';
 import {captureHistoryFor} from './capture_history.ts';
-import {captureMatchesScope,deviceRequestScope,captureMatchesDevice,freezeDeviceBinding,type AgentDeviceBinding} from './agent_scope.ts';
+import {captureMatchesScope,deviceRequestScope,captureMatchesDevice,captureScopeKey,freezeDeviceBinding,type AgentDeviceBinding} from './agent_scope.ts';
 // state.ts — ADH Daemon shared state + leaf mutators.
 // Pure state holder: imports NOTHING from service.ts/mcp.ts/index.ts (no circular refs).
 // Imported by everyone. Everything that holds runtime state or is a leaf helper lives here;
@@ -634,7 +634,7 @@ export function publishCommittedCaptures(entries:Capture[]):void {
 
 /** Drop in-memory captures and the on-disk packages/ tree. Returns disk errors (if any). */
 export function clearCaptureStore(): string[] {
-  if(deviceRequestScope()?.serial){for(let i=captures.length-1;i>=0;i--)if(captureMatchesScope(captures[i]))captures.splice(i,1);return clearAllPersistedCaptures(DATA_DIR);}
+  if(captureScopeKey()){for(let i=captures.length-1;i>=0;i--)if(captureMatchesScope(captures[i]))captures.splice(i,1);return clearAllPersistedCaptures(DATA_DIR);}
   captures.length = 0;
   recentJavaIn.clear();
   return clearAllPersistedCaptures(DATA_DIR);
@@ -856,7 +856,7 @@ export function captureHealth() {
   let seq = 0, emitted = 0, dropped = 0, jdropped = 0, backlog = 0; let complete = true;
   let baseSeq = 0, baseDropped = 0, agentResidual = 0, staleResidual = 0, staleSessions = 0;
   for (const [sid, s] of capStats.entries()) {
-    if((deviceRequestScope()?.serial||deviceRequestScope()?.package)&&!captureMatchesScope(sessions.get(sid)??{}))continue;
+    if((captureScopeKey()||deviceRequestScope()?.package)&&!captureMatchesScope(sessions.get(sid)??{}))continue;
     const b = s.base ?? { seq: s.seq, dropped: s.dropped, jdropped: s.jdropped, drained: s.drained, emitted: s.emitted };
     if (!liveIds.has(sid)) {
       staleSessions++;
@@ -880,7 +880,7 @@ export function captureHealth() {
   //                them: a drain response that never reached processDrain (timeout/socket error).
   let agentLost = 0, daemonLost = 0;
   for (const [sid, s] of capStats.entries()) {
-    if((deviceRequestScope()?.serial||deviceRequestScope()?.package)&&!captureMatchesScope(sessions.get(sid)??{}))continue;
+    if((captureScopeKey()||deviceRequestScope()?.package)&&!captureMatchesScope(sessions.get(sid)??{}))continue;
     if (!liveIds.has(sid)) continue;
     const b = s.base ?? { seq: s.seq, dropped: s.dropped, jdropped: s.jdropped, drained: s.drained, emitted: s.emitted };
     const dSeq = Math.max(0, s.seq - b.seq), dDropped = Math.max(0, s.dropped - b.dropped);

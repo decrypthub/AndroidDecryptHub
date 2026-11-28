@@ -3,6 +3,7 @@ import {DatabaseSync,type StatementSync} from 'node:sqlite';
 import {mkdirSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {captureDeviceKey} from './agent_scope.ts';
 export type HistoryKind='crypto'|'system'|'net';
 export const historyKind=(category:string):HistoryKind=>category==='crypto'?'crypto':category==='net'?'net':'system';
 export const historyScope=(serial:string,pkg:string,kind:HistoryKind)=>JSON.stringify([serial,pkg,kind]);
@@ -25,8 +26,8 @@ export class CaptureHistory {
  /** insideTransaction is reserved for the shared durable event/projection transaction owner. */
  append<T extends Record<string,any>>(records:T[],insideTransaction=false):T[]{
   if(!records.length)return records;const lookup=this.statement('SELECT body FROM history_records WHERE id=?'),insert=this.statement('INSERT INTO history_records VALUES(?,?,?,?,?,?,?)'),scopes=new Map<string,any>(),committed:{record:T;displayId:number;captureGeneration:string}[]=[];let high=this.highWater;
-  if(!insideTransaction)this.db.exec('BEGIN IMMEDIATE');try{for(const record of records){const c:any=record;if(!Number.isSafeInteger(c.id)||c.id<=0)throw new Error('invalid capture id');high=Math.max(high,c.id);const existing=lookup.get(c.id);if(existing){const old=JSON.parse(String(existing.body));if(old.package!==c.package||old.deviceBinding?.serial!==c.deviceBinding?.serial)throw new Error('capture identity collision');committed.push({record,displayId:old.displayId,captureGeneration:old.captureGeneration});continue;}
-   const serial=c.deviceBinding?.serial??'',pkg=c.package??'',kind=historyKind(c.category),key=historyScope(serial,pkg,kind);let scope=scopes.get(key);if(!scope){scope={...this.scope(serial,pkg,kind)};scopes.set(key,scope);}const displayId=scope.next_display++,captureGeneration=String(scope.generation);
+  if(!insideTransaction)this.db.exec('BEGIN IMMEDIATE');try{for(const record of records){const c:any=record;if(!Number.isSafeInteger(c.id)||c.id<=0)throw new Error('invalid capture id');high=Math.max(high,c.id);const existing=lookup.get(c.id);if(existing){const old=JSON.parse(String(existing.body));if(old.package!==c.package||captureDeviceKey(old.deviceBinding)!==captureDeviceKey(c.deviceBinding))throw new Error('capture identity collision');committed.push({record,displayId:old.displayId,captureGeneration:old.captureGeneration});continue;}
+   const serial=captureDeviceKey(c.deviceBinding)??'',pkg=c.package??'',kind=historyKind(c.category),key=historyScope(serial,pkg,kind);let scope=scopes.get(key);if(!scope){scope={...this.scope(serial,pkg,kind)};scopes.set(key,scope);}const displayId=scope.next_display++,captureGeneration=String(scope.generation);
    const search=[c.algo,c.op,c.func,c.javaTarget,c.captureMethodId,c.path,c.preview].filter(Boolean).join(' ').toLowerCase();insert.run(c.id,key,String(c.category??''),Number(c.ts)||0,displayId,search,JSON.stringify({...c,displayId,captureGeneration}));committed.push({record,displayId,captureGeneration});
   }for(const [key,s]of scopes)this.statement('UPDATE history_scopes SET next_display=? WHERE scope=?').run(s.next_display,key);this.statement("UPDATE history_meta SET value=? WHERE key='high_water'").run(high);if(!insideTransaction)this.db.exec('COMMIT');}catch(e){if(!insideTransaction)this.db.exec('ROLLBACK');throw e;}
   // Do not advertise durable display numbers to callers when the transaction rolled back.

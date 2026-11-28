@@ -1,6 +1,6 @@
 import {captureHistoryIfOpen} from './capture_history.ts';
 import {scanJsonlSync,jsonlScanStats,JSONL_MAX_LINE_BYTES,type JsonlLine,type JsonlScanStats} from './jsonl_stream.ts';
-import {captureMatchesScope,deviceRequestScope,type AgentDeviceBinding} from './agent_scope.ts';
+import {captureMatchesScope,deviceRequestScope,captureDeviceKey,captureScopeKey,type AgentDeviceBinding} from './agent_scope.ts';
 // Package-scoped capture log on disk. Agent still only rings+drains; Host owns the durable store.
 // Layout: {dataDir}/packages/<package>/captures.jsonl — one JSON object per line.
 import {
@@ -38,7 +38,7 @@ export interface PersistedCapture {
   captureMethodId?:string; inputBytesPresent?:boolean; inputScope?:string;
 }
 
-function retentionKey(c:{deviceBinding?:Readonly<AgentDeviceBinding>}){return c.deviceBinding?.serial??'legacy-unverified';}
+function retentionKey(c:{deviceBinding?:Readonly<AgentDeviceBinding>}){return captureDeviceKey(c.deviceBinding)??'legacy-unverified';}
 const PKG_RE = /^[a-zA-Z0-9._-]+$/;
 
 // Reject path traversal and junk so a package name never escapes packages/.
@@ -206,7 +206,7 @@ export interface PackageCaptureStat {
 /** Per-package disk stats for the packages/<pkg>/captures.jsonl logs. */
 export function listPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
   const root=join(dataDir,'packages');if(!existsSync(root))return [];
-  const scoped=!!(deviceRequestScope()?.serial||deviceRequestScope()?.package),out:PackageCaptureStat[]=[];
+  const scoped=!!(captureScopeKey()||deviceRequestScope()?.package),out:PackageCaptureStat[]=[];
   for(const name of readdirSync(root)){
     if(!safePackageDirName(name))continue;const path=join(root,name,'captures.jsonl');if(!existsSync(path))continue;
     let bytes=0,lines=0,oldestTs=0,newestTs=0;
@@ -228,13 +228,13 @@ export function listPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
 
 /** Delete one package's captures.jsonl (and its directory if empty). */
 export function clearPackagePersistedCaptures(dataDir: string, pkg: string): string[] {
-  captureHistoryIfOpen(dataDir)?.clearWhere(deviceRequestScope()?.serial,pkg);
+  captureHistoryIfOpen(dataDir)?.clearWhere(captureScopeKey(),pkg);
   const errors: string[] = [];
   const safe = safePackageDirName(pkg);
   if (!safe) return [`包名不正确: ${pkg}`];
   const dir = join(dataDir, 'packages', safe);
   const path = join(dir, 'captures.jsonl');
-  if(deviceRequestScope()?.serial){
+  if(captureScopeKey()){
     // Tombstones preserve other phones, unknown history and malformed rows byte-for-byte.
     if(existsSync(path))try{for(const line of scanJsonlSync(path)){try{const c=JSON.parse(line.text);if(captureMatchesScope({...c,package:c.package||pkg}))markCaptureDeleted(dataDir,pkg,c.id);}catch{}}}catch(e){errors.push((e as Error).message);}
     return errors;
@@ -268,7 +268,7 @@ export function readPackageCapturesJsonl(dataDir: string, pkg: string): string |
   const path = packageCapturesPath(dataDir, pkg);
   if (!path || !existsSync(path)) return null;
   const tooLarge=()=>Object.assign(new Error('Capture text export exceeds 64 MiB; use a paged query or streamed artifact'),{code:'CAPTURE_EXPORT_TOO_LARGE'});
-  if(!deviceRequestScope()?.serial&&!deviceRequestScope()?.package){if(statSync(path).size>JSONL_MAX_LINE_BYTES)throw tooLarge();return readFileSync(path,'utf8');}
+  if(!captureScopeKey()&&!deviceRequestScope()?.package){if(statSync(path).size>JSONL_MAX_LINE_BYTES)throw tooLarge();return readFileSync(path,'utf8');}
   const lines:string[]=[];let bytes=0;
   for(const line of scanJsonlSync(path,{strict:true})){
     let c:any;try{c=JSON.parse(line.text);}catch{continue;}
@@ -280,11 +280,11 @@ export function readPackageCapturesJsonl(dataDir: string, pkg: string): string |
 
 // Drop the entire packages/ tree under dataDir.
 export function clearAllPersistedCaptures(dataDir: string): string[] {
-  captureHistoryIfOpen(dataDir)?.clearWhere(deviceRequestScope()?.serial,deviceRequestScope()?.package);
+  captureHistoryIfOpen(dataDir)?.clearWhere(captureScopeKey(),deviceRequestScope()?.package);
   const errors: string[] = [];
   const root = join(dataDir, 'packages');
   if (!existsSync(root)) return errors;
-  if(deviceRequestScope()?.serial){for(const name of readdirSync(root))if(safePackageDirName(name))errors.push(...clearPackagePersistedCaptures(dataDir,name));return errors;}
+  if(captureScopeKey()){for(const name of readdirSync(root))if(safePackageDirName(name))errors.push(...clearPackagePersistedCaptures(dataDir,name));return errors;}
   try {
     rmSync(root, { recursive: true, force: true });
   } catch (e) {

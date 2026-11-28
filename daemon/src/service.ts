@@ -1,5 +1,5 @@
 import {captureHistory} from './state.ts';
-import {sendRuntimeCommand} from './runtime_gateway.ts';
+import {sendRuntimeCommand,refreshRuntimeSessions} from './runtime_gateway.ts';
 import {RuntimeEventStore,runtimeSourceKey,type RuntimeEvent} from './runtime_event_store.ts';
 import {RuntimeEventReceiver} from './runtime_event_receiver.ts';
 import {callDeviceDataCapability} from './device_data.ts';
@@ -115,6 +115,13 @@ export const pickSid=(sid?:string)=>{
   return selectAgentSession([...sessions.values()])?.sessionId;
 };
 export const sessionForPackage=(pkg:string)=>selectAgentSession([...sessions.values()],{package:pkg})?.sessionId;
+/** Discovery is read-only; it never installs hooks or claims a controller. */
+export async function refreshRuntimeTarget(pkg?:string):Promise<AgentSession[]>{
+  if(legacyDeviceCompatibility())return scopeSessionRows([...sessions.values()]);
+  const rows=await refreshRuntimeSessions(pkg);
+  for(const row of rows)startRuntimeCaptureLoop(row.sessionId);
+  return rows;
+}
 export async function agentCmd(sid: string | undefined, op: string, args: Record<string, unknown> = {}, timeout = 15_000) {
   const s = pickSid(sid); if (!s) throw new Error('no online agent session');
   return sendCmd(s, op, args, timeout);
@@ -1220,7 +1227,7 @@ const unpackSuppressArm = new Set<string>();
  *  until the package hellos again (user restarted the app). Global toggle must not silently
  *  re-arm a just-unpacked SecNeo target. */
 const unpackProtectArm = new Set<string>();
-const armScopeKey=(pkg:string)=>(deviceRequestScope()?.serial??'legacy-unverified')+'\n'+pkg;
+const armScopeKey=(pkg:string)=>(deviceRequestScope()?.serial??deviceRequestScope()?.deviceId??'legacy-unverified')+'\n'+pkg;
 export function suppressCaptureArmForUnpack(pkg: string) {
   if (pkg && pkg !== '?') unpackSuppressArm.add(armScopeKey(pkg));
 }
@@ -1241,7 +1248,7 @@ export function isCaptureArmProtected(pkg: string) {
   return !!pkg && unpackProtectArm.has(armScopeKey(pkg));
 }
 export function listCaptureArmProtected(): string[] {
-  const prefix=(deviceRequestScope()?.serial??'legacy-unverified')+'\n';return [...unpackProtectArm].filter(k=>k.startsWith(prefix)).map(k=>k.slice(prefix.length));
+  const prefix=(deviceRequestScope()?.serial??deviceRequestScope()?.deviceId??'legacy-unverified')+'\n';return [...unpackProtectArm].filter(k=>k.startsWith(prefix)).map(k=>k.slice(prefix.length));
 }
 const CAPTURE_ARM_BLOCKED = '本包脱壳后未装钩，请先重启 App（或 force:true）';
 function captureArmBlockedReason(pkg: string): string | null {

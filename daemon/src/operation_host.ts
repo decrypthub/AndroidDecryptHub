@@ -10,7 +10,8 @@ function scopedCallback(spec:OperationSpec,fn:()=>Promise<any>):()=>Promise<any>
   const target=spec.session?sessions.get(spec.session):undefined;
   if(target)assertSessionScope(target);
   const inherited=deviceRequestScope();
-  const scope=target?.deviceBinding?{...inherited,serial:target.deviceBinding.serial,package:target.package,session:target.sessionId}:{...inherited};
+  const binding=target?.deviceBinding;
+  const scope=binding?{...inherited,...(binding.serial?{serial:binding.serial}:{}),...(binding.kind==='device-runtime'?{deviceId:binding.deviceId,connectionId:binding.connectionId}:{}),package:target.package,session:target.sessionId}:{...inherited};
   return ()=>withDeviceScope(scope,async()=>{if(target&&spec.mode==='write')await verifyAgentBinding(target);return fn();});
 }
 

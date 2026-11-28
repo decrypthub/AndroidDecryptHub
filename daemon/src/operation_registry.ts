@@ -1,5 +1,6 @@
 import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
+import {sessions} from './state.ts';
 export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; connectionOnly?:boolean; securityOnly?:boolean }
 const readTools = new Set([
@@ -33,7 +34,10 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
     const mode:Mode=['list','discover','info','capabilities'].includes(action)?'read':action==='reconcile'?'analysis':action==='call'?deviceMethodMode(args.method):'write';
     return {name,mode,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false)};
   }
-  if(name!=='operations'&&(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan'))throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','this legacy tool has no verified device/LAN route; use devices capabilities, never fall back to ADB');
+  if(name!=='operations'&&(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan')){
+    const target=args.session?sessions.get(args.session):undefined,r=target?.route;
+    if(name!=='process_list'&&(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId))throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','explicit device routing requires a matching authenticated Runtime session');
+  }
   let mode: Mode = readTools.has(name) ? 'read' : analysisTools.has(name) ? 'analysis' : 'write';
   if (Object.hasOwn(readActions,name) && readActions[name].includes(args.action)) mode = 'read';
   if (name === 'settings') mode = args.action === 'get' || args.action === 'maintenance' && args.dryRun !== false ? 'read' : 'write';
@@ -43,8 +47,13 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   if (name === 'memory_restore' && !args.addr) mode = 'read';
   if (name === 'oracle' && args.action==='drop') mode = 'analysis';
   if (name === 'crypto_evidence') mode = ['save','drop'].includes(args.action) ? 'analysis' : 'read';
+  // These old "queries" execute target VM/scan engines. New Runtime conservatively treats
+  // them as controller effects; do not let the old read/analysis label bypass Host P1 fencing.
+  const runtime=args.session?sessions.get(args.session)?.route?.kind==='device-runtime':false;
+  if(runtime&&['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','detect_java','mem_backend','dump_all_dex','trace_digest','jni_field_digest'].includes(name))mode='write';
   return { name, mode, session: args.session,
-    global: ['settings','scope_set','analyze_app','unpack_package'].includes(name) || name === 'trace_session' && args.action==='drop' || name === 'root_watch' && ['prepare','stop'].includes(args.action) && !args.session };
+    global: ['settings','scope_set','analyze_app','unpack_package'].includes(name) || name === 'trace_session' && args.action==='drop' || name === 'root_watch' && ['prepare','stop'].includes(args.action) && !args.session,
+    securityOnly:name==='root_watch'&&args.action==='stop'&&typeof args.id==='string'&&args.id.length>0 };
 }
 const routeTools: Record<string, string> = {
   '/api/scope':'scope_set','/api/analyze-app':'analyze_app','/api/config':'settings','/api/settings/import':'settings',
@@ -68,7 +77,10 @@ export function describeHttp(path: string, method: string, args: Record<string, 
   if(path==='/api/devices')return describeTool('devices',args);
   if(path==='/api/capture/controls')return describeTool('capture_controls',args);
   if(path==='/api/hook-plans')return describeTool('hook_plans',args);
-  if(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan')throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','this legacy route has no verified device/LAN route; no ADB fallback');
+  if(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan'){
+    const r=args.session?sessions.get(args.session)?.route:undefined;
+    if(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId)throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','device/LAN route requires an explicitly matching authenticated runtime session');
+  }
   const alias = routeTools[path];
   if (path === '/api/config' || path === '/api/capture/families') {
     return describeTool('settings', { ...args, action: method === 'POST' ? 'patch' : 'get' });
@@ -77,7 +89,7 @@ export function describeHttp(path: string, method: string, args: Record<string, 
   if (path === '/api/settings/import') return describeTool('settings', { ...args, action: 'patch' });
   if (path === '/api/maintenance' || path === '/api/data/clear') return describeTool('settings', { ...args, action: 'maintenance' });
   if (alias) return describeTool(alias, args);
-  if (readPaths.has(path)) return { name: `http:${path}`, mode: 'read', session: args.session };
+  if (readPaths.has(path)) return { name: `http:${path}`, mode: sessions.get(args.session)?.route?.kind==='device-runtime'&&['/api/memory/search','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/trace/digest'].includes(path)?'write':'read', session: args.session };
   if (method === 'GET' && !['/api/hook/selftest','/api/java/probe','/api/compat/probe','/api/debug/frame_echo'].includes(path)) {
     return { name: `http:${path}`, mode: 'read', session: args.session };
   }

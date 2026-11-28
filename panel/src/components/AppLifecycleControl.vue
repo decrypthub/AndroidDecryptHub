@@ -2,19 +2,19 @@
 import {computed,ref,watch} from 'vue';
 import {PlayOutline,StopOutline} from '@vicons/ionicons5';
 import {appControl,type AppInfo} from '../api';
-import {store,refreshApps,toast} from '../store';
+import {store,refreshApps,toast,selectedStorageKey,matchesSelectedDevice} from '../store';
 const props=defineProps<{serial:string;package:string;app?:AppInfo}>();
 const busy=ref(false),confirmed=ref<{key:string;before:unknown;running:boolean}|null>(null);
-const targetKey=computed(()=>props.serial+'\n'+props.package);
+const targetKey=computed(()=>selectedStorageKey()+'\n'+props.package);
 const running=computed<boolean|null>(()=>{
  if(confirmed.value?.key===targetKey.value&&props.app?.running===confirmed.value.before)return confirmed.value.running;
- if([...store.sessions.values()].some(s=>s.online&&s.package===props.package&&s.deviceBinding?.serial===props.serial))return true;
+ if([...store.sessions.values()].some(s=>s.online&&s.package===props.package&&matchesSelectedDevice(s.deviceBinding)))return true;
  if(props.app?.running==='foreground'||props.app?.running==='background')return true;
  if(props.app?.running==='')return false;
  return null;
 });
-const disabled=computed(()=>busy.value||!props.serial||!props.package||running.value===null);
-const label=computed(()=>!props.serial||!props.package?'先选择设备和应用':running.value===null?'应用运行状态尚未确认':(running.value?'终止 ':'启动 ')+(props.app?.label||props.package));
+const disabled=computed(()=>busy.value||!selectedStorageKey()||!props.package||running.value===null);
+const label=computed(()=>!selectedStorageKey()||!props.package?'先选择设备和应用':running.value===null?'应用运行状态尚未确认':(running.value?'终止 ':'启动 ')+(props.app?.label||props.package));
 watch(()=>targetKey.value+'\n'+String(props.app?.running??'unknown'),()=>{confirmed.value=null;});
 async function toggle(){
  if(disabled.value)return;

@@ -2,6 +2,7 @@
 // Boot + agent-TCP frame decode live here. REST route domains live under src/http/.
 import http from 'node:http';
 import {legacyDeviceCompatibility} from './legacy_device.ts';
+import {getDevices} from './device_host.ts';
 import net from 'node:net';
 import {acceptAgentSocket} from './agent_transport.ts';
 import {UsbAgentRoutes,setUsbAgentRoutes} from './usb_agent_routes.ts';
@@ -112,7 +113,9 @@ httpServer.listen(HTTP_PORT, bindAddress, () => {
 let shuttingDown=false;
 async function shutdown(){if(shuttingDown)return;shuttingDown=true;log('shutting down');
   const timer=setTimeout(()=>process.exit(1),10000);timer.unref();
-  await usbRoutes.closeAll();clearTimeout(timer);process.exit(0);
+  await usbRoutes.closeAll();const cleanup=await getDevices().closeAll();
+  if(cleanup.some(row=>!row.confirmed))log('Device forward cleanup unconfirmed; foreign/replaced mappings were left untouched');
+  clearTimeout(timer);process.exit(cleanup.some(row=>!row.confirmed)?1:0);
 }
 process.on('SIGINT',()=>void shutdown());process.on('SIGTERM',()=>void shutdown());
 
