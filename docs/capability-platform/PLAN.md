@@ -1,6 +1,6 @@
 # ADH 调用方无关能力底座：开发计划
 
-状态：第一阶段M0／M1／M1E已冻结完成。用户于2026-11-28再次授权继续全部后续解耦/迁移；M2～M4现在执行，以M2_M3_CONTRACT.json为后续具体字段/安全语义真源，不把第一阶段当全项目完成。用户决策日期2026-11-28；实施基线1e133d0。本文件是本项目开发入口，契约见CONTRACT.md，责任见TEAM.md，验收见VALIDATION.md；可执行调用与定向命令见QUICKSTART.md，窄事件切片契约见EVENTS.md。它不把历史80项局部通过说成整个能力底座已完成。
+状态（2026-11-28）：M0／M1／M1E为已验收历史；M2～M4本机候选已实现并集成，真机与独立冷体验的限定范围、未测边界见FINAL_ACCEPTANCE.md（冷体验PASS_SCOPED，不等于全产品全场景通过）。交付追溯为CLOSEOUT.md，跨端控制／数据合同以CONTROL.md、DATA.md为准；本页后面的“第一阶段”说明保留为历史边界。M2_M3_CONTRACT.json是较早候选的草案，不再选择运行路径或覆盖当前合同。
 
 ## 目标与边界
 
@@ -12,7 +12,7 @@
                                                 ┘       同一身份/授权/协议
 ```
 
-本轮不开发手机AI或新手机分析界面，不新增冷门Hook，不恢复已移除Native EVP/HMAC/ECDSA预设，不更换现有通信框架，不把TS编排复制进Python。现有CLI继续提供电脑侧stdio MCP；Host常驻核心保留。默认旧Agent/面板行为兼容。
+本轮不开发手机AI或新手机分析界面，不新增冷门Hook，不恢复已移除Native EVP/HMAC/ECDSA预设，不更换现有通信框架，不把TS编排复制进Python。现有CLI继续提供电脑侧stdio MCP；Host常驻核心保留。默认使用协商后的本地控制／独立数据面；旧Agent TCP仅显式兼容模式，失败不回退。
 
 ## 工程判断与分阶段交付
 
@@ -23,11 +23,11 @@
 | M0 | 目标、契约、责任、隔离工作树、验收矩阵 | root | 四份文档落盘，三位负责人确认契约 | 已完成 |
 | M1 | 显式启用的Agent本地只读入口；同一Device服务的本地/远程调用；Host/CLI可达 | runtime/device/host | 生产代码夹具、协议一致性、Android/SO构建、无PC Host真实本地请求＋真实电脑侧请求，所有拒绝分支明确 | 已完成，详见ACCEPTANCE.md |
 | M1E | 独立有界事件观察镜像＋stateless双消费者cursor | runtime/device/host | 两生产源、真实无Host本地事件与CLI相同事件、覆盖/gap/旧POP隔离 | 已完成，详见ACCEPTANCE.md |
-| M2 | 真正Agent级controller lease与Hook/trace写能力 | runtime/device/root | 同本地/远程owner仲裁；旧Host不能绕过；断连/超时unknown不重放；精确撤销，不碰其他owner | 未开工，M1不能冒充此阶段完成 |
-| M3 | 事件数据通道与消费者所有权 | runtime/device/host | 不偷抢共享POP；序号/积压/丢失区间/有界缓存；大数据不塞MCP；独立调用者可读自己事件 | 未开工 |
-| M4 | 现有功能逐项迁移与旧逻辑收敛 | root/host | 能力协商决定路径；无静默权限fallback；旧设备保兼容；Manager只保留当前产品必需连接/授权入口 | 未开工 |
+| M2 | 真正Agent级controller lease与Hook/trace写能力 | runtime/device/root | 同本地/远程owner仲裁；旧Host不能绕过；断连/超时unknown不重放；精确撤销，不碰其他owner | 已集成，最终验收见CLOSEOUT.md |
+| M3 | 事件数据通道与消费者所有权 | runtime/device/host | 不偷抢共享POP；序号/积压/丢失区间/有界缓存；大数据不塞MCP；独立调用者可读自己事件 | 已集成，待最终验收闭环 |
+| M4 | 现有功能逐项迁移与旧逻辑收敛 | root/host | 能力协商决定路径；无静默权限fallback；旧设备保兼容；Manager只保留当前产品必需连接/授权入口 | 已集成，待最终验收闭环 |
 
-本轮“第一阶段”完成条件为M0＋M1＋M1E；M2～M4为后续路线图。M1E仅独立有界观察镜像，不是完整事件传输／存储迁移；Hook/trace写、bulk与持久恢复仍未迁移。全目标不能因M1读调用绿灯就关闭；必须有同一真实事件在无Host本地与电脑侧重读证据。
+历史“第一阶段”完成条件为M0＋M1＋M1E；M2～M4为后续路线图。M1E仅独立有界观察镜像，不是完整事件传输／存储迁移；Hook/trace写、bulk与持久恢复仍未迁移。全目标不能因M1读调用绿灯就关闭；必须有同一真实事件在无Host本地与电脑侧重读证据。
 
 ## 核心不变量
 

@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 接手收尾：真实冷体验状态修复与漏集成补丁承接
+
+- 已从原附件、本机检查点与当前 Git 承接，不重做已完成 M2/M3/M4。主目录六项原文档字节先留存；新修复先在外部副本验证，既有四角色/回滚入口持续扩展，没有换一套交付物。
+- 独立浏览器实测发现并复验：断连后不再保留“采集中”或借用另一在线连接，同机连接显示明确身份；目录读取失败回退成功路径并说明旧内容来源；无运行时权威快照不再误报“未采集”。面板 9 项原始反例 2 过/7 失败→9 过，独立副本回滚再现 7 失败后重施 9 过；生产完整面板 228/228、构建通过。
+- 对账发现复核工作树 `21aa084` 的默认设备重连修复漏入主线，本次准确承接 `reconnectDevice` 的显式 legacy 围栏，不覆盖其他源码。12 项先 10 过/2 失败→12 过，副本回滚同样复现并重新施加；最终 Host 1070/1070、typecheck 通过。
+- 原 SQLite 657127 行缺失/变化 0、51 个备份共 6498926547 字节原 SHA 与 JSONL 前缀保全；原 unknown 操作不洗白。自有 Demo 真实断连/重连观察与已到期 controller 恢复分别留证，不把 UI 状态当物理执行证明。
+- 详细范围、已验证与未测分离见 `docs/capability-platform/FINAL_ACCEPTANCE.md`；最终运行代码对齐、冷体验补验与四角色封账以本机累计 `RESULT.json` 为准。本轮不自动公开发布或上传 PyPI。
+
 ## 2026-11-28 Runtime 生命周期围栏收口（Java 在途回调双检与 Broker 静默退出活性收敛）
 
 - Java 采集许可世代双检（`agent/src/hook/java_crypto.h`、`java_crypto.cpp`、`agent/src/capture/capture.c`、`agent/src/hook/java_lsplant.cpp`）：为 Java 采集增加无锁单调递增世代与 `AdhJavaCapturePermit` 快照，`report_java_capture` 在入口与出版前（`events_java` 锁内分配序号前及兼容环 `g_jcaps` 入队前）双检 `epoch + generation + observing + controller_epoch_active`；手动 Java Hook 的 `adh_java_hook_native_report` 同步增加槽位 `active + controller_epoch + generation` 校验，阻断跨 `stop/start`、租约过期、换 owner 或 Broker 退出后的在途 JNI 回调写入陈旧事件。

@@ -2,9 +2,9 @@
 
 Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一个轻量程序注入到你勾选的应用里，观察这个应用在运行时做了什么：网络、加密、Java 方法、native 函数、内存和 DEX。重的分析放在电脑上，不放进目标应用。
 
-细粒度 Hook 方案由 MCP `hook_plans` 与 Python CLI `adh call/run hook_plans` 提交，共用同一执行层，分别报告保存、暂存与实际安装的状态。任务工作台只显示已提交的任务。迁移与兼容边界见 [P5_HOOK_PLANS.md](docs/P5_HOOK_PLANS.md)。
+**2.0.0 分层**：Agent 提供 Hook／逆向能力，Device 服务负责认证、路由和有界传输；电脑 Host 负责编排、日志持久化和分析。面板与 CLI/MCP 共用 Host，可信手机 SDK 也能独立调用相同 Device 能力。手机不提供 MCP，也不运行日志分析数据库。入口见[当前迁移表](docs/capability-platform/MIGRATION.md)、[调用示例](docs/capability-platform/QUICKSTART.md)和[最终验收范围](docs/capability-platform/FINAL_ACCEPTANCE.md)。
 
-P5 后续已完成真实 Android 独立沙盒验收，并在正式 Zygisk 回调/companion/post-specialize 的隔离命名空间中完成七族代表性捕获、全部禁用、LAN 授权撤销及 UID/Agent/过期等拒绝，共15/15。详见[正式链验收与未验证边界](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md)；默认模块/Manager/生产 RootDaemon 的部署升级仍待验证。
+常用 Hook 在电脑设置中按功能／方法两级控制；自定义方案由 MCP `hook_plans` 与 Python CLI `adh call/run hook_plans` 提交，共用执行层，分别报告保存与实际安装。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md)是历史切片，不代替当前 2.0.0 验收。
 
 ## 能做什么
 
@@ -21,7 +21,7 @@ P5 后续已完成真实 Android 独立沙盒验收，并在正式 Zygisk 回调
 | `java.security.MessageDigest` | `digest`。例如 MD5、SHA-256 |
 | `java.security.Signature` | `initSign`、`initVerify`、`sign`、`verify`。例如 SHA256withRSA |
 
-每条记录按接口能力包含算法名、操作、密钥、IV、输入和输出。方案中的 family 控制后续 native 捕获安装资格；Manager 保留旧配置快照和缓存撤销入口，编辑方案在 Host 完成。Java 原语的覆盖边界以工具返回和实际事件为准。
+每条记录按接口能力包含算法名、操作、密钥、IV、输入和输出。Manager 仅负责连接／授权、APP 注入范围与模块维护，不再编辑算法策略。方法是否支持、是否实际安装，以目录、安装回执和事件为准。
 
 这些情况记不到，或只能记到一部分：
 
@@ -29,7 +29,7 @@ P5 后续已完成真实 Android 独立沙盒验收，并在正式 Zygisk 回调
 - 结果写进调用方自己缓冲区的重载，输入还在，输出不在。
 - 密钥放在 Android Keystore 里时，`getEncoded()` 为空，密钥字段就是空的。
 - `Cipher.wrap` / `unwrap`、密钥协商、PBKDF2 / HKDF 没有钩。
-- 应用自己实现的算法，以及直接调用 `libcrypto` 的路径，不走上面这四个接口。native OpenSSL / BoringSSL 要在电脑上开始采集才会装。
+- 应用自己实现的算法，以及直接调用 `libcrypto` 的路径，不走上面四个 Java 接口。冷门 Native EVP 算法预设已移除；通用 Native 逆向能力仍可通过明确的 Hook 方案使用，不能把它当成自动算法覆盖。
 
 **继续往下看实现。** 同一个注入进程里还可以：
 
@@ -55,6 +55,8 @@ P5 后续已完成真实 Android 独立沙盒验收，并在正式 Zygisk 回调
 ### 2. 确认设备连接
 
 在电脑上运行以下命令启动配套 Host ADH Daemon。
+
+新版默认使用认证 Device RPC；Agent 的本地控制和独立数据通道由 Device 服务路由，不默认监听旧 Agent TCP，也不自动配置 `adb reverse`。首次连接、重新连接和目标选择是明确操作；连接失败不会静默换手机、换旧通道或重放写入。
 
 ```bash
 cd daemon
