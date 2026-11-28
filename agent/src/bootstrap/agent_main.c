@@ -100,7 +100,7 @@ static void do_start(void) {
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     // Caller-neutral control/bulk startup is independent of Host availability.
     // Only kernel-authenticated root broker peers can connect.
-    if (adh_runtime_local_start() != 0) LOGE("local runtime failed closed");
+    if (adh_runtime_local_bootstrap() != 0) LOGE("local runtime bootstrap failed closed (see startup stage/errno)");
 #endif
     // Optional bootstrap hook: registrations that happen before the host's first command are the
     // interesting ones on a hardened target (they name the VM's native entry points). Off by

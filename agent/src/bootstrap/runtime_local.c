@@ -1,5 +1,5 @@
-// Explicitly opted-in, trusted-root, read-only Agent control transport.
-// The legacy Host keeps its existing command schemas and capture consumer.
+// Trusted-root caller-neutral Agent control/bulk transport.
+// Startup publishes only a kernel-verified process generation, never a nice_name.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -34,11 +34,12 @@
 static const char *const READ_OPS[] = {
     "ping", "maps", "read", "list_dir", "read_file"
 };
-static struct {
+struct LocalIdentity {
     pid_t pid;
     uid_t uid;
     char ticks[24], instance[33], package[512], process[512], socket_name[108],bulk_name[108];
-} g_identity;
+};
+static struct LocalIdentity g_identity;
 static pthread_mutex_t g_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_started;
 static int g_active;
@@ -46,7 +47,26 @@ static pthread_mutex_t g_connection_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_connection_done;
 static int g_connection_ready;
 static int g_bulk_active;
-static int start_bulk_listener(void);
+static int make_bulk_listener(const struct LocalIdentity*,const char**);
+static int g_start_terminal,g_start_transient,g_bootstrap_requested;
+static struct AdhRuntimeLocalStartup g_start_status;
+static pid_t g_start_pid;
+static char g_start_ticks[24],g_start_expected[512];
+static int g_start_identity_bound;
+static long long g_bootstrap_deadline;
+static long long startup_ms(void);
+static void startup_state_locked(int state,const char*stage,int error) {
+    int changed=g_start_status.state!=state||g_start_status.error!=error||strcmp(g_start_status.stage,stage);
+    g_start_status.state=state;g_start_status.error=error;
+    snprintf(g_start_status.stage,sizeof(g_start_status.stage),"%s",stage);
+    if(changed)LOGI("local runtime startup stage=%s errno=%d state=%d attempt=%u",stage,error,state,g_start_status.attempts);
+}
+int adh_runtime_local_startup_status(struct AdhRuntimeLocalStartup*out) {
+    if(!out)return -1;pthread_mutex_lock(&g_start_lock);*out=g_start_status;pthread_mutex_unlock(&g_start_lock);return 0;
+}
+static int listener_published(void) {
+    pthread_mutex_lock(&g_start_lock);int ready=g_started;pthread_mutex_unlock(&g_start_lock);return ready;
+}
 static void connection_release(void) {
     pthread_mutex_lock(&g_connection_lock);
     if(g_active>0)g_active--; pthread_cond_broadcast(&g_connection_done);
@@ -508,6 +528,7 @@ static void *bulk_serve(void *arg) {
 }
 static void *bulk_accept(void *arg) {
     int listener=(int)(intptr_t)arg;
+    if(!listener_published()){close(listener);return NULL;}
     for(;;){int fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(fd<0){if(errno==EINTR)continue;break;}
         struct ucred peer;socklen_t length=sizeof(peer);int old=__atomic_load_n(&g_bulk_active,__ATOMIC_RELAXED),claimed=0;
         if(!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length)&&length==sizeof(peer)&&peer.uid==0&&peer.pid>0)
@@ -516,18 +537,20 @@ static void *bulk_accept(void *arg) {
         if(pthread_create(&thread,NULL,bulk_serve,(void*)(intptr_t)fd)){close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);}else pthread_detach(thread);
     }close(listener);return NULL;
 }
-static int start_bulk_listener(void) {
+static int make_bulk_listener(const struct LocalIdentity*identity,const char**stage) {
     struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;
-    int n=snprintf(g_identity.bulk_name,sizeof(g_identity.bulk_name),"adh.bulk.%d.%s",(int)g_identity.pid,g_identity.ticks);
-    if(n<1||(size_t)n>=sizeof(g_identity.bulk_name))return -1;
-    memcpy(address.sun_path+1,g_identity.bulk_name,(size_t)n);
-    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    size_t n=strlen(identity->bulk_name);
+    if(!n||n+1>sizeof(address.sun_path)){*stage="bulk-name";errno=ENAMETOOLONG;return -1;}
+    memcpy(address.sun_path+1,identity->bulk_name,n);
+    *stage="bulk-socket";int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     if(listener<0)return -1;
-    if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+n))||listen(listener,4)){close(listener);return -1;}
-    pthread_t thread;if(pthread_create(&thread,NULL,bulk_accept,(void*)(intptr_t)listener)){close(listener);return -1;}pthread_detach(thread);return 0;
+    *stage="bulk-bind";
+    if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+n))){int error=errno;close(listener);errno=error;return -1;}
+    return listener;
 }
 static void *accept_connections(void *arg) {
     int listener = (int)(intptr_t)arg;
+    if(!listener_published()){close(listener);return NULL;}
     for (;;) {
         int fd = accept4(listener,NULL,NULL,SOCK_CLOEXEC);
         if (fd < 0) { if (errno == EINTR) continue; break; }
@@ -553,63 +576,140 @@ int adh_runtime_local_socket_name(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 static int read_local_process(char *out, size_t cap) {
-    // Handover package/nice_name is not the kernel's process identity. Read the
-    // real argv[0], and refuse failure/empty/truncation rather than inventing a
-    // process name (the legacy read_cmdline helper intentionally has a fallback).
+    // 1=complete kernel argv[0], 0=not ready yet, -1=unavailable/oversized.
+    // A handover/nice_name is comparison input, never an identity substitute.
     int fd=open("/proc/self/cmdline",O_RDONLY|O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n;
-    do { n=read(fd,out,cap); } while (n < 0 && errno == EINTR);
-    close(fd);
-    return n > 0 && out[0] && memchr(out,0,(size_t)n) != NULL;
+    if(fd<0)return -1;
+    ssize_t n;do{n=read(fd,out,cap);}while(n<0&&errno==EINTR);
+    int error=errno;close(fd);errno=error;
+    if(n<0)return -1;
+    if(!n||!out[0]){errno=EAGAIN;return 0;}
+    if(!memchr(out,0,(size_t)n)){errno=ENAMETOOLONG;return -1;}
+    return 1;
 }
 int adh_runtime_local_start(void) {
     pthread_mutex_lock(&g_start_lock);
-    if (g_started) { pthread_mutex_unlock(&g_start_lock); return 0; }
-    int listener = -1, random_fd = -1, rc = -1;
-    unsigned char random[16];
-    g_identity.pid = getpid(); g_identity.uid = getuid();
-    if (!adh_self_starttime_ticks(g_identity.ticks,sizeof(g_identity.ticks)) ||
-        adh_runtime_local_socket_name(g_identity.socket_name,sizeof(g_identity.socket_name))) goto done;
-    random_fd = open("/dev/urandom",O_RDONLY|O_CLOEXEC);
-    if (random_fd < 0 || read_full(random_fd,random,sizeof(random))) goto done;
-    for (size_t i = 0; i < sizeof(random); i++) snprintf(g_identity.instance+i*2,3,"%02x",random[i]);
-    if (!read_local_process(g_identity.process,sizeof(g_identity.process))) goto done;
-    snprintf(g_identity.package,sizeof(g_identity.package),"%s",g_identity.process);
-    char *colon = strchr(g_identity.package,':'); if (colon) *colon = 0;
-    if (!g_identity.package[0]) goto done;
-    if (g_package[0]) {
-        // Existing Zygisk passes nice_name (possibly "pkg:remote"); the Demo
-        // self-loader passes just "pkg". Both must agree with the actual process.
-        if (!memchr(g_package,0,sizeof(g_package))) goto done;
-        if (strchr(g_package,':')) {
-            if (strcmp(g_package,g_identity.process)) goto done;
-        } else if (strcmp(g_package,g_identity.package)) goto done;
+    if(g_started){pthread_mutex_unlock(&g_start_lock);return 0;}
+    if(g_start_terminal){errno=g_start_status.error;pthread_mutex_unlock(&g_start_lock);return -1;}
+    ++g_start_status.attempts;g_start_transient=0;
+    int listener=-1,bulk=-1,random_fd=-1,rc=-1,error=0,timed_out=0;
+    const char*stage="identity-stat";struct LocalIdentity identity={0};
+    unsigned char random[16];char verify_ticks[24],verify_process[512];
+    identity.pid=getpid();identity.uid=getuid();errno=0;
+    if(!adh_self_starttime_ticks(identity.ticks,sizeof(identity.ticks)))goto done;
+    if(!g_start_identity_bound) {
+        stage="identity-handover";
+        if(!memchr(g_package,0,sizeof(g_package))){errno=ENAMETOOLONG;goto done;}
+        g_start_pid=identity.pid;snprintf(g_start_ticks,sizeof(g_start_ticks),"%s",identity.ticks);
+        snprintf(g_start_expected,sizeof(g_start_expected),"%s",g_package);g_start_identity_bound=1;
     }
-    if (!g_connection_ready) {
-        pthread_condattr_t attr;
-        if (pthread_condattr_init(&attr)) goto done;
-        int error=pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
-        if (!error) error=pthread_cond_init(&g_connection_done,&attr);
-        pthread_condattr_destroy(&attr);
-        if (error) goto done;
+    stage="identity-generation";
+    if(identity.pid!=g_start_pid||strcmp(identity.ticks,g_start_ticks)){errno=ESTALE;goto done;}
+    if(identity.uid!=geteuid()){g_start_transient=1;errno=EAGAIN;goto done;}
+    stage="identity-cmdline";int process=read_local_process(identity.process,sizeof(identity.process));
+    if(process<=0){g_start_transient=process==0;goto done;}
+    snprintf(identity.package,sizeof(identity.package),"%s",identity.process);
+    char*colon=strchr(identity.package,':');if(colon)*colon=0;
+    stage="identity-handover";
+    if(!identity.package[0]){errno=EINVAL;goto done;}
+    if(g_start_expected[0]&&strcmp(g_start_expected,strchr(g_start_expected,':')?identity.process:identity.package)) {
+        g_start_transient=1;errno=EAGAIN;goto done;
+    }
+    stage="identity-generation";
+    if(getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
+       !adh_self_starttime_ticks(verify_ticks,sizeof(verify_ticks))||strcmp(verify_ticks,identity.ticks)||
+       read_local_process(verify_process,sizeof(verify_process))!=1||strcmp(verify_process,identity.process)) {
+        g_start_transient=1;errno=EAGAIN;goto done;
+    }
+    stage="identity-name";
+    int name=snprintf(identity.socket_name,sizeof(identity.socket_name),"adh.runtime.%d.%s",(int)identity.pid,identity.ticks);
+    int bulk_name=snprintf(identity.bulk_name,sizeof(identity.bulk_name),"adh.bulk.%d.%s",(int)identity.pid,identity.ticks);
+    if(name<1||(size_t)name>=sizeof(identity.socket_name)||bulk_name<1||(size_t)bulk_name>=sizeof(identity.bulk_name)){errno=ENAMETOOLONG;goto done;}
+    // No randomness, socket or source state is touched during identity retries.
+    stage="random-open";random_fd=open("/dev/urandom",O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if(random_fd<0)goto done;
+    stage="random-read";if(read_full(random_fd,random,sizeof(random)))goto done;
+    close(random_fd);random_fd=-1;
+    for(size_t i=0;i<sizeof(random);i++)snprintf(identity.instance+i*2,3,"%02x",random[i]);
+    if(!g_connection_ready) {
+        stage="connection-condition";pthread_condattr_t attr;
+        error=pthread_condattr_init(&attr);if(error){errno=error;goto done;}
+        error=pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
+        if(!error)error=pthread_cond_init(&g_connection_done,&attr);
+        pthread_condattr_destroy(&attr);if(error){errno=error;goto done;}
         g_connection_ready=1;
     }
-    struct sockaddr_un address; memset(&address,0,sizeof(address));
-    address.sun_family = AF_UNIX;
-    size_t length = strlen(g_identity.socket_name);
-    if (length + 1 > sizeof(address.sun_path)) goto done;
-    memcpy(address.sun_path+1,g_identity.socket_name,length);
-    listener = socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
-    if (listener < 0 || bind(listener,(struct sockaddr *)&address,
-        (socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+length)) || listen(listener,1)) goto done;
-    if(start_bulk_listener())goto done;
-    pthread_t thread;
-    if (pthread_create(&thread,NULL,accept_connections,(void *)(intptr_t)listener)) goto done;
-    pthread_detach(thread); listener = -1; g_started = 1; rc = 0;
+    struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;
+    size_t length=strlen(identity.socket_name);memcpy(address.sun_path+1,identity.socket_name,length);
+    stage="control-socket";listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)goto done;
+    stage="control-bind";if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+length)))goto done;
+    bulk=make_bulk_listener(&identity,&stage);if(bulk<0)goto done;
+    // Recheck the real kernel identity immediately before publishing either listener.
+    stage="identity-publish";
+    if(getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
+       !adh_self_starttime_ticks(verify_ticks,sizeof(verify_ticks))||strcmp(verify_ticks,identity.ticks)||
+       read_local_process(verify_process,sizeof(verify_process))!=1||strcmp(verify_process,identity.process)) {
+        g_start_transient=1;errno=EAGAIN;goto done;
+    }
+    if(g_bootstrap_requested&&startup_ms()>=g_bootstrap_deadline){timed_out=1;stage="identity-timeout";errno=ETIMEDOUT;goto done;}
+    stage="control-listen";if(listen(listener,ADH_RUNTIME_LOCAL_MAX_CONNECTIONS))goto done;
+    stage="bulk-listen";if(listen(bulk,4))goto done;
+    g_identity=identity;
+    // Both threads wait on g_start_lock. A partial thread-creation failure closes
+    // its unpublished sockets; no hello can expose a half-initialized generation.
+    pthread_t thread;stage="control-thread";error=pthread_create(&thread,NULL,accept_connections,(void*)(intptr_t)listener);
+    if(error){errno=error;goto done;}pthread_detach(thread);listener=-1;
+    stage="bulk-thread";error=pthread_create(&thread,NULL,bulk_accept,(void*)(intptr_t)bulk);
+    if(error){errno=error;goto done;}pthread_detach(thread);bulk=-1;
+    g_started=1;rc=0;startup_state_locked(ADH_RUNTIME_START_READY,"ready",0);
 done:
-    if (listener >= 0) close(listener);
-    if (random_fd >= 0) close(random_fd);
-    pthread_mutex_unlock(&g_start_lock);
-    return rc;
+    error=errno;
+    if(listener>=0)close(listener);if(bulk>=0)close(bulk);if(random_fd>=0)close(random_fd);
+    if(rc) {
+        if(!error)error=EIO;
+        if(!g_start_transient)g_start_terminal=1;
+        startup_state_locked(timed_out?ADH_RUNTIME_START_TIMEOUT:g_start_transient?ADH_RUNTIME_START_WAITING:ADH_RUNTIME_START_FATAL,stage,error);
+    }
+    pthread_mutex_unlock(&g_start_lock);errno=error;return rc;
+}
+static long long startup_ms(void) {
+    struct timespec now;if(clock_gettime(CLOCK_MONOTONIC,&now))return -1;
+    return (long long)now.tv_sec*1000+now.tv_nsec/1000000;
+}
+static void *deferred_start(void*unused) {
+    (void)unused;
+    for(;;) {
+        pthread_mutex_lock(&g_start_lock);
+        if(g_started||g_start_terminal){g_start_status.worker_active=0;pthread_mutex_unlock(&g_start_lock);return NULL;}
+        long long deadline=g_bootstrap_deadline;
+        pthread_mutex_unlock(&g_start_lock);
+        long long now=startup_ms();
+        if(now<0||now>=deadline) {
+            pthread_mutex_lock(&g_start_lock);g_start_terminal=1;g_start_transient=0;
+            startup_state_locked(ADH_RUNTIME_START_TIMEOUT,"identity-timeout",ETIMEDOUT);
+            g_start_status.worker_active=0;pthread_mutex_unlock(&g_start_lock);return NULL;
+        }
+        int rc=adh_runtime_local_start();pthread_mutex_lock(&g_start_lock);
+        int retry=rc&&g_start_transient&&!g_start_terminal;
+        if(!retry)g_start_status.worker_active=0;
+        pthread_mutex_unlock(&g_start_lock);if(!retry)return NULL;
+        long long left=deadline-startup_ms();if(left<=0)continue;
+        struct timespec pause={0,(long)(left<100?left:100)*1000000};
+        while(nanosleep(&pause,&pause)&&errno==EINTR){}
+    }
+}
+int adh_runtime_local_bootstrap(void) {
+    pthread_mutex_lock(&g_start_lock);
+    if(g_started){pthread_mutex_unlock(&g_start_lock);return 0;}
+    if(g_start_terminal){pthread_mutex_unlock(&g_start_lock);return -1;}
+    if(g_bootstrap_requested){pthread_mutex_unlock(&g_start_lock);return 0;}
+    long long begin=startup_ms();
+    if(begin<0){g_start_terminal=1;startup_state_locked(ADH_RUNTIME_START_FATAL,"bootstrap-clock",errno?errno:EIO);pthread_mutex_unlock(&g_start_lock);return -1;}
+    g_bootstrap_deadline=begin+10000;
+    g_bootstrap_requested=1;g_start_status.worker_active=1;
+    startup_state_locked(ADH_RUNTIME_START_WAITING,"queued",0);
+    pthread_attr_t attr;int error=pthread_attr_init(&attr);
+    if(!error){error=pthread_attr_setstacksize(&attr,256*1024);if(!error){pthread_t thread;error=pthread_create(&thread,&attr,deferred_start,NULL);if(!error){pthread_detach(thread);++g_start_status.workers_created;}}pthread_attr_destroy(&attr);}
+    if(error){g_start_terminal=1;g_start_status.worker_active=0;startup_state_locked(ADH_RUNTIME_START_FATAL,"bootstrap-thread",error);}
+    pthread_mutex_unlock(&g_start_lock);return error?-1:0;
 }

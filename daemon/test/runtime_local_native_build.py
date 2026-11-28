@@ -92,8 +92,9 @@ for name in sorted(missing):
     stub+=f'void {name}(void) {{ fputs("UNEXPECTED fixture dependency {name}\\n",stderr); abort(); }}\n'
 (out/'unexercised.c').write_text(stub)
 exe = out/'fixture'
+startup_wrap=['-Wl,--wrap=open'] if fixture.name == 'runtime_startup_native_fixture.c' else []
 run([cc,*flags,'-c',str(out/'unexercised.c'),'-o',str(out/'stubs.o')],timeout=30)
-run([os.environ.get('CXX','c++') if controller else cc,*sanitizer,str(fixture_object),str(out/'stubs.o'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-Wl,--wrap=adh_command_dispatch','-o',str(exe)],timeout=30)
+run([os.environ.get('CXX','c++') if controller else cc,*sanitizer,str(fixture_object),str(out/'stubs.o'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-Wl,--wrap=adh_command_dispatch',*startup_wrap,'-o',str(exe)],timeout=30)
 modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race','events-utf8','events-text','handoff-fast']
 cases = {}
 with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as data:
