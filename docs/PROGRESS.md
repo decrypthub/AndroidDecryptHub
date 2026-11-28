@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 最终复核：保留真实 SQLITE_FULL 诊断
+
+- 通过 SQLite 页配额实际触发 `SQLITE_FULL`，不填满系统磁盘。旧捕获 archive／Runtime event 事务在 SQLite 已自动回滚后再次执行 ROLLBACK，原 errcode=13 被掩盖为 errcode=1「no transaction is active」。
+- 四处异常清理仅在 `db.isTransaction` 时 rollback，保留真实失败；不改变 FULL/WAL、cursor／投影原子性或失败不发布约束。两条新增真实配额回归先红后绿，相关 13 项通过及 typecheck 通过；清除配额后同一只读数据页可继续提交。
+
 ## 2026-11-28 最终复核：公开 MCP 契约与 M2/M3 对齐
 
 - `devices` 描述不再全局声明 M1 禁写；按每条 Agent 实际广告区分 M1 安全读、M2 controller／受控调用、M3 独立 DATA 与 ticket，不广告隐式重试／ADB 回退。

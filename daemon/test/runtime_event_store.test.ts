@@ -24,6 +24,26 @@ test('event rows, capture projections and committed cursor are atomic; duplicate
 test('a failed disk transaction leaves no event, projection, high-water or cursor to acknowledge',()=>{
   const f=fixture();try{assert.throws(()=>f.store.commit(target,page(),project,()=>{throw Error('injected disk commit failure');}),/injected/);assert.equal(f.store.cursor(target),'0');assert.equal(f.history.highWater,0);assert.equal(f.history.find(1),null);assert.equal(f.store.commit(target,page(),project).inserted,2);}finally{f.close();}
 });
+
+test('real SQLITE_FULL preserves the original storage error after SQLite auto-rolls back, without publishing or advancing a cursor',async()=>{
+  const f=fixture();let published=0;const value=page();value.records[0].payload.hex='61'.repeat(12000);
+  const receiver=new RuntimeEventReceiver({target,store:f.store,read:async()=>({target,response:value}),project,publish:rows=>{published+=rows.length;}});
+  try{
+    const pages=Number(f.history.db.prepare('PRAGMA page_count').get()!.page_count);f.history.db.exec('PRAGMA max_page_count='+pages);
+    await assert.rejects(()=>receiver.poll(),(e:any)=>e.code==='ERR_SQLITE_ERROR'&&e.errcode===13&&/full/i.test(e.message));
+    assert.equal(f.history.db.isTransaction,false);assert.equal(f.store.cursor(target),'0');assert.equal(f.history.highWater,0);assert.equal(published,0);assert.equal(receiver.health.state,'failed');
+    f.history.db.exec('PRAGMA max_page_count=100000');await receiver.poll();assert.equal(f.store.cursor(target),'2');assert.equal(published,2);
+  }finally{receiver.close();f.close();}
+});
+
+test('direct history appends also retain SQLITE_FULL rather than replacing it with a spurious rollback error',()=>{
+  const f=fixture();try{
+    const pages=Number(f.history.db.prepare('PRAGMA page_count').get()!.page_count);f.history.db.exec('PRAGMA max_page_count='+pages);
+    assert.throws(()=>f.history.append([{id:1,package:target.package,category:'crypto',ts:1,hex:'61'.repeat(12000)}]),(e:any)=>e.code==='ERR_SQLITE_ERROR'&&e.errcode===13);
+    assert.equal(f.history.db.isTransaction,false);assert.equal(f.history.highWater,0);assert.equal(f.history.find(1),null);
+    f.history.db.exec('PRAGMA max_page_count=100000');f.history.append([{id:1,package:target.package,category:'crypto',ts:1}]);assert.equal(f.history.highWater,1);
+  }finally{f.close();}
+});
 test('uint64 strings, exact gaps and new Agent generations are independent, without JS number rounding',()=>{
   const f=fixture();try{
     const high='9007199254740994',p=page('0',high);p.records=[{seq:high,kind:'native',payload:{func:'read'}}];p.gaps=[{fromSeq:'1',toSeq:'9007199254740993',reason:'not-retained'}];p.oldestSeq=high;

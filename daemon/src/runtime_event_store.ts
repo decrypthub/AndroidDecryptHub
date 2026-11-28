@@ -63,6 +63,6 @@ export class RuntimeEventStore {
       }
       if(!duplicate){for(const gap of page.gaps)this.addGap.run(source,gap.fromSeq,gap.toSeq,gap.reason);this.advance.run(page.nextSeq,page.headSeq,Date.now(),source);}
       beforeCommit?.();db.exec('COMMIT');return {cursor:duplicate?current:page.nextSeq,captures,inserted,duplicate};
-    }catch(error){db.exec('ROLLBACK');throw error;}
+    }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
 }
