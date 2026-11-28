@@ -547,7 +547,15 @@ export function artifactStats() {
   for (const m of dumps.values()) bytes += Number(m.size) || 0;
   return { count: dumps.size, bytes, maxBytes: settings.artifacts.maxBytes, maxAgeDays: settings.artifacts.maxAgeDays };
 }
-export function configStats() { return { captures: captures.length, dumps: dumps.size, events: events.length, on: captureTimers.size > 0, agents: sessions.size, capture: captureHealth(), artifacts: artifactStats() }; }
+/** Compatibility counters describe the retired shared POP receiver, not Runtime hook state.
+ * A durable journal cursor proves receipt only; actual hooks must be read back separately. */
+export const captureStatusSemantics = Object.freeze({
+  on: { source: 'legacy-pop-timer', deprecatedFor: 'device-runtime', authoritativeForRuntime: false },
+  counters: { source: 'legacy-pop-capStats', deprecatedFor: 'device-runtime', fields: ['seq', 'emitted', 'dropped', 'jdropped', 'backlog', 'sessions', 'liveSessions'] },
+  runtime: { source: 'independent-events-journal', field: 'runtime', authoritativeForCaptureState: false },
+  captureState: { source: 'capture_controls', action: 'get', endpoint: '/api/capture/controls', fields: 'runtime.methods: Java active / Native ownedSlots' },
+});
+export function configStats() { return { captures: captures.length, dumps: dumps.size, events: events.length, on: captureTimers.size > 0, captureStatus: captureStatusSemantics, agents: sessions.size, capture: captureHealth(), artifacts: artifactStats() }; }
 // Which crypto family a capture belongs to for the legacy Host filter.
 export function familyOf(algo: string): 'tls' | 'asymmetric' | 'hmac' | 'digest' | 'symmetric' | 'aead' {
   if (/TLS/.test(algo)) return 'tls';
@@ -893,6 +901,8 @@ export function captureHealth() {
   const runtime=[...sessions.values()].filter(s=>s.dataHealth&&captureMatchesScope(s)).map(s=>({sessionId:s.sessionId,package:s.package,deviceId:s.route?.kind==='device-runtime'?s.route.target.deviceId:undefined,...s.dataHealth}));
   complete=complete&&runtime.every(r=>r.gaps===0&&!['failed','backpressure'].includes(r.state));
   return { seq, emitted, dropped, jdropped, backlog, complete, accountedFor,runtime,
+    captureStatus: captureStatusSemantics,
+    runtimeSessions: runtime.length, runtimeLiveSessions: runtime.filter(r=>liveIds.has(r.sessionId)).length,
     unaccounted: Math.max(0, seq - accountedFor), agentLost, daemonLost,
     agentResidual, staleSessions, staleResidual, sessions: capStats.size, liveSessions: capStats.size - staleSessions,
     baseline: { seq: baseSeq, dropped: baseDropped },

@@ -40,6 +40,14 @@ export function setupComponent(file, props = {}, bindings = {}) {
   if(file==='CapturePanel.vue'&&bindings.store){bindings.store.devices??=[];bindings.store.selectedDeviceKey??='';}
   const timeline=readFileSync(join(panel,'src/log_timeline.ts'),'utf8');const cache=readFileSync(join(panel,'src/log_cache.ts'),'utf8');
   if(bindings.window)bindings.window={addEventListener:()=>{},removeEventListener:()=>{},...bindings.window};
+  // Imports are intentionally stripped by this setup harness. Keep the real store helper
+  // contracts available for both authenticated Runtime fixtures and older serial fixtures.
+  const selectedIdentity=()=>{
+    const store=bindings.store??{},device=store.devices?.find(d=>d.key===store.selectedDeviceKey);
+    return device?{serial:device.serial||undefined,deviceId:device.deviceId,connectionId:device.connectionId}:{serial:String(store.selectedDeviceKey??'').replace(/^usb:/,'')||undefined};
+  };
+  const selectedStorageKey=()=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId??target.serial??'';};
+  const matchesSelectedDevice=binding=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===target.deviceId:!!target.serial&&binding?.serial===target.serial;};
   const context = {
     ...evaluate(timeline,{}),...evaluate(cache,{}),
     ...Vue,
@@ -48,6 +56,7 @@ export function setupComponent(file, props = {}, bindings = {}) {
     onMounted:() => {}, onUnmounted:() => {},
     window:{setTimeout:() => 0,setInterval:() => 0},
     document:{getElementById:() => null},
+    selectedIdentity,selectedStorageKey,matchesSelectedDevice,
     ...bindings,
   };
   const scope = Vue.effectScope();
