@@ -5,12 +5,14 @@ import {mkdtempSync,readFileSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Duplex} from 'node:stream';
+import http from 'node:http';
 import {Devices} from '../src/devices.ts';
 import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device.ts';
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController,readRuntimeOwnedBulk} from '../src/runtime_gateway.ts';
-import {sendCmd,dumpRegion,downloadRuntimeFile,recordRuntimeTrace} from '../src/service.ts';
+import {sendCmd,dumpRegion,downloadRuntimeFile,recordRuntimeTrace,inventoryUnpack,runUnpackBundle} from '../src/service.ts';
+import {handleHttp} from '../src/http/router.ts';
 import {sessions,dumps,DATA_DIR} from '../src/state.ts';
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 import {describeHttp} from '../src/operation_registry.ts';
@@ -26,7 +28,7 @@ test('production memory/file/trace workflows stream independent bulk to verified
   const expectedHash=createHash('sha256').update(bytes).digest('hex'),transferId='b'.repeat(64);
   const insns=Array.from({length:300},(_,seq)=>({seq,addr:(0x1000+seq*4).toString(16),text:'add x0, x0, #1'}));
   const methods={'agent.routes':'read','device.state':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.controller.renew':'write','agent.request.write':'write','agent.bulk.authorize':'read','agent.bulk.read':'read'};
-  const controller={protocol:'adh.controller/1',controlledOps:['bulk_prepare','bulk_release','qbdi_trace','qbdi_read'],controlledReadPredicates:{qbdi_read:{release:false}}};
+  const controller={protocol:'adh.controller/1',controlledOps:['bulk_prepare','bulk_release','qbdi_trace','qbdi_read','art_dexfiles'],controlledReadPredicates:{qbdi_read:{release:false}}};
   let revision=0,connections=0,adb=0,expireOnce=true,corruptFile=false,held:(()=>void)|undefined,holdMemory=false;
   const response=(value:any)=>({target,response:{t:'cmdResult',id:'runtime-fixture-id',ok:true,...value}});
   function makeConnection(data:boolean):AdbConnection{
@@ -37,7 +39,7 @@ test('production memory/file/trace workflows stream independent bulk to verified
       if(!data){
         if(f.method==='agent.routes')reply({routes:[{target,readOps:['ping','read','maps','list_dir','read_file'],controller,bulk:{protocol:'adh.bulk/1',sources:['memory','file','trace']},limits:{maxRequestBytes:65536}}]});
         else if(f.method==='device.state')reply({stateRevision:revision});
-        else if(f.method==='agent.request.read')reply(response({op:f.params.op,pong:true}));
+        else if(f.method==='agent.request.read')reply(response(f.params.op==='maps'?{op:'maps',regions:[{start:'1000',end:'2000',perms:'r-xp',offset:'0',dev:'00:00',inode:1,path:'/data/app/'+target.package+'-fixture/lib/arm64/libfixture.so'}]}:{op:f.params.op,pong:true}));
         else if(f.method==='agent.controller.status')reply(response({controller:{controllerVersion:'0',resourceVersion:'0',state:'unowned'}}));
         else if(f.method==='agent.controller.claim')reply({state:'succeeded',stateRevision:++revision,result:response({controller:{handle:'a'.repeat(64),epoch:'1',controllerVersion:'1',renewalVersion:'0',expiresInMs:60000}})});
         else if(f.method==='agent.bulk.authorize')reply({target,dataTicket:'e'.repeat(64),expiresInMs:30000,maxBytes:16777216});
@@ -47,6 +49,7 @@ test('production memory/file/trace workflows stream independent bulk to verified
           else if(f.params.op==='bulk_release')result={op:'bulk_release',released:true};
           else if(f.params.op==='qbdi_trace'){assert.equal(f.params.args.paged,'true');result={op:'qbdi_trace',traceId:7,count:insns.length,complete:true};}
           else if(f.params.op==='qbdi_read'){assert.equal(f.params.args.release,'true');result={op:'qbdi_read',released:true};}
+          else if(f.params.op==='art_dexfiles')result={op:'art_dexfiles',dexfiles:[]};
           else throw Error('unexpected controlled operation '+f.params.op);
           reply({state:'succeeded',stateRevision:++revision,result:response({operation:{state:'succeeded',response:{ok:true,...result}}})});
         }else throw Error('unexpected CONTROL method '+f.method);
@@ -85,6 +88,13 @@ test('production memory/file/trace workflows stream independent bulk to verified
     while(!held)await new Promise(resolve=>setTimeout(resolve,1));
     const pong=await Promise.race([sendCmd(sid,'ping'),new Promise<never>((_r,reject)=>setTimeout(()=>reject(Error('slow DATA blocked CONTROL')),250))]);
     assert.equal(pong.pong,true);held();assert.equal((await pending).read,1);
+    const server=http.createServer((req,res)=>{handleHttp(req,res).catch(error=>{res.writeHead(500);res.end(JSON.stringify({error:String(error)}));});});await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try{
+      const result=await fetch('http://127.0.0.1:'+(server.address()as import('node:net').AddressInfo).port+'/api/unpack/inventory?session='+sid,{headers:{'x-adh-device-id':target.deviceId,'x-adh-connection-id':base.id,'x-adh-package':target.package}}),body=await result.json()as any;
+      assert.equal(result.status,200);assert.equal(body.loaded[0].name,'libfixture.so');assert.equal(body.dexProbe.state,'not-requested');assert.equal(body.dexProbe.requiresWrite,true);assert.equal(body.dexes.length,0);
+      assert.equal(controlFrames.filter(f=>f.method==='agent.controller.claim'||f.method==='agent.request.write').length,0,'readonly SO GET cannot claim a controller or invoke ART');
+      await assert.rejects(()=>inventoryUnpack(sid,{probeDex:true}),(error:any)=>error.code==='OPERATION_REQUIRED');
+    }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
     assert.equal(describeTool('fs_read',{session:sid}).mode,'read');assert.equal(describeTool('fs_read',{session:sid,mode:'artifact'}).mode,'write');
     const file=await execute('fs_read',()=>readDeviceFile(sid,'/data/user/0/'+target.package+'/files/sample.bin',{mode:'artifact',includeText:true,includeBase64:true}));
     assert.equal(file.artifact.sha256,expectedHash);assert.equal(file.artifact.released,true);assert.equal(file.artifact.complete,true);assert.equal(file.size,bytes.length);assert.equal(file.lineCountComplete,false);assert.equal(file.b64,undefined);assert.match(file.base64Omitted,/Host artifact/);assert.ok(JSON.stringify(file).length<8192);
@@ -98,6 +108,9 @@ test('production memory/file/trace workflows stream independent bulk to verified
     const traceBytes=readFileSync(join(DATA_DIR,'traces',receipt.id+'.jsonl'));assert.equal(createHash('sha256').update(traceBytes).digest('hex'),receipt.sha256);
     assert.equal(dataFrames.filter(f=>f.params.source==='trace').length,3);assert.equal(controlFrames.filter(f=>f.method==='agent.request.write'&&f.params.op==='qbdi_trace').length,1);
     assert.equal(controlFrames.filter(f=>f.method==='agent.request.write'&&f.params.op==='qbdi_read').length,1,'trace release remains one controlled effect');
+    const unpack=await execute('unpack_package',()=>runUnpackBundle({package:target.package,session:sid,launch:false}));
+    assert.equal(controlFrames.filter(f=>f.method==='agent.request.write'&&f.params.op==='art_dexfiles').length,1,'the existing explicit one-click WRITE still reaches the real controller DEX probe once');
+    assert.equal(unpack.ok,false);assert.ok(unpack.processes.some((p:any)=>String(p.error).includes('no loaded DexFile')),'empty synthetic DEX fixture is reported honestly, not rejected as missing Host operation ownership');
     assert.equal(describeHttp('/api/trace/qbdi','GET',{session:sid}).mode,'write','GET does not disguise an active trace invocation');
     corruptFile=true;const broken=await execute('fs-bulk-corrupt',()=>downloadRuntimeFile(sid,'/changed.bin'));
     assert.equal(broken.ok,false);assert.equal(controlFrames.filter(f=>f.method==='agent.request.write'&&f.params.op==='bulk_release').length,2,'read validation failure still releases its exact prepared resource');

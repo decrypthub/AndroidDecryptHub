@@ -1,5 +1,16 @@
 /** IndexedDB keeps received metadata across app changes/reloads; no silent automatic eviction. */
 export interface CacheScope {serial:string;package:string;kind:string}
+export interface ArchiveTarget {serial?:string;deviceId?:string;connectionId?:string;package:string}
+/** CacheScope.serial is a stable storage key, not necessarily the physical USB serial. */
+export function archiveReplyMatches(reply:any,target:ArchiveTarget):boolean {
+ const scope=reply?.scope;
+ if(reply?.historyVersion!==1||typeof reply.generation!=='string'||!reply.generation||scope?.package!==target.package||!target.package)return false;
+ if(target.deviceId){
+  if(scope.deviceId!==target.deviceId||target.connectionId&&scope.connectionId!==target.connectionId)return false;
+  return !target.serial||scope.serial===target.serial;
+ }
+ return !!target.serial&&scope.serial===target.serial&&!scope.deviceId&&(!target.connectionId||scope.connectionId===target.connectionId);
+}
 type Cached={id:string|number;order?:number;captureGeneration?:string;[key:string]:any};
 const prefix=(s:CacheScope)=>JSON.stringify([s.serial,s.package,s.kind]);
 const bucket=(s:CacheScope,g:string)=>prefix(s)+'\n'+g;

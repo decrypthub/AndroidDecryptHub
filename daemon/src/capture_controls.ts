@@ -70,7 +70,9 @@ export class CaptureControls {
  async change(a:any,apply:boolean,board?:CaptureBoard){
   const id=this.identity(a),key=id.deviceKey+'\n'+id.package;if(this.jobs.has(key))fail('CAPTURE_CONTROL_BUSY','此应用正在应用配置，请勿重复提交');this.jobs.add(key);
   let record:any,target:any,stage='preflight',paused=false,wrote=false;const receipts:any[]=[];
-  const command=async(op:string,args?:any)=>{await this.deps.verify(target);const r=await this.deps.command(a.session,op,args);receipts.push({op,args,result:r});if(r.ok!==true)fail('CAPTURE_APPLY_FAILED',`${op}: ${r.error??'目标拒绝操作'}`);return r;};
+  const command=async(op:string,args?:any)=>{await this.deps.verify(target);let r:any;
+   try{r=await this.deps.command(a.session,op,args);}catch(error){const e=error as any;receipts.push({op,args,error:e.message,code:e.code,uncertain:e.uncertain===true,deviceOperationId:e.deviceOperationId,runtimeOperationId:e.runtimeOperationId,...(typeof e.mayHaveExecuted==='boolean'?{mayHaveExecuted:e.mayHaveExecuted}:{})});throw error;}
+   receipts.push({op,args,result:r});if(r.ok!==true)fail('CAPTURE_APPLY_FAILED',`${op}: ${r.error??'目标拒绝操作'}`);return r;};
   try{
    record=this.read(a);if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG','配置已被其他页面修改，请保留草稿后刷新');target=this.target(a);
    if(apply&&!target)fail('TARGET_REQUIRED','应用配置必须选择明确的在线进程');

@@ -29,7 +29,14 @@ export function runtimeControlledRead(session:AgentSession,op:string,args:Record
 function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
   const wrapped=result?.result?.target?result.result:result;
   if(result?.state==='unknown'||result?.uncertain===true)throw new DeviceError('UNKNOWN_EXECUTION','runtime may have executed; inspect its durable operation, never replay',true);
-  if(result?.state==='failed')throw new DeviceError(String(result.code??result.error?.code??'DEVICE_OPERATION_FAILED'),String(result.error?.message??'device runtime operation failed'),result?.uncertain===true);
+  if(result?.state==='failed'){
+    const operation=wrapped?.response?.operation,business=operation?.response;
+    if(wrapped?.target&&!targetEqual(wrapped.target,expected))throw new DeviceError('TARGET_CHANGED','failed Runtime receipt belongs to another process generation',result?.mayHaveExecuted===true);
+    const original=operation?.state==='failed'&&business?.ok===false?business.error:undefined;
+    const code=String(result.code??result.error?.code??(typeof original==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(original)?original:'DEVICE_OPERATION_FAILED'));
+    throw Object.assign(new DeviceError(code,String(result.error?.message??(original?'Runtime command failed: '+String(original).slice(0,1024):'device runtime operation failed: '+code)),false),
+      {deviceOperationId:result.operationId,runtimeOperationId:operation?.operationId,mayHaveExecuted:result.mayHaveExecuted===true});
+  }
   if(!targetEqual(wrapped?.target,expected))throw new DeviceError('TARGET_CHANGED','runtime response target does not match the selected generation',result?.mayHaveExecuted===true);
   const reply=wrapped.response;
   if(!reply||typeof reply.ok!=='boolean')throw new DeviceError('AGENT_INVALID_REPLY','runtime acknowledgement is not a command result',result?.mayHaveExecuted===true);
@@ -246,6 +253,8 @@ export async function refreshRuntimeSessions(pkg?:string,connection?:DeviceConne
   const scope=deviceRequestScope(),selected=pkg??scope?.package;
   if(!selected)return [];
   const c=connection??await requireDeviceConnection(scope?.serial);
+  // Signed hello.info contains the device.info envelope; hardware facts are its nested info.
+  const info=c.peer.info?.info&&typeof c.peer.info.info==='object'?c.peer.info.info:{};
   if(c.peer.capabilities.deniedMethods?.includes('agent.routes'))throw new DeviceError('PERMISSION_DENIED','device connection denies runtime discovery');
   if(c.peer.capabilities.methods['agent.routes']!=='read')throw new DeviceError('CAPABILITY_UNSUPPORTED','device does not advertise runtime routes; explicit legacy mode is separate');
   const result=await c.rpc.request('agent.routes',{package:selected},{deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId});
@@ -259,10 +268,11 @@ export async function refreshRuntimeSessions(pkg?:string,connection?:DeviceConne
     let session=sessions.get(sid),created=false;
     if(!session){
       const binding:RuntimeAgentDeviceBinding={kind:'device-runtime',package:target.package,deviceId:target.deviceId,connectionId:c.id,bootId:target.bootId,daemonInstanceId:c.peer.daemonInstanceId,serial:c.serial,verifiedAt:Date.now(),assurance:'authenticated-device-runtime',target,process:{pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks,name:target.process}};
-      session={sessionId:sid,pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks,package:target.package,process:target.process,abi:String(c.peer.info?.abi??'?'),android:String(c.peer.info?.android??'?'),sdk:Number(c.peer.info?.sdk)||0,entry:'device-runtime',agentVer:String(row.agentVer??'negotiated'),connectedAt:Date.now(),lastSeen:Date.now(),online:true,mapsCount:0,regionsSample:[]};
+      session={sessionId:sid,pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks,package:target.package,process:target.process,abi:'?',android:'?',sdk:0,entry:'device-runtime',agentVer:String(row.agentVer??'negotiated'),connectedAt:Date.now(),lastSeen:Date.now(),online:true,mapsCount:0,regionsSample:[]};
       Object.defineProperty(session,'route',{value:Object.freeze({kind:'device-runtime',target,connectionId:c.id,daemonInstanceId:c.peer.daemonInstanceId,serial:c.serial}),enumerable:true});
       Object.defineProperty(session,'deviceBinding',{value:freezeDeviceBinding(binding),enumerable:true});sessions.set(sid,session);created=true;
     }
+    session.abi=typeof row.agentAbi==='string'&&row.agentAbi?row.agentAbi:typeof info.abi==='string'?info.abi:'?';session.android=typeof info.android==='string'?info.android:'?';session.sdk=Number.isSafeInteger(info.sdk)&&info.sdk>0?info.sdk:0;
     session.online=true;session.lastSeen=Date.now();session.controller=row.controller;session.bulk=row.bulk;session.caps={ops:[...new Set([...(row.readOps??[]),...(row.controller?.controlledOps??[])])] as string[],limits:row.limits??{}};out.push(session);
     if(created)broadcast('agent.hello',session);else broadcastLive('agent.caps',{sessionId:sid,caps:session.caps});
   }

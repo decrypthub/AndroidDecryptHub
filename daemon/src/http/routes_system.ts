@@ -224,14 +224,14 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         const chunks=[...context,...page.items].sort((a,b)=>a.id-b.id).map(c=>({id:c.id,sessionId:c.sessionId,func:c.func,hex:c.hex,inl:c.inl,tsNs:c.tsNs,ts:c.ts,conn:c.conn}));
         const assembled=assembleHttpExchanges(chunks),sub=new Map<number,number>();
         const exchanges=assembled.exchanges.filter(ex=>ids.has(Math.min(...ex.captureIds))).map(ex=>{const anchor=Math.min(...ex.captureIds),i=sub.get(anchor)??0;sub.set(anchor,i+1);return {...ex,id:ex.sessionId+':'+ex.conn+':'+anchor+':'+i,order:anchor,displayId:captureHistory.find(anchor)?.displayId??anchor,captureGeneration:page.generation};});
-        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,package:pkg},panelProtocol:1,note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
+        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},panelProtocol:1,note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
       }
       // 全量重组一次要几秒（hex 解码 + 解压 + HPACK），面板每 5s 轮询一次。
       // 记录只追加不可变：net 条数 + 最后一条 net id 没变就直接回缓存。
       let netCount = 0, lastNetId = 0;
       for (const c of captures) if (c.category === 'net') { netCount++; lastNetId = c.id; }
       const stamp = `${netCount}:${lastNetId}`;
-      const key = `${captureScopeKey()??''}\n${deviceRequestScope()?.package??''}\n${session ?? ''}\n${pkg ?? ''}\n${fromTs ?? ''}\n${toTs ?? ''}`;
+      const key = `${captureScopeKey()??''}\n${deviceRequestScope()?.connectionId??''}\n${deviceRequestScope()?.package??''}\n${session ?? ''}\n${pkg ?? ''}\n${fromTs ?? ''}\n${toTs ?? ''}`;
       const hit = exchangeCache.get(key);
       if (hit && hit.stamp === stamp) return send(200, hit.value);
 
@@ -261,7 +261,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         id: c.id, sessionId: c.sessionId, func: c.func, hex: c.hex, inl: c.inl,
         tsNs: c.tsNs, ts: c.ts, conn: c.conn,
       }));
-      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,deviceId:deviceRequestScope()?.deviceId??null,package:pkg??deviceRequestScope()?.package??null},panelProtocol:1};
+      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,deviceId:deviceRequestScope()?.deviceId??null,connectionId:deviceRequestScope()?.connectionId??null,package:pkg??deviceRequestScope()?.package??null},panelProtocol:1};
       exchangeCache.set(key, { stamp, value });
       if (exchangeCache.size > 8) {
         const oldest = exchangeCache.keys().next().value;
@@ -276,7 +276,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         const scope=deviceRequestScope(),pkg=url.searchParams.get('package');if(!captureScopeKey()||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
         const cat=url.searchParams.get('category')||'crypto',kind=cat==='net'?'net':cat==='crypto'?'crypto':'system';
         const page=captureHistory.page({serial:captureScopeKey()!,package:pkg,kind,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,beforeId:url.searchParams.has('beforeId')?Number(url.searchParams.get('beforeId')):null,since:Number(url.searchParams.get('since'))||0,fromTs:url.searchParams.has('fromTs')?Number(url.searchParams.get('fromTs')):null,toTs:url.searchParams.has('toTs')?Number(url.searchParams.get('toTs')):null,q:url.searchParams.get('q')||'',category:cat==='file'||cat==='system'?cat:undefined,limit:Number(url.searchParams.get('limit'))||300});
-        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,package:pkg},panelProtocol:1,matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
+        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},panelProtocol:1,matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
       }
       const since = Number(url.searchParams.get('since') ?? 0);
       const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? 200), 10000));

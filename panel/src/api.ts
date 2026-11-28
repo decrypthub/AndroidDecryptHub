@@ -6,7 +6,9 @@ export function scopeHeaders(path:string,headers?:HeadersInit,explicit?:ApiScope
   const h=new Headers(headers);
   // Global inventory must remain reachable when the selected phone has gone away.
   if(path==='/health'||path.startsWith('/api/devices?action='))return h;
-  const selected=scopeProvider(),scope=explicit?{...(!explicit.serial||explicit.serial===selected.serial?selected:{}),...explicit}:selected;
+  const pinned=explicit??(['x-adh-device-id','x-adh-connection-id','x-adh-device-serial'].some(key=>h.has(key))?{deviceId:h.get('x-adh-device-id')||undefined,connectionId:h.get('x-adh-connection-id')||undefined,serial:h.get('x-adh-device-serial')||undefined,package:h.get('x-adh-package')||undefined}:undefined);
+  const selected=scopeProvider(),sameTarget=pinned&&(!pinned.deviceId||pinned.deviceId===selected.deviceId)&&(!pinned.connectionId||pinned.connectionId===selected.connectionId)&&(!pinned.serial||pinned.serial===selected.serial);
+  const scope=pinned?{...(sameTarget?selected:{}),...pinned}:selected;
   if(scope.serial&&!h.has('x-adh-device-serial'))h.set('x-adh-device-serial',scope.serial);
   if(scope.package&&!h.has('x-adh-package'))h.set('x-adh-package',scope.package);
   if(scope.deviceId&&!h.has('x-adh-device-id'))h.set('x-adh-device-id',scope.deviceId);
@@ -190,7 +192,7 @@ export interface CapturesQuery {
   limit?: number;
 }
 export interface CapturesReply {
-  historyVersion?:number;generation?:string;scope?:{serial:string;package:string};archiveError?:string;
+  historyVersion?:number;generation?:string;scope?:{serial:string|null;deviceId?:string|null;connectionId?:string|null;package:string|null};archiveError?:string;
   ok?: boolean;
   captures?: Cap[];
   items?: Cap[];
@@ -221,8 +223,8 @@ export const getCaptures = (q: CapturesQuery | string, since = 0, limit = 1000) 
   p.set('limit', String(opts.limit ?? 200));
   return api<CapturesReply>(`/api/captures?${p.toString()}`);
 };
-export const getCaptureDetail = (id: number, pkg?: string, serial?:string) =>
-  api<Record<string, unknown>>(`/api/captures/${id}${pkg ? `?package=${encodeURIComponent(pkg)}` : ''}`,serial?{headers:scopeHeaders('/api/captures',undefined,{serial,package:pkg})}:undefined);
+export const getCaptureDetail = (id: number, pkg?: string, target?:string|ApiScope) =>
+  api<Record<string, unknown>>(`/api/captures/${id}${pkg ? `?package=${encodeURIComponent(pkg)}` : ''}`,target?{headers:scopeHeaders('/api/captures',undefined,{...(typeof target==='string'?{serial:target}:target),package:pkg})}:undefined);
 export const deleteCapture = (id: number, pkg?: string) =>
   post<{ ok?: boolean; error?: string }>(`/api/captures/${id}${pkg ? `?package=${encodeURIComponent(pkg)}` : ''}`, { action: 'delete' });
 export const getExchanges = (pkg: string, range?: { history?:boolean;maxId?:number|null;beforeId?:number|null;limit?:number;fromTs?: number | null; toTs?: number | null }) => {
@@ -231,7 +233,7 @@ export const getExchanges = (pkg: string, range?: { history?:boolean;maxId?:numb
   for(const key of ['maxId','beforeId','limit'] as const)if(range?.[key]!=null)p.set(key,String(range[key]));
   if (range?.fromTs != null) p.set('fromTs', String(range.fromTs));
   if (range?.toTs != null) p.set('toTs', String(range.toTs));
-  return api<{historyVersion?:number;generation?:string;nextBeforeId?:number|null;hasMore?:boolean;matched?:number;archiveError?:string; ok?: boolean; scope?:{serial:string|null;package:string|null};panelProtocol?:number;exchanges?: unknown[]; items?: unknown[]; http2Idle?: number; consumedIds?: number[] }>(`/api/http/exchanges?${p.toString()}`);
+  return api<{historyVersion?:number;generation?:string;nextBeforeId?:number|null;hasMore?:boolean;matched?:number;archiveError?:string; ok?: boolean; scope?:{serial:string|null;deviceId?:string|null;connectionId?:string|null;package:string|null};panelProtocol?:number;exchanges?: unknown[]; items?: unknown[]; http2Idle?: number; consumedIds?: number[] }>(`/api/http/exchanges?${p.toString()}`);
 };
 export const getDetectSummary = (pkg: string) =>
   api<Record<string, unknown>>(`/api/detect/summary?package=${encodeURIComponent(pkg)}`);

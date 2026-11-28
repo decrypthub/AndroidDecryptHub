@@ -1,5 +1,5 @@
 import type {Cap} from './api';
-export interface ExportScope {serial:string;package:string;kind:string}
+export interface ExportScope {serial:string;deviceId?:string;connectionId?:string;package:string;kind:string}
 export interface ExportSnapshot extends ExportScope {ids:number[]}
 const BYTE_FIELDS=['hex','outHex','keyHex','ivHex'] as const;
 const LENGTH_FIELDS=['inl','outl','keyl','ivl'] as const;
@@ -12,16 +12,17 @@ export function metadataExport(scope:ExportScope,items:Cap[]) {
 /** Fail closed: a missing/foreign record or target switch never becomes a silent partial export. */
 export async function createCaptureExport(snapshot:ExportSnapshot,load:(id:number)=>Promise<Record<string,unknown>>,check:()=>void,
  options:{maxRecords?:number;maxBytes?:number;digest?:(bytes:Uint8Array)=>Promise<string>}={}) {
- const scope={serial:snapshot.serial,package:snapshot.package,kind:snapshot.kind},ids=[...snapshot.ids];
- if(!scope.serial||!scope.package)throw new Error('缺少明确设备或应用，无法导出字节');
+ const scope={serial:snapshot.serial,deviceId:snapshot.deviceId,connectionId:snapshot.connectionId,package:snapshot.package,kind:snapshot.kind},ids=[...snapshot.ids];
+ if(!scope.deviceId&&!scope.serial||!scope.package)throw new Error('缺少明确设备或应用，无法导出字节');
  if(ids.length>(options.maxRecords??1000)||new Set(ids).size!==ids.length||ids.some(id=>!Number.isSafeInteger(id)||id<=0))throw new Error('记录数量或编号无效，请缩小导出范围');
  const digest=options.digest??(globalThis.crypto?.subtle?async(bytes:Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes as BufferSource)),b=>b.toString(16).padStart(2,'0')).join(''):null);
  const records:Record<string,unknown>[]=new Array(ids.length);let next=0,total=0,stopped=false;
  const worker=async()=>{while(!stopped){const i=next++;if(i>=ids.length)return;
   try{
    check();const c=await load(ids[i]);check();
-   const binding=c.deviceBinding as {serial?:string}|undefined;
-   if(c.id!==ids[i]||c.package!==scope.package||binding?.serial!==scope.serial)throw new Error(`记录 #${ids[i]} 的设备或应用不一致`);
+   const binding=c.deviceBinding as {kind?:string;deviceId?:string;serial?:string}|undefined;
+   const sameDevice=scope.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===scope.deviceId:binding?.serial===scope.serial&&binding?.kind!=='device-runtime';
+   if(c.id!==ids[i]||c.package!==scope.package||!sameDevice)throw new Error(`记录 #${ids[i]} 的设备或应用不一致`);
    const serialized=JSON.stringify(c),n=new TextEncoder().encode(serialized).byteLength;
    total+=n;if(n>1024*1024||total>(options.maxBytes??16*1024*1024))throw new Error('超过导出大小上限，请缩小范围');
    const bytes:Record<string,unknown>={};

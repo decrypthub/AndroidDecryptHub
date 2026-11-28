@@ -503,11 +503,14 @@ async function elfAt(sid: string, base: string): Promise<boolean | null> {
   }
 }
 
-export async function inventoryUnpack(sid: string) {
+export async function inventoryUnpack(sid: string,options:{probeDex?:boolean}={}) {
   const pkg = sessionPackage(sid);
   const regions = await loadMaps(sid);
-  const art = await sendCmd(sid, 'art_dexfiles', {}, 30_000);
-  const listed = Array.isArray(art.dexfiles) ? art.dexfiles : [];
+  // Runtime VM enumeration is controller-only. A normal SO/maps GET must not acquire an
+  // owner or invoke ART just because it shares this inventory with an explicit DEX workflow.
+  const probeDex=sessions.get(sid)?.route?.kind!=='device-runtime'||options.probeDex===true;
+  const art = probeDex?await sendCmd(sid, 'art_dexfiles', {}, 30_000):null;
+  const listed = Array.isArray(art?.dexfiles) ? art.dexfiles : [];
   const dexes = listed.map((dex: any) => {
     const begin = String(dex.begin ?? '');
     const declared = Number(dex.size ?? 0);
@@ -557,7 +560,7 @@ export async function inventoryUnpack(sid: string) {
   const session = sessions.get(sid);
   return {
     ok: true, session: sid, package: pkg, pid: session?.pid ?? 0, process: session?.process ?? pkg,
-    dexes, loaded, packaged,
+    dexes, loaded, packaged,dexProbe:probeDex?{state:'observed',requiresWrite:false}:{state:'not-requested',requiresWrite:true,tool:'art_dexfiles',note:'DEX枚举需要独立授权写意图；此回复仅观察maps/SO，不证明DEX不存在。'},
   };
 }
 
