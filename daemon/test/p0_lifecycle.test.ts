@@ -77,6 +77,7 @@ test('recovery retains expired evidence and corrupt index bytes; cleanup needs a
         walk(root); return files;
       };
       const before = snapshot();
+      const evidenceSnapshot = () => snapshot().filter(([path]) => !['capture-history.sqlite','capture-history.sqlite-wal','capture-history.sqlite-shm'].includes(path.slice(path.lastIndexOf('/')+1)));
       await import(${JSON.stringify(mcpUrl)});
       assert.deepEqual(snapshot(), before, 'module imports must not change existing bytes or metadata');
       const state = await import(${JSON.stringify(stateUrl)});
@@ -87,16 +88,17 @@ test('recovery retains expired evidence and corrupt index bytes; cleanup needs a
       assert.equal(state.captures.length, 50); assert.equal(state.dumps.size, 1);
       assert.equal(state.settings.capture.enabled, false);
       assert.equal([...state.dumps.values()][0].package, ${JSON.stringify(pkg)});
-      assert.deepEqual(snapshot(), before, 'recovery must not age-prune, trim, rewrite sidecars or rebuild indexes');
+      assert.deepEqual(evidenceSnapshot(), before, 'recovery may initialize the new M3 history store, but must not age-prune, trim or rewrite any existing evidence or index');
+      assert.ok(fs.existsSync(root+'/capture-history.sqlite'), 'M3 history migration is explicit startup work, never module-import work');
       const {persistArtifact} = await import(${JSON.stringify(serviceUrl)});
       const added = await persistArtifact(Buffer.from('new synthetic artifact'), {source:'fixture',addr:'',tag:'new',sessionId:'fixture',package:${JSON.stringify(pkg)}});
       assert.equal(fs.existsSync(${JSON.stringify(artifact)}),true, 'writing new artifacts cannot delete historical evidence');
       assert.equal(fs.readFileSync(${JSON.stringify(join(pkgDir, 'captures.jsonl'))},'utf8'),${JSON.stringify(rows)});
-      const afterWrite = snapshot();
+      const afterWrite = evidenceSnapshot();
       const {maintainData} = await import(${JSON.stringify(maintenanceUrl)});
       const preview=maintainData(); assert.equal(preview.dryRun, true); assert.equal(preview.artifacts.count,1); assert.equal(preview.captures.removed,70);
       assert.equal(maintainData({dryRun:false}).ok,false);
-      assert.deepEqual(snapshot(), afterWrite, 'preview and refused cleanup must preserve evidence');
+      assert.deepEqual(evidenceSnapshot(), afterWrite, 'preview and refused cleanup must preserve all historical/new evidence');
       fs.unlinkSync(root+'/dex-index.sqlite'); // only the synthetic corrupt cache, after preservation assertions
       assert.equal(maintainData({dryRun:false,confirm:true}).ok,true);
       assert.equal(fs.existsSync(${JSON.stringify(artifact)}),false);
