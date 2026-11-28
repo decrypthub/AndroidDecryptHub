@@ -82,17 +82,22 @@ static inline int adh_capture_revision(const char *s, uint32_t *out) {
     return 1;
 }
 
-// Flat string-only protocol. Reject nested/escaped/duplicate/unterminated/oversized
-// fields rather than trusting util.c's legacy truncating substring extractor.
+// Flat literal-label protocol. Android org.json emits the optional JSON solidus
+// escape (\/); decode only that equivalent spelling in values. Keys and all
+// other escapes/nested/duplicate/unterminated/oversized fields remain rejected.
 static inline const char *adh_cm_space(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     return p;
 }
-static inline int adh_cm_token(const char **p, const char **start, size_t *len) {
+static inline int adh_cm_token(const char **p, const char **start, size_t *len, int solidus) {
     if (**p != '"') return 0;
     *start = ++*p;
     while (**p && **p != '"') {
-        if ((unsigned char)**p < 32 || **p == '\\') return 0;
+        if ((unsigned char)**p < 32) return 0;
+        if (**p == '\\') {
+            if (!solidus || (*p)[1] != '/') return 0;
+            ++*p;
+        }
         ++*p;
     }
     if (**p != '"') return 0;
@@ -107,14 +112,20 @@ static inline int adh_capture_string_field(const char *json, const char *field, 
     p = adh_cm_space(p);
     while (*p != '}') {
         const char *key, *value; size_t nk, nv;
-        if (!adh_cm_token(&p, &key, &nk)) return 0;
+        if (!adh_cm_token(&p, &key, &nk, 0)) return 0;
         p = adh_cm_space(p);
         if (*p++ != ':') return 0;
         p = adh_cm_space(p);
-        if (!adh_cm_token(&p, &value, &nv)) return 0;
+        if (!adh_cm_token(&p, &value, &nv, 1)) return 0;
         if (nk == strlen(field) && !memcmp(key, field, nk)) {
-            if (found || nv >= cap) return 0;
-            memcpy(out, value, nv); out[nv] = 0; found = 1;
+            if (found || !cap) return 0;
+            size_t decoded = 0;
+            for (size_t i = 0; i < nv; i++) {
+                if (value[i] == '\\') i++; // token validator proved exactly \/
+                if (decoded + 1 >= cap) return 0;
+                out[decoded++] = value[i];
+            }
+            out[decoded] = 0; found = 1;
         }
         p = adh_cm_space(p);
         if (*p == '}') break;

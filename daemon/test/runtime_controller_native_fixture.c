@@ -186,6 +186,7 @@ static void controller_refusal_sequence(void) {
     close(fd);puts("PASS production rejected intent tombstones advance high-water; unsupported/POP/misrouted pure read then real write; rejected dedupe; unknown ID/sequence and burned holes never replay");
 }
 
+#ifndef ADH_CONTROLLER_NATIVE_NO_MAIN
 int main(int argc,char**argv) {
     assert(argc==2);signal(SIGPIPE,SIG_IGN);assert(getuid()==0);
     assert(adh_runtime_local_start()==0);assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
@@ -202,3 +203,4 @@ int main(int argc,char**argv) {
     else assert(0);
     return 0;
 }
+#endif

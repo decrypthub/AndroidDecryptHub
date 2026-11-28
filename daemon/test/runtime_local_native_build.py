@@ -7,6 +7,7 @@ fixtures; accidentally executing a backend dependency aborts the process.
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ out.mkdir(parents=True, exist_ok=True)
 inc = out / 'include'
 (inc / 'android').mkdir(parents=True, exist_ok=True)
 (inc / 'sys').mkdir(parents=True, exist_ok=True)
-(inc/'android/log.h').write_text('#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\nint __android_log_print(int,const char*,const char*,...);\n')
+(inc/'android/log.h').write_text('#define ANDROID_LOG_INFO 4\n#define ANDROID_LOG_ERROR 6\n#ifdef __cplusplus\nextern "C" {\n#endif\nint __android_log_print(int,const char*,const char*,...);\n#ifdef __cplusplus\n}\n#endif\n')
 (inc/'sys/system_properties.h').write_text('#define PROP_VALUE_MAX 92\nint __system_property_get(const char*,char*);\n')
 # JNI dependency surface only; the production Java capture builder/serializer
 # executes against deterministic fixture strings/arrays (no copied producer).
@@ -51,7 +52,8 @@ sanitizer = ['-fsanitize=address','-fno-omit-frame-pointer'] if os.environ.get('
 flags += sanitizer
 if local:
     flags.append('-DADH_AGENT_LOCAL_RUNTIME=1')
-if os.environ.get('ADH_NATIVE_LSPLANT') == '1':
+capture_wire=os.environ.get('ADH_NATIVE_CAPTURE_WIRE') == '1'
+if os.environ.get('ADH_NATIVE_LSPLANT') == '1' or capture_wire:
     flags += ['-DADH_HAVE_LSPLANT=1','-DADH_LSPLANT_VERSION="fixture-boundary"']
 if os.environ.get('ADH_NATIVE_LEGACY_TCP','1') != '0':
     flags.append('-DADH_AGENT_LEGACY_TCP=1')
@@ -69,11 +71,16 @@ def run(command, **kwargs):
     return r
 
 objects = []
+jni_flags=[]
+if capture_wire:
+    jdk=Path(shutil.which('javac')).resolve().parent.parent
+    jni_flags=['-I'+str(jdk/'include'),'-I'+str(jdk/'include/linux')]
+    names.append('../../daemon/test/runtime_capture_wire_backend.cpp')
 cc = os.environ.get('CC','cc')
 for i,name in enumerate(names):
     obj = out/f'{i}.o'
     compile_flags = [x for x in flags if x != '-std=c11'] + ['-std=c++20'] if name.endswith('.cpp') else flags
-    run([os.environ.get('CXX','c++') if name.endswith('.cpp') else cc,*compile_flags,'-c',str(src/name),'-o',str(obj)],timeout=30)
+    run([os.environ.get('CXX','c++') if name.endswith('.cpp') else cc,*(jni_flags if name.endswith('.cpp') else []),*compile_flags,'-c',str(src/name),'-o',str(obj)],timeout=30)
     objects.append(str(obj))
 fixture_object = out/'fixture.o'
 run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),'-c',str(fixture),'-o',str(fixture_object)],timeout=30)
