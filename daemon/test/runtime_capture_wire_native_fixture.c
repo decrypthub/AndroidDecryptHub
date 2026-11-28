@@ -36,16 +36,6 @@ static void wire_m2(const char*op){
     struct{char value[4],guard[16];}bounded;memset(&bounded,'G',sizeof(bounded));assert(adh_capture_string_field("{\"catalog\":\"a\\/b\"}","catalog",bounded.value,sizeof(bounded.value))&&!strcmp(bounded.value,"a/b"));assert(!adh_capture_string_field("{\"catalog\":\"a\\/bc\"}","catalog",bounded.value,sizeof(bounded.value)));for(size_t i=0;i<sizeof(bounded.guard);i++)assert(bounded.guard[i]=='G');
     close(fd);printf("PASS production %s M2 Android escaped-solidus+literal selection, original-byte fingerprint, duplicate dedupe, pure status/no-ledger, wronghash/nested/duplicate/control rejection\n",op);
 }
-static void wire_legacy(void){
-    int sockets[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));pthread_t thread;assert(!pthread_create(&thread,NULL,run_commands,&sockets[1]));
-    exchange(sockets[0],"{\"t\":\"cmd\",\"id\":\"legacy-native\",\"op\":\"capture_methods\",\"action\":\"set\",\"catalog\":\"native-capture\\/3\",\"revision\":\"2\",\"selection\":\"00000000000000\"}","\"ok\":true");
-    // Obtain the real Java catalog/revision through the same legacy dispatcher.
-    exchange(sockets[0],"{\"t\":\"cmd\",\"id\":\"legacy-java-status\",\"op\":\"java_capture\",\"action\":\"status\"}","\"ok\":true");
-    char status[8192]; /* exchange owns a local result; request an explicit second read. */
-    const char*read="{\"t\":\"cmd\",\"id\":\"legacy-java-read\",\"op\":\"java_capture\",\"action\":\"status\"}";request_frame(sockets[0],FRAME_JSON,read,strlen(read));receive_json(sockets[0],status,sizeof(status));
-    char catalog[128],revision[24],encoded[256],request[1024];assert(json_get_str(status,"catalog",catalog,sizeof(catalog))&&json_get_str(status,"revision",revision,sizeof(revision)));escaped_catalog(catalog,encoded,sizeof(encoded));snprintf(request,sizeof(request),"{\"t\":\"cmd\",\"id\":\"legacy-java-set\",\"op\":\"java_capture\",\"action\":\"set\",\"catalog\":\"%s\",\"revision\":\"%s\",\"selection\":\"00\"}",encoded,revision);exchange(sockets[0],request,"\"ok\":true");close(sockets[0]);pthread_join(thread,NULL);
-    puts("PASS production explicit legacy command_loop native+Java selection uses the same solidus-compatible strict handlers");
-}
 int main(int argc,char**argv){assert(argc==2);signal(SIGPIPE,SIG_IGN);adh_fixture_java_catalog();adh_capture_set_families(0,0,0,0,0,0,0);assert(!adh_runtime_local_start());assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
-    if(!strcmp(argv[1],"capture-wire-native"))wire_m2("capture_methods");else if(!strcmp(argv[1],"capture-wire-java"))wire_m2("java_capture");else if(!strcmp(argv[1],"capture-wire-legacy"))wire_legacy();else assert(0);return 0;
+    if(!strcmp(argv[1],"capture-wire-native"))wire_m2("capture_methods");else if(!strcmp(argv[1],"capture-wire-java"))wire_m2("java_capture");else assert(0);return 0;
 }

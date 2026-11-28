@@ -23,7 +23,7 @@ for(const mode of modes)test('compiled complete shipping rich-capture producer/s
     assert.ok(evidence.build.filter((row:any)=>row.command.includes('-c')).every((row:any)=>row.command.includes('-fsanitize=address')),'all real production TUs must actually carry ASAN, including WSL');
     const row=evidence.cases[mode];assert.ok(row,String(result?.stderr||'missing mode'));assert.equal(row.exit,0,row.stdout+'\n'+row.stderr);assert.equal(row.stderr,'');assert.equal(row.validationError,undefined);assert.match(row.stdout,/^PASS production /m);
     if(mode==='drop')return;
-    assert.equal(row.validatedJson.length,1);const payload=JSON.parse(fs.readFileSync(nativePath(row.validatedJson[0].file),'utf8'));assert.equal(payload.jcaptures.length,1);const c=payload.jcaptures[0];
+    assert.equal(row.validatedJson.length,1);const payload=JSON.parse(fs.readFileSync(nativePath(row.validatedJson[0].file),'utf8'));assert.equal(payload.records.length,1);const c=payload.records[0].payload;
     assert.equal(c.recordSchema,'java-rich/2');assert.equal(c.outl,3072);assert.equal(c.out.length/2,1024);
     if(mode==='legacy'){assert.equal(c.javaTarget,undefined);assert.equal(c.inputBytesPresent,undefined);}
     else{assert.equal(c.inputScope,'call-argument-snapshot-after-return');assert.equal(c.inputBytesPresent,mode!=='null');assert.equal(c.javaHookId,4);if(mode==='bounds'){assert.equal(c.javaTarget.length,255);assert.equal(c.javaTargetTruncated,true);}else{assert.equal(c.javaTarget,'java.security.MessageDigest.digest([B)');assert.equal(c.javaTargetTruncated,false);}}
@@ -33,6 +33,6 @@ for(const mode of modes)test('compiled complete shipping rich-capture producer/s
 test('shipping old reporter remains six arguments; bridge ABI and JSON reserve stay bounded',()=>{
     assert.match(source,/\(Ljava\/lang\/String;Ljava\/lang\/String;\[B\[B\[B\[B\)V/);
     assert.match(owner,/\(ILjava\/lang\/String;Ljava\/lang\/String;Ljava\/lang\/String;\[B\[B\[B\[B\)V/);
-    assert.equal((source.match(/len \+ JCAP_RECORD_RESERVE > cap/g)||[]).length,2);
-    assert.match(source,/offsetof\(struct JCapRec, in\)/);
+    assert.equal((source.match(/r->kind\?JCAP_RECORD_RESERVE/g)||[]).length,2);
+    assert.match(source,/event->record.java/);
 });

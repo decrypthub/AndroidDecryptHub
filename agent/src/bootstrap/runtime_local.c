@@ -26,11 +26,7 @@
 #else
 #define ADH_RUNTIME_ABI "unsupported"
 #endif
-#ifdef ADH_AGENT_LEGACY_TCP
-#define ADH_RUNTIME_LEGACY_JSON "true"
-#else
 #define ADH_RUNTIME_LEGACY_JSON "false"
-#endif
 
 static const char *const READ_OPS[] = {
     "ping", "maps", "read", "list_dir", "read_file"
@@ -388,7 +384,7 @@ static int dispatch_local(int fd, const char *line, size_t size) {
     canonical[used++] = '}'; canonical[used] = 0;
     int local_fs = !strcmp(op,"read_file") || !strcmp(op,"list_dir");
     if (local_fs) adh_fs_local_scope_begin();
-    int rc = adh_command_dispatch(fd, canonical, 1);
+    int rc = adh_command_dispatch(fd, canonical);
     if (local_fs) adh_fs_local_scope_end();
     free(canonical);
     if (rc == ADH_COMMAND_BUSY) { error_reply(fd,id,op,"BUSY"); return 0; }

@@ -5,7 +5,6 @@ import {richCaptureEvidence,retainedByteEvidence} from '../capture_origin.ts';
 import {captureControlAction} from '../capture_controls.ts';
 import {getOperations} from '../operation_host.ts';
 import {captureMatchesScope,deviceRequestScope,assertRequestedTarget,captureScopeKey,scopeSessionRows,withDeviceScope} from '../agent_scope.ts';
-import {legacyDeviceCompatibility} from '../legacy_device.ts';
 import {hasTrustedPanelIntent} from '../panel_intent.ts';
 ﻿import { patchAppCaptureFamily, patchSettings, settingsHttpStatus } from '../settings_service.ts';
 import { HOST_VERSION } from '../version.ts';
@@ -20,12 +19,11 @@ import { backendMatrix } from '../backends.ts';
 import { detectionReport } from '../detect.ts';
 import { cryptoView } from '../crypto_view.ts';
 import { assembleHttpExchanges, type HttpAssembly, type TlsChunk } from '../http_exchange.ts';
-import { AGENT_PORT, webUrls } from '../config.ts';
+import { webUrls } from '../config.ts';
 import { baseFromHost, isValidPackage, mcpOnboarding } from '../mcp_onboarding.ts';
 import { handleMcp, MCP_TOOLS } from '../mcp.ts';
 import { scopedApps, mergeScope, packageInstalled, readScopeFile, scopePanelOp, writeScopePackages } from '../scope_list.ts';
 import { coldStartPackage, runningPid, startPackage, stopPackage } from '../app_launch.ts';
-import { currentLocalObserver, noteObservedPid } from '../local_observer.ts';
 import { readPackageIcon } from '../package_icon.ts';
 import { analyzePackage } from '../app_analyze.ts';
 import { listCaptureArmProtected,refreshRuntimeTarget } from '../service.ts';
@@ -43,7 +41,6 @@ const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'pub
 const exchangeCache = new Map<string, { stamp: string; value: HttpAssembly }>();
 
 export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
-  const localObserver=currentLocalObserver();
   const servePublic = (name: string, contentType: string) => async () => {
     const file = join(publicDir, name);
     if (!existsSync(file)) return send(404, { error: 'missing' });
@@ -63,19 +60,6 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const resource=target?.online?getOperations().resource({name:'capture_controls',mode:'read',session:args.session}):'host';
       return send(result.ok===false?409:200,{...result,control:getOperations().snapshot(resource),saveControl:getOperations().snapshot('host')});
     }},
-    // Temporarily retire the browser history view without discarding stored operations.
-    { path:'/workbench',handler:() => {
-      res.writeHead(302, { location:'/', 'cache-control':'no-store' });
-      res.end();
-    } },
-    { path:'/workbench.css',handler:servePublic('workbench.css','text/css; charset=utf-8') },
-    { path:'/operation-client.js',handler:servePublic('operation-client.js','text/javascript; charset=utf-8') },
-    { path:'/workbench-model.js',handler:servePublic('workbench-model.js','text/javascript; charset=utf-8') },
-    { path:'/algorithm-observations.js',handler:servePublic('algorithm-observations.js','text/javascript; charset=utf-8') },
-    { path:'/workbench.js',handler:servePublic('workbench.js','text/javascript; charset=utf-8') },
-    { path:'/quick-start.js',handler:servePublic('quick-start.js','text/javascript; charset=utf-8') },
-    { path:'/hook-plans-panel.js',handler:servePublic('hook-plans-panel.js','text/javascript; charset=utf-8') },
-    { path:'/operations.js',handler:servePublic('operations.js','text/javascript; charset=utf-8') },
     { method: 'GET', path: '/api/apps/icon', handler: async () => {
       const pkg = url.searchParams.get('package') || '';
       const serial = url.searchParams.get('serial') || undefined;
@@ -108,32 +92,12 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       if (!(await packageInstalled(pkg))) return send(404, { ok: false, error: '手机上没有这个应用' });
       const result = action === 'stop' ? await stopPackage(pkg) : action === 'restart' ? await coldStartPackage(pkg) : await startPackage(pkg);
       if (!result.ok) return send(502, result);
-      if (action === 'stop') noteObservedPid(pkg, 0);
-      else noteObservedPid(pkg, await runningPid(pkg));
       return send(200, result);
     } },
     { path: '/api/apps', handler: async () => {
-      if(!localObserver&&(deviceRequestScope()?.serial||deviceRequestScope()?.deviceId)){
+      if(deviceRequestScope()?.serial||deviceRequestScope()?.deviceId){
         try{return send(200,{apps:await readAppCatalog(deviceRequestScope()!.serial),error:null,inventory:true,capture:false});}
         catch(e){return send(502,{apps:[],error:(e as Error).message});}
-      }
-      if (localObserver) {
-        const pkg = localObserver.package;
-        if(process.env.ADH_USB_APP_INVENTORY==='1'&&!localObserver.fileBrowserOnly&&!localObserver.demoApiSerial){
-          const serial=url.searchParams.get('serial')||'';
-          if(serial&&!/^[A-Za-z0-9_-]+$/.test(serial)) return send(400,{ok:false,error:'无效的设备序列号'});
-          try{
-            const apps=await readAppCatalog(serial||undefined);
-            return send(200,{apps,error:null,capture:false,localObservation:true,inventory:true});
-          }catch{ return send(200,{apps:[],error:'读不到手机上的应用列表，请检查 USB 连接后重试。',capture:false,localObservation:true,inventory:true}); }
-        }
-        const online = localObserver.fileBrowserOnly===true || !!localObserver.demoApiSerial || [...sessions.values()].some(s => s.online && s.package === pkg);
-        return send(200, {
-          apps: [{ package: pkg, label: localObserver.demoApiSerial?'ADH Demo API 采集':pkg }],
-          error: online ? null : '还没收到这个 APP 的采集连接',
-          capture: false,
-          localObservation: true,
-        });
       }
       const scope = await scopedApps();
       return send(200, {
@@ -153,7 +117,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     { method: 'POST', path: '/api/scope', handler: async () => {
       let body: any;
       try { body = JSON.parse((await readBody(req)) || '{}'); } catch { return send(400, { error: 'bad json' }); }
-      if (localObserver||hasTrustedPanelIntent('scope.replace')) {
+      if (hasTrustedPanelIntent('scope.replace')) {
         const op = scopePanelOp(body);
         if ('error' in op) return send(400, { ok: false, error: op.error });
         if (!(await packageInstalled(op.package))) return send(404, { ok: false, error: '手机上没有这个应用' });
@@ -196,8 +160,8 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     { path: '/health', handler: () => send(200, {
       ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION, panelProtocol:1,
       agents: sessions.size, uptime: process.uptime(), mcpTools: MCP_TOOLS.length, web: webUrls(),
-      agent: { port: legacyDeviceCompatibility()?AGENT_PORT:null,transport:legacyDeviceCompatibility()?'legacy-compat':'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
-      compatibility:{legacyDevice:legacyDeviceCompatibility(),implicitFallback:false},
+      agent: { port: null,transport:'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
+      compatibility:{legacyDevice:false,implicitFallback:false},
       apps: [...sessions.values()].map(s => ({
         package: s.package, pid: s.pid, sessionId: s.sessionId, online: s.online,
       })),
@@ -530,7 +494,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     } },
     { path: '/api/agents', handler: async () => {
       const pkg=url.searchParams.get('package')||deviceRequestScope()?.package;
-      if(pkg&&!legacyDeviceCompatibility())await refreshRuntimeTarget(pkg);
+      if(pkg)await refreshRuntimeTarget(pkg);
       return send(200,scopeSessionRows([...sessions.values()]));
     } },
     { path: '/api/backends', handler: () => send(200, backendMatrix()) },

@@ -1,3 +1,5 @@
+import {HTTP_PORT} from '../config.ts';
+const isLocalPanelHost=(host?:string)=>host===`127.0.0.1:${HTTP_PORT}`||host===`localhost:${HTTP_PORT}`;
 import {withTrustedPanelIntent,routinePanelIntent} from '../panel_intent.ts';
 import {assertRequestedTarget} from '../agent_scope.ts';
 import type http from 'node:http';
@@ -17,7 +19,6 @@ import { requestPrincipal } from '../access_context.ts';
 import { operationFailure } from '../operations.ts';
 import {deviceRoutes} from './routes_devices.ts';
 import {hookPlanRoutes} from './routes_hook_plans.ts';
-import {currentLocalObserver,observerHost,OWN_APP_FILES_ROUTE,OWN_DEMO_API_ROUTE} from '../local_observer.ts';
 
 export async function handleHttp(req: http.IncomingMessage, res: http.ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -28,7 +29,6 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
     };
     validate(Object.fromEntries(url.searchParams));const text=await readRequestBody(req,url.pathname==='/mcp'||url.pathname.endsWith('/mcp')?'mcp':undefined);if(text)validate(JSON.parse(text));
   }
-  const localObserver=currentLocalObserver();
   let buffered=false;
   let output:{httpStatus:number;body:any;contentType:string}|undefined;
   const send = (code: number, body: unknown, contentType = 'application/json') => {
@@ -54,27 +54,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
       : url.pathname === route.path;
     if (matches) {
       const sameOrigin = !req.headers.origin || req.headers.origin === 'http://' + req.headers.host;
-      // Dedicated USB Demo, scoped to one app. Do not register generic device actions.
-      if(localObserver&&route.path===OWN_DEMO_API_ROUTE&&observerHost(req.headers.host)){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
-      if(localObserver&&route.path==='/api/apps/icon'&&req.method==='GET'&&observerHost(req.headers.host)){
-        res.setHeader('cache-control','private, max-age=3600');
-        return await route.handler();
-      }
-      const panelMethods=req.method==='POST'?routinePanelIntent(route.path,req.headers,observerHost(req.headers.host)):undefined;
-      // Standalone local file browser: one explicitly granted text file, never a managed Agent action.
-      if(localObserver?.fileBrowserOnly&&route.path===OWN_APP_FILES_ROUTE&&req.method==='POST'&&
-          observerHost(req.headers.host)&&sameOrigin) {
-        res.setHeader('cache-control','no-store');
-        return await withTrustedPanelIntent(['files.writeText'],()=>route.handler());
-      }
-      // Panel record delete: same-origin click on the local observation store, not a managed Agent operation.
-      if(localObserver&&route.path==='/api/captures/'&&req.method==='POST'&&observerHost(req.headers.host)&&sameOrigin){
-        res.setHeader('cache-control','no-store');
-        return await route.handler();
-      }
+      const panelMethods=req.method==='POST'?routinePanelIntent(route.path,req.headers,isLocalPanelHost(req.headers.host)):undefined;
       if(!url.pathname.startsWith('/api/') || url.pathname.startsWith('/api/operations')) {
         if(url.pathname==='/mcp') {
           try{return await handleMcp(await readRequestBody(req,'mcp'),res,{principal:requestPrincipal(req.headers,'mcp',operationsRoot)});}

@@ -51,16 +51,6 @@ static unsigned long long head(int fd) {
     return strtoull(n, NULL, 10);
 }
 
-static void assert_legacy_java_count(long long expected_count) {
-#ifdef ADH_AGENT_LEGACY_TCP
-    char *d = legacy_drain();
-    assert(json_get_num(d, "jcount") == expected_count);
-    assert(json_get_num(d, "jdropped") == 0);
-    free(d);
-#else
-    (void)expected_count;
-#endif
-}
 
 static void start_java(int fd, unsigned seq, const char *id, int settle) {
     dispatch(fd, "{\"op\":\"java_capture\",\"args\":{\"action\":\"start\"}}", seq, id, "\"state\":\"succeeded\"");
@@ -144,7 +134,7 @@ static void broker_death_mode(void) {
     fd = control_open();
     unsigned long long after = head(fd);
     assert(after == before);
-    assert_legacy_java_count(0);
+
     close(fd);
     puts("PASS production java-publication-broker-death rejects in-flight JNI reporter after silent broker exit");
 }
@@ -202,11 +192,11 @@ int main(int argc, char **argv) {
     fd = control_open();
     unsigned long long after = head(fd);
     assert(after == before);
-    assert_legacy_java_count(0);
+
     if (strcmp(argv[1], "java-publication-expiry")) {
         java_report(NULL);
         assert(head(fd) == before + 1);
-        assert_legacy_java_count(1);
+
     }
     close(fd);
     printf("PASS production %s rejects old in-flight JNI reporter at publication, fresh authorization still emits\n", argv[1]);

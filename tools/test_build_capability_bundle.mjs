@@ -109,21 +109,19 @@ function entry(zip,name){
   assert.fail(`ZIP entry missing: ${name}`);
 }
 
-test('CMake poison cache is overwritten explicitly; compatibility is opt-in, invalid modes fail closed',t=>{
-  if(!ready(t))return;const root=fixture();
-  let result=run(root,'bash tools/build_agent.sh',{ADH_AGENT_LOCAL_RUNTIME:undefined,ADH_AGENT_LEGACY_TCP:undefined});
-  assert.equal(result.status,0,result.stdout+result.stderr);
-  let args=readFileSync(join(root,'cmake-args.txt'),'utf8');assert.match(args,/-DADH_AGENT_LOCAL_RUNTIME=ON/);assert.match(args,/-DADH_AGENT_LEGACY_TCP=OFF/);
-  result=run(root,'bash tools/build_agent.sh',{ADH_AGENT_LOCAL_RUNTIME:'OFF',ADH_AGENT_LEGACY_TCP:'ON'});assert.equal(result.status,0,result.stderr);
-  args=readFileSync(join(root,'cmake-args.txt'),'utf8');assert.match(args,/-DADH_AGENT_LOCAL_RUNTIME=OFF/);assert.match(args,/-DADH_AGENT_LEGACY_TCP=ON/);
-  const before=args;result=run(root,'bash tools/build_agent.sh',{ADH_AGENT_LOCAL_RUNTIME:'ON',ADH_AGENT_LEGACY_TCP:'guess'});assert.equal(result.status,2);assert.equal(readFileSync(join(root,'cmake-args.txt'),'utf8'),before);
-  result=run(root,'bash tools/build_zygisk.sh',{ADH_AGENT_CONNECT_PORT:'28761'});assert.equal(result.status,2);assert.match(result.stdout+result.stderr,/custom-port Agents are fixture-only/);
+test('old transport switches cannot select a removed implementation; current build always reconfigures',t=>{
+ if(!ready(t))return;const root=fixture();
+ let result=run(root,'bash tools/build_agent.sh',{});assert.equal(result.status,0,result.stdout+result.stderr);
+ const before=readFileSync(join(root,'cmake-args.txt'),'utf8');assert.doesNotMatch(before,/ADH_AGENT_LEGACY_TCP|ADH_AGENT_CONNECT_PORT|ADH_AGENT_LOCAL_RUNTIME/);
+ result=run(root,'bash tools/build_agent.sh',{ADH_AGENT_LOCAL_RUNTIME:'OFF',ADH_AGENT_LEGACY_TCP:'ON',ADH_AGENT_CONNECT_PORT:'28761'});assert.equal(result.status,0,result.stdout+result.stderr);
+ assert.equal(readFileSync(join(root,'cmake-args.txt'),'utf8'),before+before);
+ assert.match(readFileSync(join(repo,'agent/CMakeLists.txt'),'utf8'),/add_compile_definitions\(ADH_AGENT_LOCAL_RUNTIME=1\)/);
 });
 
 test('real NDK helper is the daemon SHA pin, ZIP entry and installer requests executable permissions',t=>{
   if(!ready(t))return;const root=fixture();
-  const result=run(root,'bash tools/build_zygisk.sh',{ADH_AGENT_LOCAL_RUNTIME:'ON',ADH_AGENT_LEGACY_TCP:'OFF'});assert.equal(result.status,0,result.stdout+result.stderr);
-  assert.match(readFileSync(join(root,'cmake-args.txt'),'utf8'),/-DADH_AGENT_LOCAL_RUNTIME=ON/);
+  const result=run(root,'bash tools/build_zygisk.sh',{});assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.doesNotMatch(readFileSync(join(root,'cmake-args.txt'),'utf8'),/ADH_AGENT_LEGACY_TCP|ADH_AGENT_CONNECT_PORT/);
   const helper=readFileSync(join(root,'agent/build/adh-root-watch'));assert.equal(helper.subarray(0,4).toString('hex'),'7f454c46');assert.equal(helper.readUInt16LE(18),183);
   assert.match(readFileSync(join(root,'gradle-args.txt'),'utf8'),new RegExp(`-PadhRootWatchSha256=${sha(helper)}`));
   const zip=join(root,'injector/zygisk/dist/adh-zygisk.zip');assert.equal(sha(entry(zip,'bin/adh-root-watch')),sha(helper));builtBundle={zip,hash:sha(helper)};
@@ -149,7 +147,7 @@ ${process.platform==='win32'?"printf 'WINDOWS_ELF_EXEC_BIT_NOT_A_POSIX_PROOF\\n'
 
 test('collector mutation after daemon pin is rejected before packaging',t=>{
   if(!ready(t))return;const root=fixture();
-  const result=run(root,'bash tools/build_zygisk.sh',{ADH_AGENT_LOCAL_RUNTIME:'ON',ADH_AGENT_LEGACY_TCP:'OFF',ADH_CONTRACT_MUTATE_HELPER:'1'});
+  const result=run(root,'bash tools/build_zygisk.sh',{ADH_CONTRACT_MUTATE_HELPER:'1'});
   assert.notEqual(result.status,0);assert.match(result.stdout+result.stderr,/packaged root collector differs/);assert.equal(existsSync(join(root,'injector/zygisk/dist/adh-zygisk.zip')),false);
 });
 

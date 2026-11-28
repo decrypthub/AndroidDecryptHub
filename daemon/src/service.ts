@@ -4,7 +4,6 @@ import {RuntimeEventStore,runtimeSourceKey,type RuntimeEvent} from './runtime_ev
 import {RuntimeEventReceiver} from './runtime_event_receiver.ts';
 import {callDeviceDataCapability} from './device_data.ts';
 import {getDevices} from './device_host.ts';
-import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {richCaptureEvidence} from './capture_origin.ts';
 import {captureMatchesScope,scopeSessionRows} from './agent_scope.ts';
 import {assertSessionScope,selectAgentSession,verifyAgentBinding,deviceRequestScope} from './agent_scope.ts';
@@ -22,14 +21,14 @@ import { createHash,randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
-  frameJson, agentSockets, pending, nextCmdId, sessions, dumps, log, rememberDump,
+  nextCmdId, sessions, dumps, log, rememberDump,
   captureTimers, captureModules, settings, recentJavaIn, captures,
   pushCapture, pushCaptureBatch, publishCommittedCaptures,broadcast, hexToPreview, previewForCapture, captureDisplayFields, classify, categoryOf, capStats,
   pruneArtifacts, DATA_DIR, captureSettingsForPackage, CRYPTO_FAMILY_KEYS, packageFamilies,
 } from './state.ts';
 import { shouldAutoArmPackage, scopedApps } from './scope_list.ts';
 import type { AgentSession, DumpMeta, MapsRegion, Capture } from './state.ts';
-import { broadcastLive, inflight, nativeHookIdentity } from './state.ts';
+import { broadcastLive, nativeHookIdentity } from './state.ts';
 // dex_index.ts imports state.ts, not this file, so this edge cannot form a cycle; it is here so
 // artifact retention can drop the index row of a dex it deletes.
 import { deleteDexDocument, ensureDexIndex } from './dex_index.ts';
@@ -65,49 +64,7 @@ export async function sendCmd(sessionId: string, op: string, args: Record<string
     catch(error){broadcastLive('cmd.done',{cmdId,op,sessionId,ok:false,state:(error as {uncertain?:boolean}).uncertain?'unknown':'failed',targetStopped:false,elapsedMs:Date.now()-startedAt});throw error;}
     finally{clearInterval(beat);}
   }
-  if(!legacyDeviceCompatibility())throw Object.assign(new Error('Legacy Agent TCP is disabled; select a negotiated Device runtime session or explicitly enable ADH_LEGACY_DEVICE_COMPAT=1'),{code:'LEGACY_COMPAT_REQUIRED'});
-  const sock = agentSockets.get(sessionId);
-  if (!sock || sock.destroyed) return Promise.reject(new Error('agent not connected'));
-  return trackedEffect(() => new Promise((resolve, reject) => {
-    const id = nextCmdId();
-    const startedAt = Date.now();
-    // Report while the command is in flight. Unref'd so a pending heartbeat can never keep the
-    // process alive, and cleared on BOTH paths below so a finished command stops reporting.
-    const beat = setInterval(() => {
-      const t = inflight.get(id);
-      if (!t) return;
-      broadcastLive('cmd.progress', {
-        cmdId: id, op, sessionId,
-        elapsedMs: Date.now() - startedAt,
-        remainingMs: Math.max(0, timeoutMs - (Date.now() - startedAt)),
-      });
-    }, 1000);
-    if (typeof beat.unref === 'function') beat.unref();
-    inflight.set(id, { cmdId: id, op, sessionId, startedAt, timeoutMs, beat });
-    broadcastLive('cmd.start', { cmdId: id, op, sessionId, timeoutMs });
-    const finish = (ok: boolean, state = ok ? 'responded' : 'failed') => {
-      clearInterval(beat);
-      const t = inflight.get(id);
-      // Whoever removes the tracker owns the terminal event. failPendingFor removes it before
-      // rejecting, so a disconnect reports cmd.done exactly once (with its reason) and this path
-      // stays silent instead of emitting a second, reasonless copy.
-      if (!t) return;
-      if (t.beat) clearInterval(t.beat);
-      inflight.delete(id);
-      broadcastLive('cmd.done', { cmdId: id, op, sessionId, ok, state, targetStopped: false, elapsedMs: Date.now() - startedAt });
-    };
-    const timer = setTimeout(() => { pending.delete(id); finish(false,'unknown'); reject(Object.assign(new Error('command timeout'),{code:'COMMAND_TIMEOUT',uncertain:true})); }, timeoutMs);
-    // The session id is carried with the pending entry so a DISCONNECT can fail exactly the commands it
-    // owned. Without it, a target that dies mid-command (a trace of code that dereferences freed memory
-    // does this) leaves the caller waiting for the full timeout with no explanation - measured: 60 s of
-    // silence, answered only by "command timeout".
-    pending.set(id, {
-      resolve: (v: any) => { clearTimeout(timer); finish(true); resolve(v); },
-      reject: (e: any) => { clearTimeout(timer); finish(false); reject(e); },
-      timer, sessionId,
-    });
-    sock.write(frameJson({ ...args, t: 'cmd', id, op }));
-  }),sessionId,{kind:'agent',action:op,session:sessionId});
+  throw Object.assign(new Error('需要已认证的 Device Runtime 会话；未尝试旧 Agent TCP'),{code:'DEVICE_CAPABILITY_REQUIRED'});
 }
 
 export const pickSid=(sid?:string)=>{
@@ -117,7 +74,6 @@ export const pickSid=(sid?:string)=>{
 export const sessionForPackage=(pkg:string)=>selectAgentSession([...sessions.values()],{package:pkg})?.sessionId;
 /** Discovery is read-only; it never installs hooks or claims a controller. */
 export async function refreshRuntimeTarget(pkg?:string):Promise<AgentSession[]>{
-  if(legacyDeviceCompatibility())return scopeSessionRows([...sessions.values()]);
   const rows=await refreshRuntimeSessions(pkg);
   for(const row of rows)startRuntimeCaptureLoop(row.sessionId);
   return rows;
@@ -1262,7 +1218,6 @@ export async function drainSession(sid: string): Promise<DrainOutcome> {
 
 export function forgetCaptureSession(sid: string) { captureDrainers.delete(sid);runtimeReceivers.get(sid)?.close();runtimeReceivers.delete(sid); }
 
-const captureLoopPending = new Set<string>();
 
 /** Packages for which hello-time capture_start / autoDumpDex must not run (one-click unpack).
  *  SecNeo targets (e.g. 学习通) suicide when GOT crypto hooks land on a fresh process —
@@ -1306,7 +1261,7 @@ function captureArmBlockedReason(pkg: string): string | null {
 // Bookkeeping happens before store processing for the same reason as the old drain path: the
 // records have already left the agent's ring, so a local processing failure must not erase the
 // fact that the agent delivered them.
-function processCaptureFrame(sid: string, r: any, now: number,projectOnly=false,nextCaptureId=()=>++capSeq):Capture[] {
+export function projectCaptureRecords(sid: string, r: any, now: number,projectOnly=false,nextCaptureId=()=>{capSeq=Math.max(capSeq,captureHistory.highWater);return ++capSeq;}):Capture[] {
   const pkg = sessions.get(sid)?.package ?? '';
   const announce = (entry: Capture) => {
     const outl = entry.outl ?? (entry.outHex ? entry.outHex.length / 2 : 0);
@@ -1364,7 +1319,7 @@ export function stopRuntimeDataReceivers(){for(const receiver of runtimeReceiver
 function runtimeProject(sid:string,event:RuntimeEvent,nextId:()=>number):Capture[]{
   const s=sessions.get(sid),route=s?.route;if(!s||route?.kind!=='device-runtime')throw new Error('Runtime capture session changed');
   const frame=event.kind==='java'?{jcaptures:[event.payload]}:{captures:[event.payload]};
-  return processCaptureFrame(sid,frame,Date.now(),true,nextId).map(c=>({...c,deviceBinding:s.deviceBinding,runtimeSource:runtimeSourceKey(route.target),runtimeSeq:event.seq,agentInstanceId:route.target.agentInstanceId}));
+  return projectCaptureRecords(sid,frame,Date.now(),true,nextId).map(c=>({...c,deviceBinding:s.deviceBinding,runtimeSource:runtimeSourceKey(route.target),runtimeSeq:event.seq,agentInstanceId:route.target.agentInstanceId}));
 }
 export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture>{
   const existing=runtimeReceivers.get(sid);if(existing)return existing;
@@ -1384,127 +1339,8 @@ export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture
   base.rpc.stream.once('close',()=>{receiver.close();session.online=false;});receiver.start();return receiver;
 }
 
-export function ingestAgentCaptureFrame(sid: string, r: any) {
-  capSeq=captures.reduce((max,c)=>Math.max(max,Number(c.id)||0),Math.max(capSeq,captureHistory.highWater));
-  const count = Number(r?.count ?? 0) || 0;
-  const frameSeq = Number(r?.frameSeq ?? 0) || 0;
-  const prev = capStats.get(sid);
-  const emittedAfter = (prev?.emitted ?? 0) + count;
-  const stale = !!prev?.frameSeq && !!frameSeq && frameSeq < prev.frameSeq;
-  const pushedSeq = Math.max(prev?.pushedSeq ?? 0, r?.t === 'captureBatch' ? frameSeq : 0);
-  if (stale && prev) {
-    // A pushed batch's health snapshot was taken before a later drain overtook it. Settle it
-    // only when that newer drain identified this exact batch in queuedSeq; a stale drain reply
-    // is already included in a newer pushed snapshot and only contributes records/emitted.
-    const settle = r?.t === 'captureBatch' && prev.queuedSeq === frameSeq ? count : 0;
-    capStats.set(sid, { ...prev, emitted: emittedAfter, ts: Date.now(), pushedSeq,
-      drained: prev.drained + settle,
-      backlog: Math.max(0, prev.backlog - settle),
-      queued: Math.max(0, (prev.queued ?? 0) - settle),
-      queuedSeq: settle ? 0 : prev.queuedSeq });
-  } else {
-    // A drain can snapshot a batch while it is queued but lose the send race to that batch. If
-    // the batch has already reached this daemon, settle it into drained instead of resurrecting
-    // stale backlog. If it has not arrived yet, keep queuedSeq so the later pushed frame can
-    // settle it without regressing the newer drain snapshot.
-    const queuedSeq = Number(r?.queuedSeq ?? 0) || 0;
-    const settle = queuedSeq && queuedSeq <= pushedSeq ? Number(r?.queued ?? 0) || 0 : 0;
-    capStats.set(sid, { seq: r.seq ?? 0, emitted: emittedAfter,
-      dropped: r.dropped ?? 0, jdropped: r.jdropped ?? 0,
-      drained: (r.drained ?? 0) + settle,
-      backlog: Math.max(0, (r.backlog ?? 0) - settle),
-      queued: Math.max(0, (r.queued ?? 0) - settle), queuedSeq: settle ? 0 : queuedSeq,
-      pushedSeq, frameSeq: Math.max(prev?.frameSeq ?? 0, frameSeq),
-      firstDropNs: r.firstDropNs ?? 0, lastDropNs: r.lastDropNs ?? 0,
-      complete: r.complete === true, ring: r.ring ?? 0, ts: Date.now(), agentResidual: r.residual ?? null,
-      announcedDrop: prev?.announcedDrop,
-      base: prev?.base ?? { seq: r.seq ?? 0, dropped: r.dropped ?? 0, jdropped: r.jdropped ?? 0, drained: r.drained ?? 0, emitted: emittedAfter } });
-  }
-  processCaptureFrame(sid, r, Date.now());
-  const now = capStats.get(sid);
-  if (now && now.dropped > 0 && !now.announcedDrop) {
-    now.announcedDrop = true;
-    log(`[capture] session ${sid} DROPPING — ring full: dropped=${now.dropped} seq=${now.seq} (complete:false)`);
-  }
-}
-
-export function startCaptureLoop(sid: string, opts?: { skipArm?: boolean }) {
-  if(sessions.get(sid)?.route?.kind==='device-runtime'){startRuntimeCaptureLoop(sid);return;}
-  // Recovery now happens explicitly after module imports; resume above restored IDs.
-  capSeq = captures.reduce((max, capture) => Math.max(max, Number(capture.id) || 0), Math.max(capSeq,captureHistory.highWater));
-  if (captureTimers.has(sid)) return; // already streaming
-  if (!opts?.skipArm && captureLoopPending.has(sid)) return;
-  const pkgNow = sessions.get(sid)?.package ?? '';
-  // Unpack owns this process: do not arm hooks or auto-dump (unpack will dump itself).
-  if (!opts?.skipArm && isCaptureArmSuppressed(pkgNow)) {
-    log(`capture loop skip ${sid} (unpack in progress for ${pkgNow})`);
-    return;
-  }
-  const run = async () => {
-    captureLoopPending.delete(sid);
-    const pkg = sessions.get(sid)?.package ?? '';
-    // How this process loaded us (agent hello): 'jni_onload' = self-load, 'start' = Zygisk.
-    const entry = sessions.get(sid)?.entry;
-    if (isCaptureArmSuppressed(pkg)) {
-      log(`capture_start skip ${sid} (unpack in progress for ${pkg})`);
-      return;
-    }
-    // P5: draining existing observations never installs hooks or dumps dex. Legacy settings
-    // remain exportable migration input, not authorization for a new process generation.
-    if (captureTimers.has(sid)) return;
-    let busy = false;
-    let drainErrLogged = false;   // fail-loud once per wedged-drain episode, not every 1.5s tick
-    // One drain implementation for both the polling loop and explicit callers: concurrent requests
-    // coalesce on the same promise so two drains can never interleave their processDrain calls.
-    let inFlight: Promise<any> | null = null;
-    const runDrain = async (): Promise<any> => {
-      if (inFlight) return inFlight;
-      busy = true;
-      inFlight = (async () => {
-      try {
-        // Drain repeatedly while the agent ring has a backlog, so a burst is pulled out
-        // fast (WS-C: keeps drops near zero when the pipeline can keep up). Bounded so one
-        // tick can't monopolise the session.
-        //
-        // ACCOUNT PER DRAIN, not per call. The agent's capture_drain has POP semantics: the
-        // records in a response have already left its ring. So the counters for what DID arrive
-        // must be written as it arrives - batching them until the loop ends threw away the
-        // accounting of every earlier iteration whenever a later `sendCmd` failed, and
-        // verify_v22's invariant (emitted+backlog+dropped==seq) then read as a silent loss.
-        // A response that never arrives at all is still unaccounted (the agent popped it and
-        // the bytes are gone with the socket) - that residue is what `unaccounted` in
-        // captureHealth()/the tool replies now names instead of hiding.
-        let r: any, drains = 0;
-        do {
-          r = await sendCmd(sid, 'capture_drain', {}, 8_000);
-          ingestAgentCaptureFrame(sid, r);
-          drains++;
-        } while (r && r.backlog > 0 && drains < 60);
-        drainErrLogged = false;   // a drain succeeded — clear the failure episode
-      } catch (e) {
-        if (!drainErrLogged) { drainErrLogged = true; log(`[capture] drain ${sid} 失败 (静默重试直至恢复):`, (e as Error).message); }
-        throw e;
-      } finally { busy = false; }
-      })();
-      try { return await inFlight; } finally { inFlight = null; }
-    };
-    captureDrainers.set(sid, runDrain);
-    const timer = detached(() => setInterval(async () => {
-      if (busy || captureDrainPauses.has(sid) || !sessions.get(sid)?.online) return;
-      await runDrain().catch(() => null);   // sender pushes bursts; this remains the compatibility sweep
-    }, 1500));
-    captureTimers.set(sid, timer);
-  };
-  if (opts?.skipArm) {
-    void run();
-    return;
-  }
-  captureLoopPending.add(sid);
-  const expected=automaticSnapshot(sid);
-  detached(()=>setTimeout(() => {
-    void runAutomatic(sid,'automatic-capture-start',expected,run).finally(()=>captureLoopPending.delete(sid));
-  }, 1200));
-}
+// The retained journal has one receiver per authenticated source. There is no POP drainer.
+export function startCaptureLoop(sid:string,_opts?:{skipArm?:boolean}){startRuntimeCaptureLoop(sid);}
 
 // Enumerate the app's DEX files, dump each, and say what each one IS.
 //

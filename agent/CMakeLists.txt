@@ -2,21 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(adh_agent C CXX ASM)
 
 # Caller-neutral product path; the old Host dialler is explicit compatibility.
-option(ADH_AGENT_LOCAL_RUNTIME "Enable trusted-root Runtime control and bulk UDS" ON)
-option(ADH_AGENT_LEGACY_TCP "Enable explicit legacy Host TCP dialler compatibility" OFF)
-if(ADH_AGENT_LEGACY_TCP)
-    add_compile_definitions(ADH_AGENT_LEGACY_TCP=1)
-endif()
-if(NOT ADH_AGENT_LOCAL_RUNTIME AND NOT ADH_AGENT_LEGACY_TCP)
-    message(FATAL_ERROR "At least one explicit Runtime/legacy transport is required")
-endif()
-
-# Explicit sandbox builds may select an owned port, never dial the active analysis Host.
-set(ADH_AGENT_CONNECT_PORT "8761" CACHE STRING "Agent loopback RPC port")
-if(NOT ADH_AGENT_CONNECT_PORT MATCHES "^[0-9]+$" OR ADH_AGENT_CONNECT_PORT LESS 1 OR ADH_AGENT_CONNECT_PORT GREATER 65535)
-    message(FATAL_ERROR "ADH_AGENT_CONNECT_PORT must be 1..65535")
-endif()
-add_compile_definitions(ADH_PORT=${ADH_AGENT_CONNECT_PORT})
+add_compile_definitions(ADH_AGENT_LOCAL_RUNTIME=1)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -67,10 +53,7 @@ set(AGENT_SOURCES
     src/trace/qbdi_trace.c
     src/trace/paged_store.c
 )
-if(ADH_AGENT_LOCAL_RUNTIME)
-    list(APPEND AGENT_SOURCES src/bootstrap/runtime_local.c)
-    add_compile_definitions(ADH_AGENT_LOCAL_RUNTIME=1)
-endif()
+list(APPEND AGENT_SOURCES src/bootstrap/runtime_local.c)
 
 # QBDI headers (loaded at runtime via dlopen — NOT linked, keeps agent independent).
 # Present only if tools/fetch_qbdi.sh has run; guard so the build works without it.

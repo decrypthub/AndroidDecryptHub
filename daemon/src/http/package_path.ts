@@ -4,6 +4,7 @@
 const RESERVED = new Set([
   'api', 'mcp', 'health', 'ws', 'index.html', 'wechat-follow.png', 'favicon.ico',
   'raven.svg', 'raven.png',
+  'workbench.js', 'workbench.css', 'workbench.html', 'operations.js',
 ]);
 
 export function packageFromPath(pathname: string): string | null {

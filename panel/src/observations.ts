@@ -1,4 +1,4 @@
-// 已观察算法 / Hook 显示筛选 —— 移植自 daemon/public/algorithm-observations.js。
+// 已观察算法 / Hook 显示筛选（当前面板唯一实现）。
 // 只读记录元数据，不碰 payload。hidden 键存 localStorage，按包隔离。
 
 import type { Cap } from './api';

@@ -1,14 +1,14 @@
 // Agent bootstrap: lifecycle, start policy, copy-owner detection.
-// Report payload + per-command handlers + the command loop live in agent_cmds.c.
+// Current bounded command handlers live in agent_cmds.c.
 
 #include "agent_cmds_internal.h"
 
-// libadh_agent.so — bootstrap + command loop (v0.2)
+// libadh_agent.so — Runtime bootstrap
 // Dual entry:
 //   - JNI_OnLoad()      : fires when a host loads us via System.loadLibrary (模拟注入 / gadget)
 //   - adh_agent_start() : exported C symbol for injector-driven load
-// Both connect to the Host ADH Daemon over TCP (127.0.0.1:8761, via `adb reverse`), report identity +
-// an initial maps sample, then serve commands: maps / read (memory). Collect-only.
+// Both publish the verified process generation through the local Runtime control/bulk UDS.
+// Device authenticates the caller; Host owns orchestration and analysis. No Agent TCP callback.
 
 #include <jni.h>
 #include <pthread.h>
@@ -65,37 +65,6 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
  char g_policy[64] = "";
 extern const char *adh_early_status_json(void);
 
-#ifdef ADH_AGENT_LEGACY_TCP
-static void *agent_thread(void *arg) {
-    (void)arg;
-    int failed = 0;
-    for (;;) {
-        int fd = connect_adhd();
-        if (fd >= 0) {
-            if (failed) LOGI("reconnected to host daemon %s:%d after %d failed attempts", ADH_HOST, ADH_PORT, failed);
-            else LOGI("connected to host daemon %s:%d", ADH_HOST, ADH_PORT);
-            failed = 0;
-            adh_commands_lock();
-            report(fd);
-            adh_commands_unlock();
-            command_loop(fd);
-            /* command_loop tears down only its immutable legacy-owner sender.
-             * A late TCP EOF must never stop a Device controller's data path. */
-            close(fd);
-            LOGI("host daemon connection closed; reconnecting");
-            usleep(1000 * 1000);   // give a restarting daemon time to bind before re-dialling
-            continue;
-        }
-        if (failed == 0 || failed % 20 == 0)
-            LOGE("host unreachable (attempt %d, loopback tcp:%d failed)", failed + 1, ADH_PORT);
-        failed++;
-        usleep(500 * 1000);
-    }
-    return NULL;
-}
-
-#endif
-
 static void do_start(void) {
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     // Caller-neutral control/bulk startup is independent of Host availability.
@@ -121,11 +90,6 @@ static void do_start(void) {
     // Java hooks (JCA capture and the trust-manager bypass) are also not armed here. LSPlant
     // rewrites ART, and installing it while the process is still linking classes faults
     // ClassLinker::LinkCode. A session asks for them with java_hook action crypto or bypass.
-#ifdef ADH_AGENT_LEGACY_TCP
-    pthread_t t;
-    if (pthread_create(&t, NULL, agent_thread, NULL) == 0) pthread_detach(t);
-    else LOGE("pthread_create failed");
-#endif
 }
 
 __attribute__((visibility("default")))

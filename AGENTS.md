@@ -101,7 +101,7 @@ bash tools/fetch_dobby.sh          # one-time: Dobby (verified native inline-hoo
 # bash tools/fetch_lsplant.sh       # optional: LSPlant v6.4 + patched ART fallback (Java method hook; statically linked when present)
 
 # --- ADH Daemon (daemon/, npm adhd) — from daemon/
-node src/index.ts                  # start (HTTP/WS 8088, agent TCP 8761); or: npm start
+node src/index.ts                  # start (HTTP/WS 8088; authenticated Device Runtime); or: npm start
 node --watch src/index.ts          # dev; or: npm run dev
 node test/smoke.ts                 # smoke; or: npm run smoke
 node src/cli.ts --help             # `adh` CLI (npm run adh): doctor | target | unpack — the client of adhd,
@@ -125,7 +125,7 @@ bash tools/verify_v04_crypto.sh    # a single acceptance check (exit 0 = PASS). 
 
 ```
 
-Ports: Host ADH Daemon HTTP/WS `8088` (LAN, same as iOS `idh`), agent TCP `8761`. Override via `ADH_HTTP_PORT` / `ADH_AGENT_PORT`. Prefer `http://<LAN>:8088/<package>` to pin an app; do not default to `127.0.0.1`. The agent dials the host through `adb reverse`; AI phone interaction uses `adb` directly. `dev_up.sh` sets the HTTP and agent tunnels. New-machine repro order: `fetch_qbdi` → `fetch_dobby` → optional `fetch_lsplant` → `build_agent` → `build_detect` → `dev_up` → `verify_all`.
+Ports: Host ADH Daemon HTTP/WS `8088`, overridden with `ADH_HTTP_PORT`. Agent control and bulk use Device-authenticated local Runtime UDS; there is no Host Agent TCP listener or reverse-dial fallback. ADB is an explicit USB bootstrap/install/forward adapter, never a business fallback.
 
 There is no separate lint step. `CLAUDE.md` (for Claude) is kept in sync with this file apart from the header line — mirror any change into both.
 
@@ -180,3 +180,10 @@ The P4 user request extends the P3 UDS-only transport boundary with an explicitl
 当前工作按 docs/capability-platform/PLAN.md 与 CONTRACT.md 执行。未来手机UI/AI与电脑Host/CLI可调用同一能力，当前不开发这些新产品。MCP仅电脑侧，不进入Agent/Device服务；Device可增加轻量Agent能力代理，不承担重分析/日志数据库。旧“Device surface仅scope/module/process”是此前阶段范围，不能据此否定本次用户明确批准的Agent能力服务扩展。
 
 本次M1严格只读、显式构建启用，保留旧Agent/面板兼容。现有pointer ownership和单命令锁不等于跨调用方控制权；M2 owner及事件consumer门禁通过前，不开放本地Hook/trace/capture写或共享POP。三方C/Kotlin/TS契约变更由root协调，必须有真实生产代码负对照与无PC Host调用证据。
+
+## Current-only architecture (2026-11-28 user decision)
+
+- Do not preserve old clients/transports through compatibility switches, retries or fallback implementations. Delete the retired implementation and its exclusive fixtures; migrate shared coverage to the current Device/Runtime path.
+- `ADH_LEGACY_DEVICE_COMPAT`, Agent TCP/POP and the retired standalone workbench are removed, not merely disabled. App control, files, scope, catalogue/icons, diagnostics and root-watch use authenticated Device capabilities only.
+- USB bootstrap/install/forward adapters remain current transport responsibilities. Missing or rejected capabilities fail closed; unknown effects are not replayed. Historical evidence and rollback baselines are data, not permission to retain an executable compatibility path.
+- Do not describe the whole repository as fully cleaned until remaining Device/Manager API history and helper scripts have been individually audited. This removal slice does not authorize deleting captures, databases or user configuration.

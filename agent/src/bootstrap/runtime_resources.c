@@ -36,10 +36,7 @@ int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t ep
         result=adh_jni_env_revoke_owned(key,epoch);
     } else if(!strcmp(kind,"jni-onload")||!strcmp(kind,"jni-onload-watch")) {
         result=adh_jni_onload_revoke_owned(epoch);
-    } else if(!strcmp(kind,"legacy-sender")) {
-        result=adh_capture_sender_revoke_epoch(epoch);
     } else if(!strcmp(kind,"capture")) {
-        adh_capture_sender_revoke_epoch(epoch);
         char *body=NULL;size_t length=0;
         adh_frame_capture_begin(-7,65536);
         adh_cmd_capture_stop(-7,"owner-cleanup");

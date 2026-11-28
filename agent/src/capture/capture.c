@@ -25,17 +25,7 @@
 #include <unistd.h>
 
 // ---- crypto plaintext capture (thread-safe; wrapper runs on the app's crypto thread) ----
-// v2.0 WS-C: bounded ring buffer with HONEST accounting. The old fixed g_caps[64] silently
-// dropped everything past 64 records — forensic completeness collapsed under load. The
-// producer path (capture(), on the target's own crypto/TLS thread) is NON-BLOCKING: it never
-// sleeps and never waits on the lock (pthread_mutex_trylock) — a full ring or a busy lock
-// just increments g_cap_dropped. Nothing vanishes silently: g_cap_seq counts every capture()
-// attempt (atomic), so the invariant
-//   g_cap_seq == (records ever drained) + (records still in ring) + g_cap_dropped
-// always holds, and adhd surfaces dropped>0 as complete:false.
 #define CAP_BYTES 16384
-#define CAP_RING  128           // 128 * 16 KiB = 2 MiB; one record fits a TLS plaintext write.
-                                // The sender drains while the producer stays non-blocking.
 // Java crypto keeps its own bounded rich records; this native ring is for TLS/system/file.
 #define CAP_KEY 64
 #define CAP_IV  32
@@ -85,7 +75,6 @@ static void capture_permit_set(uint64_t epoch, int enabled) {
 static void capture_permit_stop_owned(uint64_t epoch) {
     if (__atomic_load_n(&g_native_capture_epoch,__ATOMIC_ACQUIRE)==epoch) capture_permit_set(epoch,0);
 }
-#define JCAP_MAX 1024
 // Decode/encode bounded text once at publication, not byte-truncate UTF-8 and
 // hope a client decoder silently repairs it. JNI strings use Modified UTF-8.
 static uint32_t capture_text_decode(const unsigned char *p, int mutf8, size_t *used, int *invalid) {
@@ -244,33 +233,6 @@ static void events_java(const struct JCapRec *r, const JavaReportPermit *permit)
     events_publish();
 }
 #endif
-static struct JCapRec g_jcaps[JCAP_MAX];
-static int g_jcap_head = 0, g_jcap_tail = 0, g_njcaps = 0;
-static unsigned long long g_jcap_dropped = 0;   // WS-C: honest drop accounting (Java rich path)
-static volatile int g_java_active = 0;
-static struct CapRec g_ring[CAP_RING];
-static struct CapRec g_cap_pending; /* g_cap_lock, never a retained ring slot */
-static int g_ring_head = 0, g_ring_tail = 0, g_ring_count = 0;   // ring: head=write, tail=read (under g_cap_lock)
-static unsigned long long g_cap_seq = 0;       // total capture() attempts — ATOMIC (read/written off-lock)
-// Records the drain has POPPED out of the ring, cumulative. Reported so the identity
-//   seq == drained + backlog + dropped
-// can be checked from the agent's own accounting: without it, a daemon that loses a drain
-// response (the records are already popped, the bytes die with the socket) is indistinguishable
-// from the agent silently dropping records - and verify_v22 cannot tell which one it is.
-static unsigned long long g_cap_drained = 0;
-static unsigned long long g_cap_dropped = 0;   // total dropped (ring full or lock busy) — ATOMIC
-// Records the sender has popped into its in-flight batch but has not yet put on the wire.
-// They are no longer in the ring, so backlog accounting must include this queue.
-static unsigned long long g_cap_queued = 0;    // sender in-flight native records — ATOMIC
-static unsigned long long g_jcap_queued = 0;   // sender in-flight Java records — ATOMIC
-static unsigned long long g_cap_queued_seq = 0; // frame id of the one in-flight sender batch
-// Monotonic per-pop frame id under g_cap_lock. A push batch serializes off-lock, so a later
-// compatibility drain can legitimately reach the host first; the host uses this to ignore
-// stale health snapshots while still ingesting that batch's records.
-static unsigned long long g_cap_frame_seq = 0;
-static long long g_cap_first_drop_ns = 0, g_cap_last_drop_ns = 0;   // best-effort diagnostic ts
-static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cap_cond = PTHREAD_COND_INITIALIZER;
 static void capture_keyed(const char *func, const unsigned char *in, int inl,
                           const unsigned char *key, int nkey, const unsigned char *iv, int niv,
                           unsigned long long conn, const char *path, const struct CapturePermit *permit) {
@@ -279,50 +241,7 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
     // injected latency is an ANR risk and a timing-based anti-debug surface). Count every
     // attempt atomically, then TRY the lock without waiting: if a sender batch or another
     // producer holds it, account a drop and return immediately instead of stalling the target.
-#ifdef ADH_AGENT_LEGACY_TCP
-    __atomic_add_fetch(&g_cap_seq, 1, __ATOMIC_RELAXED);
-#endif
-    long long ts = now_ns();
-#ifdef ADH_AGENT_LOCAL_RUNTIME
-    events_native(func,in,inl,key,nkey,iv,niv,conn,path,ts,permit);
-#endif
-#ifndef ADH_AGENT_LEGACY_TCP
-    return; /* Default product has exactly the retained journal, no unused POP copy. */
-#endif
-    if (pthread_mutex_trylock(&g_cap_lock) != 0) {
-        __atomic_add_fetch(&g_cap_dropped, 1, __ATOMIC_RELAXED);
-        if (!g_cap_first_drop_ns) g_cap_first_drop_ns = ts;   // best-effort diagnostic ts
-        g_cap_last_drop_ns = ts;
-        return;
-    }
-    if (!capture_permit_valid(permit)) {
-        __atomic_add_fetch(&g_cap_dropped,1,__ATOMIC_RELAXED);
-        pthread_mutex_unlock(&g_cap_lock); return;
-    }
-    if (g_ring_count < CAP_RING) {
-        struct CapRec *r = &g_cap_pending;
-        r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
-        r->inl = inl; r->n = inl < CAP_BYTES ? inl : CAP_BYTES;
-        r->tid = (int)gettid(); r->ts_ns = ts; r->conn = conn;
-        r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
-        r->nkey = 0; r->niv = 0;
-        if (key && nkey > 0) { r->nkey = nkey < CAP_KEY ? nkey : CAP_KEY; memcpy(r->key, key, r->nkey); }
-        if (iv && niv > 0)   { r->niv  = niv  < CAP_IV  ? niv  : CAP_IV;  memcpy(r->iv,  iv,  r->niv); }
-        memcpy(r->data, in, r->n);
-        if (!capture_permit_valid(permit)) {
-            __atomic_add_fetch(&g_cap_dropped,1,__ATOMIC_RELAXED);
-            pthread_mutex_unlock(&g_cap_lock); return;
-        }
-        memcpy(&g_ring[g_ring_head],r,offsetof(struct CapRec,data)+(size_t)r->n);
-        g_ring_head = (g_ring_head + 1) % CAP_RING;
-        g_ring_count++;
-        if (g_ring_count == 1) pthread_cond_signal(&g_cap_cond);
-    } else {
-        __atomic_add_fetch(&g_cap_dropped, 1, __ATOMIC_RELAXED);
-        if (!g_cap_first_drop_ns) g_cap_first_drop_ns = ts;
-        g_cap_last_drop_ns = ts;
-    }
-    pthread_mutex_unlock(&g_cap_lock);
+    events_native(func,in,inl,key,nkey,iv,niv,conn,path,now_ns(),permit);
 }
 
 // Keyless form — every pre-existing caller (digest/TLS/file/sys wrappers, push_text) keeps using it.
@@ -336,24 +255,9 @@ static void capture_conn(const char *func, const unsigned char *in, int inl, con
     capture_keyed(func, in, inl, NULL, 0, NULL, 0, (unsigned long long)(uintptr_t)ssl, NULL, permit);
 }
 
-// Empty the ring (used by the one-shot probes in place of the old `g_ncaps = 0`). Discarded
-// in-ring records are rolled into g_cap_dropped (see below); cumulative seq is never touched.
 void adh_capture_push_text(const char *func, const char *text) {
     if (!func || !text) return;
     capture(func, (const unsigned char *)text, (int)strlen(text));
-}
-static void cap_reset(void) {
-    pthread_mutex_lock(&g_cap_lock);
-    // Records still in the ring are being discarded (a one-shot probe / capture_stop clears
-    // stale captures before re-arming). They were counted in g_cap_seq but will never be
-    // emitted — account them as dropped so the invariant emitted+backlog+dropped==seq holds
-    // (WS-C: nothing vanishes silently). Without this, each reset-with-backlog leaks the
-    // in-ring count from the accounting permanently (verify_v22 caught a stable off-by-N).
-    if (g_ring_count > 0) __atomic_add_fetch(&g_cap_dropped, (unsigned long long)g_ring_count, __ATOMIC_RELAXED);
-    if (g_njcaps > 0) __atomic_add_fetch(&g_jcap_dropped, (unsigned long long)g_njcaps, __ATOMIC_RELAXED);
-    g_ring_head = g_ring_tail = g_ring_count = 0;
-    g_jcap_head = g_jcap_tail = g_njcaps = 0;
-    pthread_mutex_unlock(&g_cap_lock);
 }
 // Append hex without one snprintf per byte. TLS records are up to 16 KiB, so the old
 // per-byte snprintf loop dominated drain time and kept the producer-visible lock/window hot.
@@ -779,7 +683,6 @@ static void report_java_capture(
     JavaReportPermit permit = { .native = bootstrap ? (struct CapturePermit){0, 0, 0} : capture_permit_snapshot(), .bootstrap = bootstrap };
     if (!java_report_permit_valid(&permit)) return;
 #endif
-    g_java_active = 1;
     // Build the bounded Java record off-lock: the JNI string/array copies can take far longer
     // than the queue append, and this callback runs on the target's crypto thread.
     struct JCapRec rec;
@@ -805,27 +708,6 @@ static void report_java_capture(
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     events_java(&rec, &permit);
 #endif
-#ifndef ADH_AGENT_LEGACY_TCP
-    return;
-#endif
-    if (!java_report_permit_valid(&permit)) return;
-    if (pthread_mutex_trylock(&g_cap_lock) != 0) {
-        if (java_report_permit_valid(&permit)) __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);
-        return;
-    }
-    if (!java_report_permit_valid(&permit)) {
-        pthread_mutex_unlock(&g_cap_lock);
-        return;
-    }
-    if (g_njcaps < JCAP_MAX) {
-        g_jcaps[g_jcap_head] = rec;
-        g_jcap_head = (g_jcap_head + 1) % JCAP_MAX;
-        g_njcaps++;
-        if (g_njcaps == 1) pthread_cond_signal(&g_cap_cond);
-    } else {
-        __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);   // fail-loud, reported via drain
-    }
-    pthread_mutex_unlock(&g_cap_lock);
 }
 
 static void adh_nreport_impl(JNIEnv *env, jclass cls, jstring algo, jstring op,
@@ -849,223 +731,6 @@ int adh_capture_register_reporter(JNIEnv *env, const char *reportClass) {
     int r = (*env)->RegisterNatives(env, rc, &m, 1);
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
     return (r == 0) ? 1 : 0;
-}
-
-// ---- capture sender ---------------------------------------------------------
-// Host polling cannot keep up with a burst because every round trip first lets the bounded ring
-// fill. capture_start therefore arms this sender on the same framed socket: it pops a bounded
-// batch under the ring lock, serializes off-lock, and pushes a captureBatch frame. A send failure
-// means the byte stream is no longer trustworthy (send_all may have written a partial frame), so
-// the sender stops and the still-queued records are accounted as dropped rather than replayed.
-#define CAP_SEND_BATCH 128
-#define JCAP_SEND_BATCH 128
-static pthread_t g_sender_thread;
-static int g_sender_started = 0;
-static int g_sender_stop = 0;
-static int g_sender_fd = -1;
-static unsigned long long g_sender_owner_epoch, g_sender_generation;
-static pthread_mutex_t g_sender_ctl = PTHREAD_MUTEX_INITIALIZER;
-
-static char *build_capture_batch(const struct CapRec *caps, int ncaps,
-                                 const struct JCapRec *jcaps, int njcaps,
-                                 unsigned long long frame_seq, unsigned long long backlog,
-                                 unsigned long long queued, unsigned long long drained,
-                                 unsigned long long seq, unsigned long long dropped,
-                                 unsigned long long jdropped, long long first_drop,
-                                 long long last_drop) {
-    size_t cap = 1 << 16, len = 0;
-    char *out = (char *)malloc(cap);
-    if (!out) return NULL;
-    len += snprintf(out + len, cap - len,
-        "{\"t\":\"captureBatch\",\"captures\":[");
-    for (int i = 0; i < ncaps; i++) {
-        if (len + (size_t)CAP_BYTES * 2 + 4096 > cap) {
-            size_t nc = cap * 2;
-            while (len + (size_t)CAP_BYTES * 2 + 4096 > nc) nc *= 2;
-            char *no = (char *)realloc(out, nc); if (!no) { free(out); return NULL; }
-            out = no; cap = nc;
-        }
-        len = emit_caprec(out, len, cap, &caps[i], i == 0);
-    }
-    len += snprintf(out + len, cap > len ? cap - len : 0, "],\"jcaptures\":[");
-    for (int i = 0; i < njcaps; i++) {
-        if (len + JCAP_RECORD_RESERVE > cap) {
-            size_t nc = cap * 2;
-            char *no = (char *)realloc(out, nc); if (!no) { free(out); return NULL; }
-            out = no; cap = nc;
-        }
-        len = emit_jcaprec(out, len, cap, &jcaps[i], i == 0);
-    }
-    snprintf(out + len, cap > len ? cap - len : 0,
-        "],\"count\":%d,\"jcount\":%d,\"frameSeq\":%llu,\"backlog\":%llu,\"queued\":%llu,\"seq\":%llu,"
-        "\"dropped\":%llu,\"jdropped\":%llu,\"drained\":%llu,\"residual\":%lld,"
-        "\"firstDropNs\":%lld,\"lastDropNs\":%lld,\"ring\":%d,\"complete\":%s,\"javaActive\":%s}\n",
-        ncaps, njcaps, frame_seq, backlog, queued, seq, dropped, jdropped, drained,
-        (long long)seq - (long long)drained - (long long)backlog - (long long)dropped,
-        first_drop, last_drop, CAP_RING,
-        (dropped == 0 && jdropped == 0) ? "true" : "false", g_java_active ? "true" : "false");
-    return out;
-}
-
-static void sender_account_unsent(void) {
-    pthread_mutex_lock(&g_cap_lock);
-    unsigned long long n = __atomic_exchange_n(&g_cap_queued, 0, __ATOMIC_RELAXED);
-    unsigned long long j = __atomic_exchange_n(&g_jcap_queued, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_cap_queued_seq, 0, __ATOMIC_RELAXED);
-    if (n) __atomic_add_fetch(&g_cap_dropped, n, __ATOMIC_RELAXED);
-    if (j) __atomic_add_fetch(&g_jcap_dropped, j, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&g_cap_lock);
-}
-
-static void *capture_sender_thread(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    struct CapRec *caps = (struct CapRec *)malloc(sizeof(*caps) * CAP_SEND_BATCH);
-    struct JCapRec *jcaps = (struct JCapRec *)malloc(sizeof(*jcaps) * JCAP_SEND_BATCH);
-    if (!caps || !jcaps) {
-        free(caps); free(jcaps);
-        LOGE("capture sender: allocation failed");
-        return NULL;
-    }
-    while (!__atomic_load_n(&g_sender_stop, __ATOMIC_RELAXED)) {
-        int ncaps = 0, njcaps = 0;
-        unsigned long long frame_seq = 0, backlog = 0, queued = 0, drained_after = 0;
-        unsigned long long seq = 0, dropped = 0, jdropped = 0;
-        long long first_drop = 0, last_drop = 0;
-        pthread_mutex_lock(&g_cap_lock);
-        while (!__atomic_load_n(&g_sender_stop, __ATOMIC_RELAXED) && !g_ring_count && !g_njcaps)
-            pthread_cond_wait(&g_cap_cond, &g_cap_lock);
-        if (__atomic_load_n(&g_sender_stop, __ATOMIC_RELAXED)) {
-            pthread_mutex_unlock(&g_cap_lock);
-            break;
-        }
-        while (g_ring_count > 0 && ncaps < CAP_SEND_BATCH) {
-            struct CapRec *src = &g_ring[g_ring_tail];
-            struct CapRec *dst = &caps[ncaps++];
-            memcpy(dst, src, offsetof(struct CapRec, data));
-            memcpy(dst->data, src->data, (size_t)src->n);
-            g_ring_tail = (g_ring_tail + 1) % CAP_RING;
-            g_ring_count--;
-        }
-        if (ncaps) __atomic_add_fetch(&g_cap_queued, (unsigned long long)ncaps, __ATOMIC_RELAXED);
-        while (g_njcaps > 0 && njcaps < JCAP_SEND_BATCH) {
-            struct JCapRec *src = &g_jcaps[g_jcap_tail];
-            struct JCapRec *dst = &jcaps[njcaps++];
-            memcpy(dst, src, offsetof(struct JCapRec, in));
-            memcpy(dst->in, src->in, (size_t)src->nin);
-            memcpy(dst->out, src->out, (size_t)src->nout);
-            g_jcap_tail = (g_jcap_tail + 1) % JCAP_MAX;
-            g_njcaps--;
-        }
-        if (njcaps) __atomic_add_fetch(&g_jcap_queued, (unsigned long long)njcaps, __ATOMIC_RELAXED);
-        frame_seq = ++g_cap_frame_seq;
-        if (ncaps) __atomic_store_n(&g_cap_queued_seq, frame_seq, __ATOMIC_RELAXED);
-        queued = __atomic_load_n(&g_cap_queued, __ATOMIC_RELAXED) - (unsigned long long)ncaps;
-        backlog = (unsigned long long)g_ring_count + queued;
-        drained_after = __atomic_load_n(&g_cap_drained, __ATOMIC_RELAXED) + (unsigned long long)ncaps;
-        seq = __atomic_load_n(&g_cap_seq, __ATOMIC_RELAXED);
-        dropped = __atomic_load_n(&g_cap_dropped, __ATOMIC_RELAXED);
-        jdropped = __atomic_load_n(&g_jcap_dropped, __ATOMIC_RELAXED);
-        first_drop = g_cap_first_drop_ns;
-        last_drop = g_cap_last_drop_ns;
-        pthread_mutex_unlock(&g_cap_lock);
-        char *out = build_capture_batch(caps, ncaps, jcaps, njcaps,
-                                        frame_seq, backlog, queued, drained_after, seq, dropped,
-                                        jdropped, first_drop, last_drop);
-        if (!out) break;
-        if (send_line(fd, out) == 0) {
-            pthread_mutex_lock(&g_cap_lock);
-            __atomic_sub_fetch(&g_cap_queued, (unsigned long long)ncaps, __ATOMIC_RELAXED);
-            __atomic_sub_fetch(&g_jcap_queued, (unsigned long long)njcaps, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_cap_queued_seq, 0, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_cap_drained, (unsigned long long)ncaps, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&g_cap_lock);
-        } else {
-            shutdown(fd, SHUT_RDWR);
-            break;
-        }
-        free(out);
-    }
-    sender_account_unsent();
-    free(caps);
-    free(jcaps);
-    return NULL;
-}
-
-void adh_capture_sender_start(int fd) {
-#ifndef ADH_AGENT_LEGACY_TCP
-    (void)fd;return;
-#endif
-    if(!adh_controller_legacy_sender_allowed())return;
-    adh_capture_sender_stop(0);
-    if (fd < 0) return;
-    pthread_mutex_lock(&g_sender_ctl);
-    g_sender_stop = 0;
-    g_sender_fd = fd;
-    g_sender_owner_epoch=adh_controller_current_epoch();
-    g_sender_generation=adh_controller_legacy_generation_current();
-    if (pthread_create(&g_sender_thread, NULL, capture_sender_thread, (void *)(intptr_t)fd) == 0) {
-        g_sender_started = 1;
-        char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",fd,g_sender_generation);adh_controller_resource("legacy-sender",resource,g_sender_owner_epoch);
-    } else {
-        g_sender_fd = -1;
-        LOGE("capture sender: pthread_create failed");
-    }
-    pthread_mutex_unlock(&g_sender_ctl);
-}
-
-void adh_capture_sender_stop(int terminate_io) {
-    pthread_t thread;
-    int fd;
-    unsigned long long epoch,generation;
-    pthread_mutex_lock(&g_sender_ctl);
-    if (!g_sender_started) {
-        g_sender_fd = -1;
-        pthread_mutex_unlock(&g_sender_ctl);
-        return;
-    }
-    __atomic_store_n(&g_sender_stop, 1, __ATOMIC_RELAXED);
-    thread = g_sender_thread;
-    fd = g_sender_fd;
-    epoch=g_sender_owner_epoch;generation=g_sender_generation;
-    pthread_mutex_lock(&g_cap_lock);
-    pthread_cond_broadcast(&g_cap_cond);
-    pthread_mutex_unlock(&g_cap_lock);
-    if (terminate_io && fd >= 0) shutdown(fd, SHUT_RDWR);
-    pthread_mutex_unlock(&g_sender_ctl);
-    pthread_join(thread, NULL);
-    pthread_mutex_lock(&g_sender_ctl);
-    g_sender_started = 0;
-    g_sender_fd = -1;
-    g_sender_stop = 0;
-    pthread_mutex_unlock(&g_sender_ctl);
-    char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",fd,generation);adh_controller_resource_done("legacy-sender",resource,epoch,1);
-}
-
-void adh_capture_sender_stop_owned(int fd,unsigned long long generation,
-                                  unsigned long long epoch,int terminate_io) {
-    pthread_mutex_lock(&g_sender_ctl);
-    int owned=g_sender_started&&g_sender_fd==fd&&g_sender_generation==generation&&g_sender_owner_epoch==epoch;
-    pthread_mutex_unlock(&g_sender_ctl);
-    /* Only the owner whose connection is being torn down can reach this stop.
-     * No new legacy epoch can start while its old effects remain quarantined. */
-    if(owned)adh_capture_sender_stop(terminate_io);
-}
-
-int adh_capture_sender_revoke_epoch(unsigned long long epoch) {
-    pthread_mutex_lock(&g_sender_ctl);int fd=g_sender_fd;
-    unsigned long long generation=g_sender_generation;int owns=g_sender_started&&g_sender_owner_epoch==epoch;
-    pthread_mutex_unlock(&g_sender_ctl);
-    if(owns)adh_capture_sender_stop_owned(fd,generation,epoch,1);
-    return 1; /* No matching sender is also a completed owned-only revocation. */
-}
-
-static void capture_sender_stop_current(int terminate_io) {
-    pthread_mutex_lock(&g_sender_ctl);
-    int fd=g_sender_fd;
-    unsigned long long generation=g_sender_generation,epoch=g_sender_owner_epoch;
-    int owned=epoch==adh_controller_current_epoch();
-    pthread_mutex_unlock(&g_sender_ctl);
-    if(owned)adh_capture_sender_stop_owned(fd,generation,epoch,terminate_io);
 }
 
 // ---- anti-analysis / system-info hooks (module V) — defined here (above capture_start)
@@ -1548,10 +1213,6 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     g_capture_on = 1;
     adh_controller_resource("capture","native",adh_controller_current_epoch());
     capture_permit_set(adh_controller_current_epoch(),1);
-    int fd_type = 0;
-    socklen_t fd_type_len = sizeof(fd_type);
-    if (adh_controller_legacy_sender_allowed() && fd >= 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) == 0 && fd_type == SOCK_STREAM)
-        adh_capture_sender_start(fd);
     char cmj[80], fmj[80], smj[640];
     json_escape(g_crypto_mod, cmj, sizeof(cmj));
     json_escape(fileModule ? fileModule : "", fmj, sizeof(fmj));
@@ -1586,7 +1247,6 @@ void adh_cmd_capture_stop(int fd, const char *id) {
         char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_stop\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
     }
     capture_permit_stop_owned(adh_controller_current_epoch());
-    capture_sender_stop_current(0);
     int java_pending = 0;
 #ifdef ADH_HAVE_LSPLANT
     java_pending = adh_java_crypto_stop();
@@ -1611,7 +1271,6 @@ void adh_cmd_capture_stop(int fd, const char *id) {
     g_capture_on = (pending_slots || java_pending) ? 1 : 0;
     if (!pending_slots) capture_method_results_reset();
     adh_controller_resource_done("capture","native",adh_controller_current_epoch(),!pending_slots&&!java_pending);
-    cap_reset();
     char out[700];
     snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_stop\",\"ok\":%s,\"on\":%s,\"pendingSlots\":%u,\"javaPending\":%d,\"restored\":{\"evp\":%d,\"digest\":%d,\"hmac\":%d,\"digestSign\":%d,\"sslWrite\":%d,\"sslRead\":%d,"
         "\"pkeySign\":%d,\"pkeyVerify\":%d,\"pkeyEncrypt\":%d,\"pkeyDecrypt\":%d,"
@@ -1625,96 +1284,6 @@ void adh_cmd_capture_stop(int fd, const char *id) {
 // stats: seq (total capture attempts), dropped/jdropped (never silent), backlog (still in
 // ring), first/last drop ts. adhd streams the records and surfaces dropped>0 as
 // complete:false. Buffer grows as needed (the old fixed 64KB could overflow with a full ring).
-void adh_cmd_capture_drain(int fd, const char *id) {
-#ifndef ADH_AGENT_LEGACY_TCP
-    {char ij[128],out[512];json_escape(id,ij,sizeof(ij));
-    snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_drain\",\"ok\":false,\"error\":\"LEGACY_TCP_DISABLED\",\"legacyBacklog\":%d}",ij,g_ring_count+g_njcaps);send_line(fd,out);return;}
-#endif
-    char idj[64]; json_escape(id, idj, sizeof(idj));
-    const int DRAIN_BATCH = 512;   // bound one response; adhd polls again to clear the backlog
-    const int maxBatch = CAP_RING < DRAIN_BATCH ? CAP_RING : DRAIN_BATCH;
-    struct CapRec *capcopy = malloc(sizeof(*capcopy) * (size_t)maxBatch);
-    struct JCapRec *jcopy = malloc(sizeof(*jcopy) * JCAP_MAX);
-    if (!capcopy || !jcopy) {
-        free(capcopy); free(jcopy);
-        send_oom(fd, idj, "capture_drain");
-        return;
-    }
-
-    // Pop/copy under the lock, serialize after releasing it. The producer path uses trylock
-    // and counts a busy lock as a drop; hex-formatting a full ring while holding g_cap_lock
-    // made the drain itself the dropout source. Copying the bounded ring is orders of
-    // magnitude cheaper than serializing it, and leaves the invariant unchanged.
-    pthread_mutex_lock(&g_cap_lock);
-    int ncaps = 0;
-    while (g_ring_count > 0 && ncaps < maxBatch) {
-        struct CapRec *src = &g_ring[g_ring_tail];
-        struct CapRec *dst = &capcopy[ncaps++];
-        memcpy(dst, src, offsetof(struct CapRec, data));
-        memcpy(dst->data, src->data, (size_t)src->n);
-        g_ring_tail = (g_ring_tail + 1) % CAP_RING;
-        g_ring_count--;
-    }
-    if (ncaps > 0) __atomic_add_fetch(&g_cap_drained, (unsigned long long)ncaps, __ATOMIC_RELAXED);
-    int backlog = g_ring_count + (int)__atomic_load_n(&g_cap_queued, __ATOMIC_RELAXED);
-    unsigned long long queued = __atomic_load_n(&g_cap_queued, __ATOMIC_RELAXED);
-    unsigned long long queued_seq = queued ? __atomic_load_n(&g_cap_queued_seq, __ATOMIC_RELAXED) : 0;
-    unsigned long long seq = __atomic_load_n(&g_cap_seq, __ATOMIC_RELAXED);
-    unsigned long long drained = __atomic_load_n(&g_cap_drained, __ATOMIC_RELAXED);
-    unsigned long long dropped = __atomic_load_n(&g_cap_dropped, __ATOMIC_RELAXED);
-    unsigned long long jdropped = __atomic_load_n(&g_jcap_dropped, __ATOMIC_RELAXED);
-    long long fdrop = g_cap_first_drop_ns, ldrop = g_cap_last_drop_ns;
-    int njcaps = 0;
-    while (g_njcaps > 0) {
-        struct JCapRec *src = &g_jcaps[g_jcap_tail];
-        struct JCapRec *dst = &jcopy[njcaps++];
-        memcpy(dst, src, offsetof(struct JCapRec, in));
-        memcpy(dst->in, src->in, (size_t)src->nin);
-        memcpy(dst->out, src->out, (size_t)src->nout);
-        g_jcap_tail = (g_jcap_tail + 1) % JCAP_MAX;
-        g_njcaps--;
-    }
-    unsigned long long frame_seq = ++g_cap_frame_seq;
-    pthread_mutex_unlock(&g_cap_lock);
-
-    size_t cap = 1 << 16, len = 0; char *out = malloc(cap);
-    if (!out) {
-        free(capcopy); free(jcopy);
-        send_oom(fd, idj, "capture_drain");
-        return;
-    }
-    len += snprintf(out + len, cap - len,
-        "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_drain\",\"ok\":true,\"on\":%s,\"captures\":[",
-        idj, g_capture_on ? "true" : "false");
-    for (int i = 0; i < ncaps; i++) {
-        // One record is up to CAP_BYTES of hex (two chars each) plus the JSON wrapper.
-        // Growing by a flat 4200 truncated the second TLS record in a batch, which then
-        // looked like a short body and broke HTTP reassembly on the host.
-        if (len + (size_t)CAP_BYTES * 2 + 4096 > cap) {
-            size_t nc = cap * 2;
-            while (len + (size_t)CAP_BYTES * 2 + 4096 > nc) nc *= 2;
-            char *no = realloc(out, nc); if (!no) break; out = no; cap = nc;
-        }
-        len = emit_caprec(out, len, cap, &capcopy[i], i == 0);
-    }
-    // rich Java-layer records: algorithm + op + key + iv + input + output
-    len += snprintf(out + len, cap > len ? cap - len : 0, "],\"jcaptures\":[");
-    for (int k = 0; k < njcaps; k++) {
-        if (len + JCAP_RECORD_RESERVE > cap) { size_t nc = cap * 2; char *no = realloc(out, nc); if (!no) break; out = no; cap = nc; }
-        len = emit_jcaprec(out, len, cap, &jcopy[k], k == 0);
-    }
-    snprintf(out + len, cap > len ? cap - len : 0,
-        "],\"count\":%d,\"jcount\":%d,\"frameSeq\":%llu,\"backlog\":%d,\"queued\":%llu,\"queuedSeq\":%llu,\"seq\":%llu,\"dropped\":%llu,\"jdropped\":%llu,"
-        "\"drained\":%llu,\"residual\":%lld,\"firstDropNs\":%lld,\"lastDropNs\":%lld,\"ring\":%d,\"complete\":%s,\"javaActive\":%s}\n",
-        ncaps, njcaps, frame_seq, backlog, queued, queued_seq, seq, dropped, jdropped, drained,
-        (long long)seq - (long long)drained - (long long)backlog - (long long)dropped,
-        fdrop, ldrop, CAP_RING,
-        (dropped == 0 && jdropped == 0) ? "true" : "false", g_java_active ? "true" : "false");
-    send_line(fd, out);
-    free(out);
-    free(capcopy);
-    free(jcopy);
-}
 
 // The system/detection observation used to have a one-shot op (detect_watch). It is gone:
 // capture_start installs the GOT hooks (by name, on every module the caller names) and

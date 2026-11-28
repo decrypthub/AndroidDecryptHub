@@ -18,7 +18,7 @@ struct AdhControllerRequest {
     int acknowledge;
 };
 enum AdhCommandMode { ADH_MODE_UNKNOWN=0, ADH_MODE_SAFE_READ=1,
-    ADH_MODE_CONTROLLED_READ=2, ADH_MODE_EFFECT=3, ADH_MODE_LEGACY_POP=4 };
+    ADH_MODE_CONTROLLED_READ=2, ADH_MODE_EFFECT=3 };
 int adh_command_mode(const char *op, const char *action, int releases);
 int adh_command_known(const char *op);
 char *adh_command_controller_manifest(void);
@@ -33,13 +33,6 @@ int adh_controller_dispatch(int fd, const char *id, const char *command_op,
                             const char *command_action, int releases,
                             const char *canonical_command, const char *dispatch_line,
                             const struct AdhControllerRequest *request);
-uint64_t adh_controller_legacy_begin(int fd);
-void adh_controller_legacy_end(int fd, uint64_t generation);
-int adh_controller_legacy_authorize(int fd, const char *id, const char *op,
-                                   const char *action, int releases);
-void adh_controller_legacy_complete(void);
-int adh_controller_legacy_sender_allowed(void);
-uint64_t adh_controller_legacy_generation_current(void);
 uint64_t adh_controller_current_epoch(void);
 uint64_t adh_controller_context_enter(uint64_t epoch);
 void adh_controller_context_leave(uint64_t previous);

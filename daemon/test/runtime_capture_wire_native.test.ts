@@ -12,7 +12,7 @@ const dir=fs.mkdtempSync(path.join(base,'runtime-capture-wire-'));
 const linux=(p:string)=>process.platform==='win32'?'/mnt/'+p[0].toLowerCase()+p.slice(2).replaceAll('\\','/'):p;
 const win=process.platform==='win32',program=win?'wsl.exe':'sh';
 const probe=spawnSync(program,win?['--user','root','--exec','sh','-c','command -v cc >/dev/null && command -v c++ >/dev/null && command -v javac >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null && test "$(id -u)" = 0']:['-c','command -v cc >/dev/null && command -v c++ >/dev/null && command -v javac >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null && test "$(id -u)" = 0'],{encoding:'utf8',windowsHide:true,timeout:30000});
-const modes=['capture-wire-native','capture-wire-java','capture-wire-legacy'];
+const modes=['capture-wire-native','capture-wire-java'];
 let result:any,evidence:any;
 if(probe.status===0){result=spawnSync(win?'wsl.exe':'python3',[...(win?['--user','root','--exec','env','ADH_NATIVE_CAPTURE_WIRE=1','python3']:[]),linux(builder),linux(root),linux(dir),linux(fixture),...modes],{encoding:'utf8',windowsHide:true,timeout:180000,env:{...process.env,ADH_NATIVE_CAPTURE_WIRE:'1'}});if(fs.existsSync(path.join(dir,'results.json')))evidence=JSON.parse(fs.readFileSync(path.join(dir,'results.json'),'utf8'));}
 after(()=>{assert.ok(path.resolve(dir).startsWith(base+path.sep));fs.rmSync(dir,{recursive:true,force:true});});

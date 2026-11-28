@@ -94,7 +94,7 @@ test('"no agent for that package" is a failure, "nobody is online" is unavailabl
   const offlineOnly = [A({ online: false })];
   const noAgent = (() => { try { pickSession(offlineOnly, 'com.a'); return null; } catch (e) { return e as any; } })();
   assert.equal(noAgent.exit, 3);
-  assert.match(noAgent.message, /no agent online/);
+  assert.match(noAgent.message, /no authenticated Runtime online/);
 
   const online = [A()];
   const wrongPkg = (() => { try { pickSession(online, 'com.zzz'); return null; } catch (e) { return e as any; } })();

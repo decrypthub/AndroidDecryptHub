@@ -1,14 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mayLaunchPackage, pickLauncherComponent, waitForFreshSessions } from '../src/app_launch.ts';
-
-test('pickLauncherComponent finds pkg/activity among resolve-activity noise', () => {
-  const out = `priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
-com.job.android/.SplashActivity
-`;
-  assert.equal(pickLauncherComponent(out), 'com.job.android/.SplashActivity');
-  assert.equal(pickLauncherComponent('nothing here'), null);
-});
+import { mayLaunchPackage, waitForFreshSessions } from '../src/app_launch.ts';
 
 test('mayLaunchPackage blocks manager and junk', () => {
   assert.equal(mayLaunchPackage('com.job.android'), true);

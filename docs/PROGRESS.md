@@ -5789,3 +5789,19 @@ Host **561/561**、JVM **73/73** 无skip，类型、默认/隔离构建、94项M
 - 单台真实手机自有fixture：生产EarlyPlanWire＋GOT getpid产生启动前观察，3个纯手机SDK session、2个MCP消费者及原Python CLI重读同target／seq／payload。26项实际检查通过，映射ELF匹配最终APK；旧Demo PID／boot／scope／reverse保留，8088未重启、数据未清。测试APP原先不存在，验收后已卸载，隔离socket确认消失。手机Java-rich源仅由生产C夹具验证，未冒称双机或全应用验收。
 - 复用已有四角色，源码基线／修改／独立回滚实跑：原版与回滚不支持三个新读接口，修改版均为read，write始终不支持；原始哈希恢复、GOAL重施、累计patch逐字节重建均通过（包括故意非法UTF8的测试二进制）。私有原始证据ADH/_live/decoupling-20261128/。
 - 当前默认OFF、受控只读＋16槽非POP镜像；CLI无源码改动，手机无MCP／AI／新分析UI。M2真正controller lease与写fence、M3完整bulk／持久恢复及大日志回放、M4功能迁移／旧逻辑／Manager简化仍未交付。版本兼容为新Host连旧Device方向，升级须Host先／Device后，不能把本阶段称为整个架构已完成。
+
+## 2026-11-28 · 删除旧兼容执行路径（当前源码，未部署）
+
+用户裁定不做旧兼容，只保留干净的当前架构。本批实际删除：Host legacy 开关模块、Agent TCP/反拨与归属路由、Host ADB/su 业务回退、APK 图标/名称解析降级、旧观察器和 standalone workbench 资源/路由；Native TCP connector/command loop、POP 队列/sender 和 legacy controller owner 同步删除。`AgentSession.route` 只保留 `device-runtime`，业务缺少能力明确失败，旧环境开关不再能恢复通道。
+
+共享测试迁到当前 Device/Runtime 夹具，旧通道专属夹具移除；保留真实 Device/JVM、原生权限/租约/独立 bulk/丢包与 ASAN 覆盖。迁移时也暴露并修正了 Hook plan 先受控读后 claim 的顺序：显式 apply 先获取当前 controller，不再依靠旧连接隐式所有权。
+
+验收：
+ℹ tests 968
+ℹ pass 966
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 2
+面板 270/270；真实 NDK Agent 与 Zygisk 编译通过；构建/安装契约 4/4；隔离真实路由检查 10 个旧 URL 均 404，当前面板 200，未发起 ADB 业务。旧环境=1 + 旧 opt-in=true 的同输入回归：基线可进入 ADB，当前代码拒绝且 0 次 ADB；精确回滚与再应用结果见工作区既有四角色事务的 no-compat 补充记录。
+
+保护边界：本批不重启 8088、不刷机/重开 APP、不删数据库/captures/配置、不重放 unknown 操作。编译结果不等于已部署。没有把“全部架构已收尾”当结论：手机 Manager 的历史接口/闲置 host endpoint、独立辅助脚本及磁盘验收副本仍需逐项审计；确认无用就删除，不新增兼容层。旧部署验收记录仍是历史证据，不冒充本批真机验收。

@@ -47,7 +47,7 @@ static const char *ADH_AGENT_OPS[] = {
     "maps", "read", "write", "jni_hook", "jni_onload", "jni_env_hook",
     "java_hook", "java_enum", "java_call", "java_call_result", "hw_watch", "native_hook",
     "native_call", "got_enum", "stealth", "javahook_probe", "gothook_selftest", "capture_start",
-    "capture_drain", "capture_stop", "trigger", "load_so", "file_probe", "qbdi_trace", "qbdi_read",
+    "capture_stop", "trigger", "load_so", "file_probe", "qbdi_trace", "qbdi_read",
     "compat_probe", "object_inspect", "object_set", "object_invoke", "art_dexfiles", "list_dir",
     "read_file", "scan_magic", "mem_backend", "search", "frame_echo", "ping", "module_watch", "capture_policy", "capture_methods", "java_capture",
     "bulk_prepare", "bulk_release",
@@ -73,7 +73,6 @@ int adh_command_mode(const char *op,const char *action,int releases) {
     if(!adh_command_known(op))return ADH_MODE_UNKNOWN;
     if(!strcmp(op,"ping")||!strcmp(op,"maps")||!strcmp(op,"read")||
        !strcmp(op,"list_dir")||!strcmp(op,"read_file"))return ADH_MODE_SAFE_READ;
-    if(!strcmp(op,"capture_drain"))return ADH_MODE_LEGACY_POP;
     if(!strcmp(op,"java_call_result")||!strcmp(op,"frame_echo"))return ADH_MODE_CONTROLLED_READ;
     if(!strcmp(op,"qbdi_read")&&!releases)return ADH_MODE_CONTROLLED_READ;
     for(size_t i=0;i<sizeof(ADH_CONTROLLED_PURE_ACTIONS)/sizeof(ADH_CONTROLLED_PURE_ACTIONS[0]);i++)
@@ -86,7 +85,7 @@ char *adh_command_controller_manifest(void) {
     int first=1;
     for(size_t i=0;i<sizeof(ADH_AGENT_OPS)/sizeof(ADH_AGENT_OPS[0]);i++) {
         int mode=adh_command_mode(ADH_AGENT_OPS[i],"",1);
-        if(mode==ADH_MODE_SAFE_READ||mode==ADH_MODE_LEGACY_POP)continue;
+        if(mode==ADH_MODE_SAFE_READ)continue;
         n+=(size_t)sprintf(out+n,"%s\"%s\"",first?"":",",ADH_AGENT_OPS[i]);first=0;
     }
     n+=(size_t)sprintf(out+n,"],\"controlledReadOps\":[\"java_call_result\",\"frame_echo\"],\"controlledReadPredicates\":{\"qbdi_read\":{\"release\":false}},\"controlledReadActions\":{");first=1;
@@ -102,91 +101,7 @@ char *adh_command_controller_manifest(void) {
     sprintf(out+n,"},\"brokerIdentity\":\"%s\"}",adh_controller_peer_identity_mode());return out;
 }
 
-static void send_caps(int fd) {
-    char ops[1400];
-    size_t n = 0;
-    int overflow = 0;
-    ops[0] = 0;
-    const size_t count = sizeof(ADH_AGENT_OPS) / sizeof(ADH_AGENT_OPS[0]);
-    for (size_t i = 0; i < count; i++) {
-        int w = snprintf(ops + n, sizeof(ops) - n, "%s\"%s\"", i ? "," : "", ADH_AGENT_OPS[i]);
-        if (w < 0 || (size_t)w >= sizeof(ops) - n) { overflow = 1; break; }
-        n += (size_t)w;
-    }
-    char frame[1700];
-    snprintf(frame, sizeof(frame),
-             "{\"t\":\"caps\",%s\"ops\":[%s],\"limits\":{\"hookSlots\":%d,\"memWindows\":%d,"
-             "\"memWindowBytes\":%d,\"memWindowTotal\":%d,\"writeMax\":%d,\"frameMax\":%u}}\n",
-             overflow ? "\"error\":\"ops list truncated\"," : "", ops,
-             ADH_NATIVE_MAX_HOOKS, ADH_MEM_WIN_MAX, ADH_MEM_WIN_LEN, ADH_MEM_WIN_TOTAL,
-             4096, (unsigned)FRAME_MAX_IN);
-    send_line(fd, frame);
-}
 
- void report(int fd) {
-    char cmd[512];
-    if (g_package[0]) { strncpy(cmd, g_package, sizeof(cmd) - 1); cmd[sizeof(cmd) - 1] = 0; }
-    else read_cmdline(cmd, sizeof(cmd));
-    char pkg[1024]; json_escape(cmd, pkg, sizeof(pkg));
-    // The injector hands over the PROCESS name (Zygisk's nice_name), which for a secondary process
-    // is "com.foo:bar". Report both: `process` as given, `package` with the suffix cut, so a
-    // multi-process app groups under ONE package in the daemon and the panel while each session
-    // stays attributable to the process it came from.
-    char short_pkg[512];
-    snprintf(short_pkg, sizeof(short_pkg), "%s", cmd);
-    char *colon = strchr(short_pkg, ':');
-    if (colon) *colon = 0;
-    char pkgj[1024]; json_escape(short_pkg, pkgj, sizeof(pkgj));
-    char rel[PROP_VALUE_MAX]; prop("ro.build.version.release", rel, sizeof(rel));
-    char sdk[PROP_VALUE_MAX]; prop("ro.build.version.sdk", sdk, sizeof(sdk));
-    char abi[PROP_VALUE_MAX]; prop("ro.product.cpu.abi", abi, sizeof(abi));
-
-    // Own-image identity: with the Zygisk memfd loader our copy has no path on disk, and a hardcoded
-    // name would report a lie. Report what THIS copy is mapped as (dladdr) plus its base, so the
-    // daemon can show "loaded from a memfd" per session without writing anything into the target.
-    // Full path our copy was mapped under (dladdr): "/data/adb/modules/adh/libadh_agent.so" for a
-    // plain load, "/memfd:jit-cache (deleted)" for the memfd loader. The short name alone would hide
-    // which of the two it is.
-    Dl_info self;
-    const char *selfpath = (dladdr((void *)(uintptr_t)adh_self_module_name, &self) && self.dli_fname)
-                               ? self.dli_fname : adh_self_module_name();
-    char selfj[512];
-    json_escape(selfpath, selfj, sizeof(selfj));
-    unsigned long long self_start = 0, self_end = 0;
-    if (!adh_self_image_bounds(&self_start, &self_end)) self_start = 0;
-
-    char ticks[24], generation[64] = "";
-    if (adh_self_starttime_ticks(ticks, sizeof(ticks)))
-        snprintf(generation, sizeof(generation), "\"starttimeTicks\":\"%s\",", ticks);
-
-    char hello[8192];
-    snprintf(hello, sizeof(hello),
-        "{\"t\":\"hello\",\"agentVer\":\"%s\",\"pid\":%d,\"uid\":%d,"
-        "%s\"package\":\"%s\",\"process\":\"%s\",\"abi\":\"%s\",\"android\":\"%s\",\"sdk\":%s,"
-        "\"entry\":\"%s\",\"selfModule\":\"%s\",\"selfBase\":\"0x%llx\","
-        "\"policy\":\"%s\",\"earlyPlan\":%s}\n",
-        AGENT_VER, getpid(), getuid(), generation, pkgj, pkg,
-        abi[0] ? abi : "?", rel[0] ? rel : "?", sdk[0] ? sdk : "0", g_entry,
-        selfj, self_start, g_policy[0] ? g_policy : "default",adh_early_status_json());
-    if (send_line(fd, hello) != 0) { LOGE("send hello failed"); return; }
-    // The manifest goes immediately after the hello so a client can plan from what this build
-    // can actually do before it issues any command.
-    send_caps(fd);
-
-    int total = 0;
-    char *sample = build_maps_json(40, &total, NULL);
-    if (sample) {
-        size_t hlen = strlen(sample) + 128;
-        char *msg = (char *)malloc(hlen);
-        if (msg) {
-            snprintf(msg, hlen, "{\"t\":\"maps\",\"count\":%d,\"regions\":[%s]}\n", total, sample);
-            send_line(fd, msg);
-            free(msg);
-        }
-        free(sample);
-    }
-    LOGI("reported: pkg=%s pid=%d maps=%d entry=%s", cmd, getpid(), total, g_entry);
-}
 
 // Protocol self-test (WS-D): echo how many bytes of the inbound command frame the
 // agent actually received, plus a `tail` sentinel that the daemon places AFTER a large
@@ -877,8 +792,6 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "fileModule", fmod, sizeof(fmod));
             json_get_str(line, "sysModule", smod, sizeof(smod));
             adh_cmd_capture_start(fd, id, cmod, fmod, smod);
-        } else if (strcmp(op, "capture_drain") == 0) {
-            adh_cmd_capture_drain(fd, id);
         } else if (strcmp(op, "capture_stop") == 0) {
             adh_cmd_capture_stop(fd, id);
         } else if (strcmp(op, "trigger") == 0) {
@@ -980,53 +893,14 @@ static int dispatch_unlocked(int fd, const char *line) {
     return 0;
 }
 
-int adh_command_dispatch(int fd, const char *line, int nonblocking) {
-    if(!nonblocking) {
-        char id[64]="",op[32]="",action[16]="",release[8]="";
-        json_get_str(line,"id",id,sizeof(id));json_get_str(line,"op",op,sizeof(op));
-        json_get_str(line,"action",action,sizeof(action));json_get_str(line,"release",release,sizeof(release));
-        if(!adh_controller_legacy_authorize(fd,id,op,action,!strcmp(release,"true")))return 0;
-    }
-    // These two production handlers have per-call buffers/DIR/fds and no shared
-    // command state. Never hold the global command lock across local FS syscalls:
-    // even O_NONBLOCK cannot cancel a stalled regular-file/page-cache lookup.
-    if (nonblocking && adh_fs_local_scope_active()) {
+int adh_command_dispatch(int fd, const char *line) {
+    // Safe local file calls own their buffers; other handlers share the nonblocking guard.
+    if (adh_fs_local_scope_active()) {
         char op[32] = ""; json_get_str(line,"op",op,sizeof(op));
         if (!strcmp(op,"read_file") || !strcmp(op,"list_dir")) return dispatch_unlocked(fd,line);
     }
-    if (nonblocking) {
-        if (pthread_mutex_trylock(&g_command_lock) != 0) return ADH_COMMAND_BUSY;
-    } else adh_commands_lock();
-    int rc = dispatch_unlocked(fd, line);
+    if (pthread_mutex_trylock(&g_command_lock) != 0) return ADH_COMMAND_BUSY;
+    int rc = dispatch_unlocked(fd,line);
     adh_commands_unlock();
-    if(!nonblocking)adh_controller_legacy_complete();
     return rc;
 }
-
-// The legacy Host framing and stream termination behavior stay unchanged.
-void command_loop(int fd) {
-    uint64_t legacy_generation=adh_controller_legacy_begin(fd);
-    for (;;) {
-        unsigned char hdr[5];
-        if (read_full(fd, hdr, 5) != 0) break;
-        size_t len = ((size_t)hdr[0] << 24) | ((size_t)hdr[1] << 16) |
-                     ((size_t)hdr[2] << 8)  |  (size_t)hdr[3];
-        unsigned char ftype = hdr[4];
-        if (len > FRAME_MAX_IN) { LOGE("inbound frame too large: %zu type=%u — closing", len, ftype); break; }
-        char *line = (char *)malloc(len + 1);
-        if (!line) { LOGE("inbound frame alloc failed (%zu)", len); break; }
-        if (len && read_full(fd, (unsigned char *)line, len) != 0) { free(line); break; }
-        line[len] = 0;
-        if (ftype != FRAME_JSON) { LOGE("unknown inbound frame type %u — skipping", ftype); free(line); continue; }
-        int rc = adh_command_dispatch(fd, line, 0);
-        free(line);
-        if (rc < 0) break;
-    }
-    adh_controller_legacy_end(fd,legacy_generation);
-}
-
-// The agent owns the connection and must outlive a host restart: the daemon is restarted on
-// every upgrade, and dropping the socket used to orphan the target forever (no captures, no
-// commands until the app itself was restarted). Reconnect forever with a mild backoff. The
-// first failure and then every ~10s are logged, so a missing `adb reverse` stays visible
-// without spamming logcat. Kept deliberately small: one sleeping thread, no queues.

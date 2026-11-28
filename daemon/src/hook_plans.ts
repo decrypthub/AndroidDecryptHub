@@ -1,3 +1,4 @@
+import {claimRuntimeController} from './runtime_gateway.ts';
 import {existsSync,readdirSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -61,6 +62,7 @@ export class HookPlans {
     const run:any={id:ctx.operationId,digest:hash,session:sid,generation:preflight,state:'running',receipts:[],createdAt:Date.now(),previousPolicy:sessions.get(sid)?.policy};const file=join(this.root,'runs',run.id+'.json');
     const persist=()=>atomicWriteJson(file,run);localEffect(persist,{kind:'host',action:'hook-plan.run.reserve'});
     try{
+      if(sessions.get(sid)?.route?.kind==='device-runtime')await claimRuntimeController(sid);
       const before=await agentCmd(sid,'capture_policy',{action:'status'});if(before.ok!==true||!/^d=[01],h=[01],s=[01],a=[01],t=[01],e=[01],y=[01]$/.test(before.policy))fail('UNSUPPORTED_AGENT','agent did not confirm the previous family policy');run.previousPolicy=before.policy;persist();
       const flags=familyFlags(plan.families),reply=await agentCmd(sid,'capture_policy',{families:flags});run.receipts.push({id:'families',tool:'capture_policy',reply});persist();if(reply.ok!==true)fail('PLAN_STEP_FAILED','agent refused explicit family policy');sessions.get(sid)!.policy=flags;
       for(const step of plan.steps){checkpoint(sid);if(step.waitMs){if(step.waitMs>=(ctx.remainingMs?.()||0))fail('PLAN_BUDGET','wait exceeds remaining operation budget');await new Promise(r=>setTimeout(r,step.waitMs));checkpoint(sid);}

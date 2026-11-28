@@ -208,7 +208,7 @@ export async function readRuntimeOwnedBulk(sid:string,source:'file'|'trace',reso
 export async function sendRuntimeCommand(session:AgentSession,op:string,args:Record<string,unknown>,timeoutMs:number):Promise<any>{
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','not a Device runtime session');
   if(!op||Object.keys(args).some(k=>reserved.has(k)))throw new DeviceError('INVALID_ARGUMENT','command args cannot override the runtime/controller envelope');
-  if(op==='capture_drain'||op==='events_read')throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','shared POP is explicit legacy only; use independent bulk data');
+  if(op==='capture_drain'||op==='events_read')throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','shared POP is removed; use independent bulk data');
   if(op==='qbdi_read'&&args.release!==true&&args.release!=='true')args={...args,release:false};
   // New traces always stay in the bounded owner store; a control acknowledgement is a
   // descriptor, never an unbounded instruction array. Existing Host workflows drain bulk.

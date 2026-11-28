@@ -4,9 +4,6 @@
 # so a module zip cannot silently reuse a stale legacy/local CMake cache.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/env.sh"
-if [ "${ADH_AGENT_CONNECT_PORT:-8761}" != 8761 ]; then
-  echo "!! custom-port Agents are fixture-only; refusing to package a stale canonical Agent" >&2; exit 2
-fi
 node "$ROOT/tools/check_release_versions.mjs"
 
 ZY="$ROOT/injector/zygisk"

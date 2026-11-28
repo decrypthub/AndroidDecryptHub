@@ -55,8 +55,6 @@ if local:
 capture_wire=os.environ.get('ADH_NATIVE_CAPTURE_WIRE') == '1'
 if os.environ.get('ADH_NATIVE_LSPLANT') == '1' or capture_wire:
     flags += ['-DADH_HAVE_LSPLANT=1','-DADH_LSPLANT_VERSION="fixture-boundary"']
-if os.environ.get('ADH_NATIVE_LEGACY_TCP','1') != '0':
-    flags.append('-DADH_AGENT_LEGACY_TCP=1')
 build = []
 
 def run(command, **kwargs):

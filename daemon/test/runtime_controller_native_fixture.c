@@ -61,11 +61,7 @@ static void controller_core(void) {
     snprintf(fields,sizeof(fields),"%s,\"command\":%s",p,command);
     control_request(fd,"controller_dispatch",fields,"INVALID_OPERATION_INTENT");
     snprintf(fields,sizeof(fields),"%s,\"command\":{\"op\":\"capture_drain\",\"args\":{}}",p);
-    control_request(fd,"controller_dispatch",fields,"USE_BULK_EVENTS");
-    /* An actual old command_loop is unable to bypass the new owner. */
-    int s[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);pthread_t th;assert(!pthread_create(&th,NULL,run_commands,&s[1]));
-    char legacy[1024];snprintf(legacy,sizeof(legacy),"{\"t\":\"cmd\",\"id\":\"legacy\",\"op\":\"write\",\"addr\":\"%p\",\"hex\":\"ff\"}",(void*)&byte);
-    exchange(s[0],legacy,"CONTROLLER_REQUIRED");assert(byte==0x43);close(s[0]);pthread_join(th,NULL);
+    control_request(fd,"controller_dispatch",fields,"UNSUPPORTED_OPERATION");
     control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"state\":\"active\"");assert(!strstr(answer,"leaseToken"));
     /* Same root UID, different kernel PID is not the controller broker. */
     close(fd);pid_t child=fork();assert(child>=0);
@@ -164,15 +160,6 @@ static void controller_blocked_effect(void) {
     snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"epoch\":\"%s\",\"operationSeq\":\"1\",\"operationId\":\"blocked-write\"",epoch);control_request(inspect,"operation_get",fields,"\"state\":\"succeeded\"");assert(byte==0x42);close(write_fd);close(inspect);
     puts("PASS production actual write precedes blocked ACK; another control connection observes inflight and fences without undo/replay; original result remains queryable");
 }
-static void controller_legacy_inflight(void) {
-    int inspect=control_open();int sockets[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));int small=1024;assert(!setsockopt(sockets[1],SOL_SOCKET,SO_SNDBUF,&small,sizeof(small)));
-    pthread_t thread;assert(!pthread_create(&thread,NULL,run_commands,&sockets[1]));unsigned char bytes[4096];memset(bytes,'A',sizeof(bytes));char hex[8193],request[9216];memset(hex,'4',8192);for(int i=1;i<8192;i+=2)hex[i]='2';hex[8192]=0;
-    int n=snprintf(request,sizeof(request),"{\"t\":\"cmd\",\"id\":\"legacy-blocked\",\"op\":\"write\",\"addr\":\"%p\",\"hex\":\"%s\"}",(void*)bytes,hex);assert(n>0&&(size_t)n<sizeof(request));request_frame(sockets[0],FRAME_JSON,request,(size_t)n);
-    struct pollfd ready={.fd=sockets[0],.events=POLLIN};assert(poll(&ready,1,3000)>0); /* original result has begun but cannot fit */
-    control_request(inspect,"controller_status",",\"principalId\":\"principal-A\"","\"inflight\":1");char fields[2048];recover_fields(fields,sizeof(fields),"retain");control_request(inspect,"controller_recover",fields,"INFLIGHT_UNRESOLVED");assert(!strstr(answer,"leaseToken"));
-    receive_json(sockets[0],answer,sizeof(answer));assert(strstr(answer,"\"ok\":true"));close(sockets[0]);pthread_join(thread,NULL);for(int i=0;i<4096;i++)assert(bytes[i]=='B');close(inspect);
-    puts("PASS production legacy real-write/backpressured ACK is registered inflight; manage cannot take over before the same dispatcher actually returns");
-}
 
 static void controller_refusal_sequence(void) {
     int fd=control_open();claim(fd,60000);unsigned char byte=0x10;char command[512],fields[2048];
@@ -181,7 +168,7 @@ static void controller_refusal_sequence(void) {
     snprintf(command,sizeof(command),"{\"op\":\"write\",\"args\":{\"addr\":\"%p\",\"hex\":\"42\"}}",(void*)&byte);
     dispatch(fd,command,2,"write-after-unsupported","\"state\":\"succeeded\"");assert(byte==0x42);
     byte=0x43;dispatch(fd,unsupported,1,"rejected-unsupported","\"deduplicated\":true");assert(byte==0x43&&strstr(answer,"UNSUPPORTED_OPERATION"));
-    dispatch(fd,"{\"op\":\"capture_drain\",\"args\":{}}",3,"rejected-pop","USE_BULK_EVENTS");assert(strstr(answer,"\"mayHaveExecuted\":false"));
+    dispatch(fd,"{\"op\":\"capture_drain\",\"args\":{}}",3,"rejected-pop","UNSUPPORTED_OPERATION");assert(strstr(answer,"\"mayHaveExecuted\":false"));
     dispatch(fd,"{\"op\":\"frame_echo\",\"args\":{\"tail\":\"must-not-dispatch\"}}",4,"rejected-pure","PURE_READ_REQUIRES_READ_ROUTE");assert(strstr(answer,"\"state\":\"failed-before-dispatch\""));
     dispatch(fd,command,5,"write-after-pure","\"state\":\"succeeded\"");assert(byte==0x42);
     dispatch(fd,command,4,"rejected-pure","OPERATION_CONFLICT");assert(byte==0x42);
@@ -211,7 +198,7 @@ int main(int argc,char**argv) {
     else if(!strcmp(argv[1],"controller-resource-cas"))controller_resource_cas();
     else if(!strcmp(argv[1],"controller-cleanup-exact"))controller_cleanup_exact();
     else if(!strcmp(argv[1],"controller-blocked-effect"))controller_blocked_effect();
-    else if(!strcmp(argv[1],"controller-legacy-inflight"))controller_legacy_inflight();
+    
     else if(!strcmp(argv[1],"controller-refusal-sequence"))controller_refusal_sequence();
     else assert(0);
     return 0;

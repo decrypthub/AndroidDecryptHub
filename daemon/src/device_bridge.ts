@@ -6,7 +6,6 @@ import {DeviceError,deviceMethodMode} from './device_protocol.ts';
 import {createHash} from 'node:crypto';
 import {checkpoint,executionContext,type ExecutionContext} from './execution_context.ts';
 import {hasTrustedPanelIntent} from './panel_intent.ts';
-import {legacyDeviceCompatibility} from './legacy_device.ts';
 
 const bootSerial=process.env.ANDROID_SERIAL||process.env.ADH_SERIAL||'';
 export function deviceSerial():string{return deviceRequestScope()?.serial??bootSerial;}
@@ -73,8 +72,8 @@ export async function dropDevice(serial:string):Promise<boolean>{
   // Completing the old close must not erase that replacement's live cache.
   if(known.get(serial)===c)known.delete(serial);return true;
 }
-export async function deviceRpc(serial:string):Promise<DeviceConnection|null>{
-  try{return await requireDeviceConnection(serial);}catch(error){if(legacyDeviceCompatibility())return null;throw error;}
+export async function deviceRpc(serial:string):Promise<DeviceConnection>{
+  return requireDeviceConnection(serial);
 }
 function validateCapability(c:DeviceConnection,method:string){
   const mode=deviceMethodMode(method);
@@ -121,7 +120,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
     const route=(session as any)?.route;
     const matches=route?.kind==='device-runtime'
       ? route.connectionId===c.id&&route.target.deviceId===target.deviceId&&route.target.bootId===target.bootId&&route.daemonInstanceId===target.daemonInstanceId
-      : session?.deviceBinding?.serial===c.serial&&!!c.serial&&session.deviceBinding.bootId===target.bootId;
+      : false;
     const hostOrchestration=ctx.resource==='host'; // global coordinator already locks all child resources;
     // an implicit unique connection was frozen above, and the observed proof below is mandatory.
     if(!hostOrchestration&&(!pinned||!ctx.resource?.startsWith('target:'+pinned+':')||!matches))
@@ -154,7 +153,7 @@ export async function deviceIcon(serial:string,pkg:string):Promise<Buffer|'none'
   if(body.toString('base64')!==reply.base64||reply.sha256!==createHash('sha256').update(body).digest('hex'))throw new DeviceError('INVALID_REPLY','设备图标校验失败');
   return body;
 }
-export async function deviceApplications(serial:string):Promise<any[]|null>{
+export async function deviceApplications(serial:string):Promise<any[]>{
   const all:any[]=[];let offset=0,revision:number|undefined;
   for(let page=0;page<100;page++){
     const reply=await callDeviceCapability('applications.list',{offset,limit:500,...(revision!==undefined?{revision}:{})},serial||undefined);

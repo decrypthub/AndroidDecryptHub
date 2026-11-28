@@ -1,5 +1,4 @@
-// This fixture deliberately exercises the explicitly enabled legacy TCP path.
-process.env.ADH_LEGACY_DEVICE_COMPAT='1';
+import {runtimeFixtures,fixtureReplies,seedRuntimeCaptures} from './current_runtime_fixture.ts';
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -26,13 +25,15 @@ syncBuiltinESMExports();
 // Block subprocesses BEFORE service modules capture/promisify the builtin bindings.
 const { handleHttp } = await loadSource('http/router.ts');
 const { handleMcp } = await loadSource('mcp.ts');
-const { applyCaptureSettingsOnConnect, patchSettings } = await loadSource('settings_service.ts');
+const { applyCaptureSettingsOnConnect, patchSettings: rawPatchSettings } = await loadSource('settings_service.ts');
 const { getOperations, operationsRoot } = await loadSource('operation_host.ts');
 const { initializeOperatorAccess } = await loadSource('access_context.ts');
 const operatorKey=initializeOperatorAccess(operationsRoot);
+async function patchSettings(patch:any,apply?:any){const engine=getOperations(),s=engine.snapshot('host');const op=await engine.execute({name:'fixture.settings',mode:'write'},patch,{role:'operator',id:'fixture',source:'test'},{expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch},()=>rawPatchSettings(patch,apply));return op.result;}
+
 const { drainSession, forgetCaptureSession, startCaptureLoop } = await loadSource('service.ts');
 const { appendCaptureLine } = await loadSource('capture_persist.ts');
-const { agentSockets, captureTimers, captures, DATA_DIR, DEFAULT_SETTINGS, pending, restoreHostState, sessions, SETTINGS_FILE, settings } = await loadSource('state.ts');
+const {  captureTimers, captures, captureHistory, DATA_DIR, DEFAULT_SETTINGS,  restoreHostState, sessions, SETTINGS_FILE, settings } = await loadSource('state.ts');
 
 const server = http.createServer((req, res) => { handleHttp(req, res).catch(error => { res.writeHead(500); res.end(String(error)); }); });
 let address: string;
@@ -44,7 +45,7 @@ before(async () => {
 after(async () => {
   cp.execFile = realExec; cp.spawn = realSpawn; syncBuiltinESMExports();
   for (const timer of captureTimers.values()) clearInterval(timer);
-  captureTimers.clear(); agentSockets.clear(); sessions.clear();
+  captureTimers.clear(); runtimeFixtures.clear(); sessions.clear();
   await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
 });
 
@@ -53,7 +54,7 @@ function reset() {
   captureTimers.clear();
   for (const sid of sessions.keys()) forgetCaptureSession(sid);
   Object.assign(settings, structuredClone(DEFAULT_SETTINGS));
-  sessions.clear(); agentSockets.clear(); captures.length = 0;
+  sessions.clear(); runtimeFixtures.clear(); captures.length = 0;
   if (existsSync(SETTINGS_FILE)) {
     // This path was verified as temporary before any test could run.
     const st = statSync(SETTINGS_FILE);
@@ -64,14 +65,15 @@ function reset() {
 function fakeAgent(fail = false, native: any[] = [], { sid = 'fixture', pkg = 'com.example.fixture' } = {}) {
   const calls: string[] = [];
   sessions.set(sid, { sessionId: sid, online: true, package: pkg, process: pkg, pid: sessions.size + 1, uid: 10001, starttimeTicks: '1' } as any);
-  agentSockets.set(sid, { destroyed: false, write(frame: Buffer) {
-    const msg = JSON.parse(frame.subarray(5).toString('utf8')); calls.push(msg.op);
-    queueMicrotask(() => pending.get(msg.id)?.resolve(msg.op === 'capture_drain'
+  runtimeFixtures.set(sid, { destroyed: false, execute(msg:any) {
+    calls.push(msg.op);
+    queueMicrotask(() => fixtureReplies.get(msg.id)?.resolve(msg.op === 'capture_drain'
       ? { ok: true, jcaptures: [], captures: native, count: native.length, complete: true, dropped: 0, seq: native.length, backlog: 0, drained: native.length }
       : fail ? { ok: false, error: 'fixture refused capture_stop' }
       : msg.op === 'capture_start' ? { ok: true, evp: 1 } : { ok: true }));
     return true;
   } } as any);
+  seedRuntimeCaptures(sid,native);
   startCaptureLoop(sid, { skipArm: true });
   return calls;
 }
@@ -103,7 +105,7 @@ for (const entry of ['mcp', '/api/config', '/api/settings/import']) {
     reset(); const calls = fakeAgent();
     const result = await via(entry, { capture: { enabled: false } });
     assert.equal(result.body.ok, true); assert.equal(result.body.persisted, true);
-    assert.deepEqual(calls, ['capture_drain', 'capture_stop']);
+    assert.deepEqual(calls, ['capture_stop']);
     assert.deepEqual(result.body.runtime.targets, [{ session: 'fixture', ok: true }]);
     assert.equal(JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')).capture.enabled, false);
   });
@@ -115,7 +117,7 @@ for (const entry of ['mcp', '/api/config', '/api/settings/import']) {
     assert.equal(result.body.runtimeApplied, false); assert.equal(result.body.runtime.targets[0].ok, false);
     assert.match(result.body.runtime.targets[0].error, /fixture refused/);
     assert.equal(entry === 'mcp' ? result.isError : result.status, entry === 'mcp' ? true : 502);
-    assert.deepEqual(calls, ['capture_drain', 'capture_stop']);
+    assert.deepEqual(calls, ['capture_stop']);
   });
 
   test(`${entry}: persist failure changes neither live settings nor target`, async () => {
@@ -178,9 +180,9 @@ test('the first algorithm check stores only that family', async () => {
 test('an open hook plan keeps its session when another algorithm is checked', async () => {
   reset(); const calls = fakeAgent();
   sessions.set('planned', { sessionId: 'planned', online: true, package: 'com.example.planned', process: 'planned', pid: 2, policy: 'd=1,h=0,s=0,a=0,t=0,e=0,y=0' } as any);
-  agentSockets.set('planned', { destroyed: false, write(frame: Buffer) {
-    const msg = JSON.parse(frame.subarray(5).toString('utf8')); calls.push('planned:' + msg.op);
-    queueMicrotask(() => pending.get(msg.id)?.resolve({ ok: true }));
+  runtimeFixtures.set('planned', { destroyed: false, execute(msg:any) {
+    calls.push('planned:' + msg.op);
+    queueMicrotask(() => fixtureReplies.get(msg.id)?.resolve({ ok: true }));
     return true;
   } } as any);
   const dir = join(DATA_DIR, 'hook-plans', 'runs');
@@ -200,9 +202,9 @@ test('clearing the last algorithm does not stop a session owned by an open hook 
   settings.capture.families.symmetric = true;
   const calls = fakeAgent();
   sessions.set('planned', { sessionId: 'planned', online: true, package: 'com.example.planned', process: 'planned', pid: 2 } as any);
-  agentSockets.set('planned', { destroyed: false, write(frame: Buffer) {
-    const msg = JSON.parse(frame.subarray(5).toString('utf8')); calls.push('planned:' + msg.op);
-    queueMicrotask(() => pending.get(msg.id)?.resolve({ ok: true }));
+  runtimeFixtures.set('planned', { destroyed: false, execute(msg:any) {
+    calls.push('planned:' + msg.op);
+    queueMicrotask(() => fixtureReplies.get(msg.id)?.resolve({ ok: true }));
     return true;
   } } as any);
   const dir = join(DATA_DIR, 'hook-plans', 'runs');
@@ -223,9 +225,9 @@ test('overlapping settings patches serialize persistence and runtime application
   let release!: () => void; let started!: () => void;
   const ready = new Promise<void>(r => { started = r; });
   const gate = new Promise<void>(r => { release = r; });
-  const first = patchSettings({ capture: { enabled: false } }, async () => { started(); await gate; return { ok: true, targets: [] }; });
+  const first = rawPatchSettings({ capture: { enabled: false } }, async () => { started(); await gate; return { ok: true, targets: [] }; });
   await ready;
-  const second = patchSettings({ ui: { displayCap: 77 } });
+  const second = rawPatchSettings({ ui: { displayCap: 77 } });
   await Promise.resolve();
   assert.equal(settings.ui.displayCap, DEFAULT_SETTINGS.ui.displayCap);
   release(); await first; await second;
@@ -240,7 +242,7 @@ test('invalid sections do not save a config or issue target operations', async (
 });
 
 test('capture IDs continue above restored history after explicit initialization', async () => {
-  reset(); captures.push({ id: 900000, package: 'com.example.old' } as any);
+  reset(); captureHistory.append([{ id: 900000, package: 'com.example.old',ts:1,category:'crypto' } as any]);
   fakeAgent(false, [{ func: 'SSL_write', hex: '41', tid: 1 }]);
   const out = await drainSession('fixture');
   assert.equal(out.ok, true);
@@ -320,7 +322,7 @@ test('app family switches persist independently and dispatch only to that app', 
   const alphaResult = await via(appFamiliesRoute, { package: appA, family: 'digest', enabled: true }, false);
   assert.equal(alphaResult.status, 200, alphaResult.body.error);
   assert.deepEqual(alphaResult.body.runtime.targets.map(row => row.session), ['alpha', 'alpha-worker']);
-  assert.deepEqual(alpha, ['capture_policy', 'capture_drain', 'capture_stop', 'capture_start']);
+  assert.deepEqual(alpha, ['capture_policy', 'capture_stop', 'capture_start']);
   assert.deepEqual(alphaWorker, alpha);
   assert.deepEqual(beta, []);
   assert.deepEqual(await readAppFamilies(appB), betaBefore);
@@ -342,11 +344,11 @@ test('app family switches persist independently and dispatch only to that app', 
   const stopped = await via(appFamiliesRoute, { package: appA, family: 'digest', enabled: false }, false);
   assert.equal(stopped.status, 200);
   assert.equal(stopped.body.runtime.targets.find(row => row.session === 'alpha-worker')?.skipped, 'hook-plan');
-  assert.deepEqual(alpha.slice(alphaCalls.length), ['capture_drain', 'capture_stop', 'capture_policy']);
+  assert.deepEqual(alpha.slice(alphaCalls.length), ['capture_stop', 'capture_policy']);
   assert.deepEqual(alphaWorker, alphaCalls);
   assert.deepEqual(beta, betaCalls);
-  assert.equal(captureTimers.has('beta'), true);
-  assert.equal(captureTimers.has('alpha-worker'), true);
+  assert.ok(sessions.get('beta')?.dataHealth);assert.notEqual(sessions.get('beta')?.dataHealth?.state,'closed');
+  assert.ok(sessions.get('alpha-worker')?.dataHealth);assert.notEqual(sessions.get('alpha-worker')?.dataHealth?.state,'closed');
   assert.equal((await readAppFamilies(appA)).enabled, false);
   const betaCapture = await readAppFamilies(appB);
   assert.equal(betaCapture.enabled, true);
@@ -375,7 +377,7 @@ test('app selections restore before reconnect and retain an explicit all-off cho
   const beta = fakeAgent(false, [], { sid: 'beta-reconnected', pkg: appB });
   assert.equal((await applyCaptureSettingsOnConnect('alpha-reconnected'))?.ok, true);
   await applyCaptureSettingsOnConnect('beta-reconnected');
-  assert.deepEqual(alpha, ['capture_policy', 'capture_drain', 'capture_stop', 'capture_start']);
+  assert.deepEqual(alpha, ['capture_policy', 'capture_stop', 'capture_start']);
   assert.equal(sessions.get('alpha-reconnected')?.policy, 'd=1,h=0,s=0,a=0,t=0,e=0,y=0');
   assert.deepEqual(beta, []);
   assert.equal((await readAppFamilies(appB)).enabled, false);

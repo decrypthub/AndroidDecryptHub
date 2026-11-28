@@ -1,6 +1,6 @@
 # ADH Daemon (daemon/src/) — MAP
 
-ADH Daemon / `adhd` (Node 24 + TypeScript, runs `.ts` directly, no build step). HTTP/WS `8088`, agent TCP `8761`. App pin: `GET /<package>` and `POST /<package>/mcp`.
+ADH Daemon / `adhd` (Node 24 + TypeScript, runs `.ts` directly, no build step). HTTP/WS `8088`; Agent control/bulk use authenticated Device Runtime UDS. App pin: `GET /<package>` and `POST /<package>/mcp`.
 
 `version.ts` reads the Host package version for health and MCP initialization; diagnostic report format
 version stays independent and includes `hostVersion`. `tools/check_release_versions.mjs` fences bundle source versions.
@@ -17,12 +17,10 @@ version stays independent and includes `hostVersion`. `tools/check_release_versi
 - P5 real Android follow-up: explicit `devices connect usbMode=stdio` uses the same RPC/identity/ledger on a root byte stream when SELinux denies adbd-to-su UDS forward. `transport/adb_device.ts` negotiates raw transport before authentication, never falls back or replays. See [P5_ANDROID_ACCEPTANCE.md](../../docs/P5_ANDROID_ACCEPTANCE.md).
 
 - `hook_plans.ts` owns immutable JSON plan versions, library CAS, explicit target preflight, coordinated steps/receipts and ownership-checked undo. `hook_plan_host.ts` dispatches the same actions for MCP, REST and published Python CLI. No hello/settings auto-install.
-- `public/hook-plans-panel.js` is not mounted in the viewer. Browser task history is temporarily hidden; existing task records and APIs are unchanged.
 - Device early cache and reversible scope migration use the P3/P4 verified device RPC, never legacy target identity inference or ADB fallback. See [P5_HOOK_PLANS.md](../../docs/P5_HOOK_PLANS.md).
 
 ## P2 human workbench details
 
-- The viewer groups loaded records by algorithm and shows recorded classes and methods in Settings. `public/algorithm-observations.js` summarizes metadata and remembers per-app algorithm and Hook display filters in the browser, without modifying collection. `/workbench` redirects to the viewer; the existing workbench sources are retained without a mounted task view. `public/operations.js` keeps the shared fetch guard.
 - Task get includes revision, resources and operation counts. CLI / MCP task controls can use `_operation.expectedTaskRevision`. Filtered lists expose independent task and operation pagination. Intent-key get looks up a previously submitted operation.
 - `execution_context.ts` assigns bounded effect IDs so concurrent dispatch/acknowledgement pairs remain correct; `operations.ts` persists up to 64 metadata-only effect rows and omission counts. New operation timestamps are factual; missing legacy data stays missing. Do not include payloads/keys or turn an acknowledgement into proof of target success.
 - UI is validated against a synthetic loopback Host, never the active service. Worktree isolation protects dynamically served static assets too. See [`docs/P2_WORKBENCH.md`](../../docs/P2_WORKBENCH.md).
@@ -31,7 +29,6 @@ version stays independent and includes `hostVersion`. `tools/check_release_versi
 
 - `operation_registry.ts` classifies effects/resources for MCP and REST; `operation_host.ts` resolves target generations and shared API responses. `operations.ts` owns versions, scheduling, idempotency, cancellation, deadline/unknown/recovery and takeover. `task_store.ts` is an authoritative SQLite ledger, never a rebuildable cache.
 - `execution_context.ts` carries checkpoints and dispatch/acknowledgement across async boundaries into agent/ADB/file mutations. Delayed automatic policy is epoch-bound. Never silently refresh an old AI request after conflict.
-- `access_context.ts` initializes a private operator credential explicitly; JSON roles cannot grant authority. `http/routes_operations.ts`, MCP `operations`, both CLIs and `public/operations.js` use the same coordinator. This is Host coordination, not a replacement USB/LAN authentication protocol.
 - See [`docs/P1_OPERATIONS.md`](../../docs/P1_OPERATIONS.md) for states, migration, API, limits and isolation boundaries. Plain reads stay compatible; legacy unversioned writes fail closed. `initializeOperations()` is explicit at boot, not import-time.
 
 ## P0 Host lifecycle / shared settings (2026-11-16)
@@ -159,3 +156,7 @@ Shared injection-backend matrix: `backendMatrix()` (sessions by entry + Zygisk p
 ### P5 最终沙盒验收补充（2026-11-16）
 
 `transport/stdio_armor.ts` 是 USB stdio/2 的有界 Base64 外层编解码；内层仍为 device_protocol.ts 的 adh.device/1 帧，认证、身份和账本不变。adb_device.ts 只接受设备明确声明的 stdioVersion=2，不回退或重放。对应回归是 stdio_armor.test.ts 和通过正式 Kotlin codec 的 device_stdio.test.ts。
+
+## 2026-11-28 current-only transport
+
+`service.sendCmd` accepts only `AgentSession.route.kind=device-runtime`; `index.ts` has no Agent TCP listener or reverse keepalive. `app_launch`, `scope_list`, `app_catalog`, `package_icon`, `sandbox_fs`, diagnostics and root-watch use Device capabilities without a Host shell fallback. The Vue panel is the only web implementation; retired standalone workbench assets/routes and TCP mock fixtures are deleted. Historical capture provenance remains readable but is never a command route.

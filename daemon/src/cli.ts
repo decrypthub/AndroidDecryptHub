@@ -297,7 +297,7 @@ export function pickSession(agents: AgentSession[], pkg?: string, session?: stri
   }
   const online = agents.filter((a) => a.online !== false);
   if (!online.length) {
-    throw new CliError('no agent online — start the target, then check `adb reverse` (tools/dev_up.sh)', EXIT.unavailable);
+    throw new CliError('no authenticated Runtime online — select a Device connection and start the injected target', EXIT.unavailable);
   }
   const candidates = pkg ? online.filter((a) => a.package === pkg) : online;
   if (!candidates.length) {

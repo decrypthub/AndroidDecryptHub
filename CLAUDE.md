@@ -101,7 +101,7 @@ bash tools/fetch_dobby.sh          # one-time: Dobby (verified native inline-hoo
 # bash tools/fetch_lsplant.sh       # optional: LSPlant v6.4 + patched ART fallback (Java method hook; statically linked when present)
 
 # --- ADH Daemon (daemon/, npm adhd) — from daemon/
-node src/index.ts                  # start (HTTP/WS 8088, agent TCP 8761); or: npm start
+node src/index.ts                  # start (HTTP/WS 8088; authenticated Device Runtime); or: npm start
 node --watch src/index.ts          # dev; or: npm run dev
 node test/smoke.ts                 # smoke; or: npm run smoke
 node src/cli.ts --help             # `adh` CLI (npm run adh): doctor | target | unpack — the client of adhd,
@@ -125,7 +125,7 @@ bash tools/verify_v04_crypto.sh    # a single acceptance check (exit 0 = PASS). 
 
 ```
 
-Ports: Host ADH Daemon HTTP/WS `8088` (LAN, same as iOS `idh`), agent TCP `8761`. Override via `ADH_HTTP_PORT` / `ADH_AGENT_PORT`. Prefer `http://<LAN>:8088/<package>` to pin an app; do not default to `127.0.0.1`. The agent dials the host through `adb reverse`; AI phone interaction uses `adb` directly. `dev_up.sh` sets the HTTP and agent tunnels. New-machine repro order: `fetch_qbdi` → `fetch_dobby` → optional `fetch_lsplant` → `build_agent` → `build_detect` → `dev_up` → `verify_all`.
+Ports: Host ADH Daemon HTTP/WS `8088`, overridden with `ADH_HTTP_PORT`. Agent control and bulk use Device-authenticated local Runtime UDS; there is no Host Agent TCP listener or reverse-dial fallback. ADB is an explicit USB bootstrap/install/forward adapter, never a business fallback.
 
 There is no separate lint step. `AGENTS.md` (for Codex) is kept in sync with this file apart from the header line — mirror any change into both.
 
@@ -174,3 +174,10 @@ The existing Device Daemon now shares device control between authenticated Binde
 ## P4 opt-in LAN boundary (2026-11-16 user direction)
 
 The P4 user request extends the P3 UDS-only transport boundary with an explicitly enabled TLS listener in the existing Device Daemon. Trusted USB enrolls Host public keys; every LAN capability dispatch checks its durable grant. Never accept the USB token over LAN, weaken the installation-key pin, reconnect/replay writes automatically, or silently route an unmigrated device/LAN request through legacy ADB. Device analysis/HTTP/MCP/database red lines remain unchanged. Connection recovery and authorization reductions are narrowly classified exceptions to unknown quarantine; they cannot dispatch ordinary device modifications. Preserve original unknown history and require observed versions for human resolution. See docs/P4_LAN_AUTH.md for the tested matrix and unverified Android hardware boundary.
+
+## Current-only architecture (2026-11-28 user decision)
+
+- Do not preserve old clients/transports through compatibility switches, retries or fallback implementations. Delete the retired implementation and its exclusive fixtures; migrate shared coverage to the current Device/Runtime path.
+- `ADH_LEGACY_DEVICE_COMPAT`, Agent TCP/POP and the retired standalone workbench are removed, not merely disabled. App control, files, scope, catalogue/icons, diagnostics and root-watch use authenticated Device capabilities only.
+- USB bootstrap/install/forward adapters remain current transport responsibilities. Missing or rejected capabilities fail closed; unknown effects are not replayed. Historical evidence and rollback baselines are data, not permission to retain an executable compatibility path.
+- Do not describe the whole repository as fully cleaned until remaining Device/Manager API history and helper scripts have been individually audited. This removal slice does not authorize deleting captures, databases or user configuration.

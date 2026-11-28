@@ -18,22 +18,9 @@ after(async()=>{await new Promise<void>((resolve,reject)=>server.close(e=>e?reje
 async function call(value:any,operator=false){const response=await fetch(base+'/api/operations',{method:'POST',headers:{'content-type':'application/json',...(operator?{'X-Adh-Operator-Key':key}:{})},body:JSON.stringify(value)});return {status:response.status,body:await response.json() as any};}
 const metadata=()=>{const c=engine.snapshot();return {expectedRevision:c.revision,controlEpoch:c.epoch,hostEpoch:c.hostEpoch};};
 
-test('workbench assets load from the same isolated router without exposing an operator secret',async()=>{
-  for(const path of ['/workbench.css','/operation-client.js','/workbench-model.js','/workbench.js','/operations.js','/algorithm-observations.js']){
-    const response=await fetch(base+path);assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'no-cache');
-    const body=await response.text();assert.ok(!body.includes(key));
-  }
-});
-
-test('browser task history is unmounted and old deep links lead back to the viewer',async()=>{
-  const legacy=await fetch(base+'/workbench?taskId=fixture&operationId=fixture',{redirect:'manual'});
-  assert.equal(legacy.status,302);
-  assert.equal(legacy.headers.get('location'),'/');
-  assert.equal(legacy.headers.get('cache-control'),'no-store');
-  const landing=await (await fetch(base+'/workbench?taskId=fixture')).text();
-  assert.match(landing,/<div id="app"><\/div>/);
-  assert.match(landing,/<title>ADH 观察面板<\/title>/);
-  assert.doesNotMatch(landing,/setRecordsTab|setRecordsPage|workbench(?:-model)?\.js/);
+test('retired workbench routes and resources are absent, not redirected to a compatibility UI',async()=>{
+ for(const path of ['/workbench','/workbench?taskId=fixture','/workbench.css','/operation-client.js','/workbench-model.js','/workbench.js','/operations.js','/algorithm-observations.js'])assert.equal((await fetch(base+path,{redirect:'manual'})).status,404);
+ const landing=await(await fetch(base+'/')).text();assert.match(landing,/<html/);assert.doesNotMatch(landing,/<script\s+src="\/(?:workbench|operation-client)/);
 });
 
 test('task CAS, pagination and explicit operator resume have the same HTTP contract as MCP',async()=>{

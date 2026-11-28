@@ -20,12 +20,6 @@
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
 #define AGENT_VER   "2.0.0"
-#define ADH_HOST    "127.0.0.1"
-#ifndef ADH_PORT
-#define ADH_PORT    8761
-#endif
-// Loopback is always tried first (adb reverse). adh_agent_set_endpoint may name one extra
-// IPv4 the root companion already learned; connect_adhd uses it only after loopback fails.
 #define TAG         "rt.agent"
 #define LOGI(...)   __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...)   __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -48,8 +42,6 @@ int adh_parse_u64_csv(const char *csv, unsigned long long *out, int max,
 long long now_ns(void);
 
 // ---- io.c ----
-int connect_adhd(void);
-void adh_agent_set_endpoint(const char *host, int port);
 int send_all(int fd, const char *s, size_t len);
 int send_frame(int fd, unsigned char type, const char *payload, size_t len);
 int send_line(int fd, const char *s);
@@ -57,8 +49,6 @@ int send_line(int fd, const char *s);
  * socket writes and no global Host send lock are used while this sink is set. */
 void adh_frame_capture_begin(int fd, size_t limit);
 int adh_frame_capture_end(char **payload, size_t *length);
-void adh_capture_sender_stop_owned(int fd, unsigned long long generation,
-                                   unsigned long long epoch, int terminate_io);
 void send_oom(int fd, const char *idj, const char *op);
 int read_full(int fd, unsigned char *buf, size_t n);
 // Only for a connection whose entire lifetime has one writer on this thread.

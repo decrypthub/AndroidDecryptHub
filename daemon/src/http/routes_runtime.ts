@@ -1,4 +1,3 @@
-import {legacyDeviceCompatibility} from '../legacy_device.ts';
 import {sessionForPackage} from '../service.ts';
 import {
   dumpAllDex, dumpAppSo, dumpOneAppSo, dumpRegion, inventoryUnpack, listUnpackBundles, listUnpackRuns,
@@ -14,7 +13,6 @@ import { normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationS
 import { agentPing, hookEngineSelftest, protocolSelfTest } from '../agent_probe.ts';
 import { listDeviceDir, readDeviceFile } from '../fs_browse.ts';
 import { listDevicePath, listSandboxDir, pathInSandbox, readDevicePath, readSandboxFile, normalizeAbs } from '../sandbox_fs.ts';
-import { currentLocalObserver } from '../local_observer.ts';
 import { jniFieldDigest } from '../jni_field_digest.ts';
 import { syscallTraceStart, syscallTraceDigest, syscallTraceStop } from '../syscall_trace.ts';
 import { liveDisasm , assertCallableAddress } from '../memory.ts';
@@ -44,7 +42,6 @@ function appSandboxPath(pkg: string, raw: string): boolean {
 }
 
 export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
-  const localObserver=currentLocalObserver();
   return [
     // WS-D protocol self-test: GET /api/debug/frame_echo?session=ID&kb=N
     // Shares protocolSelfTest with the MCP tool protocol_selftest, so the two surfaces cannot drift.
@@ -410,11 +407,6 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       if (!path) return send(400, { error: 'need path' });
       const pkg = String(url.searchParams.get('package') || '').trim();
       if (pkg) {
-        const sid = onlineSessionForPackage(pkg);
-        if (legacyDeviceCompatibility() && sid && appSandboxPath(pkg, path)) {
-          try { return send(200, await listDeviceDir(sid, path)); }
-          catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
-        }
         try { return send(200, await (listSandboxDir(pkg, path))); }
         catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
       }
@@ -430,14 +422,6 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const pkg = String(parsed.package || '').trim();
       if (!path) return send(400, { error: 'need path' });
       if (pkg) {
-        const sid = onlineSessionForPackage(pkg);
-        if (legacyDeviceCompatibility() && sid && appSandboxPath(pkg, String(path))) {
-          try {
-            const r = await readDeviceFile(sid, String(path), { includeBase64: true, includeText: false });
-            const text = Buffer.from(r.b64 ?? '', 'base64').toString('utf8');
-            return send(200, { ok: true, path: r.path, size: r.size, fsize: r.fsize, truncated: r.truncated, b64: r.b64 ?? '', text });
-          } catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
-        }
         try {
           const r = await (readSandboxFile(pkg, String(path)));
           const text = Buffer.from(r.b64, 'base64').toString('utf8');

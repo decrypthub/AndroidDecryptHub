@@ -1,5 +1,4 @@
-// This fixture deliberately exercises the explicitly enabled legacy TCP path.
-process.env.ADH_LEGACY_DEVICE_COMPAT='1';
+import {runtimeFixtures,fixtureReplies,seedRuntimeCaptures} from './current_runtime_fixture.ts';
 import test, {before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -14,7 +13,7 @@ cp.execFile=(()=>{throw Error('device subprocess forbidden in P1 fixture');}) as
 cp.spawn=(()=>{throw Error('device subprocess forbidden in P1 fixture');}) as unknown as typeof cp.spawn;
 syncBuiltinESMExports();
 const {handleHttp}=await import('../src/http/router.ts');
-const {sessions,agentSockets,pending,DATA_DIR,failPendingFor,wss}=await import('../src/state.ts');
+const {sessions,DATA_DIR,wss}=await import('../src/state.ts');
 const {getOperations,operationsRoot,targetResource,automaticSnapshot,runAutomatic}=await import('../src/operation_host.ts');
 const {initializeOperatorAccess}=await import('../src/access_context.ts');
 const key=initializeOperatorAccess(operationsRoot);
@@ -22,8 +21,8 @@ const server=http.createServer((req,res)=>{handleHttp(req,res).catch(e=>{res.wri
 let base:string;
 before(async()=>{await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));base=`http://127.0.0.1:${(server.address() as any).port}`;});
 after(async()=>{
-  for(const value of pending.values())value.resolve({ok:false,error:'fixture closed'});
-  sessions.clear();agentSockets.clear();
+  for(const value of fixtureReplies.values())value.resolve({ok:false,error:'fixture closed'});
+  sessions.clear();runtimeFixtures.clear();
   cp.execFile=oldExec;cp.spawn=oldSpawn;syncBuiltinESMExports();
   await new Promise<void>((r,j)=>server.close(e=>e?j(e):r()));
 });
@@ -32,12 +31,12 @@ async function until(fn:()=>boolean){for(let i=0;i<1000&&!fn();i++)await sleep(3
 function fakeSession(id:string) {
   const writes:any[]=[],held:string[]=[];
   sessions.set(id,{sessionId:id,package:'com.example.fixture',process:'com.example.fixture',pid:42,uid:10001,starttimeTicks:'1234',online:true} as any);
-  agentSockets.set(id,{destroyed:false,write(frame:Buffer){
-    const message=JSON.parse(frame.subarray(5).toString());writes.push(message);
+  runtimeFixtures.set(id,{destroyed:false,execute(msg:any){
+    const message=msg;writes.push(message);
     if(message.op==='native_call'){held.push(message.id);return true;}
-    queueMicrotask(()=>pending.get(message.id)?.resolve(message.op==='write'?{ok:true,before:'00',beforeReadable:true,wrote:1}:{ok:true}));return true;
+    queueMicrotask(()=>fixtureReplies.get(message.id)?.resolve(message.op==='write'?{ok:true,before:'00',beforeReadable:true,wrote:1}:{ok:true}));return true;
   }} as any);
-  return {writes,held,reply(){for(const id of held.splice(0))pending.get(id)?.resolve({ok:true,result:'42'});}};
+  return {writes,held,reply(){for(const id of held.splice(0))fixtureReplies.get(id)?.resolve({ok:true,result:'42'});}};
 }
 function meta(session?:string,keyValue?:string) {
   const s=getOperations().snapshot(session?targetResource(session):'host');
@@ -159,7 +158,7 @@ test('agent disconnect reports unknown execution, including command events, with
   try {
   const promise=rpc('native_call',{session,module:'libfixture.so',symbol:'run',confirm:true,_operation:meta(session)});
   await until(()=>fake.held.length===1);
-  failPendingFor(session,'synthetic disconnect');
+  runtimeFixtures.disconnect(session,'synthetic disconnect');
   const result=await promise;
   assert.equal(result.body._operation.state,'unknown');assert.equal(result.isError,true);
   const done=seen.findLast(e=>e.event==='cmd.done' && e.data.sessionId===session);

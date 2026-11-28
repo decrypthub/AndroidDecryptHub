@@ -45,7 +45,7 @@ for (const mode of modes) test('shipping native Runtime control: '+mode,{
   assert.equal(r.stderr,'');
   assert.equal(r.validationError,undefined,'wire must be strict UTF8 and JSON: '+JSON.stringify(r.validationError));
   assert.match(r.stdout,/^PASS production /m);
-  if (mode === 'long-path') assert.equal(r.validatedJson.length,4,'both local and legacy file/directory JSON must actually parse');
+  if (mode === 'long-path') assert.equal(r.validatedJson.length,2,'current file/directory JSON must actually parse');
   if (mode === 'fs-limits') assert.equal(r.validatedJson.length,2,'bounded file/directory JSON must actually parse');
   if (mode.startsWith('events-')) assert.ok(r.validatedJson.length>0,'production event pages must actually JSON.parse and partition the cursor interval');
 });

@@ -24,7 +24,7 @@ CLI/MCP ─ Host：共享操作层／编排／分析／PC日志持久化
 | 脱壳／dump／trace及原MCP工具 | service.sendCmd单一Runtime网关，现有Host分析服务保留 | 真实写分类与controller；QBDI页留Host，旧大JSON／旧socket旁路不进入新路径 |
 | Manager | APP范围、连接／授权、版本／模块维护 | 移除算法开关和分析UI；AIDL旧事务号保留，新能力附加 |
 | 本地SDK | TrustedLocalDeviceClient + RuntimeController/RuntimeBulkGrant | 与USB/LAN共用DeviceOperations；无电脑Host也可调用；无手机HTTP/MCP/数据库 |
-| 显式legacy | ADH_LEGACY_DEVICE_COMPAT=1（Host），ADH_AGENT_LEGACY_TCP=ON（构建） | 只作迁移适配，不是运行时失败后的fallback；新功能不依赖它 |
+| 已退役通道 | 无兼容入口；旧 Host 开关、Agent TCP/POP 与 standalone workbench 源码已删除 | 仅保留当前 Device Runtime；能力不支持时明确失败，不换通道 |
 
 ## 真实边界
 

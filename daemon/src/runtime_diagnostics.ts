@@ -1,13 +1,9 @@
-import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {callDeviceCapability} from './device_bridge.ts';
 import {DeviceError} from './device_protocol.ts';
-import {deviceSerial} from './device_bridge.ts';
 import {assertRequestedTarget} from './agent_scope.ts';
 // Read-only procfs diagnostics independent of agent transport. A frozen agent
 // cannot answer commands; it must not be diagnosed by sending it another RPC.
 import { posix } from 'node:path';
-import { trackedEffect } from './execution_context.ts';
-import { rootAdb, selectRootSerial } from './root_watch.ts';
 import { parseProcStat, normalizeStarttimeTicks } from './proc_identity.ts';
 export { parseProcStat } from './proc_identity.ts';
 
@@ -16,8 +12,6 @@ type ProcSnapshot = { exists: boolean | null; status?: string; stat?: string; cm
 type ThreadSnapshot = { tid: number; status?: string; stat?: string; wchan?: string };
 type FreezeFile = { path: string; kind: 'events' | 'request' | 'v1'; text?: string };
 type RuntimeState = 'process-exited' | 'identity-mismatch' | 'frozen' | 'traced' | 'running' | 'unknown';
-type DiagnosticDeps = { selectSerial: typeof selectRootSerial; adb: typeof rootAdb };
-const defaults: DiagnosticDeps = { selectSerial: selectRootSerial, adb: rootAdb };
 
 function int(n: unknown, fallback: number, low: number, high: number, name: string) {
   const value = n === undefined ? fallback : n;
@@ -134,102 +128,11 @@ export function classifyRuntime(target: RuntimeTarget, before: ProcSnapshot, aft
     identityScope: target.starttimeTicks === undefined ? 'PID/UID/cmdline are stable during this snapshot. Without session starttimeTicks, a prior same-identity PID reuse cannot be excluded.' : 'PID/UID/cmdline and process generation match the supplied session starttimeTicks.' };
 }
 
-const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-const prologue = `emit_file() {
-  if [ -r "$2" ]; then
-    v=$(head -c "$3" "$2" 2>/dev/null | base64 | tr -d '\\r\\n')
-    printf 'ADH_DIAG_V1 %s ok %s\\n' "$1" "$v"
-  else printf 'ADH_DIAG_V1 %s unreadable -\\n' "$1"; fi
-}
-emit_value() { v=$(printf '%s' "$2" | base64 | tr -d '\\r\\n'); printf 'ADH_DIAG_V1 %s ok %s\\n' "$1" "$v"; }
-emit_status() {
-  if [ -r "$2" ]; then
-    v=$(grep -E '^(Name|State|Tgid|Pid|TracerPid|Uid|Threads):' "$2" 2>/dev/null | base64 | tr -d '\\r\\n')
-    printf 'ADH_DIAG_V1 %s ok %s\\n' "$1" "$v"
-  else printf 'ADH_DIAG_V1 %s unreadable -\\n' "$1"; fi
-}
-`;
-function procScript(pid: number) {
-  return `if [ -d /proc/${pid} ]; then emit_value exists 1
-elif [ -r /proc ] && [ -x /proc ]; then
-  entries=$(ls -1 /proc 2>/dev/null); rc=$?
-  if [ "$rc" -ne 0 ] || printf '%s\\n' "$entries" | grep -qx ${pid}; then emit_value exists unknown
-  else emit_value exists 0; fi
-else emit_value exists unknown; fi
-emit_status status /proc/${pid}/status
-emit_file stat /proc/${pid}/stat 8192
-emit_file cmdline /proc/${pid}/cmdline 4096
-emit_file wchan /proc/${pid}/wchan 256
-`;
-}
-function decodeWire(text: string) {
-  const values: Record<string, string | undefined> = {};
-  const unreadable: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith('ADH_DIAG_V1 ')) continue;
-    const match = /^ADH_DIAG_V1 ([a-z][a-z0-9_]{0,64}) (ok|unreadable) ([A-Za-z0-9+/=]*|-)\s*$/.exec(line);
-    if (!match || Object.hasOwn(values, match[1])) throw new Error('Malformed or duplicate runtime diagnostic record');
-    const [, key, status, value] = match;
-    if (status === 'ok') values[key] = Buffer.from(value, 'base64').toString('utf8');
-    else { values[key] = undefined; unreadable.push(key); }
-  }
-  return { values, unreadable };
-}
-function procFromWire(values: Record<string, string | undefined>): ProcSnapshot {
-  return { exists: values.exists === '1' ? true : values.exists === '0' ? false : null,
-    status: values.status, stat: values.stat, cmdline: values.cmdline, wchan: values.wchan };
-}
-
-export async function diagnoseRuntime(target: RuntimeTarget, a: Record<string, any> = {}, deps: DiagnosticDeps = defaults) {
-  assertRequestedTarget(a.serial);
-  if(deps===defaults&&!legacyDeviceCompatibility()){
+export async function diagnoseRuntime(target:RuntimeTarget,a:Record<string,any>={}){
+ assertRequestedTarget(a.serial);
     const spec=normalizeRuntimeDiagnostics(target,a);
     if(!target.starttimeTicks)throw new DeviceError('TARGET_REQUIRED','typed diagnostics requires an observed process generation');
     const raw=await callDeviceCapability('runtime.diagnostics',{target:{package:target.package,process:spec.processName,pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks},afterTid:spec.afterTid,limit:spec.limit},a.serial);
     if(!raw?.before||!raw.after||!Array.isArray(raw.threads)||raw.threads.length>spec.limit||!Array.isArray(raw.freezer)||raw.freezer.length>16||!Array.isArray(raw.errors)||!raw.page)throw new DeviceError('INVALID_REPLY','invalid bounded kernel snapshot');
     return {session:target.sessionId,via:'device',observedAt:new Date(raw.observedAtMs).toISOString(),...classifyRuntime(target,raw.before,raw.after,raw.threads,raw.freezer),errors:raw.errors,page:raw.page};
-  }
-  const spec = normalizeRuntimeDiagnostics(target, a), serial = await deps.selectSerial(a.serial??(deviceSerial()||undefined));
-  const observedAt = new Date().toISOString();
-  // adb shell rebuilds a remote shell command from argv. Quote the complete
-  // script for that shell so metacharacters/functions reach su -c as ONE arg.
-  const root = (script: string) => trackedEffect(()=>deps.adb(serial, ['shell', 'su', '-c', quote(script)], spec.timeoutMs),target.sessionId);
-  // Root is checked before inspecting another UID. No executable/helper is uploaded.
-  if ((await root('id -u')).trim() !== '0') throw new Error('runtime_diagnostics requires root for exact cross-UID procfs reads; no device state was changed');
-  const initial = decodeWire(await root(prologue + procScript(target.pid) +
-    `emit_file cgroup /proc/${target.pid}/cgroup 8192\nemit_file mountinfo /proc/self/mountinfo 131072\n`));
-  const before = procFromWire(initial.values), first = identity(target, before);
-  if (!first.verified) return { session: target.sessionId, serial, observedAt, ...classifyRuntime(target, before, before), errors: initial.unreadable,
-    page: { afterTid: spec.afterTid, nextTid: spec.afterTid, hasMore: false, returned: 0, observedEntries: null } };
-  const files = runtimeFreezeFiles(initial.values.cgroup ?? '', initial.values.mountinfo ?? '');
-  let script = prologue + 'count=0; emitted=0; more=0\n';
-  script += `for tid in $(ls -1 /proc/${target.pid}/task 2>/dev/null | sort -n); do
-  case "$tid" in ''|*[!0-9]*) continue;; esac
-  count=$((count+1))
-  [ "$tid" -gt ${spec.afterTid} ] || continue
-  if [ "$emitted" -ge ${spec.limit} ]; then more=1; continue; fi
-  emitted=$((emitted+1))
-  emit_status tstatus_$tid /proc/${target.pid}/task/$tid/status
-  emit_file tstat_$tid /proc/${target.pid}/task/$tid/stat 2048
-  emit_file twchan_$tid /proc/${target.pid}/task/$tid/wchan 256
-done
-emit_value threads_count "$count"
-emit_value threads_more "$more"
-`;
-  files.forEach((file, index) => { script += `emit_file freeze_${index} ${quote(file.path)} 4096\n`; });
-  script += procScript(target.pid) + `emit_file cgroup /proc/${target.pid}/cgroup 8192\n`;
-  let detail: ReturnType<typeof decodeWire>;
-  try { detail = decodeWire(await root(script)); }
-  catch (error) { return { session: target.sessionId, serial, observedAt, ...classifyRuntime(target, before, { exists: null }),
-    errors: [...initial.unreadable, String(error)], page: { afterTid: spec.afterTid, nextTid: spec.afterTid, hasMore: false, returned: 0, observedEntries: null } }; }
-  const values = detail.values;
-  const threads = Object.keys(values).filter(key => /^tstatus_\d+$/.test(key)).map(key => Number(key.slice(8))).sort((a, b) => a - b)
-    .map(tid => ({ tid, status: values[`tstatus_${tid}`], stat: values[`tstat_${tid}`], wchan: values[`twchan_${tid}`] }));
-  const cgroupChanged = values.cgroup !== initial.values.cgroup;
-  files.forEach((file, index) => { file.text = cgroupChanged ? undefined : values[`freeze_${index}`]; });
-  const result = classifyRuntime(target, before, procFromWire(values), threads, files);
-  return { session: target.sessionId, serial, observedAt, ...result, errors: [...initial.unreadable, ...detail.unreadable,
-    ...(cgroupChanged ? ['cgroup changed during observation; freezer-file evidence discarded'] : [])],
-    page: { afterTid: spec.afterTid, nextTid: threads.at(-1)?.tid ?? spec.afterTid, hasMore: values.threads_more === '1',
-      returned: result.threads.length, observedEntries: /^\d+$/.test(values.threads_count ?? '') ? Number(values.threads_count) : null } };
 }

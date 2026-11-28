@@ -10,7 +10,7 @@ import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,type RuntimeAgentTarget} fro
 import {setDevicesForTests} from '../src/device_host.ts';
 import {refreshRuntimeSessions,forgetRuntimeController} from '../src/runtime_gateway.ts';
 import {sendCmd} from '../src/service.ts';
-import {sessions,agentSockets} from '../src/state.ts';
+import {sessions} from '../src/state.ts';
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 import {withDeviceScope} from '../src/agent_scope.ts';
 const target:RuntimeAgentTarget={deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:'c'.repeat(32),package:'com.adh.gatewayfixture',process:'com.adh.gatewayfixture',pid:21,uid:10001,starttimeTicks:'444'};
@@ -40,7 +40,7 @@ test('actual service gateway routes existing read/write handlers without a socke
   let sid='';
   try{
     const [session]=await refreshRuntimeSessions(target.package,connection);sid=session.sessionId;
-    assert.equal(session.route?.kind,'device-runtime');assert.equal(session.online,true);assert.equal(agentSockets.has(sid),false);
+    assert.equal(session.route?.kind,'device-runtime');assert.equal(session.online,true);assert.equal(session.route?.kind,'device-runtime');
     assert.equal((await sendCmd(sid,'ping')).pong,true);
     await assert.rejects(()=>sendCmd(sid,'capture_methods',{action:'status'}),(e:any)=>e.code==='CONTROLLER_REQUIRED');
     await assert.rejects(()=>sendCmd(sid,'native_hook',{action:'add'}),(e:any)=>e.code==='OPERATION_REQUIRED');
@@ -53,7 +53,7 @@ test('actual service gateway routes existing read/write handlers without a socke
     await assert.rejects(()=>withDeviceScope({deviceId:'00000000-0000-4000-8000-000000000009'},()=>sendCmd(sid,'ping')),(e:any)=>e.code==='DEVICE_SESSION_UNVERIFIED');
     const now=engine.snapshot(targetResource(sid));dropWrite=true;
     const unknown=await executeManaged({name:'native_hook',mode:'write',session:sid},{session:sid,_operation:{expectedRevision:now.revision,controlEpoch:now.epoch,hostEpoch:now.hostEpoch,idempotencyKey:'gateway-lost-ack'}},{role:'ai',id:'fixture-ai',source:'test'},()=>sendCmd(sid,'native_hook',{action:'add'},30));
-    assert.equal(unknown._operation.state,'unknown');assert.equal(business.length,2);assert.equal(adb,0);assert.equal(agentSockets.has(sid),false);
+    assert.equal(unknown._operation.state,'unknown');assert.equal(business.length,2);assert.equal(adb,0);assert.equal(session.route?.kind,'device-runtime');
     assert.equal(frames.filter(f=>f.method==='agent.controller.claim').length,1);
   }finally{forgetRuntimeController(sid);devices.close();sessions.delete(sid);getOperations().close();rmSync(dir,{recursive:true,force:true});}
 });

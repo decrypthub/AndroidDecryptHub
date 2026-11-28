@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseScopePackages, applicationLabel, scopeSwitcherApps, autoArmAllowed, scopePanelOp } from '../src/scope_list.ts';
+import { parseScopePackages, scopeSwitcherApps, autoArmAllowed, scopePanelOp } from '../src/scope_list.ts';
 
 test('self-load arms without being in scope; a Zygisk session must be listed', () => {
   const scope = { packages: ['com.example.target'], error: null };
@@ -59,12 +59,3 @@ test('a newly checked package is listed before its launcher name is known', () =
   ]);
 });
 
-test('badging prefers the Chinese launcher name', () => {
-  const text = [
-    "application-label:'Douyin'",
-    "application-label-zh-CN:'抖音'",
-    "application: label='抖音' icon=''",
-  ].join('\n');
-  assert.equal(applicationLabel(text), '抖音');
-  assert.equal(applicationLabel("application-label:'前程无忧'\n"), '前程无忧');
-});

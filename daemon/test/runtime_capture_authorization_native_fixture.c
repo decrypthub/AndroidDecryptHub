@@ -152,12 +152,6 @@ static void publication_case(void){
     no_new_events(fd,before);recover_owner(fd,"retain");read_status(fd);assert(strstr(answer,"\"authorized\":false"));close(fd);
     puts("PASS production publication recheck rejects once-authorized entry after lease expiry, before journal/legacy target memcpy");
 }
-static void legacy_case(void){
-    int s[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,s));pthread_t thread;assert(!pthread_create(&thread,NULL,run_commands,&s[1]));
-    exchange(s[0],"{\"t\":\"cmd\",\"id\":\"legacy-start\",\"op\":\"capture_start\",\"cryptoModule\":\"fixture-tls\",\"fileModule\":\"fixture-file\",\"sysModule\":\"fixture-sys\"}","\"on\":true");
-    int fd=control_open();all_wrappers(0);unsigned long long before=journal_head(fd);assert(before>0);close(s[0]);pthread_join(thread,NULL);
-    all_wrappers(1);no_new_events(fd,before);close(fd);puts("PASS production explicit legacy command_loop nonzero owner is active only for its connection lifetime");
-}
 static void epoch_zero_case(void){
     adh_cmd_capture_start(-7,"fixture-unowned","fixture-tls","fixture-file","fixture-sys");
     for(int i=0;i<ADH_CM_COUNT;i++)assert(wrappers[i]);int fd=control_open();unsigned long long before=journal_head(fd);all_wrappers(1);no_new_events(fd,before);close(fd);
@@ -168,5 +162,5 @@ int main(int argc,char**argv){
     assert(!adh_runtime_local_start());assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
     if(!strcmp(argv[1],"capture-auth-expiry"))expiry_case();else if(!strcmp(argv[1],"capture-auth-retain"))retain_case();else if(!strcmp(argv[1],"capture-auth-release"))release_case();
     else if(!strcmp(argv[1],"capture-auth-inflight-owner"))inflight_case(0,0);else if(!strcmp(argv[1],"capture-auth-inflight-generation"))inflight_case(1,0);else if(!strcmp(argv[1],"capture-auth-property"))inflight_case(0,1);
-    else if(!strcmp(argv[1],"capture-auth-publication"))publication_case();else if(!strcmp(argv[1],"capture-auth-legacy"))legacy_case();else if(!strcmp(argv[1],"capture-auth-epoch-zero"))epoch_zero_case();else assert(0);return 0;
+    else if(!strcmp(argv[1],"capture-auth-publication"))publication_case();else if(!strcmp(argv[1],"capture-auth-epoch-zero"))epoch_zero_case();else assert(0);return 0;
 }

@@ -6,7 +6,6 @@ import {captureMatchesScope,deviceRequestScope,captureMatchesDevice,captureScope
 // Pure state holder: imports NOTHING from service.ts/mcp.ts/index.ts (no circular refs).
 // Imported by everyone. Everything that holds runtime state or is a leaf helper lives here;
 // functions that issue agent commands (sendCmd/capture loop/unpack/dump) live in service.ts.
-import net from 'node:net';
 import { atomicWriteJson, storagePaths } from './storage.ts';
 import type { IncomingMessage } from 'node:http';
 import type {RuntimeAgentTarget} from './device_protocol.ts';
@@ -27,20 +26,6 @@ import { isValidPackage } from './mcp_onboarding.ts';
 
 export const CAPTURES = storagePaths.capturesDir;
 
-// ---- wire framing (v2.0, WS-D): [u32 len BE][u8 type][payload] -------------
-// Control/cmd/cmdResult ride as FRAME_JSON; binary/bulk types reserved for later
-// (capture batch, chunked dump). Fail-loud on oversized/unknown. Shared by sendCmd
-// (encode, service.ts) and the agent TCP server (decode, index.ts).
-export const FRAME_JSON = 0x01;
-export const FRAME_MAX = 64 * 1024 * 1024;   // inbound payload cap; beyond → close (corrupt stream)
-export function frameJson(obj: unknown): Buffer {
-  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
-  const hdr = Buffer.allocUnsafe(5);
-  hdr.writeUInt32BE(payload.length, 0);
-  hdr.writeUInt8(FRAME_JSON, 4);
-  return Buffer.concat([hdr, payload]);
-}
-
 // ---- types (erased at runtime) -------------------------------------------
 export interface MapsRegion {
   start: string; end: string; perms: string; offset: string;
@@ -49,7 +34,7 @@ export interface MapsRegion {
 export interface AgentSession {
   sessionId: string;
   readonly deviceBinding?:Readonly<AgentDeviceBinding>;
-  readonly route?:Readonly<{kind:'device-runtime';target:Readonly<RuntimeAgentTarget>;connectionId:string;daemonInstanceId:string;serial?:string}|{kind:'legacy-compat';explicitCompatibility:true}>;
+  readonly route?:Readonly<{kind:'device-runtime';target:Readonly<RuntimeAgentTarget>;connectionId:string;daemonInstanceId:string;serial?:string}>;
   controller?:{protocol:string;controlledOps?:string[];controlledReadOps?:string[];controlledReadActions?:Record<string,string[]>;controlledReadPredicates?:Record<string,Record<string,unknown>>;[key:string]:unknown};
   bulk?:{protocol:string;[key:string]:unknown};
   dataHealth?:{state:string;cursor:string;inserted:number;queuedBytes:number;gaps:number;error?:string;code?:string};
@@ -95,14 +80,6 @@ export interface AgentSession {
   captureHooks?: Record<string, any>;
   earlyPlan?: any; // target-reported receipt; never a verified device/session association
 }
-export type AgentMsg =
-  | ({ t: 'hello' } & Partial<AgentSession>)
-  | { t: 'maps'; count: number; regions?: MapsRegion[] }
-  | { t: 'ping'; ts?: number }
-  | { t: 'caps'; ops?: string[]; limits?: Record<string, number>; error?: string }
-  | { t: 'captureBatch'; captures?: unknown[]; jcaptures?: unknown[]; [k: string]: unknown }
-  | { t: 'cmdResult'; id: string; op: string; ok: boolean; [k: string]: unknown };
-
 export interface DumpMeta {
   sha256: string; size: number; source: string; addr: string;
   tag: string; sessionId: string; package: string; capturedAt: number;
@@ -185,45 +162,7 @@ function readDumpProvenance(path: string, sha: string): ArtifactProvenance | nul
     return null;
   }
 }
-export const agentSockets = new Map<string, net.Socket>();               // sessionId -> live socket
-export const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; sessionId?: string }>();
-
-// In-flight command bookkeeping for the live progress channel. It lives here, next to `pending`,
-// because the SAME disconnect path must clear both: an entry left behind would keep reporting a
-// heartbeat for a command whose socket is already gone.
-export interface CmdTracker { cmdId: string; op: string; sessionId: string; startedAt: number; timeoutMs: number; beat?: NodeJS.Timeout; }
-export const inflight = new Map<string, CmdTracker>();
-
-/**
- * Fail every command still waiting on one session, with a reason instead of a timeout.
- *
- * A command whose target disappears mid-flight (a trace of code that dereferences freed memory kills the
- * process; so does a hook on a function the runtime calls everywhere) used to leave the caller waiting out
- * the full timeout and then report "command timeout", which reads exactly like a slow target. Measured: 60
- * s of silence for a target that had already died.
- *
- * Returns how many were failed, so the caller can log a real number.
- */
-export function failPendingFor(sessionId: string, reason: string): number {
-  let n = 0;
-  for (const [id, p] of [...pending.entries()]) {
-    if (p.sessionId !== sessionId) continue;
-    clearTimeout(p.timer);
-    pending.delete(id);
-    const t = inflight.get(id);
-    if (t) {
-      if (t.beat) clearInterval(t.beat);
-      inflight.delete(id);
-      broadcastLive('cmd.done', { cmdId: id, op: t.op, sessionId, ok: false, state:'unknown',targetStopped:false,elapsedMs: Date.now() - t.startedAt, reason });
-    }
-    p.reject(Object.assign(new Error(reason),{code:'CONNECTION_LOST',uncertain:true}));
-    n++;
-  }
-  return n;
-}
-export let seq = 0;
 export let cmdSeq = 0;
-export const nextId = () => `s_${(++seq).toString(36)}${Date.now().toString(36).slice(-3)}`;
 export const nextCmdId = () => `c${(++cmdSeq).toString(36)}`;
 
 // ---- event store (session record/replay) ---------------------------------

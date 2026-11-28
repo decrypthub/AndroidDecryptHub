@@ -22,13 +22,12 @@ int main(int argc,char**argv) {
     else if(!strcmp(argv[1],"empty"))adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",0,0,(jbyteArray)&empty,(jbyteArray)&output,origin,4,0);
     else if(!strcmp(argv[1],"bounds")){char long_origin[800];memset(long_origin,'"',799);long_origin[799]=0;adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",(jbyteArray)&key,(jbyteArray)&iv,(jbyteArray)&input,(jbyteArray)&output,long_origin,4,0);}
     else if(!strcmp(argv[1],"drop")) {
-        java_event();char*r=legacy_drain();free(r);pthread_mutex_t*queue=__atomic_load_n(&second_trylock,__ATOMIC_RELAXED);assert(queue);
+        java_event();pthread_mutex_t*queue=__atomic_load_n(&first_trylock,__ATOMIC_RELAXED);assert(queue);
         assert(!pthread_mutex_lock(queue));adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",0,0,0,0,origin,4,0);assert(!pthread_mutex_unlock(queue));
-        r=legacy_drain();assert(json_get_num(r,"jcount")==0&&json_get_num(r,"jdropped")==1);free(r);
         for(int i=0;i<1025;i++)adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",0,0,0,0,origin,4,0);
-        r=legacy_drain();assert(json_get_num(r,"jcount")==1024&&json_get_num(r,"jdropped")==2);free(r);
-        puts("PASS production rich queue busy/full drops are explicit; ASAN checks full serializer allocations");return 0;
+        char*body=NULL;size_t n=0;adh_frame_capture_begin(-7,786432);adh_cmd_events_read(-7,"origin","0",8);assert(!adh_frame_capture_end(&body,&n));assert(body&&strstr(body,"overwritten")&&strstr(body,"busy"));free(body);
+        puts("PASS production rich retained journal busy/overwrite are explicit; ASAN checks shipping allocations");return 0;
     } else adh_capture_java_origin(&env,(jstring)"SHA-256",(jstring)"digest",(jbyteArray)&key,(jbyteArray)&iv,(jbyteArray)&input,(jbyteArray)&output,origin,4,0);
-    char *r=legacy_drain();assert(json_get_num(r,"jcount")==1);persist_json(r);free(r);
+    char*r=NULL;size_t n=0;adh_frame_capture_begin(-7,786432);adh_cmd_events_read(-7,"origin","0",8);assert(!adh_frame_capture_end(&r,&n));assert(r&&strstr(r,"java-rich/2"));persist_json(r);free(r);
     puts("PASS production rich origin/legacy/null/empty/bounds record through complete shipping producer and serializer TU");return 0;
 }

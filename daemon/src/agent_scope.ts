@@ -57,7 +57,7 @@ export function assertSessionScope(target:ScopedSession,scope=deviceRequestScope
   if(scope?.session&&scope.session!==target.sessionId)throw new AgentScopeError('TARGET_SCOPE_CONFLICT','会话已改变');
   if(scope?.package&&scope.package!==target.package)throw new AgentScopeError('TARGET_SCOPE_CONFLICT','应用与当前请求不一致');
   if(scope?.serial&&(!target.deviceBinding||target.deviceBinding.serial!==scope.serial))
-    throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','此会话没有绑定到请求中的设备，请重新连接或明确选择旧会话');
+    throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','此会话未绑定所选设备，请重新连接该设备的已认证 Runtime');
   if(scope?.deviceId&&(target.deviceBinding?.kind!=='device-runtime'||target.deviceBinding.deviceId!==scope.deviceId))throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','会话没有绑定到选中的认证设备');
   if(scope?.connectionId&&(target.deviceBinding?.kind!=='device-runtime'||target.deviceBinding.connectionId!==scope.connectionId))throw new AgentScopeError('TARGET_SCOPE_CONFLICT','会话认证连接已改变');
   const proof=target.deviceBinding?.process;
@@ -86,11 +86,6 @@ export function captureMatchesDevice(entry:{deviceBinding?:Readonly<AgentDeviceB
   const deviceId=deviceRequestScope()?.deviceId;
   return (!serial||entry.deviceBinding?.serial===serial)&&(!deviceId||entry.deviceBinding?.kind==='device-runtime'&&entry.deviceBinding.deviceId===deviceId);
 }
-const validators=new Map<string,(binding:Readonly<AgentDeviceBinding>)=>Promise<void>>();
-export function registerAgentRouteValidator(leaseId:string,validate:(binding:Readonly<AgentDeviceBinding>)=>Promise<void>){
-  if(validators.has(leaseId))throw new AgentScopeError('ROUTE_COLLISION','设备路由标识已存在');
-  validators.set(leaseId,validate);return ()=>validators.delete(leaseId);
-}
 export async function verifyAgentBinding(target:ScopedSession):Promise<void>{
   assertSessionScope(target);const binding=target.deviceBinding;if(!binding)return;
   if(binding.kind==='device-runtime'){
@@ -98,8 +93,7 @@ export async function verifyAgentBinding(target:ScopedSession):Promise<void>{
     if(c.peer.bootId!==binding.bootId||c.peer.daemonInstanceId!==binding.daemonInstanceId)throw new AgentScopeError('DEVICE_ROUTE_EXPIRED','设备认证代际已变化；不会自动重绑');
     return;
   }
-  const validate=validators.get(binding.leaseId);if(!validate)throw new AgentScopeError('DEVICE_ROUTE_EXPIRED','设备路由已失效，请重新连接');
-  await validate(binding);assertSessionScope(target);
+  throw new AgentScopeError('DEVICE_SESSION_UNVERIFIED','只接受已认证的 Device Runtime 会话；历史 USB 元数据不是执行通道');
 }
 
 export function captureMatchesScope(entry:{package?:string;deviceBinding?:Readonly<AgentDeviceBinding>}):boolean {
