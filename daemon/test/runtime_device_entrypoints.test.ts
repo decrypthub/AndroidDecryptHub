@@ -37,13 +37,14 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
   try{
     peer=(await rpc('devices',{action:'connect',serial:'runtime-usb',transportId:'41',_operation:meta()})).body;assert.equal(peer._operation.state,'succeeded');resource='device:'+peer.deviceId;
     const caps=(await rpc('devices',call('device.capabilities',{}))).body.result;
-    assert.equal(caps.methods['agent.routes'],'read');assert.equal(caps.methods['agent.request.read'],'read');assert.equal(caps.methods['agent.request.write'],undefined);
+    assert.equal(caps.methods['agent.routes'],'read');assert.equal(caps.methods['agent.request.read'],'read');assert.equal(caps.methods['agent.request.write'],'write','the current Device broker supports M2 even when this selected Agent only supports M1');
     assert.equal((await rpc('devices',call('agent.routes',{package:pkg}))).body.code,'TARGET_DENIED');
     const scope=(await rpc('devices',call('scope.get',{}))).body.result;
     assert.equal((await rpc('devices',await intent('scope.patch',{scopeRevision:scope.scopeRevision,add:[pkg]}))).body._operation.state,'succeeded');
     const adbAfterConnect=adb.commands.length;
     const routes=(await rpc('devices',call('agent.routes',{package:pkg}))).body;
-    assert.equal(routes.ok,true);assert.equal(routes.result.readOnly,true);assert.equal(routes.result.writeSupported,false);assert.equal(routes.result.unsupportedMethod,'agent.request.write');
+    assert.equal(routes.ok,true);assert.equal(routes.result.readOnly,true);assert.equal(routes.result.writeSupported,false);assert.equal(routes.result.controllerProtocol,'adh.controller/1');
+    assert.ok(routes.result.routes.every((route:any)=>route.writeSupported===false&&route.controller===undefined),'M1-only Agent routes must not inherit the Device broker M2 capability');
     assert.ok(routes.result.routes.length>0);target=routes.result.routes[0].target;
     assert.equal(target.deviceId,peer.deviceId);assert.equal(target.bootId,peer.bootId);assert.equal(target.package,pkg);
     assert.ok(target.process);assert.ok(Number.isInteger(target.pid));assert.match(target.agentInstanceId,/^[a-f0-9]{32}$/);
@@ -61,8 +62,11 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       for(const key of ['t','id','op','target'])assert.equal((await rpc('devices',call('agent.request.read',{...read,args:{[key]:'override'}}))).body.code,'INVALID_ARGUMENT');
       for(const op of ['write','capture_drain','compat_probe','got_enum','search','scan_magic','art_dexfiles','events_read'])assert.equal((await rpc('devices',call('agent.request.read',{...read,op}))).body.code,'UNSUPPORTED_AGENT_OPERATION');
       assert.equal((await rpc('devices',call('agent.request.write',read))).body.code,'CONTROL_REQUIRED','Host now knows M2 and requires write CAS even when the selected M1 Agent cannot write');
-      const unsupported=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}}))).body;
-      assert.equal(unsupported.code,'CAPABILITY_UNSUPPORTED');assert.equal(unsupported._operation.state,'failed');assert.equal(unsupported._operation.mayHaveExecuted,false,'versioned M2 intent still cannot reach an M1-only peer');
+      assert.equal((await rpc('devices',call('agent.controller.status',{target}))).body.code,'UNSUPPORTED_AGENT_OPERATION','the Device checks this exact Agent controller manifest instead of falling back');
+      const writeIntent=await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}});
+      const unsupported=(await rpc('devices',writeIntent)).body;
+      assert.equal(unsupported.code,'CONTROLLER_HANDLE_INVALID');assert.equal(unsupported._operation.state,'failed','a versioned intent cannot forge an owner for an M1-only Agent');
+      assert.equal((await rpc('devices',call('device.state',{}))).body.result.stateRevision,writeIntent.expectedDeviceRevision,'rejected handle never reserves a Device effect or advances its ledger');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     await t.test('published CLI call, persistent run and stdio MCP proxy consume the same runtime result',async cliTest=>{
@@ -102,8 +106,8 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       const denied=(await rpc('devices',await intent('host.set',{endpoint:'192.0.2.1:1234'},lan.connectionId))).body;assert.equal(denied.code,'PERMISSION_DENIED');assert.equal(denied._operation.state,'failed');
       assert.equal((await rpc('devices',call('agent.request.write',read,lan.connectionId))).body.code,'CONTROL_REQUIRED');
       const runtimeWrite=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
-      assert.equal(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.methods['agent.request.write'],undefined,'this selected Agent is M1-only even though the Host now understands M2');
-      assert.equal(runtimeWrite.code,'CAPABILITY_UNSUPPORTED');assert.equal(runtimeWrite._operation.state,'failed');assert.equal(runtimeWrite._operation.mayHaveExecuted,false,'read-only LAN cannot dispatch a versioned controller effect; host.set above independently proves grant denial');
+      assert.ok(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.deniedMethods.includes('agent.request.write'),'the authenticated read-only grant denies the broker M2 method');
+      assert.equal(runtimeWrite.code,'PERMISSION_DENIED');assert.equal(runtimeWrite._operation.state,'failed');assert.equal(runtimeWrite._operation.mayHaveExecuted,false,'grant denial precedes Agent-manifest/handle checks and never dispatches a controller effect');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;

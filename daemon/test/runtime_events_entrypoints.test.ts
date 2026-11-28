@@ -41,12 +41,13 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
   };
   try{
     peer=(await rpc('devices',{action:'connect',serial:'event-fixture-usb',transportId:'51',_operation:meta()})).body;assert.equal(peer._operation.state,'succeeded');resource='device:'+peer.deviceId;
-    assert.equal((await rpc('devices',call('device.capabilities',{}))).body.result.methods['agent.events.read'],'read');
+    const capabilities=(await rpc('devices',call('device.capabilities',{}))).body.result;
+    assert.equal(capabilities.methods['agent.events.read'],'read');assert.equal(capabilities.methods['agent.request.write'],'write','the current Device broker advertises M2 independently of M1 event routes');
     await scopeChange(true);
     const routes=(await rpc('devices',call('agent.routes',{package:pkg}))).body.result.routes;
     assert.equal(routes.length,2);target=routes[0].target;withoutEvents=routes[1].target;
     assert.deepEqual(routes[0].events,{protocol:'adh.events/1',mode:'stateless-cursor',capacity:16,maxPage:8,op:'events_read'});
-    assert.equal(routes[1].events,undefined);
+    assert.equal(routes[1].events,undefined);assert.ok(routes.every((route:any)=>route.writeSupported===false&&route.controller===undefined),'the synthetic M1 Agents do not acquire controller support from the Device broker');
     const adbAfterConnect=adb.commands.length;
     await t.test('two independent MCP consumers and REST reread the same retained native/java records',async()=>{
       const a=(await rpc('devices',eventArgs(),'event-reader-a')).body,b=(await rpc('devices',eventArgs(),'event-reader-b')).body;
@@ -101,8 +102,8 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
       const read=(await rpc('devices',eventArgs('0',1,target,lan.connectionId))).body;assert.equal(read.ok,true);assert.equal(read.result.response.records[0].seq,'1');
       assert.equal((await rpc('devices',call('agent.request.write',{target,op:'events_read',args:{}},lan.connectionId))).body.code,'CONTROL_REQUIRED');
       const write=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
-      assert.equal(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.methods['agent.request.write'],undefined,'M1 event fixture does not advertise controller writes');
-      assert.equal(write.code,'CAPABILITY_UNSUPPORTED');assert.equal(write._operation.state,'failed');assert.equal(write._operation.mayHaveExecuted,false);assert.equal(adb.commands.length,adbAfterConnect);
+      assert.ok(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.deniedMethods.includes('agent.request.write'),'read-only LAN explicitly denies the Device broker M2 method');
+      assert.equal(write.code,'PERMISSION_DENIED');assert.equal(write._operation.state,'failed');assert.equal(write._operation.mayHaveExecuted,false,'grant denial precedes Agent/handle negotiation');assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;
     const schema=tools.result.tools.find((row:any)=>row.name==='devices').inputSchema;
