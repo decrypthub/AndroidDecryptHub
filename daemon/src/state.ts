@@ -1,4 +1,5 @@
 import {inputContentPreview} from './crypto_view.ts';
+import {jsonlScanStats,scanJsonlSync} from './jsonl_stream.ts';
 import {captureHistoryFor} from './capture_history.ts';
 import {captureMatchesScope,deviceRequestScope,captureMatchesDevice,freezeDeviceBinding,type AgentDeviceBinding} from './agent_scope.ts';
 // state.ts — ADH Daemon shared state + leaf mutators.
@@ -1150,10 +1151,17 @@ export function restoreHostState() {
   mkdirSync(CAPTURES, { recursive: true });
   try {   // replay: load persisted events on startup so a session survives restarts
     if (existsSync(EVENTS_FILE)) {
-      const lines = readFileSync(EVENTS_FILE, 'utf8').split('\n').filter(Boolean).slice(-5000);
-      let corrupt = 0;
-      for (const l of lines) { try { const e = JSON.parse(l); events.push(e); if (e.seq > evSeq) evSeq = e.seq; } catch { corrupt++; } }
-      if (corrupt) log(`[events] replay: ${corrupt}/${lines.length} 行损坏已跳过 (${EVENTS_FILE})`);
+      const stats=jsonlScanStats(),tail:Ev[]=[];
+      let corrupt=0;
+      // Scan only the newest 5000 nonempty lines. The 981 MiB historical log must not become
+      // one V8 string before slice() can bound it. Bytes on disk are never rewritten here.
+      for(const line of scanJsonlSync(EVENTS_FILE,{reverse:true,stats,maxLines:5000})){
+        try{const e=JSON.parse(line.text);if(!e||typeof e!=='object'||!Number.isSafeInteger(e.seq)||e.seq<0)throw new Error('invalid event');tail.push(e);if(e.seq>evSeq)evSeq=e.seq;}
+        catch{corrupt++;}
+      }
+      events.push(...tail.reverse());
+      const skipped=corrupt+stats.oversizedLines+stats.invalidUtf8Lines;
+      if(skipped)log(`[events] replay: ${skipped}/${stats.lines} 行损坏或超限已跳过 (${EVENTS_FILE})`);
     }
   } catch (e) { log(`[events] replay 失败 (${EVENTS_FILE}) — 从空事件起步:`, (e as Error).message); }
   // Load persisted settings. Fail LOUD: if the file is present but corrupt/unreadable we must not
@@ -1179,7 +1187,7 @@ export function restoreHostState() {
     loadArtifactsFromDisk();
     backfillUnlabeledDumps();
   }
-  captures.push(...loadCapturesFromDisk(DATA_DIR, settings.capture.retain) as Capture[]);
+  captures.push(...loadCapturesFromDisk(DATA_DIR, settings.capture.retain,(file,stats)=>log(`[captures] replay: ${stats.oversizedLines} 行超限 / ${stats.invalidUtf8Lines} 行UTF-8损坏已跳过 (${file})`)) as Capture[]);
   try{captureHistory.append(captures as any[]);}catch(e){captureArchiveError=(e as Error).message;log('[capture-history] import',captureArchiveError);}
   restored = { events: events.length, captures: captures.length, artifacts: dumps.size };
   return { ...restored, alreadyInitialized: false };

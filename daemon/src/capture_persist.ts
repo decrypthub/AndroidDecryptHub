@@ -1,13 +1,14 @@
 import {captureHistoryIfOpen} from './capture_history.ts';
+import {scanJsonlSync,jsonlScanStats,JSONL_MAX_LINE_BYTES,type JsonlLine,type JsonlScanStats} from './jsonl_stream.ts';
 import {captureMatchesScope,deviceRequestScope,type AgentDeviceBinding} from './agent_scope.ts';
-import { atomicWriteText } from './storage.ts';
 // Package-scoped capture log on disk. Agent still only rings+drains; Host owns the durable store.
 // Layout: {dataDir}/packages/<package>/captures.jsonl — one JSON object per line.
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
-  readdirSync, renameSync, unlinkSync, writeFileSync, rmSync, statSync,
+  appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync,
+  readdirSync, renameSync, unlinkSync, writeSync, rmSync, statSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import {randomUUID} from 'node:crypto';
 
 // Subset of Host Capture needed for disk — kept local so this module never imports state.ts.
 export interface PersistedCapture {
@@ -38,10 +39,6 @@ export interface PersistedCapture {
 }
 
 function retentionKey(c:{deviceBinding?:Readonly<AgentDeviceBinding>}){return c.deviceBinding?.serial??'legacy-unverified';}
-function retainedLines(lines:string[],retain:number):string[]{
-  if(retain<1)return lines;const counts=new Map<string,number>();
-  return lines.filter(()=>true).reverse().filter(line=>{try{const c=JSON.parse(line);const k=retentionKey(c);const n=(counts.get(k)??0)+1;counts.set(k,n);return n<=retain;}catch{return true;}}).reverse();
-}
 const PKG_RE = /^[a-zA-Z0-9._-]+$/;
 
 // Reject path traversal and junk so a package name never escapes packages/.
@@ -84,10 +81,9 @@ export function deletedCaptureIds(dataDir: string, pkg: string): Set<number> {
   if (cached) return cached;
   if (existsSync(path)) {
     try {
-      for (const line of readFileSync(path, 'utf8').split('\n')) {
-        if (!line) continue;
+      for (const line of scanJsonlSync(path)) {
         try {
-          const id = Number((JSON.parse(line) as { id?: number }).id);
+          const id = Number((JSON.parse(line.text) as { id?: number }).id);
           if (Number.isFinite(id)) empty.add(id);
         } catch { /* skip corrupt line */ }
       }
@@ -106,16 +102,48 @@ export function markCaptureDeleted(dataDir: string, pkg: string, id: number): vo
   captureHistoryIfOpen(dataDir)?.deleteMany([id]);
 }
 
-// Keep the newest retain lines for one package file (rewrite). No-op if under budget.
+interface RetentionPlan {before:number;remaining:number;keepFrom:Map<string,number>;retain:number;cutoff:number;identity:ReturnType<typeof statSync>}
+function retentionPlan(file:string,retain:number,cutoff:number):RetentionPlan {
+  const counts=new Map<string,number>(),keepFrom=new Map<string,number>(),identity=statSync(file);
+  let before=0,remaining=0;
+  // One threshold per device, not a Set/string for every row in a gigabyte log.
+  for(const line of scanJsonlSync(file,{reverse:true,strict:true})){
+    before++;
+    try{
+      const c=JSON.parse(line.text),ts=Number(c.ts)||0;
+      if(cutoff&&ts&&ts<cutoff)continue;
+      if(retain>0){const key=retentionKey(c),n=Math.min(retain+1,(counts.get(key)??0)+1);counts.set(key,n);if(n>retain)continue;keepFrom.set(key,line.offset);}
+    }catch{/* Keep corrupt JSON exactly as before; never delete unknown data on maintenance. */}
+    remaining++;
+  }
+  return {before,remaining,keepFrom,retain,cutoff,identity};
+}
+function keepPlannedLine(line:JsonlLine,plan:RetentionPlan):boolean {
+  try{const c=JSON.parse(line.text),ts=Number(c.ts)||0;if(plan.cutoff&&ts&&ts<plan.cutoff)return false;return plan.retain<1||line.offset>=(plan.keepFrom.get(retentionKey(c))??Infinity);}
+  catch{return true;}
+}
+function rewriteRetained(file:string,plan:RetentionPlan):void {
+  if(plan.before===plan.remaining)return;
+  const tmp=file+'.tmp-'+randomUUID();let fd:number|undefined;
+  try{
+    fd=openSync(tmp,'wx');
+    for(const line of scanJsonlSync(file,{strict:true})){
+      if(!keepPlannedLine(line,plan))continue;
+      const bytes=Buffer.from(line.text+(line.terminated?'\n':''),'utf8');let at=0;
+      while(at<bytes.length)at+=writeSync(fd,bytes,at,bytes.length-at);
+    }
+    fsyncSync(fd);closeSync(fd);fd=undefined;
+    const current=statSync(file),old=plan.identity;
+    if(current.size!==old.size||current.ino!==old.ino||current.mtimeMs!==old.mtimeMs||current.ctimeMs!==old.ctimeMs)throw new Error('capture log changed during maintenance; original file was not replaced');
+    if(plan.remaining)renameSync(tmp,file);else unlinkSync(file);
+  }finally{if(fd!==undefined)closeSync(fd);if(existsSync(tmp))unlinkSync(tmp);}
+}
+
+// Keep the newest retain rows per device for one package (explicit maintenance only).
 export function trimPackageCapturesFile(dataDir: string, pkg: string, retain: number): void {
   const path = packageCapturesPath(dataDir, pkg);
   if (!path || !existsSync(path) || retain < 1) return;
-  const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean);
-  if (lines.length <= retain) return;
-  const kept = retainedLines(lines,retain);
-  const tmp = path + '.tmp';
-  writeFileSync(tmp, kept.join('\n') + '\n');
-  renameSync(tmp, path);
+  rewriteRetained(path,retentionPlan(path,retain,0));
 }
 
 /** Preview or explicitly enforce both disk rules. Read failures are reported, never success. */
@@ -129,26 +157,17 @@ export function retainCaptureFiles(dataDir: string, policy: { retain: number; ma
     const path = join(root, name, 'captures.jsonl');
     if (!existsSync(path)) continue;
     try {
-      const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean);
       const cutoff = policy.maxAgeDays > 0 ? now - policy.maxAgeDays * 86400000 : 0;
-      let kept = lines.filter(line => {
-        try { const ts = Number(JSON.parse(line).ts) || 0; return !cutoff || !ts || ts >= cutoff; }
-        catch { return true; }
-      });
-      if (policy.retain > 0) kept = retainedLines(kept,policy.retain);
-      const removed = lines.length - kept.length;
-      if (!dryRun && removed) {
-        if (kept.length) atomicWriteText(path, kept.join('\n') + '\n');
-        else unlinkSync(path);
-      }
-      packages.push({ package: name, before: lines.length, remaining: kept.length, removed });
+      const plan=retentionPlan(path,policy.retain,cutoff),removed=plan.before-plan.remaining;
+      if(!dryRun)rewriteRetained(path,plan);
+      packages.push({ package: name, before: plan.before, remaining: plan.remaining, removed });
     } catch (error) { errors.push(`${name}: ${(error as Error).message}`); }
   }
   return { packages, removed: packages.reduce((n, p) => n + p.removed, 0), errors };
 }
 
 // Load durable captures from every packages/<pkg>/captures.jsonl (newest retain lines each).
-export function loadCapturesFromDisk(dataDir: string, retain: number): PersistedCapture[] {
+export function loadCapturesFromDisk(dataDir: string, retain: number,report?:(file:string,stats:JsonlScanStats)=>void): PersistedCapture[] {
   const root = join(dataDir, 'packages');
   if (!existsSync(root)) return [];
   const out: PersistedCapture[] = [];
@@ -157,13 +176,11 @@ export function loadCapturesFromDisk(dataDir: string, retain: number): Persisted
     const path = join(root, name, 'captures.jsonl');
     if (!existsSync(path)) continue;
     const deleted = deletedCaptureIds(dataDir, name);
-    let lines: string[];
-    try { lines = readFileSync(path, 'utf8').split('\n').filter(Boolean); }
-    catch { continue; }
-    if (retain > 0) lines = retainedLines(lines,retain);
-    for (const line of lines) {
+    const counts=new Map<string,number>(),stats=jsonlScanStats();
+    try{for (const line of scanJsonlSync(path,{reverse:true,stats})) {
       try {
-        const c = JSON.parse(line) as PersistedCapture;
+        const c = JSON.parse(line.text) as PersistedCapture;
+        if(retain>0){const key=retentionKey(c),n=Math.min(retain+1,(counts.get(key)??0)+1);counts.set(key,n);if(n>retain)continue;}
         if (!c || typeof c.id !== 'number') continue;
         if (deleted.size && deleted.has(c.id)) continue;
         if (!c.package) c.package = name;
@@ -171,7 +188,8 @@ export function loadCapturesFromDisk(dataDir: string, retain: number): Persisted
       } catch {
         // skip corrupt line
       }
-    }
+    }}catch{/* Unreadable files cannot be restored; other packages remain available. */}
+    if(stats.oversizedLines||stats.invalidUtf8Lines)report?.(path,stats);
   }
   out.sort((a, b) => a.id - b.id || a.ts - b.ts);
   return out;
@@ -193,12 +211,13 @@ export function listPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
     if(!safePackageDirName(name))continue;const path=join(root,name,'captures.jsonl');if(!existsSync(path))continue;
     let bytes=0,lines=0,oldestTs=0,newestTs=0;
     try{
-      const raw=readFileSync(path,'utf8').split('\n').filter(Boolean),deleted=scoped?deletedCaptureIds(dataDir,name):null;
-      if(!scoped){bytes=statSync(path).size;lines=raw.length;}
-      for(const line of raw){try{const c=JSON.parse(line);
-        if(scoped){if(deleted!.has(c.id)||!captureMatchesScope({...c,package:c.package||name}))continue;lines++;bytes+=Buffer.byteLength(line+'\n','utf8');}
+      const stats=jsonlScanStats(),deleted=scoped?deletedCaptureIds(dataDir,name):null;
+      if(!scoped)bytes=statSync(path).size;
+      for(const line of scanJsonlSync(path,{stats})){try{const c=JSON.parse(line.text);
+        if(scoped){if(deleted!.has(c.id)||!captureMatchesScope({...c,package:c.package||name}))continue;lines++;bytes+=line.bytes+1;}
         const ts=Number(c.ts)||0;if(!oldestTs||(ts&&ts<oldestTs))oldestTs=ts;if(ts>newestTs)newestTs=ts;
       }catch{/* Unproven/corrupt lines remain global disk metadata only, never attributed to a phone. */}}
+      if(!scoped)lines=stats.lines;
     }catch{continue;}
     if(scoped&&!lines)continue;
     // Scoped bytes describe retained serialized records, not the physical shared-file allocation.
@@ -217,7 +236,7 @@ export function clearPackagePersistedCaptures(dataDir: string, pkg: string): str
   const path = join(dir, 'captures.jsonl');
   if(deviceRequestScope()?.serial){
     // Tombstones preserve other phones, unknown history and malformed rows byte-for-byte.
-    if(existsSync(path))try{for(const line of readFileSync(path,'utf8').split('\n')){try{const c=JSON.parse(line);if(captureMatchesScope({...c,package:c.package||pkg}))markCaptureDeleted(dataDir,pkg,c.id);}catch{}}}catch(e){errors.push((e as Error).message);}
+    if(existsSync(path))try{for(const line of scanJsonlSync(path)){try{const c=JSON.parse(line.text);if(captureMatchesScope({...c,package:c.package||pkg}))markCaptureDeleted(dataDir,pkg,c.id);}catch{}}}catch(e){errors.push((e as Error).message);}
     return errors;
   }
   try { if (existsSync(path)) unlinkSync(path); } catch (e) { errors.push(`${path}: ${(e as Error).message}`); }
@@ -238,36 +257,25 @@ export function pruneCapturesOlderThan(dataDir: string, maxAgeDays: number, now 
     if (!safePackageDirName(name)) continue;
     const path = join(root, name, 'captures.jsonl');
     if (!existsSync(path)) continue;
-    let lines: string[];
-    try { lines = readFileSync(path, 'utf8').split('\n').filter(Boolean); }
-    catch { continue; }
-    const kept: string[] = [];
-    for (const line of lines) {
-      try {
-        const ts = Number((JSON.parse(line) as { ts?: number }).ts) || 0;
-        if (ts && ts < cutoff) { dropped++; continue; }
-      } catch { /* keep corrupt lines */ }
-      kept.push(line);
-    }
-    if (kept.length === lines.length) continue;
-    if (!kept.length) {
-      try { unlinkSync(path); } catch { /* ignore */ }
-      continue;
-    }
-    const tmp = path + '.tmp';
-    writeFileSync(tmp, kept.join('\n') + '\n');
-    renameSync(tmp, path);
+    try{const plan=retentionPlan(path,0,cutoff);rewriteRetained(path,plan);dropped+=plan.before-plan.remaining;}
+    catch{/* Failed scans/replacements preserve the source, rather than deleting unknown bytes. */}
   }
   return dropped;
 }
 
-/** Read the raw jsonl text for export (empty string if missing). */
+/** Compatibility text export is bounded. Larger exports need a streamed artifact, not MCP JSON. */
 export function readPackageCapturesJsonl(dataDir: string, pkg: string): string | null {
   const path = packageCapturesPath(dataDir, pkg);
   if (!path || !existsSync(path)) return null;
-  const text=readFileSync(path,'utf8');
-  if(!deviceRequestScope()?.serial&&!deviceRequestScope()?.package)return text;
-  return text.split('\n').filter(line=>{try{const c=JSON.parse(line);return captureMatchesScope({...c,package:c.package||pkg});}catch{return false;}}).join('\n');
+  const tooLarge=()=>Object.assign(new Error('Capture text export exceeds 64 MiB; use a paged query or streamed artifact'),{code:'CAPTURE_EXPORT_TOO_LARGE'});
+  if(!deviceRequestScope()?.serial&&!deviceRequestScope()?.package){if(statSync(path).size>JSONL_MAX_LINE_BYTES)throw tooLarge();return readFileSync(path,'utf8');}
+  const lines:string[]=[];let bytes=0;
+  for(const line of scanJsonlSync(path,{strict:true})){
+    let c:any;try{c=JSON.parse(line.text);}catch{continue;}
+    if(!c||!captureMatchesScope({...c,package:c.package||pkg}))continue;
+    bytes+=line.bytes+(lines.length?1:0);if(bytes>JSONL_MAX_LINE_BYTES)throw tooLarge();lines.push(line.text);
+  }
+  return lines.join('\n');
 }
 
 // Drop the entire packages/ tree under dataDir.
@@ -375,41 +383,18 @@ function scanOneFilePage(
     const since = q.since && q.since > 0 ? q.since : 0;
     const want = Math.max(1, q.limit) + 1;
 
-    let pos = narrowUpperOffset(fd, size, beforeId, toTs);
-    let carry: Buffer = Buffer.alloc(0);
-    const buf = Buffer.allocUnsafe(REV_CHUNK);
+    const endOffset = narrowUpperOffset(fd, size, beforeId, toTs);
     const rev: PersistedCapture[] = [];
-    let stopEarly = false;
 
-    while (pos > 0 && !stopEarly) {
-      const readLen = Math.min(REV_CHUNK, pos);
-      pos -= readLen;
-      const got = readSync(fd, buf, 0, readLen, pos);
-      if (got <= 0) break;
-      const slice = buf.subarray(0, got);
-      const combined = carry.length ? Buffer.concat([slice, carry]) : slice;
-      let body: Buffer;
-      if (pos > 0) {
-        const firstNl = combined.indexOf(10);
-        if (firstNl < 0) { carry = Buffer.from(combined); continue; }
-        carry = Buffer.from(combined.subarray(0, firstNl));
-        body = combined.subarray(firstNl + 1);
-      } else {
-        body = combined;
-        carry = Buffer.alloc(0);
-      }
-      const lines = body.toString('utf8').split('\n');
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i];
-        if (!line) continue;
+    for(const line of scanJsonlSync(filePath,{reverse:true,endOffset})){
         let c: PersistedCapture;
-        try { c = JSON.parse(line) as PersistedCapture; } catch { continue; }
+        try { c = JSON.parse(line.text) as PersistedCapture; } catch { continue; }
         if (!c || typeof c.id !== 'number') continue;
         if (deleted.size && deleted.has(c.id)) continue;
         if (beforeId != null && c.id >= beforeId) continue;
         if (toTs != null && c.ts > toTs) continue;
-        if (since > 0 && c.id <= since) { stopEarly = true; break; }
-        if (fromTs != null && c.ts < fromTs) { stopEarly = true; break; }
+        if (since > 0 && c.id <= since) break;
+        if (fromTs != null && c.ts < fromTs) break;
         if (q.session && c.sessionId !== q.session) continue;
         if (catSet && !catSet.has(c.category)) continue;
         if (needle) {
@@ -419,8 +404,7 @@ function scanOneFilePage(
         if (!c.package) c.package = pkgName;
         if (!captureMatchesScope(c)) continue;
         rev.push(c);
-        if (rev.length >= want) { stopEarly = true; break; }
-      }
+        if (rev.length >= want) break;
     }
     const hasMore = rev.length > q.limit;
     if (hasMore) rev.length = q.limit;
