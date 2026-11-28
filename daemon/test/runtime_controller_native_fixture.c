@@ -161,6 +161,31 @@ static void controller_legacy_inflight(void) {
     receive_json(sockets[0],answer,sizeof(answer));assert(strstr(answer,"\"ok\":true"));close(sockets[0]);pthread_join(thread,NULL);for(int i=0;i<4096;i++)assert(bytes[i]=='B');close(inspect);
     puts("PASS production legacy real-write/backpressured ACK is registered inflight; manage cannot take over before the same dispatcher actually returns");
 }
+
+static void controller_refusal_sequence(void) {
+    int fd=control_open();claim(fd,60000);unsigned char byte=0x10;char command[512],fields[2048];
+    const char*unsupported="{\"op\":\"not_supported\",\"args\":{}}";
+    dispatch(fd,unsupported,1,"rejected-unsupported","\"state\":\"failed-before-dispatch\"");assert(strstr(answer,"UNSUPPORTED_OPERATION")&&strstr(answer,"\"mayHaveExecuted\":false"));
+    snprintf(command,sizeof(command),"{\"op\":\"write\",\"args\":{\"addr\":\"%p\",\"hex\":\"42\"}}",(void*)&byte);
+    dispatch(fd,command,2,"write-after-unsupported","\"state\":\"succeeded\"");assert(byte==0x42);
+    byte=0x43;dispatch(fd,unsupported,1,"rejected-unsupported","\"deduplicated\":true");assert(byte==0x43&&strstr(answer,"UNSUPPORTED_OPERATION"));
+    dispatch(fd,"{\"op\":\"capture_drain\",\"args\":{}}",3,"rejected-pop","USE_BULK_EVENTS");assert(strstr(answer,"\"mayHaveExecuted\":false"));
+    dispatch(fd,"{\"op\":\"frame_echo\",\"args\":{\"tail\":\"must-not-dispatch\"}}",4,"rejected-pure","PURE_READ_REQUIRES_READ_ROUTE");assert(strstr(answer,"\"state\":\"failed-before-dispatch\""));
+    dispatch(fd,command,5,"write-after-pure","\"state\":\"succeeded\"");assert(byte==0x42);
+    dispatch(fd,command,4,"rejected-pure","OPERATION_CONFLICT");assert(byte==0x42);
+    /* The real write changes bytes, then the transport adapter loses its result.
+     * Neither the same unknown sequence nor its operation ID may execute again. */
+    lose_effect_reply=1;dispatch(fd,command,6,"unknown-write","\"state\":\"unknown\"");assert(byte==0x42);
+    byte=0x66;dispatch(fd,command,6,"unknown-write","\"deduplicated\":true");assert(byte==0x66&&strstr(answer,"\"state\":\"unknown\""));
+    dispatch(fd,command,7,"unknown-write","OPERATION_CONFLICT");assert(byte==0x66);
+    /* A malformed/unreserved request can burn 7 in the broker. Accept the next
+     * greater sequence, and permanently refuse the missing hole afterwards. */
+    dispatch(fd,command,8,"write-after-hole","\"state\":\"succeeded\"");assert(byte==0x42);
+    byte=0x77;dispatch(fd,command,7,"old-hole","RESULT_EXPIRED");assert(byte==0x77&&strstr(answer,"\"doNotReplay\":true"));
+    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"epoch\":\"%s\",\"operationSeq\":\"1\",\"operationId\":\"rejected-unsupported\"",epoch);control_request(fd,"operation_get",fields,"\"state\":\"failed-before-dispatch\"");assert(strstr(answer,"UNSUPPORTED_OPERATION"));
+    close(fd);puts("PASS production rejected intent tombstones advance high-water; unsupported/POP/misrouted pure read then real write; rejected dedupe; unknown ID/sequence and burned holes never replay");
+}
+
 int main(int argc,char**argv) {
     assert(argc==2);signal(SIGPIPE,SIG_IGN);assert(getuid()==0);
     assert(adh_runtime_local_start()==0);assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
@@ -173,6 +198,7 @@ int main(int argc,char**argv) {
     else if(!strcmp(argv[1],"controller-cleanup-exact"))controller_cleanup_exact();
     else if(!strcmp(argv[1],"controller-blocked-effect"))controller_blocked_effect();
     else if(!strcmp(argv[1],"controller-legacy-inflight"))controller_legacy_inflight();
+    else if(!strcmp(argv[1],"controller-refusal-sequence"))controller_refusal_sequence();
     else assert(0);
     return 0;
 }

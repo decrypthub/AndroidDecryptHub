@@ -352,12 +352,15 @@ extern "C" int adh_controller_dispatch(int fd,const char*id,const char*op,const 
     DeferredReply output(fd);
     if(!rptr)return reply(fd,id,"controller_dispatch",false,"INVALID_REQUEST");const auto&r=*rptr;
     int mode=adh_command_mode(op,action,releases);
-    if(mode==ADH_MODE_UNKNOWN||mode==ADH_MODE_LEGACY_POP)return reply(fd,id,"controller_dispatch",false,mode==ADH_MODE_LEGACY_POP?"USE_BULK_EVENTS":"UNSUPPORTED_OPERATION");
     std::unique_lock<std::mutex>g(lock);expire();
     if(!proof(r))return reply(fd,id,"controller_dispatch",false,"CONTROLLER_PROOF_INVALID");
     if(owner.fenced)return reply(fd,id,"controller_dispatch",false,"LEASE_EXPIRED");
-    if(inflight||cleanup_running)return reply(fd,id,"controller_dispatch",false,"BUSY");
-    uint64_t epoch=owner.epoch,seq=0;bool effect=mode==ADH_MODE_EFFECT;
+    bool metadata=(r.operation_id&&*r.operation_id)||(r.operation_seq&&*r.operation_seq)||(r.fingerprint&&*r.fingerprint);
+    uint64_t epoch=owner.epoch,seq=0;bool effect=mode==ADH_MODE_EFFECT||metadata;
+    const char*rejection=mode==ADH_MODE_UNKNOWN?"UNSUPPORTED_OPERATION":
+        mode==ADH_MODE_LEGACY_POP?"USE_BULK_EVENTS":
+        metadata&&mode!=ADH_MODE_EFFECT?"PURE_READ_REQUIRES_READ_ROUTE":nullptr;
+    if(!effect&&rejection)return reply(fd,id,"controller_dispatch",false,rejection);
     if(effect) {
         char hash[65];adh_controller_hash(canonical,strlen(canonical),hash);
         if(!label(r.operation_id,128)||!number(r.operation_seq,seq)||!seq||!hex64(r.fingerprint)||strcmp(hash,r.fingerprint))return reply(fd,id,"controller_dispatch",false,"INVALID_OPERATION_INTENT");
@@ -368,10 +371,20 @@ extern "C" int adh_controller_dispatch(int fd,const char*id,const char*op,const 
             return reply(fd,id,"controller_dispatch",true,nullptr,",\"operation\":"+operation_json(*previous)+",\"deduplicated\":true");
         }
         if(seq<=owner.high_water)return reply(fd,id,"controller_dispatch",false,"RESULT_EXPIRED",",\"doNotReplay\":true");
-        if(seq!=owner.high_water+1)return reply(fd,id,"controller_dispatch",false,"OPERATION_SEQUENCE_MISMATCH");
+        /* A broker may burn a sequence before an invalid envelope reaches this
+         * layer. Monotonic holes are permanently non-replayable, not a reason
+         * to roll back/reuse a possibly dispatched sequence or strand a lease. */
         if(!room())return reply(fd,id,"controller_dispatch",false,"OPERATION_CAPACITY");
         owner.high_water=seq;operations.push_back({epoch,seq,r.operation_id,hash,owner.principal,"running",{}});
+        if(!rejection&&(inflight||cleanup_running))rejection="BUSY";
+        if(rejection) {
+            Op&entry=operations.back();entry.state="failed-before-dispatch";
+            entry.result="{\"t\":\"cmdResult\",\"id\":"+q(id?id:"")+",\"op\":"+q(op?op:"")+",\"ok\":false,\"error\":"+q(rejection)+"}";
+            trim_results();return reply(fd,id,"controller_dispatch",true,nullptr,",\"operation\":"+operation_json(entry)+
+                ",\"operationId\":"+q(r.operation_id)+",\"operationSeq\":"+q(r.operation_seq)+",\"intentFingerprint\":"+q(r.fingerprint));
+        }
     }
+    if(inflight||cleanup_running)return reply(fd,id,"controller_dispatch",false,"BUSY");
     ++inflight;g.unlock();
     uint64_t old=context_epoch;context_epoch=epoch;bool previous_local=local_dispatch;local_dispatch=true;
     adh_frame_capture_begin(fd,MAX_RESULT);

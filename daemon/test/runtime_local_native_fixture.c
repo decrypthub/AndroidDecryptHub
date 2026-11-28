@@ -40,10 +40,12 @@ static pthread_mutex_t *second_trylock;
 static pthread_mutex_t dispatch_pause_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dispatch_pause_cond=PTHREAD_COND_INITIALIZER;
 static int pause_effect_dispatch, effect_dispatch_paused;
+static int lose_effect_reply;
 extern int __real_adh_command_dispatch(int,const char*,int);
 int __wrap_adh_command_dispatch(int fd,const char*line,int nonblocking) {
     int rc=__real_adh_command_dispatch(fd,line,nonblocking);
     if(nonblocking&&strstr(line,"\"op\":\"write\"")) {
+        if(lose_effect_reply){char*bytes=NULL;size_t size=0;lose_effect_reply=0;adh_frame_capture_end(&bytes,&size);free(bytes);adh_frame_capture_begin(fd,0);}
         pthread_mutex_lock(&dispatch_pause_lock);
         if(pause_effect_dispatch){effect_dispatch_paused=1;pthread_cond_broadcast(&dispatch_pause_cond);while(pause_effect_dispatch)pthread_cond_wait(&dispatch_pause_cond,&dispatch_pause_lock);}
         pthread_mutex_unlock(&dispatch_pause_lock);

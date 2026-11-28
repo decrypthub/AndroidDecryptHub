@@ -34,7 +34,7 @@ Agent hello 广告 controller 协议、受控原始 op 集合及限制。无此�
 ## 不重放与持久记账
 
 1. Device durable fingerprint 覆盖完整 target、真实 principal、controller epoch 和业务 op/args；Agent intentFingerprint 为 compact exact command JSON 的 SHA256，target/principal/controller/epoch 另外由 proof 与 ledger key 强绑定；与外部 operationId 绑定。副作用前先 durable reserve，保存失败不派发。
-2. Agent 再验证 proof，按单调 operationSeq + operationId + fingerprint 进入同一真实 dispatcher。重复同意图返回原结果；同 ID 不同意图拒绝。highWater 以下且结果已淘汰返回 RESULT_EXPIRED/DO_NOT_REPLAY，绝不再次执行；unknown/running 不能自动淘汰。
+2. Agent 再验证 proof，按严格递增（大于 highWater，不要求连续）的 operationSeq + operationId + fingerprint 进入同一真实 dispatcher。有效 effect 信封的明确拒绝也保留 failed-before-dispatch tombstone；误投纯读、未知 op 或旧 POP 不消耗业务副作用，但其序号不可复用。结构错误在 broker 预留后形成的 hole 永久禁止重放；不倒退或猜测复用可能已派发的序号。重复同意图返回原结果；同 ID 不同意图拒绝。highWater 以下且结果已淘汰返回 RESULT_EXPIRED/DO_NOT_REPLAY，绝不再次执行；unknown/running 不能自动淘汰。
 3. 写出后断连、超时、不可核验 ACK 均 unknown。查询原操作只读，不重发业务；不能把“not found”当未执行，不能换 TCP/ADB/设备重试。普通 failed 与 uncertain 必须区分。
 4. 账本不能因每秒状态轮询写满。已完成结果若压缩/外置，至少保留不可重放 tombstone 和原 fingerprint；不因清理结果允许旧 operationId 再执行。持久化、授权失败及容量上限明确拒绝，不悄悄遗忘 unknown。
 
