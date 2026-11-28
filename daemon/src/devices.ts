@@ -181,8 +181,11 @@ export class Devices {
       job.then(data=>{
         this.dataPeers.set(base,data);
         data.rpc.stream.once('close',()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
-        base.rpc.stream.once('close',()=>{void this.closeData(data).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
-        if(base.rpc.stream.destroyed||this.baseClosing.has(base))void this.closeData(data).catch(()=>{});
+        // A peer-initiated socket event can run in the already-completed connect/read ALS
+        // context. Exact owned transport cleanup is lifecycle work, not a new business effect;
+        // do not poison its cached Promise with that old operation's checkpoint failure.
+        base.rpc.stream.once('close',()=>{void detached(()=>this.closeData(data)).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+        if(base.rpc.stream.destroyed||this.baseClosing.has(base))void detached(()=>this.closeData(data)).catch(()=>{});
       },()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
     }
     const data=await job;if(data.rpc.stream.destroyed)deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');return data;

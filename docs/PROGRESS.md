@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 最终复核：断连后精确 DATA 清理
+
+- 生产 `AdbDeviceTransport` + 真实 loopback socket + `Operations` 反证复现：peer 主动关闭 base 时，close 回调继承已经完成的 connect ALS，DATA forward 清理在旧 checkpoint 被拒，显式 disconnect 留下一条映射并返回 unknown。日志与原 unknown 不改写。
+- 仅将 base-close／晚到认证的精确 DATA 生命周期清理放入 detached 上下文；仍校验原 transport、serial、端口及远端 socket，替换映射不删除、不改为成功、不重连或重放业务。
+- 定向 18 项回归通过（含生产 adapter 正常双通道断连、peer 主动断连、替换 DATA 映射仍为 unknown、heartbeat／认证竞态），TypeScript typecheck 通过。未操作手机，真实现场复验由集成者完成。
+
 ## 2026-11-27 顶栏启停、精简菜单与网络 Raw
 
 - 应用选择器右侧新增单个启停图标，按当前设备／APP 的运行状态切换；未知状态禁用，不把失败或未确认显示为成功。请求冻结串号与包名，忙碌时不重复下发，切换目标不会将旧结果写到新目标。
