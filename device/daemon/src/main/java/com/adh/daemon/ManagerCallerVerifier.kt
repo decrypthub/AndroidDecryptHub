@@ -6,9 +6,11 @@ import android.os.Binder
 import android.os.Build
 import com.adh.core.AdhPaths
 import java.security.MessageDigest
+import com.adh.daemon.device.DevicePrincipal
 
 internal class ManagerCallerVerifier(private val context: Context) {
-    fun enforce() {
+    private val sessionId = java.util.UUID.randomUUID().toString()
+    fun enforce(): DevicePrincipal {
         val uid = Binder.getCallingUid()
         val packages = context.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
         val digests = managerSignerDigests()
@@ -22,6 +24,7 @@ internal class ManagerCallerVerifier(private val context: Context) {
         ) {
             throw SecurityException("unauthorized ADH Device Daemon caller uid=$uid")
         }
+        return DevicePrincipal.manager(uid, BuildConfig.MANAGER_CERT_SHA256, sessionId)
     }
 
     @Suppress("DEPRECATION")

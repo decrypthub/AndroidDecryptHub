@@ -16,11 +16,16 @@ internal class LocalDeviceRpcServer(private val operations: DeviceOperations,soc
         while (!Thread.currentThread().isInterrupted) {
             val client = try { socket.accept() } catch (_: Exception) { break }
             // adbd may run as root or shell. An app UID cannot use this root RPC endpoint.
-            val uid = runCatching { client.peerCredentials.uid }.getOrDefault(-1)
-            if (uid !in setOf(0, 2000)) { onError(IllegalStateException("local RPC peer denied uid=$uid"));client.close(); continue }
+            val peer = runCatching {
+                val kernel = client.peerCredentials
+                val actual = ProcessCatalog().identity(kernel.pid)
+                check(actual.getInt("uid") == kernel.uid)
+                DeviceLocalPeer(kernel.uid, kernel.pid, actual.getString("starttimeTicks"))
+            }.getOrNull()
+            if (peer == null) { onError(IllegalStateException("local RPC kernel peer identity denied"));client.close(); continue }
             clients.add(client)
             try { workers.execute {
-                try { client.soTimeout = 30_000; client.use { DeviceRpcSession(operations).serve(it.inputStream, it.outputStream) } }
+                try { client.soTimeout = 30_000; client.use { DeviceRpcSession(operations, peer).serve(it.inputStream, it.outputStream) } }
                 catch (error: Exception) { onError(error) /* close incomplete/authenticated streams; never replay */ }
                 finally { clients.remove(client); runCatching { client.close() } }
             } } catch (_: java.util.concurrent.RejectedExecutionException) { clients.remove(client); client.close() }

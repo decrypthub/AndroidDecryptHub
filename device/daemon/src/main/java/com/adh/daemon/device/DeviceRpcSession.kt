@@ -6,7 +6,7 @@ import java.io.InputStream
 import java.io.OutputStream
 
 /** Framing/dispatch can be reused by a future authenticated TLS transport unchanged. */
-internal class DeviceRpcSession(private val operations: DeviceOperations) {
+internal class DeviceRpcSession(private val operations: DeviceOperations, private val localPeer: DeviceLocalPeer? = null) {
     fun serve(input: InputStream, output: OutputStream, pairings: DevicePairings? = null, authenticated: (String) -> Unit = {}) {
         var hello = DeviceRpc.read(input) ?: return
         var challenge = ""
@@ -36,13 +36,15 @@ internal class DeviceRpcSession(private val operations: DeviceOperations) {
         if (!authorized) {
             DeviceRpc.write(output, DeviceRpc.failure(helloId, "AUTH_FAILED", "device authentication failed")); return
         }
-        fun check(method: String) { if (grantId != null) pairings!!.authorize(grantId!!, method) }
+        val principal = if (grantId != null) DevicePrincipal.lan(pairings!!, grantId!!, auth.getString("clientId"))
+            else DevicePrincipal.usb(operations.identity.fingerprint, localPeer ?: throw DeviceFault("AUTH_FAILED", "kernel local peer identity is required"))
+        fun check(method: String) = principal.authorize(method)
         fun capabilities(): JSONObject {
             val value = operations.capabilities(); val methods = value.getJSONObject("methods"); val denied = org.json.JSONArray()
             for (method in methods.keys().asSequence().toList()) if (runCatching { check(method) }.isFailure) { methods.remove(method); denied.put(method) }
             return value.put("deniedMethods", denied).put("connection", JSONObject().put("transport", if (pairings == null) "adb" else "lan").put("grantId", grantId ?: JSONObject.NULL))
         }
-        DeviceRpc.write(output, DeviceRpc.response(helloId, operations.identity.signHello(helloId, nonce, operations.read("device.info", authorize = { check("device.info") }), capabilities())))
+        DeviceRpc.write(output, DeviceRpc.response(helloId, operations.identity.signHello(helloId, nonce, operations.read("device.info", principal = principal), capabilities())))
         while (true) {
             val request = DeviceRpc.read(input) ?: return
             val received = System.nanoTime()
@@ -55,13 +57,13 @@ internal class DeviceRpcSession(private val operations: DeviceOperations) {
                 val method = request.getString("method")
                 val arguments = request.optJSONObject("params") ?: JSONObject()
                 val result = when (method) {
-                    in DeviceRpc.READ_METHODS -> operations.read(method, arguments, authorize = { check(method) }).let { if (method == "device.capabilities") capabilities().put("stateRevision", it.getLong("stateRevision")) else it }
+                    in DeviceRpc.READ_METHODS -> operations.read(method, arguments, principal = principal).let { if (method == "device.capabilities") capabilities().put("stateRevision", it.getLong("stateRevision")) else it }
                     in DeviceRpc.WRITE_METHODS -> {
                         val meta = request.getJSONObject("meta")
                         val budget = meta.getLong("budgetMs"); require(budget in 1..DeviceRpc.MAX_BUDGET_MS)
                         // A full replacement must carry scope CAS, even on authenticated RPC.
                         if (method in setOf("scope.patch", "scope.replace")) require(Regex("[a-f0-9]{64}").matches(arguments.optString("scopeRevision")))
-                        operations.write(method, arguments, meta.getString("operationId"), meta.getLong("expectedRevision"), meta.optString("actor", "ai"), budget, received, authorize = { check(method) },sourceGrant=grantId)
+                        operations.write(method, arguments, meta.getString("operationId"), meta.getLong("expectedRevision"), principal, budget, received, sourceGrant=grantId, actor=meta.optString("actor").takeIf { it.isNotEmpty() })
                     }
                     else -> throw DeviceFault("UNSUPPORTED_METHOD", "method not advertised by this device protocol")
                 }

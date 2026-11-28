@@ -62,6 +62,13 @@ class DaemonScopeRepository(
         check(client.setScopeJson(ScopeJson.encode(config))) { "daemon rejected scope update" }
     }
 
+    override fun savePackages(packages: Set<String>): Result<Unit> = runCatching {
+        check(requireClient().protocolVersion >= AdhProtocol.MIN_HOST_PLANS_VERSION) {
+            "package-only scope CAS requires an updated Device Daemon; no policy-replacing fallback"
+        }
+        save(ScopeConfig(packages = packages)).getOrThrow()
+    }
+
     override fun listApplications(): List<InstalledApp> {
         val client = clientProvider(CONNECT_TIMEOUT_MS) ?: return emptyList()
         if (client.protocolVersion < AdhProtocol.MIN_CATALOG_VERSION) return emptyList()

@@ -81,7 +81,7 @@ object DeviceRpcFixture {
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")); val workers = Executors.newFixedThreadPool(4)
         File(root, "ready.json").writeText(JSONObject().put("port", server.localPort).put("deviceId", identity.deviceId).put("lanPort", network.execute("lan.status", JSONObject()).opt("port")).toString())
         Runtime.getRuntime().addShutdownHook(Thread { server.close(); network.close(); workers.shutdownNow() })
-        while (!server.isClosed) { val client = server.accept(); workers.execute { client.use { try { DeviceRpcSession(operations).serve(it.getInputStream(), it.getOutputStream()) } catch (_: Exception) { } } } }
+        while (!server.isClosed) { val client = server.accept(); workers.execute { client.use { try { DeviceRpcSession(operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } catch (_: Exception) { } } } }
     }
 }
 

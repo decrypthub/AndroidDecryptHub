@@ -57,8 +57,8 @@ class DeviceNetworkTest {
     }
     @Test fun requestAuthorizationRunsInsideTheDomainBeforeIdempotencyOrEffects() {
         val dir=root();val files=DeviceFiles(dir);var hits=0;val ops=DeviceOperations(DeviceIdentity(files,"00000000-0000-4000-8000-000000000001"),files,DeviceBackend{_,_->hits++;JSONObject().put("ok",true)})
-        val first=ops.write("host.set",JSONObject(),"same-id",0,"ai",1000);assertEquals("succeeded",first.getString("state"))
-        val denied=runCatching { ops.write("host.set",JSONObject(),"same-id",0,"ai",1000,authorize={throw DeviceFault("AUTH_REVOKED","fixture")}) }.exceptionOrNull() as DeviceFault
+        val first=ops.write("host.set",JSONObject(),"same-id",0, TEST_WRITER, 1000);assertEquals("succeeded",first.getString("state"))
+        val denied=runCatching { ops.write("host.set",JSONObject(),"same-id",0, TEST_WRITER, 1000,authorize={throw DeviceFault("AUTH_REVOKED","fixture")}) }.exceptionOrNull() as DeviceFault
         assertEquals("AUTH_REVOKED",denied.code);assertEquals(1,hits)
         val facts=ops.read("operations.reconcile",JSONObject().put("operationIds",JSONArray(listOf("same-id","not-present"))))
         assertFalse(facts.getBoolean("replayed"));assertTrue(facts.getBoolean("notFoundDoesNotProveUnsent"));assertFalse(facts.getJSONArray("operations").getJSONObject(1).getBoolean("found"))

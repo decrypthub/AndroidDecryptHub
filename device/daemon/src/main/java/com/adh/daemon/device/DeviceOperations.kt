@@ -45,16 +45,16 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         return if (method.startsWith("agent.")) agents != null else if(method.startsWith("early.")||method.startsWith("hooks.migration."))hookCache!=null else method !in setOf("lan.status", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke") || network != null
     }
     private fun execute(method: String, params: JSONObject,sourceGrant:String?=null): JSONObject = if (method.startsWith("agent.")) (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent local routing is not configured")).execute(method, params) else if(method in(hookCache?.methods?:emptySet()))hookCache!!.execute(method,params,sourceGrant)else if (method in (network?.methods ?: emptySet())) network!!.execute(method, params) else backend.execute(method, params)
-    fun read(method: String, params: JSONObject = JSONObject(), authorize: () -> Unit = {}): JSONObject {
+    fun read(method: String, params: JSONObject = JSONObject(), authorize: () -> Unit = {}, principal: DevicePrincipal? = null): JSONObject {
         // Bulk package metadata does not touch the operation ledger. Keep it out
         // of the writer lock so icon/catalog traffic cannot block scope or control.
         if (method in setOf("legacy.icon", "applications.icon", "applications.list")) {
-            authorize()
+            principal?.authorize(method); authorize()
             enabled(method)
             return execute(method, params).put("stateRevision", revision())
         }
         return synchronized(lock) {
-            authorize()
+            principal?.authorize(method); authorize()
             enabled(method)
             when (method) {
                 "device.info" -> identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
@@ -63,13 +63,14 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
                 "operations.get" -> {
                     val id = params.getString("operationId")
                     val record = records().optJSONObject(id) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no recorded device operation")
+                    authorizeRecord(record, principal)
                     JSONObject(record.toString()).put("stateRevision", revision())
                 }
                 "operations.reconcile" -> {
                     val ids = params.getJSONArray("operationIds"); require(ids.length() in 1..100)
                     val rows = org.json.JSONArray()
                     for (n in 0 until ids.length()) { val id = ids.getString(n); require(Regex("[A-Za-z0-9_-]{1,128}").matches(id))
-                        rows.put(records().optJSONObject(id)?.let { JSONObject(it.toString()).put("found", true) } ?: JSONObject().put("operationId", id).put("found", false))
+                        rows.put(records().optJSONObject(id)?.let { authorizeRecord(it, principal); JSONObject(it.toString()).put("found", true) } ?: JSONObject().put("operationId", id).put("found", false))
                     }
                     JSONObject().put("operations", rows).put("notFoundDoesNotProveUnsent", true).put("replayed", false).put("stateRevision", revision())
                 }
@@ -77,8 +78,11 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             }
         }
     }
-    fun write(method: String, params: JSONObject, operationId: String, expectedRevision: Long, actor: String, budgetMs: Long, receivedAt: Long = System.nanoTime(), authorize: () -> Unit = {},sourceGrant:String?=null): JSONObject = synchronized(lock) {
-        authorize()
+    private fun authorizeRecord(record: JSONObject, principal: DevicePrincipal?) {
+        if (principal != null && record.optString("principalId") != principal.id) principal.authorize("operations.resolve")
+    }
+    fun write(method: String, params: JSONObject, operationId: String, expectedRevision: Long, principal: DevicePrincipal, budgetMs: Long, receivedAt: Long = System.nanoTime(), authorize: () -> Unit = {},sourceGrant:String?=principal.grantId, actor: String? = null): JSONObject = synchronized(lock) {
+        principal.authorize(method); authorize()
         enabled(method)
         if (method.startsWith("agent.")) throw DeviceFault("UNSUPPORTED_METHOD", "M1 does not expose Agent writes; nothing dispatched")
         require(Regex("[A-Za-z0-9_-]{1,128}").matches(operationId))
@@ -86,6 +90,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         val fingerprint = DeviceRpc.sha256(DeviceRpc.canonical(JSONObject().put("method", method).put("params", params).put("bootId", identity.bootId).put("expectedRevision", expectedRevision)).toByteArray())
         val existing = records().optJSONObject(operationId)
         if (existing != null) {
+            if (existing.has("principalId") && existing.getString("principalId") != principal.id) throw DeviceFault("PERMISSION_DENIED", "operation belongs to another authenticated principal")
             if (existing.getString("fingerprint") != fingerprint) throw DeviceFault("IDEMPOTENCY_CONFLICT", "device operation id identifies another intent")
             return JSONObject(existing.toString()).put("stateRevision", revision())
         }
@@ -94,14 +99,19 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         val unresolved = records().keys().asSequence().map { records().getJSONObject(it) }.filter { it.optString("state") == "unknown" && !it.has("resolvedAt") }.toList()
         val securityOnly = method=="early.revoke"||method == "pairings.revoke" || method == "lan.configure" && params.opt("enabled") == false
         if (unresolved.isNotEmpty() && method != "operations.resolve" && !securityOnly) throw DeviceFault("UNKNOWN_EXECUTION", "device has unresolved side effects")
-        if (method == "operations.resolve" && (actor != "operator" || !params.optBoolean("acknowledge"))) throw DeviceFault("OPERATOR_REQUIRED", "explicit operator inspection required")
+        if (method == "operations.resolve") {
+            // The authenticated context, never meta.actor, decides management authority.
+            principal.authorize("operations.resolve")
+            if (!params.optBoolean("acknowledge")) throw DeviceFault("OPERATOR_REQUIRED", "explicit operator inspection required")
+        }
         if (method == "operations.resolve") {
             val old = records().optJSONObject(params.optString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no uncertain operation")
             if (old.optString("state") != "unknown" || old.has("resolvedAt")) throw DeviceFault("INVALID_STATE", "operation is not unresolved unknown")
         } else if(method in(hookCache?.methods?:emptySet()))hookCache!!.validate(method,params)else if (method in (network?.methods ?: emptySet())) network!!.validate(method, params) else backend.validate(method, params)
         if (records().length() >= 1024) throw DeviceFault("LEDGER_FULL", "device ledger needs explicit archival; nothing dispatched")
         val record = JSONObject().put("operationId", operationId).put("method", method).put("bootId", identity.bootId).put("fingerprint", fingerprint)
-            .put("actor", actor).put("state", "running").put("mayHaveExecuted", true).put("startedAt", System.currentTimeMillis())
+            .put("principalId", principal.id).put("principalSource", principal.source).put("principalSessionId", principal.sessionId)
+            .put("actor", actor?.take(128) ?: principal.source).put("state", "running").put("mayHaveExecuted", true).put("startedAt", System.currentTimeMillis())
         val candidate = JSONObject(state.toString()).put("revision", revision() + 1)
         candidate.getJSONObject("operations").put(operationId, record)
         val reservation = encoded(candidate) // capacity rejection must not advance in-memory state
@@ -132,6 +142,6 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         }
         JSONObject(record.toString()).put("stateRevision", revision())
     }
-    fun managerRead(method: String, params: JSONObject = JSONObject()) = read(method, params)
-    fun managerWrite(method: String, params: JSONObject): JSONObject = synchronized(lock) { write(method, params, UUID.randomUUID().toString(), revision(), "operator", DeviceRpc.MAX_BUDGET_MS) }
+    fun managerRead(method: String, params: JSONObject = JSONObject(), principal: DevicePrincipal) = read(method, params, principal = principal)
+    fun managerWrite(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject = synchronized(lock) { write(method, params, UUID.randomUUID().toString(), revision(), principal, DeviceRpc.MAX_BUDGET_MS) }
 }

@@ -197,6 +197,16 @@ class DaemonScopeRepositoryTest {
         assertTrue(repository.hookPlanState("com.example.target")!!.contains("cacheRevision"));assertTrue(repository.revokeHookPlan("com.example.target","fixture",2,4).isSuccess)
     }
 
+    @Test fun currentManagerNeverFallsBackToAPolicyReplacingLegacyWrite() {
+        val old = FakeDaemonClient(protocol = 19)
+        old.scopeJson = """{"version":2,"packages":["com.example.target"],"policy":{"com.example.target":{"c":{"h":false}}}}"""
+        val repository = DaemonScopeRepository { old }
+        val before = old.scopeJson
+        repository.load()
+        assertTrue(repository.savePackages(setOf("com.example.other")).isFailure)
+        assertEquals(before, old.scopeJson)
+    }
+
     private class FakeDaemonClient(
         protocol: Int = 19,
     ) : DaemonClient {

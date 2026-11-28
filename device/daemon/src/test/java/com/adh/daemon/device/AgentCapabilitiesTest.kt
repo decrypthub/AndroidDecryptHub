@@ -135,7 +135,7 @@ class AgentCapabilitiesTest {
         for (op in listOf("write", "native_hook", "qbdi_trace", "capture_start", "capture_stop", "capture_drain", "qbdi_read", "mem_backend", "compat_probe", "java_call")) {
             f.fault("UNSUPPORTED_AGENT_OPERATION") { f.operations.read("agent.request.read", JSONObject(params.toString()).put("op", op)) }
         }
-        f.fault("UNSUPPORTED_METHOD") { f.operations.write("agent.request.write", params, "never-reserved", 0, "ai", 1000) }
+        f.fault("UNSUPPORTED_METHOD") { f.operations.write("agent.request.write", params, "never-reserved", 0, TEST_WRITER, 1000) }
         assertEquals(0, f.connects); assertEquals(0, f.dispatches); assertEquals(0L, f.operations.revision())
     }
 
@@ -184,7 +184,7 @@ class AgentCapabilitiesTest {
         val f = Fixture()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val worker = Executors.newSingleThreadExecutor()
-            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations).serve(it.getInputStream(), it.getOutputStream()) } }
+            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } }
             Socket("127.0.0.1", server.localPort).use { socket ->
                 DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, f.identity.token, f.identity.fingerprint).use { client ->
                     val target = client.read("agent.routes", JSONObject().put("package", pkg)).getJSONArray("routes").getJSONObject(0).getJSONObject("target")
@@ -204,7 +204,7 @@ class AgentCapabilitiesTest {
         val f = Fixture()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val worker = Executors.newSingleThreadExecutor()
-            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations).serve(it.getInputStream(), it.getOutputStream()) } }
+            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } }
             Socket("127.0.0.1", server.localPort).use { socket ->
                 val error = runCatching { DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, f.identity.token, "0".repeat(64)) }.exceptionOrNull() as DeviceClientFault
                 assertEquals("AUTH_FAILED", error.code)
@@ -224,7 +224,7 @@ class AgentCapabilitiesTest {
         })
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val worker = Executors.newSingleThreadExecutor()
-            val done = worker.submit { server.accept().use { runCatching { DeviceRpcSession(operations).serve(it.getInputStream(), it.getOutputStream()) } } }
+            val done = worker.submit { server.accept().use { runCatching { DeviceRpcSession(operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } } }
             Socket("127.0.0.1", server.localPort).use { socket ->
                 val client = DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, identity.token, identity.fingerprint)
                 socket.soTimeout = 40
@@ -247,7 +247,7 @@ class AgentCapabilitiesTest {
         val methods = operations.capabilities().getJSONObject("methods")
         assertEquals(setOf("device.info", "device.capabilities", "device.state"), methods.keys().asSequence().toSet())
         val read = runCatching { operations.read("applications.list") }.exceptionOrNull() as DeviceFault
-        val write = runCatching { operations.write("scope.patch", JSONObject(), "never-dispatched", 0, "operator", 1000) }.exceptionOrNull() as DeviceFault
+        val write = runCatching { operations.write("scope.patch", JSONObject(), "never-dispatched", 0, TEST_OPERATOR, 1000) }.exceptionOrNull() as DeviceFault
         assertEquals("UNSUPPORTED_METHOD", read.code); assertEquals("UNSUPPORTED_METHOD", write.code)
         assertEquals(0, calls); assertEquals(0L, operations.revision())
     }
@@ -348,7 +348,7 @@ class AgentCapabilitiesTest {
         val f = Fixture(withEvents = true)
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val worker = Executors.newSingleThreadExecutor()
-            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations).serve(it.getInputStream(), it.getOutputStream()) } }
+            val done = worker.submit { server.accept().use { DeviceRpcSession(f.operations, TEST_LOCAL_PEER).serve(it.getInputStream(), it.getOutputStream()) } }
             Socket("127.0.0.1", server.localPort).use { socket ->
                 DeviceClient.open(socket.getInputStream(), socket.getOutputStream(), socket, f.identity.token, f.identity.fingerprint).use { client ->
                     val target = client.read("agent.routes", JSONObject().put("package", pkg)).getJSONArray("routes").getJSONObject(0).getJSONObject("target")

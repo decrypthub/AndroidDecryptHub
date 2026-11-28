@@ -21,6 +21,8 @@ data class ModuleStatus(
 interface ScopeRepository {
     fun load(): ScopeConfig
     fun save(config: ScopeConfig): Result<Unit>
+    /** Current Manager edits packages only, never a full legacy policy replacement. */
+    fun savePackages(packages: Set<String>): Result<Unit> = Result.failure(UnsupportedOperationException("package-only scope CAS requires an updated Device Daemon"))
     fun listApplications(): List<InstalledApp>
     fun applicationIcon(packageName: String): ByteArray? = null
     fun supportsPackageControl(): Boolean = false

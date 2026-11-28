@@ -28,7 +28,6 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,7 +66,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import com.adh.core.CaptureFamilies
 import com.adh.core.PackageControl
 import com.adh.manager.R
 import com.adh.manager.data.ScopeRepository
@@ -91,7 +89,6 @@ private enum class AppListFilter {
 fun ScopeScreen(
     repository: ScopeRepository,
     draft: ScopeDraft,
-    onOpenHook: (String) -> Unit,
     onPersist: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -143,7 +140,6 @@ fun ScopeScreen(
         }
         if (!draft.dirty) {
             draft.selected = loaded.packages
-            draft.families = loaded.policy
         }
         if (!filterReady) {
             listFilter = if (draft.selected.isEmpty()) AppListFilter.All else AppListFilter.Enabled
@@ -380,8 +376,6 @@ fun ScopeScreen(
                                     onPersist()
                                 },
                                 canControl = canControlPackages,
-                                families = draft.families[row.packageName] ?: CaptureFamilies.DEFAULT,
-                                onConfigure = { onOpenHook(row.packageName) },
                                 onForceStop = { controlApp(row, restart = false) },
                                 onRestart = { controlApp(row, restart = true) },
                                 loadIcon = { pkg ->
@@ -495,8 +489,6 @@ private fun AppRowItem(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     canControl: Boolean,
-    families: CaptureFamilies,
-    onConfigure: () -> Unit,
     onForceStop: () -> Unit,
     onRestart: () -> Unit,
     loadIcon: suspend (String) -> Drawable?,
@@ -556,14 +548,6 @@ private fun AppRowItem(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            // One glance is enough to tell a trimmed app from a default one.
-            if (checked && !families.isDefault) {
-                Text(
-                    text = stringResource(R.string.app_hooks_trimmed),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
         }
         Checkbox(checked = checked, onCheckedChange = onCheckedChange)
         if (canControl) {
@@ -578,17 +562,6 @@ private fun AppRowItem(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                 ) {
-                    // Only a scoped app can have a hook policy (an unscoped one is never injected).
-                    if (checked) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.app_hook_config)) },
-                            onClick = {
-                                menuOpen = false
-                                onConfigure()
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                        )
-                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.app_force_stop)) },
                         onClick = {

@@ -1,6 +1,5 @@
 package com.adh.manager
 
-import android.net.Uri
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.setContent
@@ -23,12 +22,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
 import com.adh.core.ScopeConfig
 import com.adh.manager.data.DaemonScopeRepository
 import com.adh.manager.data.HostWebUiRepository
@@ -38,7 +35,6 @@ import com.adh.manager.data.WebUiRepository
 import com.adh.manager.ui.Routes
 import com.adh.manager.ui.cert.CaCertScreen
 import com.adh.manager.ui.home.HomeScreen
-import com.adh.manager.ui.scope.HookConfigScreen
 import com.adh.manager.ui.scope.ScopeDraft
 import com.adh.manager.ui.scope.ScopeScreen
 import com.adh.manager.ui.theme.AdhTheme
@@ -63,11 +59,10 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
     val nav = rememberNavController()
     val repo = remember { repository }
     val draft = remember { ScopeDraft() }
-    val writer = remember { ScopeWriter { repo.save(it) } }
+    val writer = remember { ScopeWriter { repo.savePackages(it.packages) } }
     val scope = rememberCoroutineScope()
     fun currentConfig() = ScopeConfig(
         packages = draft.selected,
-        policy = draft.families.filterKeys { draft.selected.contains(it) },
     )
     fun persist() {
         val config = currentConfig()
@@ -137,19 +132,7 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
             ScopeScreen(
                 repository = repo,
                 draft = draft,
-                onOpenHook = { nav.navigate(Routes.hook(it)) },
                 onPersist = { persist() },
-            )
-        }
-        composable(
-            route = Routes.HOOK,
-            arguments = listOf(navArgument("packageName") { type = NavType.StringType }),
-        ) { entry ->
-            HookConfigScreen(
-                packageName = Uri.decode(entry.arguments?.getString("packageName").orEmpty()),
-                draft = draft,
-                onBack = { nav.popBackStack() },
-                repository = repo,
             )
         }
     }

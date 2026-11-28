@@ -7,10 +7,9 @@ import java.util.Base64
 
 /** Binder authentication stays here; business operations are shared with device RPC. */
 internal class RootScopeBinder(private val verifier: ManagerCallerVerifier, private val operations: DeviceOperations) : IAdhScopeService.Stub() {
-    private fun read(method: String, params: JSONObject = JSONObject()): JSONObject { verifier.enforce(); return operations.managerRead(method, params) }
+    private fun read(method: String, params: JSONObject = JSONObject()): JSONObject = operations.managerRead(method, params, verifier.enforce())
     private fun write(method: String, params: JSONObject): JSONObject {
-        verifier.enforce()
-        val record = operations.managerWrite(method, params)
+        val record = operations.managerWrite(method, params, verifier.enforce())
         check(record.getString("state") == "succeeded") { "device operation ${record.optString("code", "failed")}" }
         return record.getJSONObject("result")
     }
@@ -34,14 +33,14 @@ internal class RootScopeBinder(private val verifier: ManagerCallerVerifier, priv
     override fun getScopeSnapshotJson(): String = read("scope.get").toString()
     override fun getHookPlanStateJson(packageName:String?):String = read("early.status",JSONObject().put("package",packageName?:"")).toString()
     override fun revokeHookPlanJson(packageName:String?,deploymentId:String?,cacheRevision:Long,stateRevision:Long):String {
-        verifier.enforce();return operations.write("early.revoke",JSONObject().put("package",packageName?:"").put("deploymentId",deploymentId?:"").put("expectedCacheRevision",cacheRevision),java.util.UUID.randomUUID().toString(),stateRevision,"operator",60000).toString()
+        return operations.write("early.revoke",JSONObject().put("package",packageName?:"").put("deploymentId",deploymentId?:"").put("expectedCacheRevision",cacheRevision),java.util.UUID.randomUUID().toString(),stateRevision,verifier.enforce(),60000).toString()
     }
     override fun patchScopePackagesJson(packagesJson:String?,scopeRevision:String?,stateRevision:Long):String {
-        verifier.enforce();return operations.write("scope.patch",JSONObject().put("set",org.json.JSONArray(packagesJson?:"[]")).put("scopeRevision",scopeRevision?:""),java.util.UUID.randomUUID().toString(),stateRevision,"operator",60000).toString()
+        return operations.write("scope.patch",JSONObject().put("set",org.json.JSONArray(packagesJson?:"[]")).put("scopeRevision",scopeRevision?:""),java.util.UUID.randomUUID().toString(),stateRevision,verifier.enforce(),60000).toString()
     }
     override fun setScopeVersionedJson(json: String?, scopeRevision: String?, stateRevision: Long): String {
-        verifier.enforce()
-        return runCatching { operations.write("scope.replace", JSONObject().put("document", JSONObject(json ?: "")).put("scopeRevision", scopeRevision ?: ""), java.util.UUID.randomUUID().toString(), stateRevision, "operator", 60000).toString() }
+        val principal = verifier.enforce()
+        return runCatching { operations.write("scope.replace", JSONObject().put("document", JSONObject(json ?: "")).put("scopeRevision", scopeRevision ?: ""), java.util.UUID.randomUUID().toString(), stateRevision, principal, 60000).toString() }
             .getOrElse { JSONObject().put("state", "failed").put("code", (it as? com.adh.daemon.device.DeviceFault)?.code ?: "DEVICE_ERROR").toString() }
     }
 }
