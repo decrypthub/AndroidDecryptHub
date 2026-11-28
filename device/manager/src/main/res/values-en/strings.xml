@@ -17,7 +17,7 @@
     <string name="update_current">Up to date</string>
     <string name="update_available">Update %1$s</string>
     <string name="section_configuration">Configuration</string>
-    <string name="section_web_ui">Web UI</string>
+    <string name="section_web_ui">Computer workbench (optional)</string>
     <string name="version_module">Module %1$s</string>
     <string name="version_app">App %1$s</string>
     <string name="status_title_running">ADH running</string>
@@ -109,4 +109,8 @@
     <string name="connection_confirm_apply">Change device connectivity?</string>
     <string name="connection_confirm_revoke">Revoke this computer access?</string>
     <string name="connection_confirm">Confirm</string>
+    <string name="connection_usb_pairing">Enroll the computer through a trusted USB connection first.</string>
+    <string name="connection_listening">TLS is listening</string>
+    <string name="connection_not_listening">TLS is not listening</string>
+    <string name="connection_legacy_callback">Legacy compatibility callback: </string>
 </resources>

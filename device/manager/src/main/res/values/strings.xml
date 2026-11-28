@@ -17,7 +17,7 @@
     <string name="update_current">已是最新</string>
     <string name="update_available">有更新 %1$s</string>
     <string name="section_configuration">配置</string>
-    <string name="section_web_ui">Web UI</string>
+    <string name="section_web_ui">电脑工作台（可选）</string>
     <string name="version_module">模块 %1$s</string>
     <string name="version_app">应用 %1$s</string>
     <string name="status_title_running">ADH 运行中</string>
@@ -109,4 +109,8 @@
     <string name="connection_confirm_apply">确认更改设备连接？</string>
     <string name="connection_confirm_revoke">确认撤销这台电脑的授权？</string>
     <string name="connection_confirm">确认</string>
+    <string name="connection_usb_pairing">电脑首次配对通过受信任的 USB 连接完成。</string>
+    <string name="connection_listening">TLS 正在监听</string>
+    <string name="connection_not_listening">TLS 未监听</string>
+    <string name="connection_legacy_callback">旧版兼容回拨：</string>
 </resources>

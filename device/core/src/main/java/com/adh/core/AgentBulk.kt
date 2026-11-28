@@ -7,7 +7,8 @@ object AgentBulk {
     const val MAX_WIRE_BYTES = 96 * 1024
     const val MAX_PAGE = 8
     const val CAPACITY = 128
-    val READ_METHODS = setOf("agent.bulk.events", "agent.bulk.read")
+    val DATA_METHODS = setOf("agent.bulk.events", "agent.bulk.read")
+    val READ_METHODS = DATA_METHODS + "agent.bulk.authorize"
     fun socketName(pid: Int, starttimeTicks: String): String {
         require(pid > 0 && Regex("[0-9]{1,24}").matches(starttimeTicks))
         return "adh.bulk.$pid.$starttimeTicks"

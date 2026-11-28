@@ -93,10 +93,8 @@ fun HomeScreen(
     LaunchedEffect(webUiRepository, repository, refreshVersion) {
         val probed = withContext(Dispatchers.IO) { webUiRepository.probe() }
         webStatus = probed
-        val host = probed?.callbackHost
-        if (probed?.reachable == true && !host.isNullOrBlank()) {
-            withContext(Dispatchers.IO) { repository.rememberHostEndpoint(host, probed.callbackPort) }
-        }
+        // The new Runtime uses the Device capability service. Finding an optional
+        // computer workbench must not silently change a legacy TCP callback endpoint.
     }
 
     LaunchedEffect(refreshVersion) {

@@ -24,7 +24,7 @@ internal class DeviceRootWatch(
     private val helper: File = File("/data/adb/modules/adh/bin/adh-root-watch"),
     private val launch: (List<String>) -> Process = { ProcessBuilder(it).start() },
 ) {
-    val readMethods = setOf("rootWatch.status", "rootWatch.read")
+    val readMethods = setOf("rootWatch.status", "rootWatch.authorize", "rootWatch.read")
     val writeMethods = setOf("rootWatch.prepare", "rootWatch.start", "rootWatch.stop")
     val enabled: Boolean get() = Regex("[a-f0-9]{64}").matches(expectedSha256)
     private data class Entry(val seq: Int, val offset: Long, val bytes: Int)
@@ -40,6 +40,7 @@ internal class DeviceRootWatch(
         @Volatile var stderr = ""
     }
     private val runs = ConcurrentHashMap<String, Run>()
+    private val dataTickets = DeviceDataTickets<Run>()
     private val directory = File(files.directory, "root-watch")
 
     fun validate(method: String, params: JSONObject) {
@@ -55,6 +56,8 @@ internal class DeviceRootWatch(
                 if (method == "rootWatch.status" && !params.has("id")) return
                 if (!Regex("[a-f0-9-]{36}").matches(params.optString("id"))) throw DeviceFault("INVALID_ARGUMENT", "exact collector run id required")
                 if (method == "rootWatch.read") {
+                    if (!Regex("[a-f0-9]{64}").matches(params.optString("ticket"))) throw DeviceFault("DATA_TICKET_INVALID", "base owner must authorize an independent data session")
+                    if (params.keys().asSequence().any { it !in setOf("id", "ticket", "afterSeq", "limit") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector data field")
                     integer(params, "afterSeq", 0, 0, 2048); integer(params, "limit", 8, 1, 32)
                 }
             }
@@ -71,7 +74,17 @@ internal class DeviceRootWatch(
                 JSONObject().put("runs", JSONArray(runs.values.filter { params.optBoolean("inspect") || it.principal == principal.id && it.session == principal.sessionId }.map { status(it) }))
                     .put("notFoundDoesNotProveUnsent", true)
             }
-            "rootWatch.read" -> read(owned(params, principal), params)
+            "rootWatch.authorize" -> owned(params, principal).let { run ->
+                readable(run, principal)
+                dataTickets.issue(principal, run.id, run).put("id", run.id)
+            }
+            "rootWatch.read" -> {
+                val access = dataTickets.acquire(params.getString("ticket"), principal, params.getString("id"))
+                val run = access.value; readable(run, principal)
+                val result = read(run, params)
+                readable(run, principal); dataTickets.consume(access, principal, run.id, result.toString().toByteArray(Charsets.UTF_8).size)
+                result
+            }
             "rootWatch.stop" -> owned(params, principal).let { run ->
                 // Reducing this exact run is allowed even after its Agent lease expired.
                 // Never signal a reusable target/collector PID. Only the private run nonce.
@@ -80,6 +93,16 @@ internal class DeviceRootWatch(
             }
             else -> throw DeviceFault("UNSUPPORTED_METHOD", "unknown collector capability")
         }
+    }
+
+    fun disconnected(principal: DevicePrincipal) = dataTickets.disconnected(principal)
+    private fun readable(run: Run, principal: DevicePrincipal) {
+        principal.authorize("rootWatch.read")
+        if (runs[run.id] !== run) throw DeviceFault("TRANSFER_EXPIRED", "collector source is no longer retained")
+        if (!ScopeJson.decode(scopes.raw()).contains(run.target.getString("package"))) throw DeviceFault("TARGET_DENIED", "collector APP permission was revoked")
+        packages.verify(run.target.getString("package"), run.target.getInt("uid"))
+        // Completed evidence retains its original process generation. Requiring the old
+        // PID to still exist would incorrectly turn process exit into lost history.
     }
 
     fun assertNoActive(target: JSONObject) {

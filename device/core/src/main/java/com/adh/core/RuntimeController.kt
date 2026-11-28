@@ -20,6 +20,13 @@ class RuntimeController private constructor(private val client: DeviceClient, ta
     }
     fun release(operationId: String, expectedRevision: Long, expectedControllerVersion: String): JSONObject = client.write("agent.controller.release",
         request().put("expectedControllerVersion", AgentControl.sequence(expectedControllerVersion)).put("cleanup", "owned-only"), operationId, expectedRevision, 10_000)
+    fun authorizeFile(transferId: String): RuntimeBulkGrant = authorize("file", AgentControl.handle(transferId))
+    fun authorizeTrace(traceId: String): RuntimeBulkGrant = authorize("trace", AgentControl.sequence(traceId))
+    private fun authorize(source: String, id: String): RuntimeBulkGrant {
+        val params = request().put("source", source).put(if (source == "file") "transferId" else "traceId", id)
+        val result = client.read("agent.bulk.authorize", params)
+        return RuntimeBulkGrant(JSONObject(runtimeTarget.toString()), source, id, AgentControl.handle(result.get("dataTicket")))
+    }
 
     companion object {
         private fun successful(record: JSONObject): JSONObject {

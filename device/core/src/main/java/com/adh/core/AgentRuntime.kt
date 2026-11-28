@@ -1,6 +1,6 @@
 package com.adh.core
 
-/** M1 D06 allows only bounded local reads; scans/JNI/ELF traversal stay on the existing PC path. */
+/** M1 ordinary-read subset. Complex queries/effects require the negotiated controller path. */
 object AgentRuntime {
     const val PROTOCOL = "adh.runtime/1"
     val READ_OPS = setOf("ping", "maps", "read", "list_dir", "read_file")

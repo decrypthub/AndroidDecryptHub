@@ -26,10 +26,32 @@ internal object AgentRequests {
                 return
             }
             if (method == "agent.bulk.read") {
-                if (params.optString("source") != "memory") throw DeviceFault("UNSUPPORTED_SOURCE", "bulk source is not implemented; no control/ADB fallback")
-                require(params.keys().asSequence().toSet() == setOf("target", "source", "addr", "size"))
-                target(params.getJSONObject("target")); require(params.get("addr") is String && Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(params.getString("addr")))
-                require(integer(params.get("size"), 1, AgentBulk.MAX_BYTES.toLong()))
+                val source = params.optString("source")
+                target(params.getJSONObject("target"))
+                when (source) {
+                    "memory" -> {
+                        require(params.keys().asSequence().toSet() == setOf("target", "source", "addr", "size"))
+                        require(params.get("addr") is String && Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(params.getString("addr")))
+                        require(integer(params.get("size"), 1, AgentBulk.MAX_BYTES.toLong()))
+                    }
+                    "file", "trace" -> {
+                        val id = if (source == "file") "transferId" else "traceId"
+                        val count = if (source == "file") "size" else "limit"
+                        require(params.keys().asSequence().toSet() == setOf("target", "source", "dataTicket", id, "offset", count))
+                        AgentControl.handle(params.get("dataTicket")); AgentControl.sequence(params.get("offset"))
+                        if (source == "file") AgentControl.handle(params.get(id)) else AgentControl.sequence(params.get(id))
+                        require(integer(params.get(count), 1, if (source == "file") AgentBulk.MAX_BYTES.toLong() else 128))
+                    }
+                    else -> throw DeviceFault("UNSUPPORTED_SOURCE", "bulk source is not implemented; no control/ADB fallback")
+                }
+                return
+            }
+            if (method == "agent.bulk.authorize") {
+                val source = params.getString("source"); require(source in setOf("file", "trace"))
+                val id = if (source == "file") "transferId" else "traceId"
+                require(params.keys().asSequence().toSet() == setOf("target", "handle", "source", id))
+                target(params.getJSONObject("target")); AgentControl.handle(params.get("handle"))
+                if (source == "file") AgentControl.handle(params.get(id)) else AgentControl.sequence(params.get(id))
                 return
             }
             if (method == "agent.routes") {

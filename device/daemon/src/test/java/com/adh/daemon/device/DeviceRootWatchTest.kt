@@ -47,10 +47,12 @@ class DeviceRootWatchTest {
             var status = service.execute("rootWatch.status", JSONObject().put("id", id), TEST_OPERATOR)
             repeat(20) { if (status.getBoolean("running")) { Thread.sleep(5); status = service.execute("rootWatch.status", JSONObject().put("id", id), TEST_OPERATOR) } }
             assertTrue(status.getBoolean("complete")); assertEquals(1, launches)
-            val first = service.execute("rootWatch.read", JSONObject().put("id", id).put("afterSeq", 0), TEST_OPERATOR)
-            val again = service.execute("rootWatch.read", JSONObject().put("id", id).put("afterSeq", 0), TEST_OPERATOR)
+            val ticket = service.execute("rootWatch.authorize", JSONObject().put("id", id), TEST_OPERATOR).getString("dataTicket")
+            val data = DevicePrincipal(TEST_OPERATOR.id, "fixture-data", "independent-data-session") { }
+            val first = service.execute("rootWatch.read", JSONObject().put("id", id).put("ticket", ticket).put("afterSeq", 0), data)
+            val again = service.execute("rootWatch.read", JSONObject().put("id", id).put("ticket", ticket).put("afterSeq", 0), data)
             assertEquals(1, first.getJSONArray("events").length()); assertEquals(first.getJSONArray("events").toString(), again.getJSONArray("events").toString())
-            try { service.execute("rootWatch.read", JSONObject().put("id", id), TEST_WRITER); fail("cross owner read") } catch (e: DeviceFault) { assertEquals("PERMISSION_DENIED", e.code) }
+            try { service.execute("rootWatch.read", JSONObject().put("id", id).put("ticket", ticket), TEST_WRITER); fail("cross owner read") } catch (e: DeviceFault) { assertEquals("PERMISSION_DENIED", e.code) }
             helper.appendText("tamper")
             try { service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", spec), TEST_OPERATOR); fail("changed helper") } catch (e: DeviceFault) { assertEquals("HELPER_IDENTITY_MISMATCH", e.code) }
             assertEquals(1, launches)

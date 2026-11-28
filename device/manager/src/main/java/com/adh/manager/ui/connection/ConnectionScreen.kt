@@ -43,6 +43,10 @@ fun ConnectionScreen(repository: ScopeRepository) {
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val snapshot = state
             if (snapshot == null) Text(stringResource(R.string.connection_unsupported)) else {
+                snapshot.optJSONObject("device")?.let { Text(it.optString("deviceId"), style = MaterialTheme.typography.bodySmall) }
+                Text(stringResource(R.string.connection_usb_pairing))
+                Text(stringResource(if (snapshot.getJSONObject("lan").optBoolean("listening")) R.string.connection_listening else R.string.connection_not_listening))
+                snapshot.getJSONObject("lan").optString("startupError").takeIf { it.isNotBlank() && it != "null" }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.connection_lan)); Switch(checked = enabled, onCheckedChange = { enabled = it }, enabled = !busy)
                 }
@@ -50,6 +54,7 @@ fun ConnectionScreen(repository: ScopeRepository) {
                 OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text(stringResource(R.string.connection_port)) }, enabled = !busy, singleLine = true)
                 Button(onClick = { pending = "configure" }, enabled = !busy && (port.toIntOrNull() ?: 0) in 1..65535) { Text(stringResource(R.string.connection_apply)) }
                 HorizontalDivider()
+                snapshot.optString("legacyCallback").takeIf { it.isNotBlank() }?.let { Text(stringResource(R.string.connection_legacy_callback) + it, style = MaterialTheme.typography.bodySmall) }
                 Text(stringResource(R.string.connection_grants), style = MaterialTheme.typography.titleMedium)
                 val grants = snapshot.getJSONArray("grants")
                 if (grants.length() == 0) Text(stringResource(R.string.connection_no_grants))
@@ -57,7 +62,8 @@ fun ConnectionScreen(repository: ScopeRepository) {
                     val grant = grants.getJSONObject(index)
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(grant.optString("label").ifBlank { grant.getString("clientId").take(16) })
-                        Text(grant.getJSONArray("permissions").join(", "), style = MaterialTheme.typography.bodySmall)
+                        val permissions = grant.getJSONArray("permissions")
+                        Text((0 until permissions.length()).joinToString(", ") { permissions.getString(it) }, style = MaterialTheme.typography.bodySmall)
                         if (grant.has("revokedAt")) Text(stringResource(R.string.connection_revoked))
                         else OutlinedButton(onClick = { pending = grant.getString("grantId") }, enabled = !busy) { Text(stringResource(R.string.connection_revoke)) }
                     }

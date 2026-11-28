@@ -45,7 +45,8 @@ internal class AgentCapabilities(
             "agent.routes" -> routes(params.getString("package"))
             "agent.request.read" -> request(params)
             "agent.events.read" -> request(params, events = true)
-            in AgentBulk.READ_METHODS -> bulkRead(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated bulk context required"))
+            "agent.bulk.authorize" -> controllers.authorizeData(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated base controller context required"))
+            in AgentBulk.DATA_METHODS -> bulkRead(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated bulk context required"))
             in AgentControl.READ_METHODS -> controllers.read(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated controller context required"))
             else -> throw DeviceFault("UNSUPPORTED_METHOD", "Agent writes require the shared durable Device operation path")
         }
@@ -95,14 +96,18 @@ internal class AgentCapabilities(
         hello.optJSONObject("events")?.takeIf { AgentEvents.negotiated(it) }?.let { route.put("events", JSONObject(it.toString())) }
         hello.optJSONObject("controller")?.takeIf { AgentControl.manifest(it) }?.let { route.put("controller", JSONObject(it.toString())).put("writeSupported", true) }
         hello.optJSONObject("bulk")?.takeIf { it.optString("protocol") == AgentBulk.PROTOCOL }?.let { route.put("bulk", JSONObject(it.toString())) }
+        (hello.opt("agentVer") as? String)?.takeIf { it.length in 1..128 }?.let { route.put("agentVer", it) }
         return route
     }
 
     private fun bulkRead(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject {
-        val memory = method == "agent.bulk.read"
-        val op = if (memory) "bulk_read" else "events_read"
+        val dataRead = method == "agent.bulk.read"
+        val source = if (dataRead) params.getString("source") else "events"
+        val memory = source == "memory"
+        val op = if (dataRead) "bulk_read" else "events_read"
         val target = params.getJSONObject("target"); val actual = verifyProcess(target)
         principal.authorize(method)
+        val delegated = if (dataRead && !memory) controllers.bulkProof(params, principal) else null
         if (!bulkSlots.tryAcquire()) throw DeviceFault("BULK_BUSY", "bounded bulk workers are busy; control capacity remains available")
         try {
             connector.connectBulk(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
@@ -115,9 +120,15 @@ internal class AgentCapabilities(
                 val command = JSONObject().put("t", "cmd").put("id", id).put("op", op)
                     .put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") })
                 if (memory) command.put("source", "memory").put("addr", params.getString("addr")).put("size", params.getInt("size"))
+                else if (dataRead) {
+                    command.put("source", source).put("offset", params.getString("offset"))
+                    if (source == "file") command.put("transferId", params.getString("transferId")).put("size", params.getInt("size"))
+                    else command.put("traceId", params.getString("traceId")).put("limit", params.getInt("limit"))
+                    for (key in delegated!!.fields.keys()) command.put(key, delegated.fields.get(key))
+                }
                 else command.put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
                 val reply = connection.request(command)
-                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > (if (memory) AgentBulk.MAX_WIRE_BYTES else AgentBulk.MAX_BYTES))
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > (if (dataRead) AgentBulk.MAX_WIRE_BYTES else AgentBulk.MAX_BYTES))
                     throw DeviceFault("AGENT_INVALID_REPLY", "bulk page identity or byte cap differs")
                 if (memory && reply.getBoolean("ok")) {
                     try {
@@ -126,13 +137,40 @@ internal class AgentCapabilities(
                         require(reply.getString("source") == "memory" && reply.getInt("read") == bytes.size && reply.opt("complete") is Boolean && reply.getBoolean("complete") == (bytes.size == params.getInt("size")))
                         require(reply.getString("consistency") == "live-nonatomic")
                     } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "bulk memory byte count or completeness differs") }
-                } else if (!memory) AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
+                } else if (source == "file" && reply.getBoolean("ok")) validateFilePage(reply, params)
+                else if (source == "trace" && reply.getBoolean("ok")) validateTracePage(reply, params)
+                else if (!dataRead) AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
                 verifyProcess(target); principal.authorize(method)
+                delegated?.finish?.invoke(if (source == "file" && reply.getBoolean("ok")) reply.getInt("read") else reply.toString().toByteArray(Charsets.UTF_8).size)
                 return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentBulk.PROTOCOL).put("response", reply).put("ok", reply.getBoolean("ok"))
             }
         } catch (error: DeviceFault) { throw error }
         catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "bulk page unconfirmed; cursor not acknowledged and no fallback") }
         finally { bulkSlots.release() }
+    }
+
+    private fun validateFilePage(reply: JSONObject, params: JSONObject) {
+        try {
+            require(reply.getString("source") == "file" && reply.getString("transferId") == params.getString("transferId"))
+            val offset = AgentEvents.sequence(reply.get("offset")); val next = AgentEvents.sequence(reply.get("nextOffset")); val total = AgentEvents.sequence(reply.get("totalBytes"))
+            val body = java.util.Base64.getDecoder().decode(reply.getString("b64"))
+            require(java.util.Base64.getEncoder().encodeToString(body) == reply.getString("b64") && body.size <= params.getInt("size") && reply.getInt("read") == body.size)
+            require(offset == AgentEvents.sequence(params.get("offset")) && next == offset + java.math.BigInteger.valueOf(body.size.toLong()) && next <= total)
+            require(reply.opt("complete") is Boolean && reply.getBoolean("complete") == (java.math.BigInteger.valueOf(body.size.toLong()) == (total - offset).min(java.math.BigInteger.valueOf(params.getInt("size").toLong()))))
+            require(reply.opt("eof") is Boolean && reply.getBoolean("eof") == (next == total) && reply.getString("consistency") == "fixed-inode-live-version-checked")
+        } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "fixed-file bulk page violates offset, byte or completeness proof") }
+    }
+    private fun validateTracePage(reply: JSONObject, params: JSONObject) {
+        try {
+            fun number(value: Any): java.math.BigInteger = if (value is String) AgentEvents.sequence(value) else {
+                require(value is Int || value is Long); java.math.BigInteger.valueOf((value as Number).toLong()).also { require(it.signum() >= 0) }
+            }
+            require(reply.getString("source") == "trace" && number(reply.get("traceId")) == AgentEvents.sequence(params.get("traceId")))
+            val offset = number(reply.get("offset")); val next = number(reply.get("nextOffset")); val total = number(reply.get("total")); val rows = reply.getJSONArray("insns")
+            require(offset == AgentEvents.sequence(params.get("offset")) && rows.length() <= params.getInt("limit") && next == offset + java.math.BigInteger.valueOf(rows.length().toLong()) && next <= total)
+            for (n in 0 until rows.length()) { val row = rows.getJSONObject(n); require(number(row.get("seq")) == offset + java.math.BigInteger.valueOf(n.toLong())); require(row.get("addr") is String && row.get("text") is String) }
+            require(reply.toString().toByteArray(Charsets.UTF_8).size <= 33280)
+        } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "trace bulk page violates source, cursor or byte budget") }
     }
 
     private fun routes(pkg: String): JSONObject {
