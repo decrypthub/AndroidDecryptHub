@@ -118,6 +118,18 @@ static void controller_peer_death(void) {
     assert(!strcmp(mode,"pidfd")||!strcmp(mode,"proc-starttime"));
     printf("PASS production %s kernel broker-death fence before lease expiry; no PID-only authorization\n",mode);
 }
+static void controller_peer_liveness(void) {
+    int pipefd[2];assert(!pipe(pipefd));pid_t broker=fork();assert(broker>=0);
+    if(!broker){close(pipefd[0]);int fd=control_open();claim(fd,60000);uint64_t e=strtoull(epoch,NULL,10);assert(write(pipefd[1],&e,sizeof(e))==sizeof(e));close(fd);close(pipefd[1]);_exit(0);}
+    close(pipefd[1]);uint64_t e=0;assert(read_full(pipefd[0],(unsigned char*)&e,sizeof(e))==0&&e>0);close(pipefd[0]);
+    int status;assert(waitpid(broker,&status,0)==broker&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+    /* No status/proof/read/controller call after peer exit: only actual hit gate. */
+    usleep(150000);
+    assert(!adh_controller_epoch_active(e));
+    int fd=control_open();control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"state\":\"broker-disconnected\"");
+    assert(strstr(answer,"\"expiresInMs\":0"));close(fd);
+    puts("PASS production broker death fences lock-free hit gate without subsequent control/status traffic");
+}
 static void recover_fields(char*fields,size_t cap,const char*disposition) {
     assert(json_get_str(answer,"controllerVersion",version,sizeof(version))&&json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
     snprintf(fields,cap,",\"principalId\":\"principal-A\",\"operationId\":\"recover-observed\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"%s\"",version,resource_version,disposition);
@@ -195,6 +207,7 @@ int main(int argc,char**argv) {
     else if(!strcmp(argv[1],"controller-capacity"))controller_capacity();
     else if(!strcmp(argv[1],"controller-unknown"))controller_unknown();
     else if(!strcmp(argv[1],"controller-peer-death"))controller_peer_death();
+    else if(!strcmp(argv[1],"controller-peer-liveness"))controller_peer_liveness();
     else if(!strcmp(argv[1],"controller-resource-cas"))controller_resource_cas();
     else if(!strcmp(argv[1],"controller-cleanup-exact"))controller_cleanup_exact();
     else if(!strcmp(argv[1],"controller-blocked-effect"))controller_blocked_effect();

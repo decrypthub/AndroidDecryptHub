@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #if defined(__aarch64__)
@@ -47,6 +48,7 @@ static pthread_mutex_t g_connection_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_connection_done;
 static int g_connection_ready;
 static int g_bulk_active;
+static int g_wake_pipe[2] = {-1, -1};
 static int make_bulk_listener(const struct LocalIdentity*,const char**);
 static int g_start_terminal,g_start_transient,g_bootstrap_requested;
 static struct AdhRuntimeLocalStartup g_start_status;
@@ -551,9 +553,27 @@ static int make_bulk_listener(const struct LocalIdentity*identity,const char**st
 static void *accept_connections(void *arg) {
     int listener = (int)(intptr_t)arg;
     if(!listener_published()){close(listener);return NULL;}
+    int wake_r = g_wake_pipe[0];
     for (;;) {
+        struct pollfd fds[2] = {
+            {.fd = listener, .events = POLLIN, .revents = 0},
+            {.fd = wake_r, .events = POLLIN, .revents = 0},
+        };
+        nfds_t nfds = wake_r >= 0 ? 2 : 1;
+        int prc = poll(fds, nfds, adh_controller_maintenance_timeout_ms());
+        if (prc < 0) { if (errno == EINTR) continue; break; }
+        if (nfds == 2 && (fds[1].revents & POLLIN)) {
+            unsigned char drain[64];
+            while (read(wake_r, drain, sizeof(drain)) > 0) {}
+        }
+        adh_controller_maintenance();
+        if (fds[0].revents & (POLLERR | POLLNVAL)) break;
+        if (!(fds[0].revents & POLLIN)) continue;
         int fd = accept4(listener,NULL,NULL,SOCK_CLOEXEC);
-        if (fd < 0) { if (errno == EINTR) continue; break; }
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
         struct ucred peer; socklen_t size = sizeof(peer);
         if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
             peer.uid != 0 || peer.pid <= 0 ||
@@ -592,7 +612,7 @@ int adh_runtime_local_start(void) {
     if(g_started){pthread_mutex_unlock(&g_start_lock);return 0;}
     if(g_start_terminal){errno=g_start_status.error;pthread_mutex_unlock(&g_start_lock);return -1;}
     ++g_start_status.attempts;g_start_transient=0;
-    int listener=-1,bulk=-1,random_fd=-1,rc=-1,error=0,timed_out=0;
+    int listener=-1,bulk=-1,random_fd=-1,wake_pipe[2]={-1,-1},rc=-1,error=0,timed_out=0;
     const char*stage="identity-stat";struct LocalIdentity identity={0};
     unsigned char random[16];char verify_ticks[24],verify_process[512];
     identity.pid=getpid();identity.uid=getuid();errno=0;
@@ -641,7 +661,7 @@ int adh_runtime_local_start(void) {
     }
     struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;
     size_t length=strlen(identity.socket_name);memcpy(address.sun_path+1,identity.socket_name,length);
-    stage="control-socket";listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)goto done;
+    stage="control-socket";listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);if(listener<0)goto done;
     stage="control-bind";if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+length)))goto done;
     bulk=make_bulk_listener(&identity,&stage);if(bulk<0)goto done;
     // Recheck the real kernel identity immediately before publishing either listener.
@@ -654,17 +674,21 @@ int adh_runtime_local_start(void) {
     if(g_bootstrap_requested&&startup_ms()>=g_bootstrap_deadline){timed_out=1;stage="identity-timeout";errno=ETIMEDOUT;goto done;}
     stage="control-listen";if(listen(listener,ADH_RUNTIME_LOCAL_MAX_CONNECTIONS))goto done;
     stage="bulk-listen";if(listen(bulk,4))goto done;
+    stage="control-wake";if(pipe2(wake_pipe,O_CLOEXEC|O_NONBLOCK))goto done;
     g_identity=identity;
+    g_wake_pipe[0]=wake_pipe[0];g_wake_pipe[1]=wake_pipe[1];
     // Both threads wait on g_start_lock. A partial thread-creation failure closes
     // its unpublished sockets; no hello can expose a half-initialized generation.
     pthread_t thread;stage="control-thread";error=pthread_create(&thread,NULL,accept_connections,(void*)(intptr_t)listener);
-    if(error){errno=error;goto done;}pthread_detach(thread);listener=-1;
+    if(error){g_wake_pipe[0]=g_wake_pipe[1]=-1;errno=error;goto done;}pthread_detach(thread);listener=-1;
     stage="bulk-thread";error=pthread_create(&thread,NULL,bulk_accept,(void*)(intptr_t)bulk);
-    if(error){errno=error;goto done;}pthread_detach(thread);bulk=-1;
+    if(error){g_wake_pipe[0]=g_wake_pipe[1]=-1;errno=error;goto done;}pthread_detach(thread);bulk=-1;
+    wake_pipe[0]=wake_pipe[1]=-1;adh_controller_set_wake_fd(g_wake_pipe[1]);
     g_started=1;rc=0;startup_state_locked(ADH_RUNTIME_START_READY,"ready",0);
 done:
     error=errno;
     if(listener>=0)close(listener);if(bulk>=0)close(bulk);if(random_fd>=0)close(random_fd);
+    if(wake_pipe[0]>=0)close(wake_pipe[0]);if(wake_pipe[1]>=0)close(wake_pipe[1]);
     if(rc) {
         if(!error)error=EIO;
         if(!g_start_transient)g_start_terminal=1;

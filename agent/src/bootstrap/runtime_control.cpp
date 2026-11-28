@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 #include <time.h>
 extern "C" {
@@ -50,6 +51,45 @@ unsigned inflight=0, async_jobs=0;
 bool unknown_effect=false, cleanup_running=false;
 std::atomic<uint64_t> published_epoch{0},published_deadline{0};
 std::atomic<bool> bootstrap_open{true};
+struct LivenessSlot {
+    std::atomic<uint64_t> active_epoch{0};
+    std::atomic<uint32_t> readers{0};
+    std::atomic<uint64_t> last_check_ms{0};
+    int pidfd=-1;
+    pid_t pid=0;
+    char ticks[24]={};
+    ~LivenessSlot(){if(pidfd>=0)close(pidfd);}
+};
+LivenessSlot liveness_slots[8];
+std::atomic<int> maintenance_wake_fd{-1};
+void wake_maintenance() {
+    int fd=maintenance_wake_fd.load(std::memory_order_acquire);
+    if(fd>=0){unsigned char byte=1;ssize_t n=write(fd,&byte,1);(void)n;}
+}
+void clear_liveness_epoch(uint64_t epoch) {
+    if(!epoch)return;
+    for(auto&s:liveness_slots) {
+        uint64_t expected=epoch;
+        s.active_epoch.compare_exchange_strong(expected,0,std::memory_order_seq_cst);
+    }
+}
+void publish_liveness_locked(uint64_t epoch,const Peer&p,uint64_t now) {
+    for(size_t k=0;k<8;k++) {
+        LivenessSlot&s=liveness_slots[(epoch+k)&7];
+        s.active_epoch.store(0,std::memory_order_seq_cst);
+        if(s.readers.load(std::memory_order_seq_cst)!=0)continue;
+        if(s.pidfd>=0){close(s.pidfd);s.pidfd=-1;}
+        s.pidfd=p.pidfd>=0?fcntl(p.pidfd,F_DUPFD_CLOEXEC,0):-1;
+        s.pid=p.pid;
+        snprintf(s.ticks,sizeof(s.ticks),"%s",p.ticks.c_str());
+        s.last_check_ms.store(now,std::memory_order_relaxed);
+        s.active_epoch.store(epoch,std::memory_order_seq_cst);
+        return;
+    }
+}
+void touch_liveness_locked(uint64_t epoch,uint64_t now) {
+    for(auto&s:liveness_slots)if(s.active_epoch.load(std::memory_order_relaxed)==epoch)s.last_check_ms.store(now,std::memory_order_relaxed);
+}
 thread_local Peer peer;
 thread_local uint64_t context_epoch=0, local_legacy_generation=0;
 thread_local bool local_dispatch=false;
@@ -124,18 +164,22 @@ unsigned residuals() {
     unsigned n=0;for(const auto&r:resources)if(r.state=="active"||r.state=="residual")n++;return n;
 }
 void expire() {
+    uint64_t now=mono_ms();
     if(owner.kind==Owner::DEVICE&&!owner.fenced&&!same_peer(owner.peer,owner.peer)) {
         owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"broker-disconnected";
+        clear_liveness_epoch(owner.epoch);
         published_epoch.store(0,std::memory_order_release);
         if(inflight||async_jobs)unknown_effect=true;
         ++version;
     }
-    if(owner.kind!=Owner::NONE&&!owner.fenced&&owner.expires&&mono_ms()>=owner.expires) {
+    if(owner.kind!=Owner::NONE&&!owner.fenced&&owner.expires&&now>=owner.expires) {
         owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"expired";
+        clear_liveness_epoch(owner.epoch);
         published_epoch.store(0,std::memory_order_release);
         if(inflight||async_jobs)unknown_effect=true;
         ++version;
     }
+    if(owner.kind==Owner::DEVICE&&!owner.fenced)touch_liveness_locked(owner.epoch,now);
 }
 std::string description(bool token=false) {
     uint64_t now=mono_ms(),left=owner.expires>now?owner.expires-now:0;
@@ -167,10 +211,14 @@ bool lease_valid(const AdhControllerRequest&r) {return lease(r)>=1000&&lease(r)<
 bool acquire_owner(const AdhControllerRequest&r) {
     if(next_epoch==UINT64_MAX)return false;
     std::string token,id;if(!random_hex(token,32)||!random_hex(id,16))return false;
+    clear_liveness_epoch(owner.epoch);
+    uint64_t now=mono_ms();
     owner=Owner{};owner.kind=Owner::DEVICE;owner.principal=r.principal_id;owner.id=id;owner.token=token;
-    owner.peer=peer;owner.epoch=++next_epoch;owner.expires=mono_ms()+lease(r);owner.state="active";owner.claim_id=r.operation_id;
-    bootstrap_open.store(false,std::memory_order_release);published_deadline.store(owner.expires,std::memory_order_relaxed);published_epoch.store(owner.epoch,std::memory_order_release);
-    ++version;return true;
+    owner.peer=peer;owner.epoch=++next_epoch;owner.expires=now+lease(r);owner.state="active";owner.claim_id=r.operation_id;
+    bootstrap_open.store(false,std::memory_order_release);published_deadline.store(owner.expires,std::memory_order_relaxed);
+    publish_liveness_locked(owner.epoch,owner.peer,now);
+    published_epoch.store(owner.epoch,std::memory_order_release);
+    ++version;wake_maintenance();return true;
 }
 Op*find_op(uint64_t epoch,uint64_t seq,const char*id) {
     for(auto&o:operations)if(o.epoch==epoch&&(o.seq==seq||(id&&o.id==id)))return &o;return nullptr;
@@ -243,8 +291,52 @@ extern "C" int adh_controller_install_permitted(uint64_t epoch) {
 extern "C" int adh_controller_epoch_active(uint64_t epoch) {
     if(!epoch)return bootstrap_open.load(std::memory_order_acquire)?1:0;
     if(published_epoch.load(std::memory_order_acquire)!=epoch)return 0;
+    uint64_t now=mono_ms();
     uint64_t deadline=published_deadline.load(std::memory_order_relaxed);
-    return !deadline||mono_ms()<deadline;
+    if(deadline&&now>=deadline)return 0;
+    for(auto&s:liveness_slots) {
+        if(s.active_epoch.load(std::memory_order_acquire)!=epoch)continue;
+        uint64_t last=s.last_check_ms.load(std::memory_order_relaxed);
+        uint64_t interval=s.pidfd>=0?10:25;
+        if(now>=last+interval&&s.last_check_ms.compare_exchange_strong(last,now,std::memory_order_relaxed)) {
+            s.readers.fetch_add(1,std::memory_order_seq_cst);
+            if(s.active_epoch.load(std::memory_order_seq_cst)==epoch) {
+                bool alive=false;
+                if(s.pidfd>=0){pollfd p{s.pidfd,POLLIN,0};alive=poll(&p,1,0)==0;}
+                else if(s.pid>0&&s.ticks[0])alive=ticks_of(s.pid)==s.ticks;
+                if(!alive) {
+                    uint64_t expected_slot=epoch;
+                    s.active_epoch.compare_exchange_strong(expected_slot,0,std::memory_order_seq_cst);
+                    uint64_t expected_pub=epoch;
+                    published_epoch.compare_exchange_strong(expected_pub,0,std::memory_order_acq_rel);
+                    wake_maintenance();
+                }
+            }
+            s.readers.fetch_sub(1,std::memory_order_seq_cst);
+        }
+        break;
+    }
+    if(published_epoch.load(std::memory_order_acquire)!=epoch)return 0;
+    deadline=published_deadline.load(std::memory_order_relaxed);
+    return !deadline||now<deadline;
+}
+extern "C" void adh_controller_set_wake_fd(int fd) {
+    maintenance_wake_fd.store(fd,std::memory_order_release);
+}
+extern "C" int adh_controller_maintenance_timeout_ms(void) {
+    std::lock_guard<std::mutex>g(lock);expire();
+    if(owner.kind==Owner::NONE||owner.fenced)return -1;
+    uint64_t now=mono_ms();
+    int wait_ms=owner.kind==Owner::DEVICE?50:-1;
+    if(owner.expires) {
+        uint64_t left=owner.expires>now?owner.expires-now:1;
+        int lease_wait=left>50?50:(left?int(left):1);
+        if(wait_ms<0||lease_wait<wait_ms)wait_ms=lease_wait;
+    }
+    return wait_ms;
+}
+extern "C" void adh_controller_maintenance(void) {
+    std::lock_guard<std::mutex>g(lock);expire();
 }
 extern "C" int adh_controller_async_begin(uint64_t epoch) {
     std::lock_guard<std::mutex>g(lock);expire();
@@ -313,8 +405,11 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
             return reply(fd,id,op,true,nullptr,",\"controller\":"+description()+",\"renewedUntilMonoMs\":"+q(std::to_string(owner.renew_deadline)));
         }
         if(s!=owner.renew_seq+1)return reply(fd,id,op,false,"RENEW_SEQUENCE_MISMATCH");
-        owner.renew_seq=s;owner.renew_id=r.operation_id;owner.renew_ms=lease(r);owner.expires=mono_ms()+lease(r);owner.renew_deadline=owner.expires;
+        uint64_t now=mono_ms();
+        owner.renew_seq=s;owner.renew_id=r.operation_id;owner.renew_ms=lease(r);owner.expires=now+lease(r);owner.renew_deadline=owner.expires;
+        touch_liveness_locked(owner.epoch,now);
         published_deadline.store(owner.expires,std::memory_order_release);
+        wake_maintenance();
         return reply(fd,id,op,true,nullptr,",\"controller\":"+description()+",\"renewedUntilMonoMs\":"+q(std::to_string(owner.renew_deadline)));
     }
     if(!strcmp(op,"controller_recover")) {
@@ -322,7 +417,7 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
         if(!expected_resources(r))return reply(fd,id,op,false,"STALE_RESOURCE_VERSION",",\"controller\":"+description());
         if(!r.acknowledge||!r.disposition||(strcmp(r.disposition,"retain")&&strcmp(r.disposition,"cleanup"))||!lease_valid(r))return reply(fd,id,op,false,"EXPLICIT_RECOVERY_REQUIRED");
         if(inflight||async_jobs||cleanup_running)return reply(fd,id,op,false,"INFLIGHT_UNRESOLVED",",\"controller\":"+description());
-        owner.fenced=true;published_epoch.store(0,std::memory_order_release);bootstrap_open.store(false,std::memory_order_release);
+        owner.fenced=true;clear_liveness_epoch(owner.epoch);published_epoch.store(0,std::memory_order_release);bootstrap_open.store(false,std::memory_order_release);
         if(!strcmp(r.disposition,"cleanup")) {
             owner.state="recovering";++version;
             if(!clean_resources(g,0,true)){owner.state="residual";++version;return reply(fd,id,op,false,"RESIDUAL_REMAINS",",\"controller\":"+description());}
@@ -337,6 +432,7 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
     if(!expected(r))return reply(fd,id,op,false,"CONTROLLER_VERSION_CHANGED",",\"controller\":"+description());
     if(!r.cleanup||strcmp(r.cleanup,"owned-only"))return reply(fd,id,op,false,"INVALID_CLEANUP");
     owner.fenced=true;owner.state=(inflight||async_jobs)?"unknown":"revoking";++version;
+    clear_liveness_epoch(owner.epoch);
     published_epoch.store(0,std::memory_order_release);
     if(inflight||async_jobs){unknown_effect=true;return reply(fd,id,op,false,"INFLIGHT_UNRESOLVED",",\"controller\":"+description());}
     uint64_t epoch=owner.epoch;uint64_t start_resources=resource_generation;
@@ -423,6 +519,7 @@ extern "C" int adh_controller_legacy_authorize(int fd,const char*id,const char*o
     if(!local_legacy_generation)return reply(fd,id,op,false,"LEGACY_CONTEXT_REQUIRED"),0;
     if(owner.kind==Owner::NONE&&!unknown_effect&&!residuals()&&!cleanup_running) {
         if(next_epoch==UINT64_MAX)return reply(fd,id,op,false,"EPOCH_EXHAUSTED"),0;
+        clear_liveness_epoch(owner.epoch);
         owner=Owner{};owner.kind=Owner::LEGACY;owner.epoch=++next_epoch;owner.id="legacy:"+std::to_string(local_legacy_generation);
         owner.principal=owner.id;owner.state="active";owner.legacy_generation=local_legacy_generation;++version;
         bootstrap_open.store(false,std::memory_order_release);published_deadline.store(0,std::memory_order_relaxed);published_epoch.store(owner.epoch,std::memory_order_release);
