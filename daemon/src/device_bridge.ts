@@ -22,10 +22,20 @@ const registry=async()=> (await import('./device_host.ts')).getDevices();
 const connecting=new Map<string,Promise<DeviceConnection>>();
 const known=new Map<string,DeviceConnection>();
 const keyForRequest=():object|undefined=>executionContext.getStore()??deviceRequestScope();
-const observed=new WeakMap<object,{id:string;deviceId:string;bootId:string;daemonInstanceId:string}>();
+type Observation={id:string;deviceId:string;bootId:string;daemonInstanceId:string};
+const observed=new WeakMap<object,Map<string,Observation>>();
+const implicitConnections=new WeakMap<ExecutionContext,Observation>();
 const steps=new WeakMap<ExecutionContext,number>();
 function peerTarget(c:DeviceConnection){return {deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId};}
-function note(c:DeviceConnection){const key=keyForRequest();if(key)observed.set(key,{id:c.id,...peerTarget(c)});if(c.serial)known.set(c.serial,c);}
+function note(c:DeviceConnection){
+  const key=keyForRequest();
+  if(key){
+    const values=observed.get(key)??new Map<string,Observation>(),prior=values.get(c.peer.deviceId),value={id:c.id,...peerTarget(c)};
+    if(prior&&(prior.id!==value.id||prior.bootId!==value.bootId||prior.daemonInstanceId!==value.daemonInstanceId))throw new DeviceError('TARGET_CHANGED','同一操作的设备连接/代际已变化，未重绑');
+    values.set(value.deviceId,value);observed.set(key,values);
+  }
+  if(c.serial)known.set(c.serial,c);
+}
 
 /** Select one registered, authenticated connection. A pinned dead connection is
  * an error, not permission to choose another link. Only unpinned USB reads may
@@ -36,7 +46,10 @@ export async function requireDeviceConnection(serial?:string):Promise<DeviceConn
     ...((serial||(!scope?.deviceId&&!scope?.connectionId?deviceSerial():''))?{serial:serial||deviceSerial()}:{})};
   if(selector.serial)assertRequestedTarget(selector.serial);
   const devices=await registry();
-  try{return devices.connectionFor(selector);}catch(error){
+  const ctx=executionContext.getStore(),implicit=!selector.serial&&!selector.deviceId&&!selector.connectionId;
+  const previous=ctx&&implicit?implicitConnections.get(ctx):undefined;
+  if(previous)return devices.connectionFor({deviceId:previous.deviceId,connectionId:previous.id});
+  try{const c=devices.connectionFor(selector);if(ctx&&implicit)implicitConnections.set(ctx,{id:c.id,...peerTarget(c)});return c;}catch(error){
     if((error as any).code!=='DEVICE_OFFLINE'||selector.deviceId||selector.connectionId||!selector.serial)throw error;
     return connectDevice(selector.serial);
   }
@@ -70,6 +83,8 @@ function validateCapability(c:DeviceConnection,method:string){
  * can create only its pre-existing, server-whitelisted ordinary intent; it is
  * not operator/manage authentication and never overrides a held P1 control. */
 export async function callDeviceCapability(method:string,params:any,serial?:string,options:{expectedRevision?:number;budgetMs?:number;connectionId?:string}={}):Promise<any>{
+  if(method.startsWith('files.')||method==='process.control'||method==='runtime.diagnostics'||method==='rootWatch.start')
+    assertRequestedTarget(serial,typeof params?.package==='string'?params.package:params?.target?.package);
   const c=await requireDeviceConnection(serial);const mode=validateCapability(c,method);
   if(options.connectionId!==undefined&&c.id!==options.connectionId)throw new DeviceError('TARGET_CHANGED','分块传输的设备连接已变化；未重绑');
   const target=peerTarget(c);const budget=Math.min(options.budgetMs??15000,60000,executionContext.getStore()?.remainingMs?.()??60000);
@@ -83,12 +98,12 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
   if(!ctx?.operationId){
     if(!hasTrustedPanelIntent(method))throw new DeviceError('OPERATION_REQUIRED','设备写入必须进入共享 Host 操作层');
     const {getOperations}=await import('./operation_host.ts');const engine=getOperations(),snap=engine.snapshot('device:'+c.peer.deviceId);
-    const previous=keyForRequest(),proof=previous?observed.get(previous):undefined;
+    const previous=keyForRequest(),proof=previous?observed.get(previous)?.get(c.peer.deviceId):undefined;
     if(!proof)throw new DeviceError('DEVICE_OBSERVATION_REQUIRED','写入前需要在同一请求观察设备版本');
     const op=await engine.execute({name:'panel_device',mode:'write',deviceId:c.peer.deviceId},{method,params},
       {role:'ai',id:'panel-device',source:'same-origin-panel'},
       {expectedRevision:snap.revision,controlEpoch:snap.epoch,hostEpoch:snap.hostEpoch},async()=>{
-        const nested=keyForRequest();if(nested)observed.set(nested,proof);
+        const nested=keyForRequest();if(nested)observed.set(nested,new Map([[proof.deviceId,proof]]));
         return callDeviceCapability(method,params,serial,options);
       });
     if(op.state==='succeeded')return op.result;
@@ -103,18 +118,19 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
     const matches=route?.kind==='device-runtime'
       ? route.connectionId===c.id&&route.target.deviceId===target.deviceId&&route.target.bootId===target.bootId&&route.daemonInstanceId===target.daemonInstanceId
       : session?.deviceBinding?.serial===c.serial&&!!c.serial&&session.deviceBinding.bootId===target.bootId;
-    const selected=serial||scope?.serial||(scope as any)?.deviceId||(scope as any)?.connectionId;
-    const hostOrchestration=ctx.resource==='host'&&!!selected;
+    const hostOrchestration=ctx.resource==='host'; // global coordinator already locks all child resources;
+    // an implicit unique connection was frozen above, and the observed proof below is mandatory.
     if(!hostOrchestration&&(!pinned||!ctx.resource?.startsWith('target:'+pinned+':')||!matches))
       throw new DeviceError('TARGET_CHANGED','Host 操作未绑定此设备与进程代际');
   }
-  const key=keyForRequest(),proof=key?observed.get(key):undefined;
+  const key=keyForRequest(),proof=key?observed.get(key)?.get(c.peer.deviceId):undefined;
   if(!proof||proof.id!==c.id||proof.deviceId!==target.deviceId||proof.bootId!==target.bootId||proof.daemonInstanceId!==target.daemonInstanceId)
     throw new DeviceError('TARGET_CHANGED','设备连接或代际已变化；需要重新观察，不自动重绑写入');
   if(!Number.isSafeInteger(options.expectedRevision)||options.expectedRevision!<0)throw new DeviceError('DEVICE_VERSION_REQUIRED','需要已观察的设备状态版本');
   const step=(steps.get(ctx)??0)+1;steps.set(ctx,step);
   const operationId=ctx.operationId+'-d'+step;
-  const effect=ctx.dispatched({kind:'device',action:method,session:pinned});
+  const runtimeTarget=params?.target?.agentInstanceId?Object.fromEntries(['deviceId','bootId','package','process','pid','uid','starttimeTicks','agentInstanceId'].map(key=>[key,params.target[key]])):undefined;
+  const effect=ctx.dispatched({kind:'device',action:method,session:pinned,deviceId:c.peer.deviceId,deviceOperationId:operationId,deviceTarget:target,...(runtimeTarget?{runtimeTarget:runtimeTarget as import('./device_protocol.ts').RuntimeAgentTarget}:{})});
   let acknowledged=false;
   try{
     const result=await c.rpc.request(method,params,target,{operationId,expectedRevision:options.expectedRevision,budgetMs:budget},budget);

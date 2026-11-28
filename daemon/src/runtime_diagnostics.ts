@@ -1,3 +1,6 @@
+import {legacyDeviceCompatibility} from './legacy_device.ts';
+import {callDeviceCapability} from './device_bridge.ts';
+import {DeviceError} from './device_protocol.ts';
 import {deviceSerial} from './device_bridge.ts';
 import {assertRequestedTarget} from './agent_scope.ts';
 // Read-only procfs diagnostics independent of agent transport. A frozen agent
@@ -179,6 +182,13 @@ function procFromWire(values: Record<string, string | undefined>): ProcSnapshot 
 
 export async function diagnoseRuntime(target: RuntimeTarget, a: Record<string, any> = {}, deps: DiagnosticDeps = defaults) {
   assertRequestedTarget(a.serial);
+  if(deps===defaults&&!legacyDeviceCompatibility()){
+    const spec=normalizeRuntimeDiagnostics(target,a);
+    if(!target.starttimeTicks)throw new DeviceError('TARGET_REQUIRED','typed diagnostics requires an observed process generation');
+    const raw=await callDeviceCapability('runtime.diagnostics',{target:{package:target.package,process:spec.processName,pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks},afterTid:spec.afterTid,limit:spec.limit},a.serial);
+    if(!raw?.before||!raw.after||!Array.isArray(raw.threads)||raw.threads.length>spec.limit||!Array.isArray(raw.freezer)||raw.freezer.length>16||!Array.isArray(raw.errors)||!raw.page)throw new DeviceError('INVALID_REPLY','invalid bounded kernel snapshot');
+    return {session:target.sessionId,via:'device',observedAt:new Date(raw.observedAtMs).toISOString(),...classifyRuntime(target,raw.before,raw.after,raw.threads,raw.freezer),errors:raw.errors,page:raw.page};
+  }
   const spec = normalizeRuntimeDiagnostics(target, a), serial = await deps.selectSerial(a.serial??(deviceSerial()||undefined));
   const observedAt = new Date().toISOString();
   // adb shell rebuilds a remote shell command from argv. Quote the complete

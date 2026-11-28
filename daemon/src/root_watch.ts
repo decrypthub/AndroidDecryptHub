@@ -1,3 +1,5 @@
+import {legacyDeviceCompatibility,requireLegacyDeviceCompatibility} from './legacy_device.ts';
+import {prepareDeviceRootWatch,startDeviceRootWatch,statusDeviceRootWatch,readDeviceRootWatch,stopDeviceRootWatch,isDeviceRootWatchRun} from './root_watch_device.ts';
 import {deviceSerial,deviceAdbPrefix} from './device_bridge.ts';
 import {assertRequestedTarget} from './agent_scope.ts';
 import { checkpoint, trackedEffect } from './execution_context.ts';
@@ -13,6 +15,7 @@ const HELPER = '/data/local/tmp/adh-root-watch-v1';
 const VERSION = 'ADH_ROOT_WATCH_V1';
 const localHelper = fileURLToPath(new URL('../../agent/build/adh-root-watch', import.meta.url));
 type Target = { sessionId: string; pid: number; process?: string; package: string; uid: number; starttimeTicks?: string };
+export type RootWatchTarget=Target;
 type Run = { id: string; serial: string; target: Target; file: string; running: boolean; collectorPid?: number;
   stopFile: string; ready?: any; summary?: any; error?: string; stderr: string; samples: number; exitCode?: number | null;
   starttimeTicks: string; sessionGenerationVerified: boolean };
@@ -71,9 +74,11 @@ export function normalizeRootWatch(a: Record<string, any>) {
   return { tid, addr: '0x' + addr.toString(16), width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem };
 }
 async function adb(serial: string, args: string[], timeout = 10000) {
+  requireLegacyDeviceCompatibility();
   return (await trackedEffect(() => adbExec([...deviceAdbPrefix(serial), ...args], { timeout, maxBuffer: 1024 * 1024 }))).stdout;
 }
 async function selectSerial(requested?: string) {
+  requireLegacyDeviceCompatibility();
   const devices = (await trackedEffect(() => adbExec(['devices'], { timeout: 10000 }))).stdout
     .split(/\r?\n/).map(line => /^(\S+)\s+device$/.exec(line.trim())?.[1]).filter((x): x is string => !!x);
   assertRequestedTarget(requested);
@@ -85,6 +90,7 @@ async function selectSerial(requested?: string) {
 // Shared by read-only runtime diagnostics; never choose an ambiguous device.
 export { adb as rootAdb, selectSerial as selectRootSerial };
 export async function prepareRootWatch(requested?: string) {
+  if(!legacyDeviceCompatibility())return prepareDeviceRootWatch(requested);
   const serial = await selectSerial(requested);
   if (!existsSync(localHelper)) throw new Error('Root collector not built: run bash tools/build_root_watch.sh first');
   if ((await adb(serial, ['shell', 'su', '-c', 'id -u'])).trim() !== '0') throw new Error('Root collector requires a rooted device; no helper was uploaded');
@@ -98,6 +104,7 @@ export async function prepareRootWatch(requested?: string) {
   return { ok: true, serial, version, sha256: createHash('sha256').update(readFileSync(localHelper)).digest('hex'), selfTest: result };
 }
 export async function startRootWatch(target: Target, a: Record<string, any>, dataDir: string) {
+  if(!legacyDeviceCompatibility())return startDeviceRootWatch(target,a,dataDir);
   const spec = normalizeRootWatch(a);
   integer(target.pid, 0, 1, 0x7fffffff, 'target pid');
   integer(target.uid, -1, 0, 0x7fffffff, 'target uid');
@@ -170,7 +177,8 @@ export async function startRootWatch(target: Target, a: Record<string, any>, dat
     scope: 'one-existing-thread', output: file, note: 'Only the named TID is observed. New threads are not inherited. Query read/status for loss and event-limit accounting.' };
 }
 function getRun(id: string) { const r = runs.get(id); if (!r) throw new Error('Unknown root-watch run (run registry is local to this daemon lifetime)'); return r; }
-export function rootWatchStatus(id: string) {
+export async function rootWatchStatus(id: string) {
+  if(isDeviceRootWatchRun(id))return statusDeviceRootWatch(id);
   const r = getRun(id);
   return { id, running: r.running, samples: r.samples, complete: !r.running && !r.error && r.exitCode === 0 && r.summary?.complete === true,
     summary: r.summary ?? null, error: r.error, output: r.file, serial: r.serial, pid: r.target.pid,
@@ -229,14 +237,16 @@ export function projectRootSample(record: any, a: Record<string, any>) {
   }
   return event;
 }
-export function readRootWatch(id: string, a: Record<string, any>) {
+export async function readRootWatch(id: string, a: Record<string, any>) {
+  if(isDeviceRootWatchRun(id))return readDeviceRootWatch(id,a);
   const r = getRun(id);
   const after = integer(a.afterSeq, 0, 0, 2048, 'afterSeq'), limit = integer(a.limit, 8, 1, 32, 'limit');
   const records = readFileSync(r.file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(e => e.seq > after);
   const selected = records.slice(0, limit);
-  return { ...rootWatchStatus(id), events: selected.map(e => projectRootSample(e, a)), nextSeq: selected.at(-1)?.seq ?? after, hasMore: records.length > selected.length };
+  return { ...await rootWatchStatus(id), events: selected.map(e => projectRootSample(e, a)), nextSeq: selected.at(-1)?.seq ?? after, hasMore: records.length > selected.length };
 }
 export async function stopRootWatch(id: string) {
+  if(isDeviceRootWatchRun(id))return stopDeviceRootWatch(id);
   const r = getRun(id);
   // Cooperate with this run's nonce, rather than sending signals to a reusable PID.
   if (r.running && !r.summary) await adb(r.serial, ['shell', 'su', '-c', `touch ${r.stopFile}`]);

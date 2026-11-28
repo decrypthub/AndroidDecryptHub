@@ -1,7 +1,8 @@
+import {legacyDeviceCompatibility} from '../legacy_device.ts';
 import {sessionForPackage} from '../service.ts';
 import {
   dumpAllDex, dumpAppSo, dumpOneAppSo, dumpRegion, inventoryUnpack, listUnpackBundles, listUnpackRuns,
-  pickSid, pullPackageSo, runUnpackBundle, sendCmd, unpackOneDex, writeMem, restoreMem, listWriteUndo, moduleLoads, autoAntiDebugEnabled,
+  pickSid, pullPackageSo, runUnpackBundle, sendCmd, unpackOneDex, writeMem, restoreMem, listWriteUndo, moduleLoads, autoAntiDebugEnabled, recordRuntimeTrace,
 } from '../service.ts';
 import { watchSyscalls } from '../syscall_watch.ts';
 import { nativeBacktrace } from '../backtrace.ts';
@@ -32,12 +33,9 @@ function parseMemSpec(value: unknown): { spec: string } | { error: string } {
   try { return { spec: parseMemWindows(value).spec }; } catch (e) { return { error: (e as Error).message }; }
 }
 
-// The file panel pays one adb spawn + `su` round trip per directory click (~0.4-1.3s on Windows).
-// When the target process is alive, the same listing/read travels over the agent socket in
-// milliseconds and sees the sandbox exactly as the app does. Deterministic transport: only
-// paths inside the app's own sandbox roots go through the agent (the app can always read
-// those); everything else keeps the su path, so /data/app listings and foreign dirs still
-// work and failures stay loud.
+// New Device runtimes share one typed package-files domain online/offline. The old
+// process-socket fast path is explicit compatibility only; a rejected read never
+// chooses a different credential/path interpretation.
 function onlineSessionForPackage(pkg: string): string {
   return sessionForPackage(pkg)??'';
 }
@@ -388,7 +386,10 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const symbol = url.searchParams.get('symbol') ?? '';
       if (!symLib || !symbol) return send(400, { error: 'qbdi_trace needs symLib and symbol' });
       const args = url.searchParams.get('args') ?? '';
-      try { const r = await sendCmd(sid, 'qbdi_trace', { symLib, symbol, args }, 30_000); return send(r.ok ? 200 : 502, r); }
+      try {
+        if(sessions.get(sid)?.route?.kind==='device-runtime')return send(200,await recordRuntimeTrace(sid,{symLib,symbol,args:args?args.split(',').map(s=>s.trim()):[]}));
+        const r = await sendCmd(sid, 'qbdi_trace', { symLib, symbol, args }, 30_000); return send(r.ok ? 200 : 502, r);
+      }
       catch (e) { return send(504, { error: (e as Error).message }); }
     } },
     // The one-shot probe routes lived here until 2026-10-01: /api/trace/run, /api/detect/watch,
@@ -410,7 +411,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const pkg = String(url.searchParams.get('package') || '').trim();
       if (pkg) {
         const sid = onlineSessionForPackage(pkg);
-        if (sid && appSandboxPath(pkg, path)) {
+        if (legacyDeviceCompatibility() && sid && appSandboxPath(pkg, path)) {
           try { return send(200, await listDeviceDir(sid, path)); }
           catch (e) { return send(502, { ok: false, error: (e as Error).message }); }
         }
@@ -430,7 +431,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       if (!path) return send(400, { error: 'need path' });
       if (pkg) {
         const sid = onlineSessionForPackage(pkg);
-        if (sid && appSandboxPath(pkg, String(path))) {
+        if (legacyDeviceCompatibility() && sid && appSandboxPath(pkg, String(path))) {
           try {
             const r = await readDeviceFile(sid, String(path), { includeBase64: true, includeText: false });
             const text = Buffer.from(r.b64 ?? '', 'base64').toString('utf8');

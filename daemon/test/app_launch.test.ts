@@ -28,3 +28,21 @@ test('waitForFreshSessions settles after the first hit', async () => {
   assert.equal(r.ok, true);
   assert.equal(r.sessions.length, 1);
 });
+
+test('runtime discovery refreshes without a TCP hello and rejects a settled ghost', async () => {
+  let calls=0, online:Array<{connectedAt:number}>=[];
+  const found=await waitForFreshSessions(()=>online,{sinceMs:500,timeoutMs:200,settleMs:0,pollMs:1,
+    refresh:async()=>{calls++;online=[{connectedAt:1000}];}});
+  assert.equal(found.ok,true);assert.equal(calls,2);
+  calls=0;online=[];
+  const gone=await waitForFreshSessions(()=>online,{sinceMs:500,timeoutMs:200,settleMs:0,pollMs:1,
+    refresh:async()=>{calls++;online=calls===1?[{connectedAt:1000}]:[];}});
+  assert.equal(gone.ok,false);assert.deepEqual(gone.sessions,[]);assert.match(gone.error!,/退出/);
+});
+
+test('failed fresh discovery is not reported as a successful old online row', async () => {
+  let calls=0;
+  const result=await waitForFreshSessions(()=>[{connectedAt:1000}],{sinceMs:500,timeoutMs:100,settleMs:0,
+    refresh:async()=>{if(++calls===2)throw new Error('generation unreadable');}});
+  assert.equal(result.ok,false);assert.deepEqual(result.sessions,[]);assert.match(result.error!,/generation unreadable/);
+});

@@ -20,13 +20,16 @@ export async function deviceAction(a:any){
     case 'pair':return service.pair(a);
     case 'reconcile':{
       const engine=getOperations(),ids=a.operationIds;
-      if(!Array.isArray(ids)||ids.length<1||ids.length>100)return deviceFail('INVALID_ARGUMENT','select 1..100 Host device mutation ids');
-      for(const id of ids){const op=engine.getOperation(id);if(op.resource!=='device:'+a.deviceId||!['devices','hook_plans'].includes(op.name)||op.mode!=='write'||op.connectionOnly)return deviceFail('TARGET_CHANGED','operation belongs to another device or is not a device mutation');}
-      const result=await service.reconcile(a.deviceId,ids,a.connectionId);
+      if(!Array.isArray(ids)||ids.length<1||ids.length>100||new Set(ids).size!==ids.length)return deviceFail('INVALID_ARGUMENT','select 1..100 distinct Host mutation ids');
+      const selected=ids.map(id=>({id,children:engine.deviceSubOperations(id,a.deviceId),partialSourceEvidence:(engine.getOperation(id).effectsDropped??0)>0}));
+      const requested=[...new Set(selected.flatMap(row=>row.children))];
+      if(requested.length>100)return deviceFail('INVALID_ARGUMENT','selected workflows contain more than 100 Device intents; reconcile fewer Host operations');
+      const result=await service.reconcile(a.deviceId,requested,a.connectionId);
       const rows=result.result?.operations;
-      if(!Array.isArray(rows)||rows.length!==ids.length||new Set(rows.map((r:any)=>r.operationId)).size!==ids.length||rows.some((r:any)=>!ids.includes(r.operationId)))return deviceFail('RECONCILIATION_INVALID','device did not return the exact requested operation set; no evidence attached');
-      const reconciled=rows.map((evidence:any)=>{
-        const op=engine.recordDeviceReconciliation(evidence.operationId,a.deviceId,{...evidence,observedOn:{bootId:result.bootId,connectionId:result.connectionId},notFoundDoesNotProveUnsent:true,replayed:false});
+      if(!Array.isArray(rows)||rows.length!==requested.length||new Set(rows.map((r:any)=>r.operationId)).size!==requested.length||rows.some((r:any)=>!requested.includes(r.operationId)))return deviceFail('RECONCILIATION_INVALID','device did not return the exact recorded child operation set; no evidence attached');
+      const reconciled=selected.map(parent=>{
+        const evidence={operations:rows.filter((row:any)=>parent.children.includes(row.operationId)),observedOn:{bootId:result.bootId,connectionId:result.connectionId},notFoundDoesNotProveUnsent:true,replayed:false,partialSourceEvidence:parent.partialSourceEvidence};
+        const op=engine.recordDeviceReconciliation(parent.id,a.deviceId,evidence);
         return {operationId:op.id,hostState:op.state,deviceEvidence:evidence};
       });
       return {ok:true,deviceId:a.deviceId,reconciled,replayed:false,hostStateUnchanged:true};

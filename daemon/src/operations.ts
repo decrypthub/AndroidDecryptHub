@@ -215,10 +215,22 @@ export class Operations {
     return out;
   }
   recordDeviceReconciliation(id:string,deviceId:string,evidence:any){
-    const op=this.getOperation(id);if(op.resource!=='device:'+deviceId||!['devices','hook_plans'].includes(op.name)||op.mode!=='write'||op.connectionOnly)fail('TARGET_CHANGED','reconciliation must name a device mutation on this device');
+    this.deviceSubOperations(id,deviceId);
     const file=this.saveResult(`${id}.reconcile.${randomUUID()}`,evidence);
     this.store.update(data=>{const current=data.operations[id];(current.reconciliations??=[]).push({at:Date.now(),deviceId,file});if(current.reconciliations.length>8)current.reconciliations.shift();current.updatedAt=Date.now();touchTask(data.tasks[current.taskId]);});
     return this.getOperation(id,true); // preserve unknown/error/control history
+  }
+  /** Exact recorded Device intents, not guessed suffixes or a PID/serial join. */
+  deviceSubOperations(id:string,deviceId:string):string[]{
+    const op=this.getOperation(id);
+    if(op.mode!=='write'||op.connectionOnly)fail('TARGET_CHANGED','reconciliation requires a recorded device mutation');
+    const children=new Set<string>();
+    for(const effect of op.effects??[])if(effect.deviceId===deviceId&&effect.deviceTarget?.deviceId===deviceId&&typeof effect.deviceOperationId==='string')children.add(effect.deviceOperationId);
+    if(children.size)return [...children];
+    // Original devices.call used the parent id directly. This is a recorded
+    // protocol rule for those two entry points, never a heuristic for old UI writes.
+    if(op.resource==='device:'+deviceId&&['devices','hook_plans'].includes(op.name))return [op.id];
+    fail('RECONCILIATION_UNAVAILABLE','this operation has no recorded Device child ids for the selected installation; no ids were inferred');
   }
   findOperation(key: string, principal: Principal, includeResult = false) {
     const op=Object.values(this.store.read().operations).find(op=>op.key===key && op.owner===principal.role);

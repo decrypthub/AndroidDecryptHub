@@ -80,6 +80,7 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
       return { ok: false, package: name, error: startedApp.error || '启动失败', scopeAdded, phases };
     }
     const waited = await waitForFreshSessions(() => onlineSessionsForPackage(name), {
+      package: name,
       sinceMs: since,
       timeoutMs: opts.timeoutMs ?? 60_000,
       settleMs: opts.settleMs ?? 4_000,

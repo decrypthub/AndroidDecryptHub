@@ -1,5 +1,6 @@
 import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {DeviceError} from './device_protocol.ts';
+import {deviceRequestScope} from './agent_scope.ts';
 import { trackedEffect } from './execution_context.ts';
 import { deviceProcessControl, deviceProcesses, deviceSerial, deviceState ,deviceAdbPrefix} from './device_bridge.ts';
 import { adbExec } from './adb_wire.ts';
@@ -362,14 +363,22 @@ function sleep(ms: number) {
  */
 export async function waitForFreshSessions<T extends { connectedAt?: number }>(
   listOnline: () => T[],
-  opts: { sinceMs: number; timeoutMs?: number; settleMs?: number; pollMs?: number },
+  opts: { sinceMs: number; package?:string; timeoutMs?: number; settleMs?: number; pollMs?: number; refresh?:()=>Promise<unknown> },
 ): Promise<{ ok: boolean; sessions: T[]; waitedMs: number; error?: string }> {
   const timeoutMs = opts.timeoutMs ?? 45_000;
   const settleMs = opts.settleMs ?? 2_500;
   const pollMs = opts.pollMs ?? 700;
   const started = Date.now();
+  const pkg=opts.package??deviceRequestScope()?.package;
+  let observationError='';
+  const refresh=async()=>{
+    if(legacyDeviceCompatibility())return;
+    try{if(opts.refresh)await opts.refresh();else if(pkg)await (await import('./service.ts')).refreshRuntimeTarget(pkg);observationError='';}
+    catch(error){observationError=(error as Error).message;}
+  };
   let sessions: T[] = [];
   while (Date.now() - started < timeoutMs) {
+    await refresh();
     sessions = listOnline().filter((s) => (s.connectedAt ?? 0) >= opts.sinceMs);
     if (sessions.length) break;
     await sleep(pollMs);
@@ -377,11 +386,12 @@ export async function waitForFreshSessions<T extends { connectedAt?: number }>(
   if (!sessions.length) {
     return {
       ok: false, sessions: [], waitedMs: Date.now() - started,
-      error: '等待 Agent 能力上线超时 — 确认 APP 已开启注入、模块已更新，Device 连接正常',
+      error: '等待 Agent 能力上线超时 — 确认 APP 已开启注入、模块已更新，Device 连接正常'+(observationError?'；'+observationError:''),
     };
   }
   await sleep(settleMs);
+  await refresh();
   sessions = listOnline().filter((s) => (s.connectedAt ?? 0) >= opts.sinceMs);
-  if (!sessions.length) sessions = listOnline();
+  if (!sessions.length||observationError)return {ok:false,sessions:[],waitedMs:Date.now()-started,error:observationError||'新进程在稳定等待期间已退出；未返回旧会话冒充成功'};
   return { ok: true, sessions, waitedMs: Date.now() - started };
 }
