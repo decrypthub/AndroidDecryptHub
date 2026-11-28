@@ -39,6 +39,28 @@ test('the receiver has one bounded page in flight and publishes only after a dur
   const receiver=new RuntimeEventReceiver({target,store:f.store,read:after=>{reads.push(after);return new Promise(r=>release=r);},project,publish:rows=>{assert.equal(f.store.cursor(target),'2');published.push(...rows.map(r=>r.id));}});
   try{const a=receiver.poll(),b=receiver.poll();assert.equal(a,b);assert.deepEqual(reads,['0']);release!({target,response:page()});await a;assert.deepEqual(published,[1,2]);assert.equal(receiver.health.queuedBytes,0);assert.equal(receiver.health.cursor,'2');}finally{receiver.close();f.close();}
 });
+
+test('two independent consumers do not POP one another, and persisted gap health survives receiver/Host reconstruction',async()=>{
+  const a=fixture(),b=fixture();const g=page();g.records.shift();g.oldestSeq='2';g.gaps=[{fromSeq:'1',toSeq:'1',reason:'not-retained'}];
+  try{
+    const cursors:string[][]=[[],[]];const receivers=[a,b].map((f,n)=>new RuntimeEventReceiver({target,store:f.store,read:async after=>{cursors[n].push(after);return{target,response:g};},project,publish:()=>{}}));
+    await Promise.all(receivers.map(r=>r.poll()));assert.deepEqual(cursors,[['0'],['0']]);assert.equal(a.store.cursor(target),'2');assert.equal(b.store.cursor(target),'2');assert.equal(a.history.highWater,1);assert.equal(b.history.highWater,1);
+    for(const receiver of receivers){assert.equal(receiver.health.gaps,1);receiver.close();}
+    const reopened=new RuntimeEventStore(a.history),receiver=new RuntimeEventReceiver({target,store:reopened,read:async()=>{throw Error('should not read while observing persisted health');},project,publish:()=>{}});
+    assert.equal(receiver.health.cursor,'2');assert.equal(receiver.health.gaps,1);assert.equal(reopened.commit(target,g,project).inserted,0);assert.equal(reopened.gapCount(target),1);receiver.close();
+  }finally{a.close();b.close();}
+});
+
+test('oversized/backpressured pages and disk failure do not advance a receiver cursor or publish uncommitted data',async()=>{
+  const f=fixture();let publish=0,oversized=true;
+  const receiver=new RuntimeEventReceiver({target,store:f.store,read:async()=>{const value=page();if(oversized)value.records[0].payload.large='x'.repeat(65536);return{target,response:value};},project,publish:()=>{publish++;}});
+  try{
+    await assert.rejects(()=>receiver.poll(),(e:any)=>e.code==='BULK_QUEUE_LIMIT');assert.equal(receiver.health.state,'backpressure');assert.equal(receiver.health.queuedBytes,0);assert.equal(f.store.cursor(target),'0');assert.equal(publish,0);
+    oversized=false;f.history.db.exec("CREATE TEMP TRIGGER fail_runtime_projection BEFORE INSERT ON runtime_events BEGIN SELECT RAISE(ABORT,'injected disk failure'); END");
+    await assert.rejects(()=>receiver.poll(),/injected disk failure/);assert.equal(f.store.cursor(target),'0');assert.equal(f.history.highWater,0);assert.equal(publish,0);
+    f.history.db.exec('DROP TRIGGER fail_runtime_projection');await receiver.poll();assert.equal(receiver.health.cursor,'2');assert.equal(publish,1);assert.equal(receiver.health.state,'committed');
+  }finally{receiver.close();f.close();}
+});
 test('a process killed before COMMIT resumes zero, and one killed after COMMIT resumes deduplicated history',()=>{
   const dir=fs.mkdtempSync(join(tmpdir(),'adh-runtime-crash-'));try{
     for(const phase of ['before','after']){

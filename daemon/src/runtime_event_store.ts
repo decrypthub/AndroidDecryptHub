@@ -28,7 +28,7 @@ export function validateRuntimeEventPage(p:RuntimeEventPage,afterSeq:string):voi
 /** Raw source, projection and cursor share capture-history.sqlite and one FULL/WAL COMMIT. */
 export class RuntimeEventStore {
   readonly history:CaptureHistory;
-  private source;private addSource;private event;private addEvent;private addGap;private advance;
+  private source;private addSource;private event;private addEvent;private addGap;private advance;private countGaps;
   constructor(history:CaptureHistory){
     this.history=history;history.db.exec(`CREATE TABLE IF NOT EXISTS runtime_sources(source TEXT PRIMARY KEY,target TEXT NOT NULL,cursor TEXT NOT NULL,head TEXT NOT NULL,updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS runtime_events(source TEXT NOT NULL,seq TEXT NOT NULL,hash TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL,capture_ids TEXT NOT NULL,PRIMARY KEY(source,seq));
@@ -39,11 +39,13 @@ export class RuntimeEventStore {
     this.addEvent=history.db.prepare('INSERT INTO runtime_events VALUES(?,?,?,?,?,?)');
     this.addGap=history.db.prepare('INSERT OR IGNORE INTO runtime_gaps VALUES(?,?,?,?)');
     this.advance=history.db.prepare('UPDATE runtime_sources SET cursor=?,head=?,updated_at=? WHERE source=?');
+    this.countGaps=history.db.prepare('SELECT COUNT(*) AS count FROM runtime_gaps WHERE source=?');
   }
   cursor(target:RuntimeAgentTarget):string{
     const row=this.source.get(runtimeSourceKey(target));if(!row)return '0';
     if(row.target!==canonical(target))throw new DeviceError('SOURCE_CONFLICT','Agent source id was reused with a different process identity');return String(row.cursor);
   }
+  gapCount(target:RuntimeAgentTarget):number{this.cursor(target);return Number(this.countGaps.get(runtimeSourceKey(target))?.count??0);}
   commit<T extends {id:number}>(target:RuntimeAgentTarget,page:RuntimeEventPage,project:(event:RuntimeEvent,nextId:()=>number)=>T[],beforeCommit?:()=>void):{cursor:string;captures:T[];inserted:number;duplicate:boolean}{
     validateRuntimeEventPage(page,page.afterSeq);const source=runtimeSourceKey(target),db=this.history.db;let captures:T[]=[],inserted=0;
     db.exec('BEGIN IMMEDIATE');

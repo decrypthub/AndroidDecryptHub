@@ -9,7 +9,7 @@ export class RuntimeEventReceiver<T extends {id:number}> {
   private read:(afterSeq:string)=>Promise<any>;private project:(event:RuntimeEvent,nextId:()=>number)=>T[];private publish:(rows:T[],page:RuntimeEventPage)=>void;
   private inFlight:Promise<any>|undefined;private timer:ReturnType<typeof setTimeout>|undefined;private closed=false;private idleMs=200;
   constructor(options:{target:RuntimeAgentTarget;store:RuntimeEventStore;read:(afterSeq:string)=>Promise<any>;project:(event:RuntimeEvent,nextId:()=>number)=>T[];publish:(rows:T[],page:RuntimeEventPage)=>void}){
-    Object.assign(this,options);this.health={state:'idle',cursor:options.store.cursor(options.target),inserted:0,queuedBytes:0,gaps:0};
+    Object.assign(this,options);this.health={state:'idle',cursor:options.store.cursor(options.target),inserted:0,queuedBytes:0,gaps:options.store.gapCount(options.target)};
   }
   poll():Promise<any>{
     if(this.closed)return Promise.reject(new DeviceError('RECEIVER_CLOSED','runtime event receiver is closed'));
@@ -25,11 +25,11 @@ export class RuntimeEventReceiver<T extends {id:number}> {
         const bytes=Buffer.byteLength(JSON.stringify(page));this.health.queuedBytes=bytes;
         if(bytes>64*1024){this.health.state='backpressure';throw new DeviceError('BULK_QUEUE_LIMIT','one bounded event page exceeds the Host queue budget');}
         const result=this.store.commit(this.target,page,this.project);
-        this.health.cursor=result.cursor;this.health.inserted+=result.inserted;this.health.gaps+=page.gaps.length;this.health.state='committed';delete this.health.error;delete this.health.code;
+        this.health.cursor=result.cursor;this.health.inserted+=result.inserted;this.health.gaps=this.store.gapCount(this.target);this.health.state='committed';delete this.health.error;delete this.health.code;
         // No memory/UI confirmation can escape before the authoritative transaction COMMIT.
         this.publish(result.captures,page);this.idleMs=page.more||result.inserted?50:Math.min(2000,this.idleMs*2);
         return page;
-      }catch(error){this.health.state='failed';this.health.error=(error as Error).message;this.health.code=(error as {code?:string}).code;this.idleMs=2000;throw error;}
+      }catch(error){this.health.code=(error as {code?:string}).code;this.health.state=this.health.code==='BULK_QUEUE_LIMIT'?'backpressure':'failed';this.health.error=(error as Error).message;this.idleMs=2000;throw error;}
       finally{this.health.queuedBytes=0;}
     })();
     this.inFlight=job;job.finally(()=>{if(this.inFlight===job)this.inFlight=undefined;}).catch(()=>{});return job;
