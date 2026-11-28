@@ -44,6 +44,14 @@
 
 ## 证据与复现
 
+### 后续用户反馈：沙盒一键脱壳（2026-11-28）
+
+在上述收尾后追加验证，不倒填为原独立冷验收者执行。Root 在实际浏览器复现了 `CONTROLLER_BUSY` 被通用“无 DEX”提示掩盖的问题；本次只改面板调用与反馈，没有修改 Runtime 控制权围栏或默默恢复/抢占旧控制。
+
+新版保留真实错误和操作回执、执行中状态、部分失败与 unknown；显式“重启此 APP 并脱壳”需确认且冻结设备/连接/包，取消不派发，unknown 不允许自动重放。仅重启自有沙盒后实际导出 4 个 DEX，再用普通按钮复用在线进程成功导出；没有重启手机或其他 APP。浏览器下载、ZIP CRC/清单与逐 DEX SHA、头签名/校验和均已核对。这里仍是已加载 DEX 导出，不声称自动恢复未加载、抽取或虚拟化的方法体。
+
+本次 10 项定向回归、238 项完整面板及构建通过；独立副本回滚重现原 9 项失败后重新施加通过。未把原 1070 项 Host 记录冒称本次重跑，未单独新增一轮独立 Agent 冷审。追加证据见 `X:/Project/github/DecryptHub-all/ADH/_live/decoupling-closeout-20261128/unpack-feedback/REPORT.md`，四角色仍使用下述原路径。
+
 本机累计证据：`X:/Project/github/DecryptHub-all/ADH/_live/decoupling-closeout-20261128/`。最终同一四角色位于 `X:/Project/github/DecryptHub-all/ADH/_live/overnight-20261127/analysis-view-transaction/`：`MODIFIED_FILE.tar`、`DIFF_FILE.patch`、`VERIFICATION.txt`、可执行 `ROLLBACK.sh`；基线 tar 为同目录补充依赖，不能单独搬走脚本。最终重开/哈希/补丁重建/回滚结果登记在该证据目录 `RESULT.json`，不在本文硬编码会漂移的进程 ID 或在线连接 ID。
 
 ```powershell

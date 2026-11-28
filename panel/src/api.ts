@@ -1,3 +1,4 @@
+import type { UnpackReply } from './unpack_feedback';
 export interface DeviceBinding {kind?:'usb-route'|'device-runtime';serial?:string;deviceId?:string;connectionId?:string;transportId?:string;leaseId?:string;target?:{deviceId:string;bootId:string;agentInstanceId:string};process:{pid:number;uid:number;starttimeTicks:string;name:string}}
 export interface ApiScope {serial?:string;package?:string;deviceId?:string;connectionId?:string}
 let scopeProvider:()=>ApiScope=()=>({});
@@ -254,8 +255,8 @@ export const getFamilies = (pkg: string) =>
 export const setFamily = (pkg: string, family: string, enabled: boolean) =>
   post('/api/capture/families', { package: pkg, family, enabled });
 
-export const unpackRun = (pkg: string) =>
-  post<{ ok: boolean; error?: string; included?: unknown[]; runId?: string }>('/api/unpack/run', { package: pkg }, 150_000);
+export const unpackRun = (pkg: string, options: { forceRestart?: boolean } = {}, scope?: ApiScope) =>
+  postDetail<UnpackReply>('/api/unpack/run', { package: pkg, ...(options.forceRestart === true ? { forceRestart: true } : {}) }, 150_000, scopeHeaders('/api/unpack/run', undefined, scope));
 export const unpackInventory = (session: string) =>
   api<{ ok: boolean; loaded?: Array<{ name?: string; size?: number; savedSize?: number; sha256?: string; path?: string; base?: string }>; packaged?: Array<{ name?: string; path?: string; size?: number; sha256?: string }>; error?: string }>(
     `/api/unpack/inventory?session=${encodeURIComponent(session)}`);

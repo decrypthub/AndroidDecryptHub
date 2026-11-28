@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from 'vue';
-import { store, liveSession } from '../store';
+import { store, liveSession, selectedIdentity } from '../store';
 import { unpackRun, unpackInventory, unpackHistory, getDumpEvents, unpackPullSo, unpackDumpSoOne, dumpDownloadUrl, moduleWatch } from '../api';
-import type { ModuleLoadRec } from '../api';
+import type { ApiScope, ModuleLoadRec } from '../api';
+import { unpackFeedback } from '../unpack_feedback';
 import { fmtSize, fmtTime } from '../capview';
 import MemoryMaps from './MemoryMaps.vue';
 
@@ -12,6 +13,17 @@ const section = ref<'unpack' | 'so' | 'mem'>('unpack');
 const soTab = ref<'loaded' | 'pkg'>('loaded');
 const status = ref('');
 const running = ref(false);
+const statusKind = ref<'info' | 'success' | 'partial' | 'error' | 'unknown'>('info');
+const statusDetails = ref<string[]>([]);
+interface UnpackTarget { key: string; package: string; scope: ApiScope }
+const restartTarget = ref<UnpackTarget | null>(null);
+function targetKey() {
+  const scope = selectedIdentity();
+  return JSON.stringify([scope.deviceId || '', scope.connectionId || '', scope.serial || '', store.chosenPkg]);
+}
+function snapshotTarget(): UnpackTarget {
+  return { key: targetKey(), package: store.chosenPkg, scope: { ...selectedIdentity(), package: store.chosenPkg } };
+}
 
 interface SoItem { name?: string; path?: string; base?: string; size?: number; savedSize?: number; sha256?: string }
 const loaded = ref<SoItem[]>([]);
@@ -57,23 +69,27 @@ async function toggleWatch() {
 const sid = computed(() => liveSession.value?.sessionId ?? '');
 
 async function refreshInventory() {
+  const key = targetKey();
   if (!sid.value) { loaded.value = []; packaged.value = []; invError.value = '没有在线会话。'; return; }
   const t0 = performance.now();
   try {
     const r = await unpackInventory(sid.value);
+    if (key !== targetKey()) return;
     invMs.value = performance.now() - t0;
     if (r.error) { invError.value = r.error; return; }
     loaded.value = r.loaded ?? [];
     packaged.value = r.packaged ?? [];
     invError.value = '';
   } catch {
-    invError.value = 'SO 清单读取失败。';
+    if (key === targetKey()) invError.value = 'SO 清单读取失败。';
   }
 }
 async function refreshRecords() {
   if (!store.chosenPkg) { records.value = []; history.value = []; return; }
+  const key = targetKey(), pkg = store.chosenPkg;
   try {
-    const [ev, hi] = await Promise.all([getDumpEvents(store.chosenPkg), unpackHistory(store.chosenPkg)]);
+    const [ev, hi] = await Promise.all([getDumpEvents(pkg), unpackHistory(pkg)]);
+    if (key !== targetKey()) return;
     records.value = (ev.events ?? ev.items ?? []).map(e => ((e as { data?: Record<string, unknown> }).data ?? e));
     history.value = hi.runs ?? hi.records ?? hi.items ?? [];
   } catch { /* 保旧 */ }
@@ -151,18 +167,38 @@ const recRows = computed<RecRow[]>(() => {
   return rows;
 });
 
-async function run() {
-  if (!store.chosenPkg || running.value) return;
+async function run(forceRestart = false, target = snapshotTarget()) {
+  if (!target.package || running.value || statusKind.value === 'unknown') return;
+  if (target.key !== targetKey()) return;
   running.value = true;
-  status.value = '正在脱壳…';
+  restartTarget.value = null;
+  statusDetails.value = [];
+  statusKind.value = 'info';
+  status.value = forceRestart === true ? `正在重启 ${target.package} 并导出 DEX…` : '正在导出 DEX，请等待执行回执…';
   try {
-    const r = await unpackRun(store.chosenPkg);
-    running.value = false;
-    status.value = r.ok === false ? (r.error ?? '脱壳失败') : `脱壳完成：${r.included?.length ?? 0} 个 DEX 已打包。`;
-  } catch {
-    status.value = '脱壳请求未确认，结果以脱壳记录为准。';
+    const r = await unpackRun(target.package, forceRestart === true ? { forceRestart: true } : {}, target.scope);
+    if (target.key !== targetKey()) return;
+    const feedback = unpackFeedback(r);
+    status.value = feedback.message;
+    statusKind.value = feedback.kind;
+    statusDetails.value = feedback.details;
+    if (feedback.restartAllowed && (!r.package || r.package === target.package)) restartTarget.value = target;
+    await refreshRecords();
+  } catch (error) {
+    if (target.key !== targetKey()) return;
+    statusKind.value = 'unknown';
+    status.value = '脱壳请求未确认，请先核对记录，勿重复提交。';
+    statusDetails.value = [error instanceof Error ? error.message : String(error)];
+  } finally {
     running.value = false;
   }
+}
+async function restartAndRun() {
+  const target = restartTarget.value;
+  if (!target || running.value || target.key !== targetKey()) return;
+  if (!window.confirm(`将终止并重新打开当前设备上 ${target.package} 的所有进程，再导出 DEX。此 APP 当前运行状态与 Hook 会丢失；不会重启其他 APP。是否继续？`)) return;
+  if (target.key !== targetKey()) return;
+  await run(true, target);
 }
 async function pullSo(item: SoItem) {
   if (!item.path) return;
@@ -185,15 +221,7 @@ async function dumpOne(item: SoItem) {
 
 function onDumpNew(ev?: Event) {
   void refreshRecords(); void refreshInventory();
-  const d = (ev as CustomEvent | undefined)?.detail as Record<string, unknown> | undefined;
-  if (!d || typeof d.runId !== 'string') return;
-  if (typeof d.dexCount === 'number') {
-    status.value = `脱壳完成：${d.dexCount} 个 DEX 已打包。`;
-    running.value = false;
-  } else if (d.ok === false && d.error) {
-    status.value = `脱壳失败：${String(d.error)}`;
-    running.value = false;
-  }
+  // Notifications refresh the scoped history; only this request's receipt may settle its state.
 }
 let poll = 0;
 onMounted(() => {
@@ -212,7 +240,12 @@ onUnmounted(() => {
   window.removeEventListener('adh:unpack-done', onDumpNew);
   clearInterval(poll);
 });
-watch(() => store.chosenPkg, () => { void refreshRecords(); void refreshInventory(); });
+watch(() => targetKey(), () => {
+  restartTarget.value = null; statusDetails.value = []; statusKind.value = 'info';
+  status.value = running.value ? '原目标的脱壳请求仍在进行，切换不会自动取消；结果保留在原 APP 记录中。' : '';
+  records.value = []; history.value = [];
+  void refreshRecords(); void refreshInventory();
+});
 watch(sid, () => { void refreshInventory(); void refreshWatch(); });
 const paneEl = ref<HTMLElement | null>(null);
 watch(section, (s) => {
@@ -241,9 +274,13 @@ watch(section, (s) => {
       <section v-if="section === 'unpack'" class="dump-col">
         <div v-if="invError" class="dump-callout">{{ invError }}</div>
         <div class="dump-actions">
-          <button type="button" class="primary" :disabled="running || !store.chosenPkg" @click="run">一键脱壳</button>
+          <button type="button" class="primary" :aria-busy="running" :disabled="running || !store.chosenPkg || statusKind === 'unknown'" @click="run()">{{ running ? '正在导出 DEX…' : '一键脱壳' }}</button>
+          <button v-if="restartTarget" type="button" :disabled="running" @click="restartAndRun">重启此 APP 并脱壳</button>
           <button type="button" @click="refreshRecords(); refreshInventory()">刷新</button>
-          <span class="muted">{{ status }}</span>
+        </div>
+        <div v-if="status" class="dump-callout" :data-kind="statusKind" :role="statusKind === 'error' || statusKind === 'unknown' ? 'alert' : 'status'" aria-atomic="true">
+          <strong>{{ status }}</strong>
+          <ul v-if="statusDetails.length"><li v-for="detail in statusDetails" :key="detail">{{ detail }}</li></ul>
         </div>
         <table class="dump-table">
           <thead><tr><th>时间</th><th>类型</th><th>产物</th><th class="dump-size">大小</th><th></th></tr></thead>
@@ -342,3 +379,9 @@ watch(section, (s) => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.dump-callout[data-kind="info"],.dump-callout[data-kind="success"]{border-color:var(--line);background:transparent;color:var(--ink-2)}
+.dump-callout[data-kind="success"]{color:var(--green)}
+.dump-callout ul{margin:6px 0 0;padding-left:18px;overflow-wrap:anywhere}
+</style>
