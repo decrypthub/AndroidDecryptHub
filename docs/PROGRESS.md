@@ -1,5 +1,12 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 最终复核：公开 MCP 契约与 M2/M3 对齐
+
+- `devices` 描述不再全局声明 M1 禁写；按每条 Agent 实际广告区分 M1 安全读、M2 controller／受控调用、M3 独立 DATA 与 ticket，不广告隐式重试／ADB 回退。
+- 全部 14 个 Runtime 方法有独立条件参数 schema：target／handle、controller 与 resource 双版本恢复、canonical uint64 上界、file／trace source 精确分支及页／字节预算；事件页上限不污染其他 Device 方法。
+- 既有 M1 跨端门禁仍验证 M1-only Agent 不能继承 broker 的 M2 能力及 LAN read-only 真实拒写；仅将过时的全局禁写文案断言替换为受控写 schema 断言。先保留旧门禁红灯原始输出，再改正并复跑。
+- schema／Device 包围栏 16 项与真实 Kotlin codec→Host REST/MCP→源码 Python CLI、CaptureControls、RootWatch、文件预览／Host 身份门禁 26 项通过，无 skip。没有真机、APK 或 bundle 操作。
+
 ## 2026-11-28 最终复核：断连后精确 DATA 清理
 
 - 生产 `AdbDeviceTransport` + 真实 loopback socket + `Operations` 反证复现：peer 主动关闭 base 时，close 回调继承已经完成的 connect ALS，DATA forward 清理在旧 checkpoint 被拒，显式 disconnect 留下一条映射并返回 unknown。日志与原 unknown 不改写。

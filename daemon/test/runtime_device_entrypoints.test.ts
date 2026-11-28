@@ -111,6 +111,13 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;
-    const tool=tools.result.tools.find((row:any)=>row.name==='devices');assert.match(tool.description,/writeSupported=false/);assert.deepEqual([...tool.inputSchema.properties.params.properties.target.required].sort(),Object.keys(target).sort());
+    const tool=tools.result.tools.find((row:any)=>row.name==='devices');
+    // The selected synthetic Agent remains M1-only (asserted above), but the public broker
+    // contract must describe negotiated M2/M3, not deny every Agent's current write support.
+    assert.doesNotMatch(tool.description,/M1 writeSupported=false|agent\.request\.write is unsupported/);
+    assert.match(tool.description,/M1 agent\.request\.read remains restricted to advertised safe read ops/);
+    const writeSchema=tool.inputSchema.allOf.find((rule:any)=>rule.if.properties.method.const==='agent.request.write').then.properties.params;
+    assert.deepEqual(writeSchema.required,['target','handle','op','args']);assert.equal(writeSchema.additionalProperties,false);
+    assert.deepEqual([...tool.inputSchema.properties.params.properties.target.required].sort(),Object.keys(target).sort());
   }finally{devices.close();await new Promise<void>(r=>server.close(()=>r()));engine.close();await adb.close();await phone.close();}
 });
