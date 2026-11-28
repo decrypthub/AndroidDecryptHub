@@ -476,14 +476,16 @@ static void JNICALL adh_java_crypto_native(JNIEnv *env, jclass, jint hook_id, js
     adh_capture_java_origin(env, algo, op, key, iv, in, out, origin.c_str(), hook_id, too_long ? 1 : 0);
 }
 
-static void JNICALL adh_java_digest_native(JNIEnv *env,jclass,jint hook_id,jstring target,jstring algo,
-    jbyteArray input,jbyteArray output,jlong object_id,jlong flow_id,jlong total,jint updates,jint flags,jint output_total) {
-    if(object_id<=0||flow_id<=0||total<0||updates<0||output_total<0)return;
+static void JNICALL adh_java_jca_native(JNIEnv *env,jclass,jint hook_id,jstring target,jstring algo,jstring op,
+    jbyteArray key,jbyteArray iv,jbyteArray input,jbyteArray output,jbyteArray aad,
+    jlong object_id,jlong flow_id,jlong total,jlong output_total,jlong aad_total,
+    jint updates,jint aad_updates,jint flags,jint key_total,jint iv_total,jint family) {
+    if(object_id<=0||flow_id<=0||total<0||output_total<0||aad_total<0||updates<0||aad_updates<0||key_total<0||iv_total<0||family<1||family>3||(flags&~2047))return;
     bool cut=!target||env->GetStringLength(target)>768;
     std::string origin=cut?std::string():jstring_to_utf(env,target);
-    AdhDigestEvidence evidence{(uint64_t)object_id,(uint64_t)flow_id,(uint64_t)total,updates,flags,output_total};
-    jstring op=env->NewStringUTF("digest");
-    if(op){adh_capture_java_digest(env,algo,op,input,output,origin.c_str(),hook_id,cut?1:0,&evidence);env->DeleteLocalRef(op);}
+    AdhJcaEvidence evidence{(uint64_t)object_id,(uint64_t)flow_id,(uint64_t)total,(uint64_t)output_total,(uint64_t)aad_total,
+        updates,aad_updates,flags,key_total,iv_total,family,key!=nullptr,iv!=nullptr};
+    adh_capture_java_chain(env,algo,op,key,iv,input,output,aad,origin.c_str(),hook_id,cut?1:0,&evidence);
 }
 
 static std::string pending_exception_text(JNIEnv *env) {
@@ -619,8 +621,8 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B[B[B[B)V"),
             reinterpret_cast<void *>(adh_java_crypto_native),
         },
-        {const_cast<char*>("nativeDigest"),const_cast<char*>("(ILjava/lang/String;Ljava/lang/String;[B[BJJJIII)V"),reinterpret_cast<void*>(adh_java_digest_native)},
-        {const_cast<char*>("nativeDigestGeneration"),const_cast<char*>("()J"),reinterpret_cast<void*>(+[](JNIEnv*,jclass)->jlong{return (jlong)adh_java_crypto_digest_generation();})},
+        {const_cast<char*>("nativeJca"),const_cast<char*>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[B[B[B[B[BJJJJJIIIIII)V"),reinterpret_cast<void*>(adh_java_jca_native)},
+        {const_cast<char*>("nativeJcaGeneration"),const_cast<char*>("(I)J"),reinterpret_cast<void*>(+[](JNIEnv*,jclass,jint family)->jlong{return (jlong)adh_java_crypto_jca_generation(family);})},
         {const_cast<char*>("nativeControllerActive"),const_cast<char*>("(J)Z"),
          reinterpret_cast<void*>(+[](JNIEnv*,jclass,jlong epoch)->jboolean{return adh_controller_epoch_active((uint64_t)epoch)?JNI_TRUE:JNI_FALSE;})},
     };

@@ -19,7 +19,7 @@ struct AdhCryptoMethod {
     bool selected = true;
 };
 struct AdhCryptoRegistry {
-    static constexpr size_t limit = 40;
+    static constexpr size_t limit = 64;
     std::vector<AdhCryptoMethod> methods;
     std::string catalog, error;
     uint32_t revision = 1;
@@ -30,10 +30,11 @@ struct AdhCryptoRegistry {
     const char *publish(std::vector<AdhCryptoMethod> found, bool capped) {
         if (discovered) return "CATALOG_ALREADY_BOUND";
         if (found.empty()) return "CATALOG_EMPTY";
+        if (capped) return "CATALOG_CAPACITY_EXCEEDED";
         for (auto &m : found) m.id = "java." + m.cls + "#" + m.method + "(" + m.params + ")";
         std::sort(found.begin(), found.end(), [](const auto &a,const auto &b){return a.id < b.id;});
         found.erase(std::unique(found.begin(), found.end(), [](const auto &a,const auto &b){return a.id == b.id;}),found.end());
-        if (found.size() > limit) { found.resize(limit); capped = true; }
+        if (found.size() > limit) return "CATALOG_CAPACITY_EXCEEDED";
         for (const auto &m : found) if (m.id.size() > 768 || !m.families) return "INVALID_CATALOG";
         methods = std::move(found); truncated = capped;
         uint64_t digest = UINT64_C(14695981039346656037);
@@ -45,12 +46,19 @@ struct AdhCryptoRegistry {
                 m.cls == "java.security.Signature" && m.method == "verify" ? "initVerify" : nullptr;
             if (init) for (size_t j = 0; j < methods.size(); j++)
                 if (methods[j].cls == m.cls && methods[j].method == init) m.dependencies |= UINT64_C(1) << j;
-            if(m.cls=="java.security.MessageDigest"&&m.method=="digest") {
-                for(size_t j=0;j<methods.size();j++)if(methods[j].cls==m.cls&&j!=i)m.dependencies|=UINT64_C(1)<<j;
-                bool update=false,reset=false,factory=false;
-                for(const auto &helper:methods)if(helper.cls==m.cls){update|=helper.method=="update";reset|=helper.method=="reset";factory|=helper.method=="getInstance";}
-                m.dependencyUnavailable=!update||!reset||!factory;
-            } else m.dependencyUnavailable = init && !m.dependencies;
+            const bool digestFinal=m.cls=="java.security.MessageDigest"&&m.method=="digest";
+            const bool mac=m.cls=="javax.crypto.Mac"&&m.method=="doFinal";
+            const bool cipher=m.cls=="javax.crypto.Cipher"&&m.method=="doFinal";
+            if(digestFinal||mac||cipher){
+                bool update=false,reset=false,factory=false,aad=false,initialize=false,clone=false;
+                for(size_t j=0;j<methods.size();j++)if(methods[j].cls==m.cls){
+                    const auto &h=methods[j];if(j!=i)m.dependencies|=UINT64_C(1)<<j;
+                    update|=h.method=="update";reset|=h.method=="reset";factory|=h.method=="getInstance";
+                    aad|=h.method=="updateAAD";initialize|=h.method=="init";clone|=h.method=="clone";
+                }
+                m.dependencyUnavailable=!update||(digestFinal?(!reset||!factory):mac?(!initialize||!reset||!clone):(!initialize||!aad));
+            }else m.dependencyUnavailable=init&&!m.dependencies;
+
             const std::string row=m.id+":"+std::to_string(m.mode)+":"+std::to_string(m.families)+":"+std::to_string(m.dependencies)+"\n";
             for (unsigned char c : row) { digest ^= c; digest *= UINT64_C(1099511628211); }
         }

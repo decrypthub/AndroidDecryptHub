@@ -17,9 +17,9 @@ static pthread_mutex_t g_crypto_lock = PTHREAD_MUTEX_INITIALIZER;
 static AdhCryptoRegistry g_registry;
 // Reporter callbacks run on target crypto threads; never take the controller mutex here.
 static std::atomic<bool> g_observing{false};
-static std::atomic<bool> g_digest_ready{false};
-static std::atomic<uint64_t> g_digest_token{0};
-static uint64_t g_next_digest_token=0; // serialized by g_crypto_lock
+static std::atomic<bool> g_jca_ready[3]{};
+static std::atomic<uint64_t> g_jca_token[3]{};
+static uint64_t g_next_jca_token=0; // serialized by g_crypto_lock
 static std::atomic<uint64_t> g_observing_epoch{0};
 static std::atomic<uint64_t> g_observing_generation{0};
 static uint64_t g_next_observing_generation = 0;
@@ -37,6 +37,11 @@ static const Target kTargets[] = {
  {"java.security.MessageDigest","reset",10,ADH_CF_DIGEST},
  {"java.security.MessageDigest","getInstance",11,ADH_CF_DIGEST},
  {"java.security.MessageDigest","clone",12,ADH_CF_DIGEST},
+ {"javax.crypto.Mac","update",13,ADH_CF_HMAC},
+ {"javax.crypto.Mac","reset",14,ADH_CF_HMAC},
+ {"javax.crypto.Mac","clone",16,ADH_CF_HMAC},
+ {"javax.crypto.Cipher","update",17,ADH_CF_SYMMETRIC|ADH_CF_AEAD},
+ {"javax.crypto.Cipher","updateAAD",18,ADH_CF_SYMMETRIC|ADH_CF_AEAD},
  {"java.security.Signature","initSign",7,ADH_CF_ASYMMETRIC},
  {"java.security.Signature","initVerify",7,ADH_CF_ASYMMETRIC},
  {"java.security.Signature","sign",8,ADH_CF_ASYMMETRIC},
@@ -154,7 +159,7 @@ static void discover(JNIEnv *env) {
 }
 
 static uint64_t reconcile(JNIEnv *env) {
-    g_digest_ready.store(false,std::memory_order_release);
+    for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);
     // Install inactive first. Only a generation-current commit may enable the bridge;
     // stop never races a new installation into an observing state.
     for(int pass=0;pass<8;pass++) {
@@ -190,11 +195,11 @@ static uint64_t reconcile(JNIEnv *env) {
         pthread_mutex_lock(&g_crypto_lock);bool settled=g_registry.generation==generation;pthread_mutex_unlock(&g_crypto_lock);
         if(settled) {
             pthread_mutex_lock(&g_crypto_lock);
-            size_t digest_methods=0;bool complete=g_registry.running&&!g_registry.truncated;
-            for(const auto &m:g_registry.methods)if(m.cls=="java.security.MessageDigest") {digest_methods++;if(m.active!=1||!m.error.empty())complete=false;}
-            complete=complete&&digest_methods==12&&g_next_digest_token<INT64_MAX;
-            if(complete)g_digest_token.store(++g_next_digest_token,std::memory_order_release);
-            g_digest_ready.store(complete,std::memory_order_release);
+            size_t counts[3]={};bool complete[3];
+            for(int i=0;i<3;i++)complete[i]=g_registry.running&&!g_registry.truncated;
+            for(const auto &m:g_registry.methods){int i=m.cls=="java.security.MessageDigest"?0:m.cls=="javax.crypto.Mac"?1:m.cls=="javax.crypto.Cipher"?2:-1;if(i<0)continue;counts[i]++;if(m.active!=1||!m.error.empty()||m.dependencyUnavailable)complete[i]=false;}
+            const size_t expected[3]={12,11,23};
+            for(int i=0;i<3;i++){complete[i]=complete[i]&&counts[i]==expected[i]&&g_next_jca_token<INT64_MAX;if(complete[i])g_jca_token[i].store(++g_next_jca_token,std::memory_order_release);g_jca_ready[i].store(complete[i],std::memory_order_release);}
             pthread_mutex_unlock(&g_crypto_lock);
             return generation;
         }
@@ -232,7 +237,7 @@ static void *worker(void *arg) {
     return nullptr;
 }
 static bool kick_locked(void) {
-    g_digest_ready.store(false,std::memory_order_release);
+    for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);
     if(g_worker_running)return true;
     uint64_t epoch=adh_controller_current_epoch();
     if(!adh_controller_async_begin(epoch)){g_registry.error="CONTROLLER_FENCED";return false;}
@@ -259,23 +264,24 @@ extern "C" struct AdhJavaCapturePermit adh_java_crypto_permit_snapshot(void) {
     if(!adh_java_crypto_permit_valid(&permit))permit.enabled=0;
     return permit;
 }
-extern "C" uint64_t adh_java_crypto_digest_generation(void) {
-    auto permit=adh_java_crypto_permit_snapshot();
-    return permit.enabled&&g_digest_ready.load(std::memory_order_acquire)?g_digest_token.load(std::memory_order_acquire):0;
+extern "C" uint64_t adh_java_crypto_jca_generation(int family) {
+    if(family<1||family>3)return 0;
+    auto permit=adh_java_crypto_permit_snapshot();int i=family-1;
+    return permit.enabled&&adh_java_crypto_permit_valid(&permit)&&g_jca_ready[i].load(std::memory_order_acquire)?g_jca_token[i].load(std::memory_order_acquire):0;
 }
 extern "C" int adh_java_crypto_running(void) {return adh_java_crypto_permit_snapshot().enabled;}
 extern "C" int adh_java_crypto_started(void) {pthread_mutex_lock(&g_crypto_lock);int value=g_started;pthread_mutex_unlock(&g_crypto_lock);return value;}
 extern "C" int adh_java_crypto_finished(void) {pthread_mutex_lock(&g_crypto_lock);int value=!g_worker_running;pthread_mutex_unlock(&g_crypto_lock);return value;}
-extern "C" void adh_java_crypto_arm(void) {if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("java-capture-control","registry",adh_controller_current_epoch()))return;adh_controller_resource("java-capture-control","registry",adh_controller_current_epoch());pthread_mutex_lock(&g_crypto_lock);g_digest_ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);g_observing_generation.store(0,std::memory_order_release);g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);if(g_next_observing_generation!=UINT64_MAX)g_observing_generation.store(++g_next_observing_generation,std::memory_order_release);else {g_digest_ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);}kick_locked();pthread_mutex_unlock(&g_crypto_lock);}
+extern "C" void adh_java_crypto_arm(void) {if(!adh_controller_install_permitted(adh_controller_current_epoch())||!adh_controller_resource_allowed("java-capture-control","registry",adh_controller_current_epoch()))return;adh_controller_resource("java-capture-control","registry",adh_controller_current_epoch());pthread_mutex_lock(&g_crypto_lock);for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);g_observing_generation.store(0,std::memory_order_release);g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);if(g_next_observing_generation!=UINT64_MAX)g_observing_generation.store(++g_next_observing_generation,std::memory_order_release);else {for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);}kick_locked();pthread_mutex_unlock(&g_crypto_lock);}
 extern "C" void adh_java_crypto_set_families(unsigned families) {
     pthread_mutex_lock(&g_crypto_lock);g_registry.set_families(families);if(g_registry.running)kick_locked();pthread_mutex_unlock(&g_crypto_lock);
 }
 extern "C" int adh_java_crypto_stop(void) {
-    g_observing.store(false,std::memory_order_release);g_digest_ready.store(false,std::memory_order_release);
+    g_observing.store(false,std::memory_order_release);for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);
     g_observing_generation.store(0,std::memory_order_release);
     int attached=0;JNIEnv *env=adh_jni_attach(&attached);int pending=0;
     pthread_mutex_lock(&g_crypto_lock);
-    g_digest_ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);
+    for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);
     g_observing_generation.store(0,std::memory_order_release);
     g_registry.set_running(false);
     bool retained_hooks=false;
@@ -301,7 +307,7 @@ extern "C" void adh_cmd_java_capture(int fd,const char *id,const char *request) 
     pthread_mutex_lock(&g_crypto_lock);
     if(failure.empty()) {
         if(!std::strcmp(action,"discover")){if(!kick_locked())failure=g_registry.error;}
-        else if(!std::strcmp(action,"start")){g_digest_ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);g_observing_generation.store(0,std::memory_order_release);g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);if(g_next_observing_generation!=UINT64_MAX)g_observing_generation.store(++g_next_observing_generation,std::memory_order_release);else {g_digest_ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);}if(!kick_locked())failure=g_registry.error;}
+        else if(!std::strcmp(action,"start")){for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);g_observing_generation.store(0,std::memory_order_release);g_registry.set_running(true);g_observing_epoch.store(adh_controller_current_epoch(),std::memory_order_relaxed);g_observing.store(true,std::memory_order_release);if(g_next_observing_generation!=UINT64_MAX)g_observing_generation.store(++g_next_observing_generation,std::memory_order_release);else {for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);}if(!kick_locked())failure=g_registry.error;}
         else if(!std::strcmp(action,"set")) {
             if(!adh_capture_string_field(request,"catalog",version,sizeof(version))||!adh_capture_string_field(request,"revision",revision,sizeof(revision))||
                !adh_capture_string_field(request,"selection",selection,sizeof(selection)))failure="INVALID_REQUEST";

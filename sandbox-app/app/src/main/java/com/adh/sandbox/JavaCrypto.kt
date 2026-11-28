@@ -246,4 +246,65 @@ object JavaCrypto {
             " output=" + output.copyOfRange(3, 3 + n).joinToString("") { "%02x".format(it) }
     }
 
+    /** Deterministic platform-provider fixture. No Agent loading or self-reporting here.
+     * tid is returned only so the external verifier can delimit this controlled call;
+     * product correlation uses weak object identity + lifecycle, never thread guesses. */
+    @JvmStatic fun jcaChainFixture(kind: String): String {
+        fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun unhex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val data = "ADH_JCA_CHAIN_v1|payload|0123456789abcdefghijklm".toByteArray(Charsets.UTF_8)
+        var key = ByteArray(16) { it.toByte() }
+        var iv = ByteArray(16) { (it + 16).toByte() }
+        val aad = "ADH_AAD_v1".toByteArray(Charsets.UTF_8)
+        var input = data
+        var associated = byteArrayOf()
+        var updates = 2
+        var algorithm: String
+        var op: String
+        val output: ByteArray
+        when {
+            kind == "digest-sha1" -> {
+                algorithm = "SHA-1"; op = "digest"
+                val md = MessageDigest.getInstance(algorithm, platform("MessageDigest", algorithm))
+                md.update(data, 0, 7); md.update(java.nio.ByteBuffer.wrap(data, 7, data.size - 7)); output = md.digest()
+                key = byteArrayOf(); iv = byteArrayOf()
+            }
+            kind.startsWith("hmac-") -> {
+                algorithm = when(kind) { "hmac-sha1" -> "HmacSHA1"; "hmac-sha512-final" -> "HmacSHA512"; else -> "HmacSHA256" }; op = "mac"
+                val m = Mac.getInstance(algorithm, platform("Mac", algorithm))
+                m.init(SecretKeySpec(key, algorithm))
+                if(kind == "hmac-reset") { m.update(byteArrayOf(99)); m.reset() }
+                if(kind == "hmac-reinit") { m.update(byteArrayOf(99)); key = ByteArray(16) { 9 }; m.init(SecretKeySpec(key, algorithm)) }
+                m.update(data, 0, 7)
+                if(kind == "hmac-sha512-final") { output = m.doFinal(data.copyOfRange(7, data.size)); updates = 1 }
+                else {
+                    val b = java.nio.ByteBuffer.allocateDirect(data.size - 7); b.put(data, 7, data.size - 7); b.flip(); m.update(b); check(b.position() == b.limit())
+                    if(kind == "hmac-sha256-output") { val out = ByteArray(50) { 85 }; m.doFinal(out, 5); check(out[4] == 85.toByte() && out[37] == 85.toByte()); output = out.copyOfRange(5, 37) }
+                    else output = m.doFinal()
+                }
+                iv = byteArrayOf()
+            }
+            else -> {
+                algorithm = when { kind.contains("gcm") -> "AES/GCM/NoPadding"; kind == "aes-ctr-buffers" -> "AES/CTR/NoPadding"; else -> "AES/CBC/PKCS5Padding" }
+                val decrypt = kind.endsWith("decrypt"); op = if(decrypt) "decrypt" else "encrypt"
+                if(decrypt) input = unhex(if(kind.contains("gcm")) "856a4bf0450cf7b054951cbc89789d0f46cc15fe5a9b0adbf9fb18235431249be5e1185ee3c59f7985c7bda1b0bb3d7654c3723370527ef255e831648e78153d" else "b53f375dd5941b8b885f3dcb3454a0a37807855423f47c3bde7ff78ecf8e284e3781a43056c583eeca5c0d9347fc39915ec0932102a37211c095c053746a32a6")
+                if(kind.contains("gcm")) { iv = iv.copyOf(12); associated = aad }
+                val c = Cipher.getInstance(algorithm, platform("Cipher", algorithm))
+                val mode = if(decrypt) Cipher.DECRYPT_MODE else Cipher.ENCRYPT_MODE
+                if(kind.contains("gcm")) c.init(mode, SecretKeySpec(key,"AES"), GCMParameterSpec(128,iv)) else c.init(mode,SecretKeySpec(key,"AES"),IvParameterSpec(iv))
+                if(kind == "cipher-reinit") { c.update(byteArrayOf(99)); key = ByteArray(16) { 3 }; iv = ByteArray(16) { 4 }; c.init(mode,SecretKeySpec(key,"AES"),IvParameterSpec(iv)) }
+                if(associated.isNotEmpty()) { c.updateAAD(aad,0,3); c.updateAAD(java.nio.ByteBuffer.wrap(aad,3,aad.size-3)) }
+                if(kind == "aes-ctr-buffers") {
+                    val src = java.nio.ByteBuffer.allocateDirect(input.size); src.put(input); src.flip()
+                    val dst = java.nio.ByteBuffer.allocateDirect(input.size+32); dst.position(5)
+                    c.update(src,dst); c.doFinal(java.nio.ByteBuffer.allocateDirect(0),dst); check(src.position()==src.limit()); val end=dst.position(); dst.position(5); output=ByteArray(end-5); dst.get(output); updates=1
+                } else {
+                    val chunks = listOfNotNull(c.update(input,0,16),c.update(input,16,input.size-16),c.doFinal())
+                    output = chunks.fold(byteArrayOf()) { all, bytes -> all + bytes }
+                }
+            }
+        }
+        return org.json.JSONObject().put("kind",kind).put("algorithm",algorithm).put("op",op).put("input",hex(input)).put("output",hex(output)).put("key",hex(key)).put("iv",hex(iv)).put("aad",hex(associated)).put("updates",updates).put("tid",android.os.Process.myTid()).toString()
+    }
+
 }

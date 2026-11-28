@@ -14,3 +14,7 @@ JNIEXPORT jstring JNICALL Java_DigestBridgeProbe_output(JNIEnv*e,jclass c){retur
 JNIEXPORT jstring JNICALL Java_DigestBridgeProbe_meta(JNIEnv*e,jclass c){return(*e)->NewStringUTF(e,meta);}
 JNIEXPORT jint JNICALL Java_DigestBridgeProbe_count(JNIEnv*e,jclass c){return count;}
 JNIEXPORT void JNICALL Java_DigestBridgeProbe_clear(JNIEnv*e,jclass c){count=0;input[0]=output[0]=meta[0]=0;}
+
+
+JNIEXPORT jlong JNICALL Java_com_adh_agent_AdhJavaHookBridge_nativeJcaGeneration(JNIEnv*e,jclass c,jint family){return 1;}
+JNIEXPORT void JNICALL Java_com_adh_agent_AdhJavaHookBridge_nativeJca(JNIEnv*e,jclass c,jint id,jstring target,jstring algo,jstring op,jbyteArray key,jbyteArray iv,jbyteArray in,jbyteArray out,jbyteArray aad,jlong object,jlong flow,jlong total,jlong outTotal,jlong aadTotal,jint updates,jint aadUpdates,jint flags,jint keyTotal,jint ivTotal,jint family){Java_com_adh_agent_AdhJavaHookBridge_nativeDigest(e,c,id,target,algo,in,out,object,flow,total,updates,flags,(jint)outTotal);}

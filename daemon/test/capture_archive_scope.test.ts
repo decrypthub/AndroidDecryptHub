@@ -17,11 +17,11 @@ function binding(deviceId:string){return{kind:'device-runtime',deviceId,connecti
 async function reply(path:string,target:any){let out:any;await withDeviceScope(target,async()=>{const url=new URL('http://isolated.invalid'+path),route=systemRoutes({req:{method:'GET',headers:{}}as any,res:{}as any,url,send:(status,body)=>out={status,body}}).find(r=>r.path===url.pathname);assert.ok(route);await route.handler();});assert.equal(out.status,200);return out.body;}
 
 test('real Host archive replies accept deviceId + current connection, never confuse the cache UUID with USB serial',async()=>{
- captureHistory.append([{id:980001,package:pkg,sessionId:'archive',category:'crypto',func:'fixture',ts:1,deviceBinding:binding(deviceA)},{id:980002,package:pkg,sessionId:'other',category:'crypto',func:'other',ts:1,deviceBinding:binding(deviceB)}]);
+ captureHistory.append([{id:980001,package:pkg,sessionId:'archive',category:'crypto',func:'fixture',aadHex:'deadbeef',aadl:4,ts:1,deviceBinding:binding(deviceA)},{id:980002,package:pkg,sessionId:'other',category:'crypto',func:'other',ts:1,deviceBinding:binding(deviceB)}]);
  const target={serial:'aa165071',deviceId:deviceA,connectionId:'current-control',package:pkg};
  try{
   const crypto=await reply('/api/captures?history=1&package='+pkg+'&category=crypto',target);
-  assert.equal(crypto.scope.serial,'aa165071');assert.equal(crypto.scope.deviceId,deviceA);assert.equal(crypto.scope.connectionId,'current-control');assert.equal(crypto.scope.serial===deviceA,false,'old CapturePanel compared unrelated serial and storage UUID');assert.equal(cache.archiveReplyMatches(crypto,target),true);assert.deepEqual(crypto.captures.map((c:any)=>c.id),[980001]);
+  assert.equal(crypto.scope.serial,'aa165071');assert.equal(crypto.scope.deviceId,deviceA);assert.equal(crypto.scope.connectionId,'current-control');assert.equal(crypto.scope.serial===deviceA,false,'old CapturePanel compared unrelated serial and storage UUID');assert.equal(cache.archiveReplyMatches(crypto,target),true);assert.deepEqual(crypto.captures.map((c:any)=>c.id),[980001]);assert.equal(crypto.captures[0].aadHex,undefined);assert.equal(crypto.captures[0].aadl,4);
   const net=await reply('/api/http/exchanges?history=1&package='+pkg,target);assert.equal(cache.archiveReplyMatches(net,target),true);
   const lan={deviceId:deviceA,connectionId:'paired-lan',package:pkg};assert.equal(cache.archiveReplyMatches(await reply('/api/captures?history=1&package='+pkg,lan),lan),true);
   for(const patch of [{deviceId:deviceB},{connectionId:'another-control'},{connectionId:undefined},{deviceId:undefined},{serial:'another-phone'},{package:'com.adh.other'}])assert.equal(cache.archiveReplyMatches({...crypto,scope:{...crypto.scope,...patch}},target),false,'foreign/missing proof: '+JSON.stringify(patch));
@@ -34,8 +34,8 @@ test('frozen detail/export targets use installation identity, not the cache UUID
  api.setApiScopeProvider(()=>({deviceId:deviceB,connectionId:'other-control',serial:'other-phone',package:'com.adh.other'}));
  await api.getCaptureDetail(7,pkg,{deviceId:deviceA,connectionId:'frozen-control'});
  assert.equal(requests[0].headers.get('x-adh-device-id'),deviceA);assert.equal(requests[0].headers.get('x-adh-connection-id'),'frozen-control');assert.equal(requests[0].headers.get('x-adh-device-serial'),null,'do not inherit the newly selected other phone serial');
- const exporter=panel('capture_export'),record={id:7,package:pkg,source:'native',deviceBinding:binding(deviceA),hex:'41',inl:1};
+ const exporter=panel('capture_export'),record={id:7,package:pkg,source:'native',deviceBinding:binding(deviceA),hex:'41',inl:1,aadHex:'abcd',aadl:2};
  const value=await exporter.createCaptureExport({serial:'',deviceId:deviceA,connectionId:'frozen-control',package:pkg,kind:'crypto',ids:[7]},async()=>record,()=>{});
- assert.equal(value.deviceId,deviceA);assert.equal(value.records[0].deviceBinding.connectionId,'captured-old-connection','historical source proof stays immutable across a reconnect');
+ assert.equal(value.records[0].aadHex,'abcd');assert.equal(value.records[0].byteEvidence.aadHex.capturedBytes,2);assert.equal(exporter.metadataExport({serial:'',deviceId:deviceA,package:pkg,kind:'crypto'},[record]).records[0].aadHex,undefined);assert.equal(value.deviceId,deviceA);assert.equal(value.records[0].deviceBinding.connectionId,'captured-old-connection','historical source proof stays immutable across a reconnect');
  await assert.rejects(()=>exporter.createCaptureExport({serial:'aa165071',deviceId:deviceA,connectionId:'frozen-control',package:pkg,kind:'crypto',ids:[7]},async()=>({...record,deviceBinding:binding(deviceB)}),()=>{}),/设备或应用不一致/);
 });

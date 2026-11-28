@@ -28,6 +28,10 @@ export interface Cap {
   inputBytesPresent?:boolean; inputScope?:string; recordSchema?:string; keyl?:number; ivl?:number;
   cryptoObjectId?:string; cryptoFlowId?:string; inputTotalBytes?:string; inputUpdateCount?:number;
   inputComplete?:boolean; inputTruncated?:boolean; inputGap?:boolean;
+  cryptoFamily?:string; outputTotalBytes?:string; outputComplete?:boolean; outputTruncated?:boolean; outputGap?:boolean;
+  aadHex?:string; aadl?:number; aadTotalBytes?:string; aadUpdateCount?:number; aadComplete?:boolean; aadTruncated?:boolean; aadGap?:boolean;
+  initializationObserved?:boolean; keyBytesPresent?:boolean; ivBytesPresent?:boolean;
+
 
   [k: string]: unknown;
 }

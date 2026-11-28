@@ -28,9 +28,12 @@ void adh_capture_java(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jby
 // The six-argument target-supplied nReport registration remains unchanged.
 void adh_capture_java_origin(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jbyteArray iv,
                              jbyteArray in, jbyteArray out, const char *target, int hook_id, int target_truncated);
-struct AdhDigestEvidence { uint64_t object_id, flow_id, total; int updates, flags, output_total; };
-void adh_capture_java_digest(JNIEnv *env,jstring algo,jstring op,jbyteArray in,jbyteArray out,
-    const char *target,int hook_id,int target_truncated,const struct AdhDigestEvidence *evidence);
+struct AdhJcaEvidence {
+    uint64_t object_id,flow_id,total,output_total,aad_total;
+    int updates,aad_updates,flags,key_total,iv_total,family,key_present,iv_present;
+};
+void adh_capture_java_chain(JNIEnv *env,jstring algo,jstring op,jbyteArray key,jbyteArray iv,
+    jbyteArray in,jbyteArray out,jbyteArray aad,const char *target,int hook_id,int target_truncated,const struct AdhJcaEvidence *evidence);
 #define ADH_CAPTURE_TEXT_UTF8 1
 // Shared bounded record text codec, internal/hidden (not a loader export).
 // mutf8 accepts JNI Modified UTF-8, including surrogate pairs and encoded NUL.

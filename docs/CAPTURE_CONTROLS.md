@@ -29,12 +29,26 @@ Manager 当前设备域用户路径、全部算法/工具与真实注入矩阵�
 
 预览复验的 9 项功能检查通过，但严格现场前后比较失败：原 `com.adh.sandbox` 的 TCP session 从 s_2zgr 变为 s_3lcx，PID 28885 / starttime 53704094 未变。两机 scope/endpoint/module 哈希、原 reverse 均相同，自有包与上传清理完成。报告保留 FAIL，不将功能成功冒充整个现场检查通过；此前无浏览器的修正版双机 9/9 报告严格现场比较通过。
 
-## MessageDigest 累计输入证据
+## MessageDigest 累计输入证据（此前阶段）
 
-当前摘要 Hook 同时观察 `getInstance`、`update`、`reset`、`clone` 和全部 `digest` 重载；终结记录通过对象身份与计算周期关联输入，不使用 tid/时间邻近猜测。`digest()` 没有本次参数不意味着摘要输入为空；`digest(byte[] output,int offset,int length)` 的数组是输出。
+2026-11-28 此前摘要阶段 Hook 同时观察 `getInstance`、`update`、`reset`、`clone` 和全部 `digest` 重载；终结记录通过对象身份与计算周期关联输入，不使用 tid/时间邻近猜测。`digest()` 没有本次参数不意味着摘要输入为空；`digest(byte[] output,int offset,int length)` 的数组是输出。
 
 - `inputScope=digest-update-chain-before-call` / `java-rich/3`：调用前复制的累计已观察输入，`cryptoObjectId`/`cryptoFlowId` 区分对象/周期，`inputUpdateCount` 记录成功外层 update 次数。
 - `inputComplete` 只表示当前周期的生命周期覆盖；`inputTruncated`、`inputGap` 也必须一起检查。每对象仅保留最多1024B前缀，累计总量用十进制字符串 `inputTotalBytes`；不能用截断前缀重算完整摘要。
 - 启用/停用或覆盖代际变化、接入前已 update、异常、对象并发、状态淘汰与自定义 public 方法覆盖都可能造成缺口。缺口不伪装成已知空输入；未经过被 Hook 方法的调用仍是盲区。
 - `reset` / 成功终结开启新周期；同一对象内部的嵌套重载不重复累计。复制 ByteBuffer 不消费原 position，原方法只执行一次、返回值/异常不替换。Agent只采集，摘要一致性核验留给 Host。
 - 历史 `java-rich/2` 保留原“调用返回后参数采样”语义，不能补回当时未采集的字节；这里是历史数据读取，不是旧执行协议回退。Mac/Cipher 的分段状态不在本次 MessageDigest 修复范围。
+
+
+## 当前 MessageDigest / Mac / Cipher 统一生命周期
+
+用户批准 Java 目录有界容量从40提高到64。当前 API35 实测54项：MessageDigest12、Mac11、Cipher23、Signature8；目录或选择超过容量明确拒绝（CATALOG_CAPACITY_EXCEEDED / INVALID_SELECTION），不截掉后半段后声称覆盖完整。终结调用的依赖包含同类全部生命周期重载；缺方法、覆盖变化或安装不完整不会给出完整标记。Signature 沿用既有路径，本轮不声称修复其 update 输入链。
+
+- 当前三类生命周期记录生成 `java-rich/4` / `inputScope=jca-update-chain-before-call`。共享 `CryptoInputCapture` 以弱引用对象身份+周期串联，不按线程或相邻记录拼输入。旧 digest-only 执行实现和 Native ABI 已删除；rich/2、rich/3 仅按原语义读历史数据。
+- 成功 `init` 关联当前 Key、实际 IV、模式；`reset`、成功终结及重新初始化正确切换周期，Mac 保留已初始化的 Key，重新初始化清除旧上下文。密钥不可导出时不伪造字节。接入前缀、对象并发/淘汰、异常、覆盖变化明确为缺口。
+- `Mac.doFinal(output,offset)` 的 byte[] 是输出且方法返回 void；Cipher 的整数返回值和数组/直接ByteBuffer只复制实际写入区域。输入在原调用前复制，流式输出合并 update 与 doFinal，嵌套重载不双计。原方法仍仅执行一次；原返回值、异常与缓冲区位置不改变。
+- GCM `updateAAD` 单独关联，不混进明文。`outputTotalBytes/outputComplete/outputTruncated/outputGap` 与 `aadTotalBytes/aadUpdateCount/aadComplete/aadTruncated/aadGap` 分别说明两个流。`initializationObserved/keyBytesPresent/ivBytesPresent` 区分初始化及字节可见性。
+- 状态最多128个对象（JVM实际压入141个对象，表仍128个，已保留数组395264B，小于405504B预算，淘汰前缀明确标缺口）；输入/输出/AAD各只保留1024B前缀，Key64B、IV32B，真实累计长度保留。Native富记录编译门禁不超过4KiB；现有128槽统一journal不超过5MiB（Native槽为最大union成员，不因新增AAD扩容）。不把complete=true与truncated=true合读为“已保留完整字节”。
+- Host详情/持久化与显式字节导出保留AAD及校验；普通列表、历史列表和live元数据均去掉AAD原始字节。面板显示输入对象/周期、update次数、合并输出以及独立AAD，片段/截断/未知初始化显式提示。历史缺失输入无法补回。
+
+本轮真实注入验收使用同签名自有沙盒的外部无Agent/无自加载APK，以实际 memfd backing ELF 全文件SHA确认全局模块来源，12个受控用例由Host独立重算。范围为当前专用API35设备与已执行的平台Provider，不是所有ROM/自定义Provider的通用承诺。

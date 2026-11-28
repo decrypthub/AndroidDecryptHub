@@ -38,6 +38,10 @@ export interface PersistedCapture {
   captureMethodId?:string; inputBytesPresent?:boolean; inputScope?:string;
   cryptoObjectId?:string; cryptoFlowId?:string; inputTotalBytes?:string; inputUpdateCount?:number;
   inputComplete?:boolean; inputTruncated?:boolean; inputGap?:boolean;
+  cryptoFamily?:string; outputTotalBytes?:string; outputComplete?:boolean; outputTruncated?:boolean; outputGap?:boolean;
+  aadHex?:string; aadl?:number; aadTotalBytes?:string; aadUpdateCount?:number; aadComplete?:boolean; aadTruncated?:boolean; aadGap?:boolean;
+  initializationObserved?:boolean; keyBytesPresent?:boolean; ivBytesPresent?:boolean;
+
 
 }
 

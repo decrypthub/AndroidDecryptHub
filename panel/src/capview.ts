@@ -67,10 +67,11 @@ export function captureLengthText(length: CaptureLength): string {
 export function inputEvidence(c: Cap): { fragment:boolean; emptyText:string; note:string; lengthText:string } {
   const length=captureLengths(c).input,fragment=c.source==='java'&&c.category==='crypto';
   if(!fragment)return {fragment:false,emptyText:'（空字节）',note:'',lengthText:captureLengthText(length)};
-  if(c.inputScope==='digest-update-chain-before-call') {
+  if((c.inputScope==='digest-update-chain-before-call'||c.inputScope==='jca-update-chain-before-call')) {
     const complete=c.inputComplete===true&&c.inputGap!==true,truncated=c.inputTruncated===true;
-    const note=!complete?'按同一摘要对象关联了已观察到的 update/digest 字节；存在未观察前缀、Hook 覆盖变化或异常，不能认定为完整输入。':truncated?'摘要周期已关联；输入超过采样上限，只保留前缀，不能将截断字节当作完整输入。':'已按同一摘要对象与运算周期串联 update → digest；字节在调用前采样。';
-    return {fragment:!complete||truncated,emptyText:complete?'（该摘要周期输入为空）':'（当前周期未观察到输入字节，完整性未确认）',note,lengthText:(c.inputTotalBytes??String(length.reported??0))+' B（累计观察；保留 '+String(length.captured??0)+' B）'};
+    const terminal=c.cryptoFamily&&c.cryptoFamily!=='digest'?'doFinal':'digest';
+    const note=!complete?'按同一加解密对象关联了已观察到的 update 与终结调用字节；存在未观察前缀、Hook 覆盖变化或异常，不能认定为完整输入。':truncated?'运算周期已关联；输入超过采样上限，只保留前缀，不能将截断字节当作完整输入。':`已按同一加解密对象与运算周期串联 update → ${terminal}；输入在调用前采样，输出包含此前 update 的实际产物。`;
+    return {fragment:!complete||truncated,emptyText:complete?'（该运算周期输入为空）':'（当前周期未观察到输入字节，完整性未确认）',note,lengthText:(c.inputTotalBytes??String(length.reported??0))+' B（累计观察；保留 '+String(length.captured??0)+' B）'};
   }
   const present=c.inputBytesPresent,nonempty=(length.captured??length.bytes??0)>0;
   return {fragment:true,
@@ -81,7 +82,7 @@ export function inputEvidence(c: Cap): { fragment:boolean; emptyText:string; not
 /** Missing capture evidence must never be presented as a proven empty operation. */
 export function capturePreviewPlaceholder(c: Cap): string {
   const input=captureLengths(c).input;
-  if(c.inputScope==='digest-update-chain-before-call')return c.inputComplete===true&&c.inputGap!==true?'空输入':'输入链不完整';
+  if((c.inputScope==='digest-update-chain-before-call'||c.inputScope==='jca-update-chain-before-call'))return c.inputComplete===true&&c.inputGap!==true?'空输入':'输入链不完整';
   if(c.source==='java'&&c.category==='crypto')return c.inputBytesPresent===true?'本次参数为空':c.inputBytesPresent===false?'未记录输入参数':'输入参数未确认';
   return input.bytes===0&&input.captured===0?'空输入':'无可用预览';
 }

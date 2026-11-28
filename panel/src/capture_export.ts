@@ -1,12 +1,12 @@
 import type {Cap} from './api';
 export interface ExportScope {serial:string;deviceId?:string;connectionId?:string;package:string;kind:string}
 export interface ExportSnapshot extends ExportScope {ids:number[]}
-const BYTE_FIELDS=['hex','outHex','keyHex','ivHex'] as const;
-const LENGTH_FIELDS=['inl','outl','keyl','ivl'] as const;
+const BYTE_FIELDS=['hex','outHex','keyHex','ivHex','aadHex'] as const;
+const LENGTH_FIELDS=['inl','outl','keyl','ivl','aadl'] as const;
 /** Metadata still contains previews; it is not a sanitized/public report. */
 export function metadataExport(scope:ExportScope,items:Cap[]) {
  return {schema:'adh.capture-export/1',mode:'metadata-only',...scope,
-  note:'所选或已加载记录元数据与预览；不包含完整输入、输出、密钥或 IV 的原始字节字段。预览可能包含输入片段（含 HEX），仍可能含敏感信息。',
+  note:'所选或已加载记录元数据与预览；不包含完整输入、输出、密钥、IV 或 AAD 的原始字节字段。预览可能包含输入片段（含 HEX），仍可能含敏感信息。',
   records:items.map(c=>{const record={...c};for(const field of [...BYTE_FIELDS,'text'])delete record[field];return record;})};
 }
 /** Fail closed: a missing/foreign record or target switch never becomes a silent partial export. */
@@ -49,5 +49,5 @@ export async function createCaptureExport(snapshot:ExportSnapshot,load:(id:numbe
  const error=results.find(r=>r.status==='rejected');if(error?.status==='rejected')throw error.reason;
  check();
  return {schema:'adh.capture-export/1',mode:'retained-bytes',...scope,ids,
-  note:'只含所选或已加载记录服务端仍保留的字节。SHA-256 校验这些已保留字节，不证明原始完整输入；未采集或截断内容无法补回。Java 参数采样可能包含输出缓冲区。',records};
+  note:'只含所选或已加载记录服务端仍保留的字节。SHA-256 校验这些已保留字节，不证明原始完整输入；未采集或截断内容无法补回。旧 Java 参数采样可能包含输出缓冲区；当前 JCA 输入、输出与 AAD 为独立流，完整性及截断以各自字段为准。',records};
 }

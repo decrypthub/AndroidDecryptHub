@@ -8,7 +8,7 @@ import {log} from "./host_environment.ts";
 import {type Capture} from "./host_types.ts";
 import {broadcast, broadcastLive} from "./live_events.ts";
 import {captureDisplayFields, hexToPreview, classify, categoryOf, previewForCapture, nativeHookIdentity} from "./capture_model.ts";
-import {richCaptureEvidence} from "./capture_origin.ts";
+import {richCaptureEvidence,richCaptureBytes} from "./capture_origin.ts";
 import {cryptoView, javaHook} from "../../shared/crypto_view.ts";
 import {RuntimeEventStore, type RuntimeEvent, runtimeSourceKey} from "./runtime_event_store.ts";
 import {RuntimeEventReceiver} from "./runtime_event_receiver.ts";
@@ -458,7 +458,7 @@ export function projectCaptureRecords(sid: string, r: any, now: number,projectOn
     const entry: Capture = {
       id: nextCaptureId(), sessionId: sid, package: pkg, source: 'java', func: javaHook(String(c.op || ''), hasBody), algo: c.algo, op: c.op,
       category: 'crypto',
-      ...richCaptureEvidence(c),
+      ...richCaptureEvidence(c), ...richCaptureBytes(c),
       inl: c.inl, tid: c.tid, tsNs: c.tsNs, ts: now,
       hex: c.in, preview: hexToPreview(c.in),
       keyHex: c.key || '', ivHex: c.iv || '', outHex: c.out || '',
@@ -513,7 +513,7 @@ export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture
     project:(event,nextId)=>runtimeProject(sid,event,nextId),
     publish:(rows,page)=>{
       publishCommittedCaptures(rows);
-      for(const c of rows)broadcastLive('capture.new',{...c,hex:undefined,keyHex:undefined,ivHex:undefined,outHex:undefined,...captureDisplayFields(c),...richCaptureEvidence({...c}),...(c.category==='crypto'?{view:cryptoView(c)}:{})});
+      for(const c of rows)broadcastLive('capture.new',{...c,hex:undefined,keyHex:undefined,ivHex:undefined,outHex:undefined,aadHex:undefined,...captureDisplayFields(c),...richCaptureEvidence({...c}),...(c.category==='crypto'?{view:cryptoView(c)}:{})});
       if(page.gaps.length)broadcastLive('capture.gap',{sessionId:sid,package:session.package,deviceBinding:session.deviceBinding,gaps:page.gaps,committedCursor:receiver.health.cursor,complete:false});
     }});
   runtimeReceivers.set(sid,receiver);session.dataHealth=receiver.health;captureDrainers.set(sid,()=>receiver.poll());

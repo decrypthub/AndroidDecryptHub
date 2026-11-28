@@ -109,7 +109,7 @@ public final class HookBridgeLifecycleFixture {
             require("return-before".equals(b.lastReturn),"old concurrent invocation committed stale result");
             require(Integer.valueOf(42).equals(b.callback(new Object[]{1})),"new generation failed");require(b.hits==2&&"42".equals(b.lastReturn),"new generation did not observe");
         } else if(test.equals("clear-crypto-memo")) {
-            AdhJavaHookBridge b=bridge(method("plus",int.class),true);b.active=true;b.cryptoMode=1;b.callback(new Object[]{1});
+            AdhJavaHookBridge b=bridge(method("plus",int.class),true);b.active=true;b.cryptoMode=7;b.callback(new Object[]{1});
             require(memo("OPS").size()==1,"positive memo absent");b.getClass().getMethod("clearCryptoMemo").invoke(null);emptyMemo();
         } else if(test.equals("epoch-exhaustion")) {
             AdhJavaHookBridge b=bridge(method("plus",int.class),true);Field f=b.getClass().getField("observationEpoch");f.setLong(b,Long.MAX_VALUE);b.active=true;
@@ -171,7 +171,7 @@ public final class HookBridgeLifecycleFixture {
             require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "active original changed");
             require(b.hits == 1 && "42".equals(b.lastReturn), "active observation was removed");
         } else if (test.equals("active-crypto-positive-control")) {
-            AdhJavaHookBridge b = bridge(method("plus", int.class), true); b.active = true; b.cryptoMode = 1;
+            AdhJavaHookBridge b = bridge(method("plus", int.class), true); b.active = true; b.cryptoMode = 7;
             require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "active crypto original changed");
             require(memo("OPS").size() == 1, "active crypto bookkeeping was removed");
         } else if (test.equals("active-argument-rewrite")) {

@@ -134,20 +134,21 @@ int adh_capture_text_json(char *out, size_t cap, const char *in, size_t length) 
 #define JCAP_IV 32
 #define JCAP_DATA 1024
 #define JCAP_ORIGIN 256
-#define JCAP_RECORD_RESERVE 9000
-#if (2 * (2 * JCAP_DATA + JCAP_KEY + JCAP_IV) + 6 * JCAP_ORIGIN + 1024) > JCAP_RECORD_RESERVE
+#define JCAP_RECORD_RESERVE 12000
+#if (2 * (3 * JCAP_DATA + JCAP_KEY + JCAP_IV) + 6 * JCAP_ORIGIN + 1024) > JCAP_RECORD_RESERVE
 #error "Java record serializer reserve must cover all bounded fields"
 #endif
 struct JCapRec {
     char algo[56], op[16]; int tid; long long ts_ns;
-    int nkey, niv, nin, nout;
-    int key_total, iv_total, in_total, out_total;
+    int nkey, niv, nin, nout, naad;
+    int key_total, iv_total, in_total, out_total, aad_total;
     int origin_hook_id, origin_truncated, input_known, input_present;
-    struct AdhDigestEvidence digest;
+    struct AdhJcaEvidence chain;
     char origin[JCAP_ORIGIN];
     int algo_len, op_len, origin_len, algo_truncated, op_truncated, algo_invalid, op_invalid, origin_invalid;
-    unsigned char key[JCAP_KEY], iv[JCAP_IV], in[JCAP_DATA], out[JCAP_DATA];
+    unsigned char key[JCAP_KEY], iv[JCAP_IV], in[JCAP_DATA], out[JCAP_DATA], aad[JCAP_DATA];
 };
+_Static_assert(sizeof(struct JCapRec)<=4096,"bounded rich JCA record exceeds 4KiB budget");
 #ifdef ADH_HAVE_LSPLANT
 typedef struct AdhJavaCapturePermit JavaReportPermit;
 static int java_report_permit_valid(const JavaReportPermit *p) {
@@ -170,6 +171,7 @@ struct LocalEvent {
     union { struct CapRec native; struct JCapRec java; } record;
 };
 static struct LocalEvent g_events[ADH_BULK_EVENTS_CAPACITY];
+_Static_assert(sizeof(g_events)<=5*1024*1024,"retained journal exceeds 5MiB budget");
 /* Scratch is protected by the same TRY lock. An expiry during target reads
  * discards scratch, never overwrites a retained historical slot. */
 static struct CapRec g_events_native_pending;
@@ -306,15 +308,21 @@ static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapR
     adh_capture_text_json(opj,sizeof(opj),r->op,(size_t)r->op_len);
     adh_capture_text_json(originj,sizeof(originj),r->origin,(size_t)r->origin_len);
     len += snprintf(out + len, cap > len ? cap - len : 0,
-        "%s{\"recordSchema\":\"%s\",\"algo\":\"%s\",\"op\":\"%s\",\"tid\":%d,\"tsNs\":%lld", first ? "" : ",", r->digest.flow_id ? "java-rich/3" : "java-rich/2", algoj, opj, r->tid, r->ts_ns);
+        "%s{\"recordSchema\":\"%s\",\"algo\":\"%s\",\"op\":\"%s\",\"tid\":%d,\"tsNs\":%lld", first ? "" : ",", r->chain.flow_id ? "java-rich/4" : "java-rich/2", algoj, opj, r->tid, r->ts_ns);
     if (r->input_known) len += snprintf(out + len, cap > len ? cap - len : 0,
-        ",\"inputBytesPresent\":%s,\"inputScope\":\"%s\"", r->input_present ? "true" : "false", r->digest.flow_id ? "digest-update-chain-before-call" : "call-argument-snapshot-after-return");
+        ",\"inputBytesPresent\":%s,\"inputScope\":\"%s\"", r->input_present ? "true" : "false", r->chain.flow_id ? "jca-update-chain-before-call" : "call-argument-snapshot-after-return");
     len += snprintf(out+len,cap>len?cap-len:0,",\"algoTruncated\":%s,\"opTruncated\":%s,\"algoEncodingInvalid\":%s,\"opEncodingInvalid\":%s,\"javaTargetEncodingInvalid\":%s",
         r->algo_truncated?"true":"false",r->op_truncated?"true":"false",r->algo_invalid?"true":"false",r->op_invalid?"true":"false",r->origin_invalid?"true":"false");
-    if(r->digest.flow_id)len+=snprintf(out+len,cap>len?cap-len:0,
+    if(r->chain.flow_id)len+=snprintf(out+len,cap>len?cap-len:0,
         ",\"cryptoObjectId\":\"%llu\",\"cryptoFlowId\":\"%llu\",\"inputTotalBytes\":\"%llu\",\"inputUpdateCount\":%d,\"inputComplete\":%s,\"inputTruncated\":%s,\"inputGap\":%s",
-        (unsigned long long)r->digest.object_id,(unsigned long long)r->digest.flow_id,(unsigned long long)r->digest.total,r->digest.updates,
-        r->digest.flags&2?"true":"false",r->digest.flags&4||r->digest.total>(uint64_t)r->nin?"true":"false",r->digest.flags&8?"true":"false");
+        (unsigned long long)r->chain.object_id,(unsigned long long)r->chain.flow_id,(unsigned long long)r->chain.total,r->chain.updates,
+        r->chain.flags&2?"true":"false",r->chain.flags&4||r->chain.total>(uint64_t)r->nin?"true":"false",r->chain.flags&8?"true":"false");
+    if(r->chain.flow_id)len+=snprintf(out+len,cap>len?cap-len:0,
+        ",\"cryptoFamily\":\"%s\",\"outputTotalBytes\":\"%llu\",\"outputComplete\":%s,\"outputTruncated\":%s,\"outputGap\":%s,\"aadTotalBytes\":\"%llu\",\"aadUpdateCount\":%d,\"aadComplete\":%s,\"aadTruncated\":%s,\"aadGap\":%s,\"initializationObserved\":%s,\"keyBytesPresent\":%s,\"ivBytesPresent\":%s",
+        r->chain.family==1?"digest":r->chain.family==2?"mac":"cipher",(unsigned long long)r->chain.output_total,
+        r->chain.flags&16?"true":"false",r->chain.flags&32||r->chain.output_total>(uint64_t)r->nout?"true":"false",r->chain.flags&64?"true":"false",
+        (unsigned long long)r->chain.aad_total,r->chain.aad_updates,r->chain.flags&128?"true":"false",r->chain.flags&256||r->chain.aad_total>(uint64_t)r->naad?"true":"false",r->chain.flags&512?"true":"false",
+        r->chain.flags&1024?"true":"false",r->chain.key_present?"true":"false",r->chain.iv_present?"true":"false");
     if (r->origin_len || r->origin_truncated) len += snprintf(out + len, cap > len ? cap - len : 0,
         ",\"javaTarget\":\"%s\",\"javaHookId\":%d,\"javaTargetTruncated\":%s", originj, r->origin_hook_id, r->origin_truncated ? "true" : "false");
     len += snprintf(out + len, cap > len ? cap - len : 0, ",\"key\":\"");
@@ -325,7 +333,9 @@ static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapR
     len = emit_hex(out, len, cap, r->in, r->nin);
     len += snprintf(out + len, cap > len ? cap - len : 0, "\",\"out\":\"");
     len = emit_hex(out, len, cap, r->out, r->nout);
-    len += snprintf(out + len, cap > len ? cap - len : 0, "\",\"inl\":%d,\"outl\":%d,\"keyl\":%d,\"ivl\":%d}", r->in_total, r->out_total, r->key_total, r->iv_total);
+    len += snprintf(out + len, cap > len ? cap - len : 0, "\",\"inl\":%d,\"outl\":%d,\"keyl\":%d,\"ivl\":%d", r->in_total, r->out_total, r->key_total, r->iv_total);
+    if(r->chain.flow_id&&r->chain.family==3){len+=snprintf(out+len,cap>len?cap-len:0,",\"aad\":\"");len=emit_hex(out,len,cap,r->aad,r->naad);len+=snprintf(out+len,cap>len?cap-len:0,"\",\"aadl\":%d",r->aad_total);}
+    len+=snprintf(out+len,cap>len?cap-len:0,"}");
     return len;
 }
 #ifdef ADH_AGENT_LOCAL_RUNTIME
@@ -677,7 +687,7 @@ static int copy_jba(JNIEnv *env, jbyteArray a, unsigned char *dst, int cap, int 
 // (adh_capture_register_reporter) — no hardcoded JNI symbol ties the agent to any package.
 static void report_java_capture(
         JNIEnv *env, jstring jalgo, jstring jop, jbyteArray jkey, jbyteArray jiv,
-        jbyteArray jin, jbyteArray jout, const char *origin, int hook_id, int metadata_known, int origin_truncated, const struct AdhDigestEvidence *digest) {
+        jbyteArray jin, jbyteArray jout, const char *origin, int hook_id, int metadata_known, int origin_truncated, const struct AdhJcaEvidence *chain,jbyteArray jaad) {
 #ifdef ADH_HAVE_LSPLANT
     // Self-reporting providers and in-flight Java callbacks obey the same stop gate.
     if (!adh_java_crypto_running()) return;
@@ -692,7 +702,7 @@ static void report_java_capture(
     // than the queue append, and this callback runs on the target's crypto thread.
     struct JCapRec rec;
     memset(&rec, 0, sizeof(rec));
-    if(digest)rec.digest=*digest;
+    if(chain)rec.chain=*chain;
     rec.input_known = metadata_known;
     rec.input_present = jin != NULL;
     rec.origin_hook_id = hook_id > 0 ? hook_id : 0;
@@ -711,7 +721,13 @@ static void report_java_capture(
     rec.niv  = copy_jba(env, jiv, rec.iv, JCAP_IV, &rec.iv_total);
     rec.nin  = copy_jba(env, jin, rec.in, JCAP_DATA, &rec.in_total);
     rec.nout = copy_jba(env, jout, rec.out, JCAP_DATA, &rec.out_total);
-    if(digest) {rec.in_total=digest->total>2147483647?2147483647:(int)digest->total;rec.out_total=digest->output_total;}
+    rec.naad=copy_jba(env,jaad,rec.aad,JCAP_DATA,&rec.aad_total);
+    if(chain) {
+        rec.in_total=chain->total>2147483647?2147483647:(int)chain->total;
+        rec.out_total=chain->output_total>2147483647?2147483647:(int)chain->output_total;
+        rec.aad_total=chain->aad_total>2147483647?2147483647:(int)chain->aad_total;
+        rec.key_total=chain->key_total;rec.iv_total=chain->iv_total;
+    }
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     events_java(&rec, &permit);
 #endif
@@ -720,16 +736,16 @@ static void report_java_capture(
 static void adh_nreport_impl(JNIEnv *env, jclass cls, jstring algo, jstring op,
                               jbyteArray key, jbyteArray iv, jbyteArray in, jbyteArray out) {
     (void)cls;
-    report_java_capture(env, algo, op, key, iv, in, out, NULL, 0, 0, 0, NULL);
+    report_java_capture(env, algo, op, key, iv, in, out, NULL, 0, 0, 0, NULL, NULL);
 }
 void adh_capture_java_origin(JNIEnv *env, jstring algo, jstring op, jbyteArray key, jbyteArray iv,
                              jbyteArray in, jbyteArray out, const char *target, int hook_id, int target_truncated) {
-    report_java_capture(env, algo, op, key, iv, in, out, target, hook_id, 1, target_truncated, NULL);
+    report_java_capture(env, algo, op, key, iv, in, out, target, hook_id, 1, target_truncated, NULL, NULL);
 }
 
-void adh_capture_java_digest(JNIEnv *env,jstring algo,jstring op,jbyteArray in,jbyteArray out,
-    const char *target,int hook_id,int target_truncated,const struct AdhDigestEvidence *evidence) {
-    report_java_capture(env,algo,op,NULL,NULL,in,out,target,hook_id,1,target_truncated,evidence);
+void adh_capture_java_chain(JNIEnv *env,jstring algo,jstring op,jbyteArray key,jbyteArray iv,jbyteArray in,jbyteArray out,jbyteArray aad,
+    const char *target,int hook_id,int target_truncated,const struct AdhJcaEvidence *evidence) {
+    report_java_capture(env,algo,op,key,iv,in,out,target,hook_id,1,target_truncated,evidence,aad);
 }
 
 // Register adh_nreport_impl as the target reporter class's `nReport`. Called at capture_start

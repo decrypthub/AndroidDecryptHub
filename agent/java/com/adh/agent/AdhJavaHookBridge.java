@@ -78,25 +78,26 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
 
     public static void clearCryptoMemo() {
         synchronized (MEM) { OPS.clear(); KEYS.clear(); IVS.clear(); }
-        DigestInputCapture.clear();
+        CryptoInputCapture.clear();
     }
 
     private static native void nativeReport(int hookId, String target, String arg, String ret, String error, String stack);
     private static native boolean nativeControllerActive(long controllerEpoch);
     private static native void nativeCrypto(int hookId, String target, String algo, String op, byte[] key, byte[] iv, byte[] in, byte[] out);
 
-    private static native long nativeDigestGeneration();
-    private static native void nativeDigest(int hookId, String target, String algo, byte[] in, byte[] out,
-        long objectId, long flowId, long inputTotal, int updates, int flags, int outputTotal);
+    private static native long nativeJcaGeneration(int family);
+    private static native void nativeJca(int hookId,String target,String algo,String op,
+        byte[] key,byte[] iv,byte[] in,byte[] out,byte[] aad,long objectId,long flowId,
+        long inputTotal,long outputTotal,long aadTotal,int updates,int aadUpdates,int flags,int keyTotal,int ivTotal,int family);
 
-    private void finishDigest(long epoch, DigestInputCapture.Call call, Object receiver, Object[] params, Object result) {
+    private void finishJca(long epoch,CryptoInputCapture.Call call,Object receiver,Object[] params,Object result) {
         try {
             if (!observing(epoch)) return;
-            DigestInputCapture.Snapshot snapshot=DigestInputCapture.succeeded(call, params, result, nativeDigestGeneration());
-            if (snapshot==null || !observing(epoch)) return;
-            int outputTotal=result instanceof byte[] ? ((byte[])result).length : result instanceof Integer ? ((Integer)result).intValue() : 0;
-            nativeDigest(hookId,target,algorithm(receiver),snapshot.input,snapshot.output,snapshot.objectId,snapshot.flowId,snapshot.total,snapshot.updates,snapshot.flags,outputTotal);
-        } catch (Throwable ignored) { /* Observation must never replace the target's result/exception. */ }
+            CryptoInputCapture.Snapshot s=CryptoInputCapture.succeeded(call,params,result,nativeJcaGeneration(CryptoInputCapture.family(cryptoMode)));
+            if(s==null||!observing(epoch))return;
+            nativeJca(hookId,target,algorithm(receiver),s.op,s.key,s.iv,s.input,s.output,s.aad,
+                s.objectId,s.flowId,s.total,s.outputTotal,s.aadTotal,s.updates,s.aadUpdates,s.flags,s.keyTotal,s.ivTotal,s.family);
+        }catch(Throwable ignored){ /* Observation never replaces original results or exceptions. */ }
     }
 
     private void noteHit() {
@@ -200,21 +201,21 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
                 } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + t); throw t; }
             }
         }
-        DigestInputCapture.Call digestCall=null;
-        if (DigestInputCapture.mode(cryptoMode)) {
-            try { digestCall=DigestInputCapture.before(cryptoMode,receiver,params,nativeDigestGeneration()); }
+        CryptoInputCapture.Call jcaCall=null;
+        if (CryptoInputCapture.mode(cryptoMode)) {
+            try { jcaCall=CryptoInputCapture.before(cryptoMode,receiver,params,nativeJcaGeneration(CryptoInputCapture.family(cryptoMode))); }
             catch (Throwable ignored) { /* Original still executes exactly once. */ }
         }
         try {
             Object result = backup.invoke(receiver, params);
-            if (digestCall!=null) finishDigest(epoch,digestCall,receiver,params,result);
-            observedReturn(epoch, argText, stackText, receiver, params, result, !DigestInputCapture.mode(cryptoMode));
+            if (jcaCall!=null) finishJca(epoch,jcaCall,receiver,params,result);
+            observedReturn(epoch, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode));
             return result;
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             observedError(epoch, argText, stackText, cause); throw cause;
         } catch (Throwable t) { observedError(epoch, argText, stackText, t); throw t; }
-        finally { DigestInputCapture.close(digestCall); }
+        finally { CryptoInputCapture.close(jcaCall); }
     }
 
     private synchronized void observedReturn(long epoch, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto) {
@@ -435,8 +436,8 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         try {
             int id = receiver == null ? 0 : System.identityHashCode(receiver);
             String algo = algorithm(receiver);
-            if (cryptoMode == 1 || cryptoMode == 3 || cryptoMode == 7) {
-                String op = cryptoMode == 1 ? opMode(params) : (cryptoMode == 3 ? "mac" : sigOp());
+            if (cryptoMode == 7) {
+                String op = sigOp();
                 byte[] key = encodedKey(params);
                 byte[] iv = parameterIv(params);
                 if (!observing(epoch)) return;
@@ -460,8 +461,6 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     }
 
     private String defaultOp() {
-        if (cryptoMode == 4) return "mac";
-        if (cryptoMode == 5) return "digest";
         if (cryptoMode == 8) return sigOp();
         return "doFinal";
     }
@@ -473,16 +472,6 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         return name.indexOf("verify") >= 0 ? "verify" : "sign";
     }
 
-    private static String opMode(Object[] params) {
-        if (params != null && params.length > 0 && params[0] instanceof Integer) {
-            int mode = ((Integer) params[0]).intValue();
-            if (mode == 1) return "encrypt";
-            if (mode == 2) return "decrypt";
-            if (mode == 3) return "wrap";
-            if (mode == 4) return "unwrap";
-        }
-        return "init";
-    }
 
     private static String algorithm(Object receiver) {
         if (receiver == null) return "";

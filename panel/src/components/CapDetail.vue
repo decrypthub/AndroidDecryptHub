@@ -236,9 +236,9 @@ async function doDelete() {
         <div><dt>事件编号</dt><dd>#{{ c.id ?? '未记录' }}</dd></div>
         <div><dt>类别</dt><dd>{{ CATLABEL[catClass(c)] }}</dd></div>
         <div v-if="c.source==='java'"><dt>方法重载</dt><dd class="mono">{{ c.javaTarget || '旧记录未提供完整签名' }}{{ c.javaTargetTruncated ? '（来源已截断，无法精确定位）' : '' }}</dd></div>
-        <div v-if="c.cryptoObjectId"><dt>摘要对象 / 周期</dt><dd class="mono">{{ c.cryptoObjectId }} / {{ c.cryptoFlowId }}</dd></div>
+        <div v-if="c.cryptoObjectId"><dt>加解密对象 / 周期</dt><dd class="mono">{{ c.cryptoObjectId }} / {{ c.cryptoFlowId }}</dd></div>
         <div v-if="c.inputUpdateCount!==undefined"><dt>更新次数</dt><dd>{{ c.inputUpdateCount }}</dd></div>
-        <div v-if="c.inputScope"><dt>采样时点</dt><dd>{{ c.inputScope==='digest-update-chain-before-call' ? '同一摘要对象的 update → digest 调用前字节快照' : '调用返回后的参数采样；不等同完整输入' }}</dd></div>
+        <div v-if="c.inputScope"><dt>采样时点</dt><dd>{{ (c.inputScope==='digest-update-chain-before-call'||c.inputScope==='jca-update-chain-before-call') ? '同一摘要对象的 update → digest 调用前字节快照' : '调用返回后的参数采样；不等同完整输入' }}</dd></div>
         <div><dt>{{ inputInfo.fragment ? '本次捕获输入' : '输入大小' }}</dt><dd>{{ inputInfo.lengthText }}</dd></div>
         <div><dt>输出大小</dt><dd>{{ captureLengthText(lengths.output) }}</dd></div>
         <div><dt>线程 ID</dt><dd>{{ c.tid ? String(c.tid) : '未记录' }}</dd></div>
@@ -314,6 +314,13 @@ async function doDelete() {
         </div>
       </template>
 
+      <div v-if="c.aadHex" class="io-field">
+        <div class="io-field-label">AAD · {{ c.aadTotalBytes }} B · Hex（保留 {{ c.aadHex.length / 2 }} B）</div>
+        <div class="io-data"><pre class="mono">{{ c.aadHex }}</pre></div>
+        <p v-if="c.aadGap || c.aadTruncated || c.aadComplete===false" class="payload-note">AAD 存在缺口或截断，不能把保留前缀当完整认证数据。</p>
+      </div>
+      <p v-if="c.inputScope==='jca-update-chain-before-call' && c.cryptoFamily!=='digest' && c.initializationObserved===false" class="payload-note">未观察到本对象的初始化，Key / IV / 模式信息未确认。</p>
+
       <template v-if="hasInBlock">
         <div class="io-field">
           <div class="io-field-label">{{ inDataLabel }} · {{ bytes(inBytes) }}{{ inRawKind ? ' · ' + inRawKind : '' }}</div>
@@ -324,7 +331,7 @@ async function doDelete() {
               <n-icon size="15" :component="CopyOutline" />
             </n-button>
           </div>
-          <p v-if="c.inputScope==='digest-update-chain-before-call'" class="payload-note" role="note" aria-label="摘要输入链">
+          <p v-if="(c.inputScope==='digest-update-chain-before-call'||c.inputScope==='jca-update-chain-before-call')" class="payload-note" role="note" aria-label="加解密输入链">
             {{ inputInfo.fragment ? '输入片段' : '完整输入' }} · 对象 {{ c.cryptoObjectId }} / 周期 {{ c.cryptoFlowId }} · update {{ c.inputUpdateCount }} 次<br>
             {{ inputInfo.note }}
           </p>
@@ -335,6 +342,9 @@ async function doDelete() {
     </div>
 
     <div v-else class="io-panel">
+      <p v-if="c.inputScope==='jca-update-chain-before-call'" class="payload-note" aria-label="加解密输出链">
+        {{ c.outputComplete && !c.outputTruncated && !c.outputGap ? '完整输出' : '输出片段' }} · 累计 {{ c.outputTotalBytes }} B；已合并 update 与终结调用的输出，保留 {{ (c.outHex?.length || 0) / 2 }} B。
+      </p>
       <template v-if="hasOutput">
         <div class="io-field">
           <div class="io-field-label">{{ outDataLabel }} · {{ bytes(outBytes) }}{{ outRawKind ? ' · ' + outRawKind : '' }}</div>

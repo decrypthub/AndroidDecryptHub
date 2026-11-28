@@ -1,5 +1,17 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28/29 HMAC / AES 与 MessageDigest 统一输入链、全局更新及实注入验收
+
+- 用户明确批准容量从40提高到64。共享 CryptoInputCapture 替换并删除 digest-only 实现，按弱对象身份/周期串联 MessageDigest、Mac、Cipher；真实目录54项（12/11/23，另Signature8），不再截掉后半目录。65项目录及超长选择 fail closed；完整覆盖状态按家族独立代际，缺失/禁用依赖不伪造完整输入。
+- 处理 Mac.doFinal(out,offset) 的 void 输出、数组/直接ByteBuffer/重叠缓冲区、reset/clone/重新init/多周期、流式输出拼接和GCM独立AAD；key/实际IV/模式与当前初始化绑定。输入/输出/AAD各1024B，Key64、IV32，最多128个弱对象；原返回值/异常/位置不变，原方法只执行一次，嵌套重载不双计。java-rich/4 在Host持久化、详情、字节校验/导出与面板保持完整性/截断/缺口；普通/历史/live元数据不暴露AAD原字节。Signature输入链与自定义public覆盖盲区不冒充已修复。
+- 29个真实JDK桥接用例含HmacSHA1/256/512、CBC/CTR/GCM、认证失败、late attach/覆盖代际、输入/输出/AAD截断与对象淘汰；另保留13项MessageDigest回归。128对象实测保留数组395264B≤405504B，Native4KiB富记录/5MiB现有journal编译门禁及完整producer/serializer ASAN检查通过。
+- 全局模块 Agent 原子热更新：02401190… → 8fe88dc87a236d112a479cabe75c871262dd58e10eed40430b90f89306d1f324。同签名同包名的外部QA APK完全不含Agent，编译MainActivity无loadLibrary，也不内嵌CryptoInputCapture；每轮从实际进程memfd backing ELF读取完整文件SHA，确认不是APK自加载或沙盒nReport自报。
+- 相同12个受控平台Provider用例及固定48B输入，由Host独立重算：BASELINE旧模块11个HMAC/AES用例缺失输入/流式输出/AAD（exit1），既有摘要回归仍通过；MODIFIED新版12/12完整（exit0）；执行原四角色 ROLLBACK.sh --jca-chains 恢复995个当前基线源码及旧Agent，部署恢复副本并冷起后同样11项缺失复现（exit1）；重施新版后12/12再次通过（exit0）。回滚副本逐文件SHA等于修改前基线。
+- 最后恢复新版日常Sandbox APK（65824724…，同签名且内含同一新版Agent），12项再通过；36条新版记录从SQLite重开逐字节比对。浏览器真实记录#11861展示HmacSHA256输出缓冲区48B输入→32B输出；#11877展示AES-GCM 48B→64B、Key16B/IV12B/AAD10B、2次update与完整对象/周期说明，输入及输出页均实看截图。
+- 全量Host983/983无跳过、panel275/275、类型检查与Vite构建通过；独立回滚和累计patch重建验收由原四角色继续记账。构建.so/APK和现场数据留在外部证据目录，不进Git。全局loader/Device/Manager/collector/策略/scope字节不变；未重启手机、Zygote（原启动ticks582不变）或Device daemon；只冷起自有沙盒。保留既有人工暂停和原unknown隔离，不将页面“部分采集”谎称全局控制已恢复。未发布Release，不连带推送既有未发布提交。
+- 验收工具纠错保留原始失败：旧session过滤遗漏同一完整Runtime的合法数据别名，改用带完整target校验的设备索引历史读取；Host重启后旧connection离线明确拒绝，重新绑定实测认证连接，没有业务自动failover或旧写重放；完整门禁曾从错误cwd执行，改回daemon目录并准备离线Kotlin/CLI fixture后全过。证据：ADH/_live/input-chain-and-rail-20261128/fix-c7uo7j3r/jca-chains-2ayf8nkb。适用当前专用API35设备与已测平台Provider，不扩展为所有ROM/壳/Provider保证。
+
+
 ## 2026-11-28 全局 Zygisk 载荷更新与真实注入闭环
 
 - 按用户追加指令，把全局模块中的 libadh_agent.so 原子热更新为修复提交 5019d15 的同一构建，SHA256 02401190b89b315df2376113de6928790c040afb8ce0530abea92fd01d435a45。保持现有 2.0.0 版本配对；这是开发载荷热更新，不打 bundle、不刷模块安装器或发布 Release。Zygisk 加载器、Device/Manager、collector、策略与作用域字节不变。
