@@ -8,6 +8,7 @@
 // no target knowledge: the native side resolves the requested Java method, installs its
 // backup Method into one bridge instance, and LSPlant routes calls through that instance.
 #include "java_lsplant.h"
+#include "../bootstrap/runtime_control.h"
 #include "adh_java_hook_bridge_dex.h"
 #include "got.h"
 #include "lsplant.hpp"
@@ -924,6 +925,14 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
                                          int arg_index, const char *arg_value, int capture_stack, int quiet,
                                          int *hook_id_out, char *error, size_t error_size) {
     if (hook_id_out) *hook_id_out = 0;
+    uint64_t runtime_epoch=adh_controller_current_epoch();
+    if(!adh_controller_install_permitted(runtime_epoch)) {
+        set_error(error,error_size,"controller fenced before Java installation");return 0;
+    }
+    struct RuntimeReceipt {
+        uint64_t epoch;int*id;int mechanism;JNIEnv*env;
+        ~RuntimeReceipt(){if(id&&*id>0){char key[32];snprintf(key,sizeof(key),"%d",*id);const char*kind=mechanism==ADH_JAVA_OWNER_CAPTURE?"java-capture":"java-manual";adh_controller_resource(kind,key,epoch);if(!adh_controller_install_permitted(epoch)){int stopped=adh_javahook_set_enabled(env,*id,mechanism,0);adh_controller_resource_done(kind,key,epoch,stopped?2:0);}}}
+    } runtime_receipt{runtime_epoch,hook_id_out,owner,env};
     if (!env || !class_name || !method_name || (owner != ADH_JAVA_OWNER_MANUAL && owner != ADH_JAVA_OWNER_CAPTURE)) {
         set_error(error, error_size, "missing class/method");
         return 0;
@@ -1148,6 +1157,9 @@ extern "C" int adh_javahook_hook_method(JNIEnv *env, const char *cls, const char
         skip, ret, arg, value, stack, quiet, id, error, cap);
 }
 extern "C" int adh_javahook_set_enabled(JNIEnv *env, int id, int owner, int enabled) {
+    char runtime_key[32];snprintf(runtime_key,sizeof(runtime_key),"%d",id);
+    if(!adh_controller_resource_allowed("java-",runtime_key,adh_controller_current_epoch()))return 0;
+    if(enabled&&!adh_controller_install_permitted(adh_controller_current_epoch()))return 0;
     if (!env || id <= 0) return 0;
     int ok = 0;
     pthread_mutex_lock(&g_java_hooks_lock);
@@ -1316,6 +1328,10 @@ extern "C" int adh_javahook_set_crypto_mode(JNIEnv *env, int hook_id, int mode) 
 }
 
 extern "C" int adh_javahook_unhook_id(JNIEnv *env, int hook_id, char *error, size_t error_size) {
+    char runtime_key[32];snprintf(runtime_key,sizeof(runtime_key),"%d",hook_id);
+    if(hook_id==0||!adh_controller_resource_allowed("java-",runtime_key,adh_controller_current_epoch())) {
+        set_error(error,error_size,"exact owned Java hookId required");return 0;
+    }
     if (!env) {
         set_error(error, error_size, "no JavaVM/JNIEnv available");
         return 0;

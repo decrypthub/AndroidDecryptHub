@@ -21,6 +21,8 @@ set(AGENT_SOURCES
     src/capture/capture.c
     src/bootstrap/agent_main.c
     src/bootstrap/agent_cmds.c
+    src/bootstrap/runtime_control.cpp
+    src/bootstrap/runtime_resources.c
     src/bootstrap/early_plan.cpp
     src/bootstrap/util.c
     src/bootstrap/io.c

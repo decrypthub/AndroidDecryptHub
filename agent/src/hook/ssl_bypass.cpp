@@ -2,6 +2,7 @@
 
 #include "java_crypto.h"
 #include "java_lsplant.h"
+#include "../bootstrap/runtime_control.h"
 #include "../runtime/jni.h"
 
 #include <android/log.h>
@@ -193,7 +194,9 @@ static int install_all(JNIEnv *env) {
     return installed;
 }
 
-static void *worker(void *) {
+static void *worker(void *arg) {
+    uint64_t epoch=(uint64_t)(uintptr_t)arg,previous=adh_controller_context_enter(epoch);
+    struct RuntimeWork {uint64_t epoch,previous;~RuntimeWork(){adh_controller_context_leave(previous);adh_controller_async_end(epoch);}} work{epoch,previous};
     // Algorithm hooks, when a session asked for them, run first. Waiting when nobody
     // asked just delays this installer by the full timeout.
     if (adh_java_crypto_started()) {
@@ -205,6 +208,7 @@ static void *worker(void *) {
         return nullptr;
     }
     for (int attempt = 0; attempt < 40; attempt++) {
+        if(!adh_controller_install_permitted(epoch)){__atomic_store_n(&g_finished,1,__ATOMIC_RELEASE);return nullptr;}
         int attached = 0;
         JNIEnv *env = adh_jni_attach(&attached);
         jobject loader = env ? adh_jni_app_class_loader(env) : nullptr;
@@ -232,9 +236,12 @@ extern "C" void adh_ssl_bypass_set_enabled(int on) {
 
 extern "C" void adh_ssl_bypass_arm(void) {
     if (__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) return;
+    uint64_t epoch=adh_controller_current_epoch();
+    if(!adh_controller_async_begin(epoch)){__atomic_store_n(&g_started,0,__ATOMIC_RELEASE);return;}
     pthread_t thread;
-    if (pthread_create(&thread, nullptr, worker, nullptr) == 0) pthread_detach(thread);
+    if (pthread_create(&thread, nullptr, worker, (void*)(uintptr_t)epoch) == 0) pthread_detach(thread);
     else {
+        adh_controller_async_end(epoch);
         __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
         LOGI("ssl bypass thread failed");
     }

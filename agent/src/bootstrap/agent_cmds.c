@@ -34,6 +34,7 @@
 #include "agent_internal.h"
 #include "process_identity.h"
 #include "agent_cmds_internal.h"
+#include "runtime_control.h"
 
 // ---- report + command loop ------------------------------------------------
 
@@ -50,6 +51,55 @@ static const char *ADH_AGENT_OPS[] = {
     "compat_probe", "object_inspect", "object_set", "object_invoke", "art_dexfiles", "list_dir",
     "read_file", "scan_magic", "mem_backend", "search", "frame_echo", "ping", "module_watch", "capture_policy", "capture_methods", "java_capture",
 };
+
+int adh_command_known(const char *op) {
+    for(size_t i=0;i<sizeof(ADH_AGENT_OPS)/sizeof(ADH_AGENT_OPS[0]);i++)
+        if(!strcmp(op,ADH_AGENT_OPS[i]))return 1;
+    return 0;
+}
+static const struct {const char *op,*action;} ADH_CONTROLLED_PURE_ACTIONS[]={
+    {"jni_hook","status"},{"jni_hook","list"},
+    {"jni_onload","status"},{"jni_onload","list"},
+    {"jni_env_hook","status"},{"java_hook","status"},
+    {"native_hook","status"},{"hw_watch","status"},{"hw_watch","hit"},
+    {"stealth","status"},{"module_watch","status"},
+    {"capture_policy","status"},{"capture_methods","status"},{"java_capture","status"}
+};
+/* This is the authoritative purity table, not a client-controlled mode hint.
+ * Everything not listed defaults to an effect, including complex probes and
+ * all background installers. Action bytes are canonicalized before dispatch. */
+int adh_command_mode(const char *op,const char *action,int releases) {
+    if(!adh_command_known(op))return ADH_MODE_UNKNOWN;
+    if(!strcmp(op,"ping")||!strcmp(op,"maps")||!strcmp(op,"read")||
+       !strcmp(op,"list_dir")||!strcmp(op,"read_file"))return ADH_MODE_SAFE_READ;
+    if(!strcmp(op,"capture_drain"))return ADH_MODE_LEGACY_POP;
+    if(!strcmp(op,"java_call_result")||!strcmp(op,"frame_echo"))return ADH_MODE_CONTROLLED_READ;
+    if(!strcmp(op,"qbdi_read")&&!releases)return ADH_MODE_CONTROLLED_READ;
+    for(size_t i=0;i<sizeof(ADH_CONTROLLED_PURE_ACTIONS)/sizeof(ADH_CONTROLLED_PURE_ACTIONS[0]);i++)
+        if(!strcmp(op,ADH_CONTROLLED_PURE_ACTIONS[i].op)&&action&&!strcmp(action,ADH_CONTROLLED_PURE_ACTIONS[i].action))return ADH_MODE_CONTROLLED_READ;
+    return ADH_MODE_EFFECT;
+}
+char *adh_command_controller_manifest(void) {
+    char *out=malloc(6144);if(!out)return NULL;
+    size_t n=(size_t)sprintf(out,"{\"protocol\":\"adh.controller/1\",\"defaultLeaseMs\":60000,\"maxLeaseMs\":120000,\"operationCache\":256,\"effectDefault\":true,\"controlledOps\":[");
+    int first=1;
+    for(size_t i=0;i<sizeof(ADH_AGENT_OPS)/sizeof(ADH_AGENT_OPS[0]);i++) {
+        int mode=adh_command_mode(ADH_AGENT_OPS[i],"",1);
+        if(mode==ADH_MODE_SAFE_READ||mode==ADH_MODE_LEGACY_POP)continue;
+        n+=(size_t)sprintf(out+n,"%s\"%s\"",first?"":",",ADH_AGENT_OPS[i]);first=0;
+    }
+    n+=(size_t)sprintf(out+n,"],\"controlledReadOps\":[\"java_call_result\",\"frame_echo\"],\"controlledReadPredicates\":{\"qbdi_read\":{\"release\":false}},\"controlledReadActions\":{");first=1;
+    for(size_t i=0;i<sizeof(ADH_AGENT_OPS)/sizeof(ADH_AGENT_OPS[0]);i++) {
+        int actions=0;
+        for(size_t j=0;j<sizeof(ADH_CONTROLLED_PURE_ACTIONS)/sizeof(ADH_CONTROLLED_PURE_ACTIONS[0]);j++) {
+            if(strcmp(ADH_AGENT_OPS[i],ADH_CONTROLLED_PURE_ACTIONS[j].op))continue;
+            if(!actions){n+=(size_t)sprintf(out+n,"%s\"%s\":[",first?"":",",ADH_AGENT_OPS[i]);first=0;}
+            n+=(size_t)sprintf(out+n,"%s\"%s\"",actions?",":"",ADH_CONTROLLED_PURE_ACTIONS[j].action);actions++;
+        }
+        if(actions)n+=(size_t)sprintf(out+n,"]");
+    }
+    sprintf(out+n,"},\"brokerIdentity\":\"%s\"}",adh_controller_peer_identity_mode());return out;
+}
 
 static void send_caps(int fd) {
     char ops[1400];
@@ -262,6 +312,7 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
         }
     } else if (strcmp(action, "unhook") == 0) {
         ok = adh_javahook_unhook_id(env, (int)requested_hook_id, error, sizeof(error));
+        if(ok){char key[32];snprintf(key,sizeof(key),"%d",(int)requested_hook_id);adh_controller_resource_done_prefix("java-",key,adh_controller_current_epoch(),2);}
     } else if (strcmp(action, "status") == 0) {
         ok = 1;
     } else {
@@ -492,6 +543,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                                     &new_id, error, sizeof(error));
     } else if (strcmp(action, "unhook") == 0) {
         ok = adh_native_hook_unhook((int)requested_id, hard, error, sizeof(error));
+        if(ok){char key[32];snprintf(key,sizeof(key),"%d",(int)requested_id);adh_controller_resource_done_prefix("native-",key,adh_controller_current_epoch(),2);}
     } else if (strcmp(action, "status") == 0) {
         ok = 1;
     } else {
@@ -921,6 +973,12 @@ static int dispatch_unlocked(int fd, const char *line) {
 }
 
 int adh_command_dispatch(int fd, const char *line, int nonblocking) {
+    if(!nonblocking) {
+        char id[64]="",op[32]="",action[16]="",release[8]="";
+        json_get_str(line,"id",id,sizeof(id));json_get_str(line,"op",op,sizeof(op));
+        json_get_str(line,"action",action,sizeof(action));json_get_str(line,"release",release,sizeof(release));
+        if(!adh_controller_legacy_authorize(fd,id,op,action,!strcmp(release,"true")))return 0;
+    }
     // These two production handlers have per-call buffers/DIR/fds and no shared
     // command state. Never hold the global command lock across local FS syscalls:
     // even O_NONBLOCK cannot cancel a stalled regular-file/page-cache lookup.
@@ -938,6 +996,7 @@ int adh_command_dispatch(int fd, const char *line, int nonblocking) {
 
 // The legacy Host framing and stream termination behavior stay unchanged.
 void command_loop(int fd) {
+    uint64_t legacy_generation=adh_controller_legacy_begin(fd);
     for (;;) {
         unsigned char hdr[5];
         if (read_full(fd, hdr, 5) != 0) break;
@@ -954,6 +1013,7 @@ void command_loop(int fd) {
         free(line);
         if (rc < 0) break;
     }
+    adh_controller_legacy_end(fd,legacy_generation);
 }
 
 // The agent owns the connection and must outlive a host restart: the daemon is restarted on

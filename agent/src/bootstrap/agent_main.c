@@ -78,9 +78,8 @@ static void *agent_thread(void *arg) {
             report(fd);
             adh_commands_unlock();
             command_loop(fd);
-            adh_commands_lock();
-            adh_capture_sender_stop(1);
-            adh_commands_unlock();
+            /* command_loop tears down only its immutable legacy-owner sender.
+             * A late TCP EOF must never stop a Device controller's data path. */
             close(fd);
             LOGI("host daemon connection closed; reconnecting");
             usleep(1000 * 1000);   // give a restarting daemon time to bind before re-dialling

@@ -1,6 +1,7 @@
 // Runtime capture policy, wrappers, bounded buffers, and focused probe commands.
 
 #include "capture.h"
+#include "../bootstrap/runtime_control.h"
 #include "capture_methods.h"
 #include "../bootstrap/agent_internal.h"
 #include "../hook/got.h"
@@ -731,6 +732,7 @@ static pthread_t g_sender_thread;
 static int g_sender_started = 0;
 static int g_sender_stop = 0;
 static int g_sender_fd = -1;
+static unsigned long long g_sender_owner_epoch, g_sender_generation;
 static pthread_mutex_t g_sender_ctl = PTHREAD_MUTEX_INITIALIZER;
 
 static char *build_capture_batch(const struct CapRec *caps, int ncaps,
@@ -859,11 +861,14 @@ static void *capture_sender_thread(void *arg) {
 }
 
 void adh_capture_sender_start(int fd) {
+    if(!adh_controller_legacy_sender_allowed())return;
     adh_capture_sender_stop(0);
     if (fd < 0) return;
     pthread_mutex_lock(&g_sender_ctl);
     g_sender_stop = 0;
     g_sender_fd = fd;
+    g_sender_owner_epoch=adh_controller_current_epoch();
+    g_sender_generation=adh_controller_legacy_generation_current();
     if (pthread_create(&g_sender_thread, NULL, capture_sender_thread, (void *)(intptr_t)fd) == 0) {
         g_sender_started = 1;
     } else {
@@ -896,6 +901,25 @@ void adh_capture_sender_stop(int terminate_io) {
     g_sender_fd = -1;
     g_sender_stop = 0;
     pthread_mutex_unlock(&g_sender_ctl);
+}
+
+void adh_capture_sender_stop_owned(int fd,unsigned long long generation,
+                                  unsigned long long epoch,int terminate_io) {
+    pthread_mutex_lock(&g_sender_ctl);
+    int owned=g_sender_started&&g_sender_fd==fd&&g_sender_generation==generation&&g_sender_owner_epoch==epoch;
+    pthread_mutex_unlock(&g_sender_ctl);
+    /* Only the owner whose connection is being torn down can reach this stop.
+     * No new legacy epoch can start while its old effects remain quarantined. */
+    if(owned)adh_capture_sender_stop(terminate_io);
+}
+
+static void capture_sender_stop_current(int terminate_io) {
+    pthread_mutex_lock(&g_sender_ctl);
+    int fd=g_sender_fd;
+    unsigned long long generation=g_sender_generation,epoch=g_sender_owner_epoch;
+    int owned=epoch==adh_controller_current_epoch();
+    pthread_mutex_unlock(&g_sender_ctl);
+    if(owned)adh_capture_sender_stop_owned(fd,generation,epoch,terminate_io);
 }
 
 // ---- anti-analysis / system-info hooks (module V) — defined here (above capture_start)
@@ -1238,6 +1262,12 @@ static void capture_native_restore(int *results) {
 
 void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, const char *fileModule, const char *sysModule) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
+    if(!adh_controller_install_permitted(adh_controller_current_epoch())) {
+        char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"CONTROLLER_FENCED\"}",idj);send_line(fd,denied);return;
+    }
+    if(!adh_controller_resource_allowed("capture",NULL,adh_controller_current_epoch())) {
+        char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
+    }
     if (g_capture_on) { int previous[17]; capture_native_restore(previous); }
     if (adh_capture_got_pending()) {
         char failed[256]; snprintf(failed, sizeof(failed), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESTORE_INCOMPLETE\",\"pendingSlots\":%u}", idj, adh_capture_got_pending());
@@ -1347,9 +1377,10 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     g_method_results[ADH_CM_PROP_GET] = !capture_method_wanted(ADH_CM_PROP_GET) ? -1 : !g_sys_nmods ? -4 : sg < 0 ? -3 : sg;
     g_method_results[ADH_CM_PROP_READ] = !capture_method_wanted(ADH_CM_PROP_READ) ? -1 : !g_sys_nmods ? -4 : sr < 0 ? -3 : sr;
     g_capture_on = 1;
+    adh_controller_resource("capture","native",adh_controller_current_epoch());
     int fd_type = 0;
     socklen_t fd_type_len = sizeof(fd_type);
-    if (fd >= 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) == 0 && fd_type == SOCK_STREAM)
+    if (adh_controller_legacy_sender_allowed() && fd >= 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) == 0 && fd_type == SOCK_STREAM)
         adh_capture_sender_start(fd);
     char cmj[80], fmj[80], smj[640];
     json_escape(g_crypto_mod, cmj, sizeof(cmj));
@@ -1380,7 +1411,11 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
 // why the tool drains.
 void adh_cmd_capture_stop(int fd, const char *id) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
-    adh_capture_sender_stop(0);
+    if(!adh_controller_resource_allowed("capture",NULL,adh_controller_current_epoch())||
+       !adh_controller_resource_allowed("java-capture",NULL,adh_controller_current_epoch())) {
+        char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_stop\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
+    }
+    capture_sender_stop_current(0);
     int java_pending = 0;
 #ifdef ADH_HAVE_LSPLANT
     java_pending = adh_java_crypto_stop();
@@ -1404,13 +1439,14 @@ void adh_cmd_capture_stop(int fd, const char *id) {
     unsigned pending_slots = adh_capture_got_pending();
     g_capture_on = (pending_slots || java_pending) ? 1 : 0;
     if (!pending_slots) capture_method_results_reset();
+    adh_controller_resource_done("capture","native",adh_controller_current_epoch(),!pending_slots&&!java_pending);
     cap_reset();
     char out[700];
     snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_stop\",\"ok\":%s,\"on\":%s,\"pendingSlots\":%u,\"javaPending\":%d,\"restored\":{\"evp\":%d,\"digest\":%d,\"hmac\":%d,\"digestSign\":%d,\"sslWrite\":%d,\"sslRead\":%d,"
         "\"pkeySign\":%d,\"pkeyVerify\":%d,\"pkeyEncrypt\":%d,\"pkeyDecrypt\":%d,"
         "\"digestSignInit\":%d,\"digestVerifyInit\":%d,\"digestSignFinal\":%d,\"digestVerifyUpdate\":%d,\"digestVerifyFinal\":%d}}\n",
         idj, g_capture_on ? "false" : "true", g_capture_on ? "true" : "false", pending_slots, java_pending, e, dg, hm, ds, w, r, pks, pkv, pke, pkd, dsi, dvi, dsf, dvu, dvf);
-    if (fd >= 0) send_line(fd, out);
+    send_line(fd, out);
     LOGI("capture_stop: restored evp=%d sslw=%d sslr=%d", e, w, r);
 }
 

@@ -1,6 +1,7 @@
 #include "java_crypto.h"
 #include "java_crypto_registry.h"
 #include "java_lsplant.h"
+#include "../bootstrap/runtime_control.h"
 #include "../runtime/jni.h"
 #include <android/log.h>
 #include <pthread.h>
@@ -183,9 +184,13 @@ static uint64_t reconcile(JNIEnv *env) {
 }
 
 static bool kick_locked(void);
-static void *worker(void *) {
+static void *worker(void *arg) {
+    uint64_t epoch=(uint64_t)(uintptr_t)arg;
+    uint64_t previous=adh_controller_context_enter(epoch);
+    struct RuntimeWork {uint64_t epoch,previous;~RuntimeWork(){adh_controller_context_leave(previous);adh_controller_async_end(epoch);}} work{epoch,previous};
     bool ready=false;uint64_t reconciled=0;
     for(int attempt=0;attempt<40;attempt++) {
+        if(!adh_controller_install_permitted(epoch))break;
         int attached=0;JNIEnv *env=adh_jni_attach(&attached);
         jobject loader=env?adh_jni_app_class_loader(env):nullptr;
         if(env&&loader) {
@@ -208,9 +213,12 @@ static void *worker(void *) {
 }
 static bool kick_locked(void) {
     if(g_worker_running)return true;
+    uint64_t epoch=adh_controller_current_epoch();
+    if(!adh_controller_async_begin(epoch)){g_registry.error="CONTROLLER_FENCED";return false;}
     g_worker_running=true;g_started=true;g_registry.error.clear();
     pthread_t thread;
-    if(pthread_create(&thread,nullptr,worker,nullptr)==0){pthread_detach(thread);return true;}
+    if(pthread_create(&thread,nullptr,worker,(void*)(uintptr_t)epoch)==0){pthread_detach(thread);return true;}
+    adh_controller_async_end(epoch);
     g_worker_running=false;g_registry.error="JAVA_WORKER_FAILED";return false;
 }
 

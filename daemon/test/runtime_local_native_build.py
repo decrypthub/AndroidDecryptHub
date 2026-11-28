@@ -40,6 +40,9 @@ struct JNINativeInterface {
 ''')
 src = root / 'agent/src'
 names = ['bootstrap/agent_cmds.c','bootstrap/util.c','bootstrap/io.c','bootstrap/mem.c','bootstrap/mem_read.c','bootstrap/fs.c','capture/capture.c']
+controller = (src/'bootstrap/runtime_control.cpp').exists()
+if controller:
+    names += ['bootstrap/runtime_resources.c', 'bootstrap/runtime_control.cpp']
 local = (src/'bootstrap/runtime_local.c').exists()
 if local:
     names.append('bootstrap/runtime_local.c')
@@ -63,7 +66,8 @@ objects = []
 cc = os.environ.get('CC','cc')
 for i,name in enumerate(names):
     obj = out/f'{i}.o'
-    run([cc,*flags,'-c',str(src/name),'-o',str(obj)],timeout=30)
+    compile_flags = [x for x in flags if x != '-std=c11'] + ['-std=c++20'] if name.endswith('.cpp') else flags
+    run([os.environ.get('CXX','c++') if name.endswith('.cpp') else cc,*compile_flags,'-c',str(src/name),'-o',str(obj)],timeout=30)
     objects.append(str(obj))
 defined = set()
 for obj in objects:
@@ -80,7 +84,12 @@ for name in sorted(missing):
     stub+=f'void {name}(void) {{ fputs("UNEXPECTED fixture dependency {name}\\n",stderr); abort(); }}\n'
 (out/'unexercised.c').write_text(stub)
 exe = out/'fixture'
-run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),str(fixture),str(out/'unexercised.c'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-o',str(exe)],timeout=30)
+if controller:
+    for source,name in [(fixture,'fixture.o'),(out/'unexercised.c','stubs.o')]:
+        run([cc,*flags,'-DADH_TEST_LOCAL_RUNTIME=1','-c',str(source),'-o',str(out/name)],timeout=30)
+    run([os.environ.get('CXX','c++'),str(out/'fixture.o'),str(out/'stubs.o'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-o',str(exe)],timeout=30)
+else:
+    run([cc,*flags,*(['-DADH_TEST_LOCAL_RUNTIME=1'] if local else []),str(fixture),str(out/'unexercised.c'),*objects,'-pthread','-ldl','-Wl,--wrap=pthread_mutex_trylock','-o',str(exe)],timeout=30)
 modes = sys.argv[4:] or ['smoke','reads','denied','targets','reserved','frames','deadline','busy','one-connection','peer','output-limit','host-stall','fs-safety','fs-limits','long-path','identity-main','identity-remote-base','identity-remote-nice','identity-inferred','identity-mismatch','identity-suffix-mismatch','identity-long-process','events-sources','events-overflow','events-busy','events-invalid','events-frame','events-race','events-utf8','events-text','handoff-fast']
 cases = {}
 with tempfile.TemporaryDirectory(prefix='adh-runtime-native-',dir='/tmp') as data:

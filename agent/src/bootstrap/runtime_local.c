@@ -7,6 +7,7 @@
 #include "agent_internal.h"
 #include "agent_cmds_internal.h"
 #include "process_identity.h"
+#include "runtime_control.h"
 #include "../capture/capture.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -34,7 +35,7 @@ static pthread_cond_t g_connection_done;
 static int g_connection_ready;
 static void connection_release(void) {
     pthread_mutex_lock(&g_connection_lock);
-    g_active=0; pthread_cond_broadcast(&g_connection_done);
+    if(g_active>0)g_active--; pthread_cond_broadcast(&g_connection_done);
     pthread_mutex_unlock(&g_connection_lock);
 }
 static int connection_claim(void) {
@@ -47,9 +48,9 @@ static int connection_claim(void) {
     if (until.tv_nsec>=1000000000) { until.tv_sec++; until.tv_nsec-=1000000000; }
     pthread_mutex_lock(&g_connection_lock);
     int error=0;
-    while (g_active && !error) error=pthread_cond_timedwait(&g_connection_done,&g_connection_lock,&until);
-    int claimed=!g_active;
-    if (claimed) g_active=1;
+    while (g_active>=ADH_RUNTIME_LOCAL_MAX_CONNECTIONS && !error) error=pthread_cond_timedwait(&g_connection_done,&g_connection_lock,&until);
+    int claimed=g_active<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS;
+    if (claimed) g_active++;
     pthread_mutex_unlock(&g_connection_lock);
     return claimed?0:-1;
 }
@@ -214,6 +215,12 @@ static int allowed(const char *op) {
     for (size_t i = 0; i < sizeof(READ_OPS)/sizeof(READ_OPS[0]); i++) if (!strcmp(op, READ_OPS[i])) return 1;
     return 0;
 }
+static int controller_op(const char *op) {
+    return !strcmp(op,"controller_acquire")||!strcmp(op,"controller_status")||
+      !strcmp(op,"controller_renew")||!strcmp(op,"controller_revoke")||
+      !strcmp(op,"controller_recover")||!strcmp(op,"operation_get")||
+      !strcmp(op,"controller_dispatch");
+}
 static void error_reply(int fd, const char *id, const char *op, const char *error) {
     char ij[128], oj[128], out[512];
     json_escape(id, ij, sizeof(ij)); json_escape(op, oj, sizeof(oj));
@@ -233,6 +240,73 @@ static size_t compact(char *out, const char *begin, const char *end) {
     }
     return n;
 }
+static int controller_request(int fd,const char *id,const char *op,
+                              struct member *m,size_t n,size_t size) {
+    char principal[129]="",controller[65]="",epoch[21]="",token[65]="";
+    char operation[129]="",seq[21]="",fingerprint[65]="",version[21]="";
+    char cleanup[32]="",disposition[32]="";
+    struct {const char *name;char *out;size_t cap;} fields[]={
+        {"principalId",principal,sizeof(principal)},{"controllerId",controller,sizeof(controller)},
+        {"epoch",epoch,sizeof(epoch)},{"leaseToken",token,sizeof(token)},
+        {"operationId",operation,sizeof(operation)},{"operationSeq",seq,sizeof(seq)},
+        {"intentFingerprint",fingerprint,sizeof(fingerprint)},{"expectedControllerVersion",version,sizeof(version)},
+        {"cleanup",cleanup,sizeof(cleanup)},{"disposition",disposition,sizeof(disposition)}
+    };
+    for(size_t i=0;i<sizeof(fields)/sizeof(fields[0]);i++) {
+        struct value v=find(m,n,fields[i].name);
+        if(v.begin&&!text(v,fields[i].out,fields[i].cap)){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}
+    }
+    struct AdhControllerRequest request={.principal_id=principal,.controller_id=controller,.epoch=epoch,.token=token,
+        .operation_id=operation,.operation_seq=seq,.fingerprint=fingerprint,.expected_version=version,
+        .cleanup=cleanup,.disposition=disposition,.lease_ms=0,.acknowledge=0};
+    struct value lv=find(m,n,"leaseMs"),ack=find(m,n,"acknowledge");
+    if(lv.begin) {
+        size_t len=(size_t)(lv.end-lv.begin);
+        if(!len||len>6||(len>1&&*lv.begin=='0')){error_reply(fd,id,op,"INVALID_LEASE");return 0;}
+        for(const char*p=lv.begin;p<lv.end;p++){if(*p<'0'||*p>'9'){error_reply(fd,id,op,"INVALID_LEASE");return 0;}request.lease_ms=request.lease_ms*10+(unsigned)(*p-'0');}
+    }
+    if(ack.begin){if(ack.end-ack.begin!=4||memcmp(ack.begin,"true",4)){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}request.acknowledge=1;}
+    if(strcmp(op,"controller_dispatch"))return adh_controller_control(fd,id,op,&request),0;
+    struct value command=find(m,n,"command");
+    struct parser p={command.begin,command.end,0};struct member cm[2],args[32];size_t nc=0,na=0;
+    char actual[32]="",action[64]="";
+    if(!command.begin||!object(&p,cm,2,&nc)||p.p!=p.end||nc!=2||
+       !text(find(cm,nc,"op"),actual,sizeof(actual))||!actual[0]){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
+    struct value av=find(cm,nc,"args");p=(struct parser){av.begin,av.end,0};
+    if(!av.begin||!object(&p,args,32,&na)||p.p!=p.end){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
+    static const char *const reserved[]={"t","id","op","target","command","principalId","controllerId","epoch","leaseToken","operationId","operationSeq","intentFingerprint","expectedControllerVersion","leaseMs"};
+    for(size_t i=0;i<na;i++)for(size_t j=0;j<sizeof(reserved)/sizeof(reserved[0]);j++)
+        if(!strcmp(args[i].key,reserved[j])){error_reply(fd,id,op,"RESERVED_ARGUMENT");return 0;}
+    struct value ac=find(args,na,"action"),release=find(args,na,"release");int releases=0;
+    if(ac.begin&&!text(ac,action,sizeof(action))){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
+    if(release.begin) {
+        char rv[8]="";
+        if(release.end-release.begin==4&&!memcmp(release.begin,"true",4))releases=1;
+        else if(release.end-release.begin==5&&!memcmp(release.begin,"false",5))releases=0;
+        else if(text(release,rv,sizeof(rv))&&(!strcmp(rv,"true")||!strcmp(rv,"false")))releases=!strcmp(rv,"true");
+        else{error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
+    }
+    char *canonical=malloc(size+1),*line=malloc(size+256);
+    if(!canonical||!line){free(canonical);free(line);error_reply(fd,id,op,"OOM");return 0;}
+    size_t length=compact(canonical,command.begin,command.end);canonical[length]=0;
+    char ij[128];json_escape(id,ij,sizeof(ij));size_t used=(size_t)sprintf(line,"{\"t\":\"cmd\",\"id\":\"%s\",\"op\":\"%s\"",ij,actual);
+    if(!strcmp(actual,"qbdi_read")&&!release.begin)
+        used+=(size_t)sprintf(line+used,",\"release\":\"false\"");
+    /* The legacy extractor is substring based. Put execution selectors before
+     * arbitrary nested args so nested action/release cannot change purity. */
+    for(int pass=0;pass<2;pass++)for(size_t i=0;i<na;i++) {
+        int selector=!strcmp(args[i].key,"action")||!strcmp(args[i].key,"release");
+        if(selector!=(pass==0))continue;
+        used+=(size_t)sprintf(line+used,",\"%s\":",args[i].key);
+        used+=compact(line+used,args[i].value.begin,args[i].value.end);
+    }
+    line[used++]='}';line[used]=0;
+    int local_fs=!strcmp(actual,"read_file")||!strcmp(actual,"list_dir");
+    if(local_fs)adh_fs_local_scope_begin();
+    adh_controller_dispatch(fd,id,actual,action,releases,canonical,line,&request);
+    if(local_fs)adh_fs_local_scope_end();
+    free(line);free(canonical);return 0;
+}
 static int dispatch_local(int fd, const char *line, size_t size) {
     struct parser p = {line, line + size, 0};
     struct member m[32]; size_t n;
@@ -246,6 +320,7 @@ static int dispatch_local(int fd, const char *line, size_t size) {
         error_reply(fd,id,op,"INVALID_REQUEST"); return -1;
     }
     if (!target_matches(find(m,n,"target"))) { error_reply(fd,id,op,"TARGET_MISMATCH"); return -1; }
+    if(controller_op(op))return controller_request(fd,id,op,m,n,size);
     if (!strcmp(op,"events_read")) {
         char after[21]; struct value limit=find(m,n,"limit");
         if (n!=6 || !text(find(m,n,"afterSeq"),after,sizeof(after)) || !limit.begin ||
@@ -298,21 +373,29 @@ static int read_deadline(int fd, unsigned char *out, size_t n, long long deadlin
     return 0;
 }
 static int hello(int fd) {
-    char pj[1024], processj[1024], ops[256] = "", out[3072];
+    char pj[1024], processj[1024], ops[256] = "", out[8192];
+    char *controller_manifest=adh_command_controller_manifest();
+    if(!controller_manifest)return -1;
     json_escape(g_identity.package,pj,sizeof(pj)); json_escape(g_identity.process,processj,sizeof(processj));
     size_t used = 0;
     for (size_t i = 0; i < sizeof(READ_OPS)/sizeof(READ_OPS[0]); i++)
         used += (size_t)snprintf(ops + used, sizeof(ops) - used, "%s\"%s\"", i ? "," : "", READ_OPS[i]);
     int n = snprintf(out,sizeof(out),
         "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
-        "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u},"
-        "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"}}",
+        "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u,\"maxControlConnections\":4},"
+        "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"},"
+        "\"controller\":%s}",
         pj,processj,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,ops,
-        ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT);
+        ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT,controller_manifest);
+    free(controller_manifest);
     return n > 0 && (size_t)n < sizeof(out) ? send_line(fd,out) : -1;
 }
 static void *serve(void *arg) {
     int fd = (int)(intptr_t)arg;
+    struct ucred peer;socklen_t peer_size=sizeof(peer);
+    if(getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&peer_size)||peer_size!=sizeof(peer)||adh_controller_peer_begin(peer.pid,peer.uid)) {
+        error_reply(fd,"","controller_status","BROKER_IDENTITY_UNAVAILABLE");close(fd);connection_release();return NULL;
+    }
     adh_frame_single_writer_begin(fd,ADH_RUNTIME_LOCAL_MAX_OUT,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
     if (hello(fd) == 0) for (;;) {
         long long deadline = now_ns() + (long long)ADH_RUNTIME_LOCAL_TIMEOUT_MS * 1000000;
@@ -329,6 +412,7 @@ static void *serve(void *arg) {
         if (rc < 0) break;
     }
     adh_frame_single_writer_end();
+    adh_controller_peer_end();
     shutdown(fd,SHUT_RDWR); close(fd);
     connection_release();
     return NULL;

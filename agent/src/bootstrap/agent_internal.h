@@ -53,6 +53,12 @@ void adh_agent_set_endpoint(const char *host, int port);
 int send_all(int fd, const char *s, size_t len);
 int send_frame(int fd, unsigned char type, const char *payload, size_t len);
 int send_line(int fd, const char *s);
+/* Capture one synchronous handler result before acknowledging an effect. No
+ * socket writes and no global Host send lock are used while this sink is set. */
+void adh_frame_capture_begin(int fd, size_t limit);
+int adh_frame_capture_end(char **payload, size_t *length);
+void adh_capture_sender_stop_owned(int fd, unsigned long long generation,
+                                   unsigned long long epoch, int terminate_io);
 void send_oom(int fd, const char *idj, const char *op);
 int read_full(int fd, unsigned char *buf, size_t n);
 // Only for a connection whose entire lifetime has one writer on this thread.

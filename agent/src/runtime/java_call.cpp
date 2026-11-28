@@ -1,6 +1,7 @@
 // ---- active Java method invocation (split from java_enum.cpp) -----------
 
 #include "java_enum_internal.h"
+#include "../bootstrap/runtime_control.h"
 
 // ---- active Java method invocation -----------------------------------------------------
 struct CallArg {
@@ -644,6 +645,7 @@ static long long acall_now_ms() {
 
 namespace {
 struct AsyncCall {
+    uint64_t controller_epoch=0;
     int id = 0;
     int state = 0;                  // 0 running, 1 done, 2 failed
     char *result = nullptr;         // owned JSON from adh_java_call_json
@@ -664,12 +666,17 @@ static void acall_free(AsyncCall *job) {
 
 static void *acall_worker(void *p) {
     AsyncCall *job = (AsyncCall *)p;
+    uint64_t previous=adh_controller_context_enter(job->controller_epoch);
+    struct RuntimeWork {uint64_t epoch,previous;~RuntimeWork(){adh_controller_context_leave(previous);adh_controller_async_end(epoch);}} work{job->controller_epoch,previous};
     char error[512] = {0};
     char *json = nullptr;
     int did_attach = 0;
     JNIEnv *env = adh_jni_attach(&did_attach);
     int ok = 0;
-    if (!env) {
+    if(!adh_controller_install_permitted(job->controller_epoch)) {
+        snprintf(error,sizeof(error),"controller fenced before detached invocation");
+        if(did_attach)adh_jni_detach(did_attach);
+    } else if (!env) {
         snprintf(error, sizeof(error), "no JavaVM");
     } else {
         ok = adh_java_call_json(env, job->cls.c_str(), job->method.c_str(), job->params.c_str(),
@@ -707,6 +714,8 @@ extern "C" int adh_java_call_async_start(const char *class_name, const char *met
         set_error(error, error_size, "out of memory");
         return -1;
     }
+    job->controller_epoch=adh_controller_current_epoch();
+    if(!adh_controller_async_begin(job->controller_epoch)){delete job;set_error(error,error_size,"controller fenced before detached invocation");return -1;}
     job->cls = class_name ? class_name : "";
     job->method = method_name ? method_name : "";
     job->params = params ? params : "";
@@ -720,6 +729,7 @@ extern "C" int adh_java_call_async_start(const char *class_name, const char *met
     int rc = pthread_create(&th, &attr, acall_worker, job);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
+        adh_controller_async_end(job->controller_epoch);
         delete job;
         set_error(error, error_size, "pthread_create failed: %d", rc);
         return -1;

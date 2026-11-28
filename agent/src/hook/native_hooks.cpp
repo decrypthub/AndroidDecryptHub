@@ -2,6 +2,7 @@
 // Spec parsing, event recording and trampolines live in native_hooks_{spec,record,stubs}.cpp.
 
 #include "native_hooks_internal.h"
+#include "../bootstrap/runtime_control.h"
 
  NativeHookContext g_native_hooks[ADH_NATIVE_MAX_HOOKS];
 static pthread_mutex_t g_native_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -213,6 +214,14 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                                         int max_events, int sample_every, int tid_filter, const char *return_address,
                                         int *hook_id_out, char *error, size_t error_size) {
     if (hook_id_out) *hook_id_out = 0;
+    uint64_t owner_epoch=adh_controller_current_epoch();
+    if(!adh_controller_install_permitted(owner_epoch)) {
+        set_error(error,error_size,"controller fenced before native installation");return 0;
+    }
+    struct Receipt {
+        uint64_t epoch;int *id;const char *mode;
+        ~Receipt(){if(id&&*id>0){char key[32],kind[48];snprintf(key,sizeof(key),"%d",*id);snprintf(kind,sizeof(kind),"native-%s",mode&&*mode?mode:"inline");adh_controller_resource(kind,key,epoch);if(!adh_controller_install_permitted(epoch)){char error[512];int stopped=adh_native_hook_unhook(*id,0,error,sizeof(error));adh_controller_resource_done(kind,key,epoch,stopped?2:0);}}}
+    } receipt{owner_epoch,hook_id_out,mode};
     // Effective (clamped) window: installed state and status must report what was really applied.
     const int effective_throttle_ms = clamp_throttle_ms(throttle_ms);
     if (after_spec && after_spec[0] && mode &&
@@ -809,6 +818,10 @@ extern "C" int adh_native_hook_at(uint64_t addr, int *hook_id_out, int *active_o
 }
 
 extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t error_size) {
+    char owner_key[32];snprintf(owner_key,sizeof(owner_key),"%d",hook_id);
+    if(!adh_controller_resource_allowed("native-",owner_key,adh_controller_current_epoch())) {
+        set_error(error,error_size,"native resource belongs to another controller epoch");return 0;
+    }
     pthread_mutex_lock(&g_native_hooks_lock);
     NativeHookContext *ctx = find_hook_locked(hook_id);
     if (!ctx) {
