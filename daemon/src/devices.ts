@@ -92,6 +92,19 @@ export class Devices {
     if(!matches.length)deviceFail('DEVICE_OFFLINE','device has no verified active connection; no ADB fallback was attempted');
     if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select connectionId explicitly; writes never fail over or replay');return matches[0];
   }
+  /** Resolve an already authenticated live handle only. No connect, probing, dispatch or failover. */
+  connectionFor(selector:{deviceId?:string;connectionId?:string;serial?:string}={}):DeviceConnection {
+    if(selector.deviceId!==undefined&&!uuid(selector.deviceId))deviceFail('DEVICE_REQUIRED','select a verified deviceId');
+    if(selector.connectionId!==undefined&&(!selector.connectionId||typeof selector.connectionId!=='string'))deviceFail('INVALID_ARGUMENT','connectionId must be a nonempty string');
+    if(selector.serial!==undefined&&(!selector.serial||typeof selector.serial!=='string'))deviceFail('INVALID_ARGUMENT','serial must be a nonempty string');
+    const matches=[...this.connections.values()].filter(c=>!c.rpc.stream.destroyed&&
+      (selector.deviceId===undefined||c.peer.deviceId===selector.deviceId)&&
+      (selector.connectionId===undefined||c.id===selector.connectionId)&&
+      (selector.serial===undefined||c.serial===selector.serial));
+    if(!matches.length)deviceFail('DEVICE_OFFLINE','selected device connection is not live and authenticated; no fallback was attempted');
+    if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select one authenticated device connection explicitly; no failover');
+    return matches[0];
+  }
   async disconnect(deviceId:string,connectionId?:string){
     const c=this.connection(deviceId,connectionId,true),ctx=executionContext.getStore();checkpoint();const effect=ctx?.dispatched({kind:'device',action:'connection.close'});
     try{const cleanup=await c.close();if(!cleanup.confirmed)throw Error();this.connections.delete(c.id);ctx?.acknowledged(false,effect);return {ok:true,connectionId:c.id,cleanup};}
