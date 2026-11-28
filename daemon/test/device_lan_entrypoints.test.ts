@@ -39,11 +39,14 @@ test('public CLI pairing, MCP LAN recovery and REST revocation share durable rec
     assert.equal((await rest({action:'disconnect',deviceId:usb.deviceId,connectionId:usb.connectionId},resource)).status,200);available=false;
     const work=await rpc('devices',{...await intent(lan,'process.control',{delayMs:500}),budgetMs:50,_operation:meta(resource)});assert.equal(work._operation.state,'unknown');
     const recovered=await rpc('devices',{action:'connect',transport:'lan',deviceId:usb.deviceId,address:'127.0.0.1',port,_operation:meta(resource)});assert.equal(recovered._operation.state,'succeeded');
-    const audit=await rpc('devices',{action:'reconcile',deviceId:usb.deviceId,connectionId:recovered.connectionId,operationIds:[work._operation.id]});assert.equal(audit.replayed,false);assert.equal(audit.reconciled[0].deviceEvidence.state,'succeeded');assert.equal(audit.reconciled[0].hostState,'unknown');
-    const record=await rpc('operations',{action:'get',id:work._operation.id,includeResult:true});assert.equal(record.operation.reconciliations.length,1);assert.equal(record.operation.reconciliations[0].evidence.result.calls,1);
+    const audit=await rpc('devices',{action:'reconcile',deviceId:usb.deviceId,connectionId:recovered.connectionId,operationIds:[work._operation.id]});assert.equal(audit.replayed,false);assert.equal(audit.hostStateUnchanged,true);
+    const evidence=audit.reconciled[0].deviceEvidence;assert.equal(evidence.replayed,false);assert.equal(evidence.notFoundDoesNotProveUnsent,true);
+    assert.deepEqual(evidence.operations.map((row:any)=>row.operationId),engine.deviceSubOperations(work._operation.id,usb.deviceId),'reconcile only the recorded direct/child Device ids, never a guessed parent-dN');assert.equal(evidence.operations.length,1);assert.equal(evidence.operations[0].state,'succeeded');assert.equal(audit.reconciled[0].hostState,'unknown');
+    const record=await rpc('operations',{action:'get',id:work._operation.id,includeResult:true});assert.equal(record.operation.state,'unknown');assert.equal(record.operation.reconciliations.length,1);assert.equal(record.operation.reconciliations[0].evidence.operations[0].result.calls,1,'read-only reconciliation did not execute the timed-out side effect again');
     assert.equal((await rpc('runtime_diagnostics',{deviceId:usb.deviceId,transport:'lan',session:'unverified-legacy'})).code,'UNSUPPORTED_DEVICE_ROUTING');
     assert.equal((await (await fetch(base+'/api/agents?deviceId='+usb.deviceId)).json() as any).code,'UNSUPPORTED_DEVICE_ROUTING');
-    const mismatch=await rpc('devices',{action:'reconcile',deviceId:'00000000-0000-4000-8000-000000000009',operationIds:[work._operation.id]});assert.equal(mismatch.code,'TARGET_CHANGED');
+    const mismatch=await rpc('devices',{action:'reconcile',deviceId:'00000000-0000-4000-8000-000000000009',operationIds:[work._operation.id]});assert.equal(mismatch.code,'RECONCILIATION_UNAVAILABLE','an unrecorded Device child mapping must not be guessed');
+    assert.equal(engine.getOperation(work._operation.id).state,'unknown');assert.equal(engine.getOperation(work._operation.id).reconciliations.length,1,'foreign-device query attaches no substituted evidence');
     await rpc('operations',{action:'resolve',resource,acknowledge:true,_operation:meta(resource)},true);
     await rpc('operations',{action:'takeover',resource,_operation:meta(resource)},true);
     const blocked=await rpc('devices',{...await intent(recovered,'host.set',{endpoint:'192.0.2.2:8761'}),_operation:meta(resource)});assert.equal(blocked.code,'CONTROL_HELD');

@@ -30,9 +30,9 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
   let peer:any,target:any,withoutEvents:any,resource:string;
   const call=(method:string,params:any,connectionId=peer.connectionId)=>({action:'call',deviceId:peer.deviceId,connectionId,method,params});
   const eventArgs=(afterSeq:any='0',limit:any=1,eventTarget=target,connectionId=peer.connectionId)=>call('agent.events.read',{target:eventTarget,afterSeq,limit},connectionId);
-  const intent=async(method:string,params:any)=>{
-    const state=(await rpc('devices',call('device.state',{}))).body.result;
-    return {...call(method,params),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(resource)};
+  const intent=async(method:string,params:any,connectionId=peer.connectionId)=>{
+    const state=(await rpc('devices',call('device.state',{},connectionId))).body.result;
+    return {...call(method,params,connectionId),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(resource)};
   };
   const scopeChange=async(add:boolean)=>{
     const scope=(await rpc('devices',call('scope.get',{}))).body.result;
@@ -99,7 +99,10 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
       assert.equal((await rpc('devices',{action:'pair',deviceId:peer.deviceId,connectionId:peer.connectionId,bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,permissions:['read'],_operation:meta(resource)})).body._operation.state,'succeeded');
       const lan=(await rpc('devices',{action:'connect',transport:'lan',deviceId:peer.deviceId,address:'127.0.0.1',port:configured.result.result.port,_operation:meta(resource)})).body;assert.equal(lan._operation.state,'succeeded');
       const read=(await rpc('devices',eventArgs('0',1,target,lan.connectionId))).body;assert.equal(read.ok,true);assert.equal(read.result.response.records[0].seq,'1');
-      assert.equal((await rpc('devices',call('agent.request.write',{target,op:'events_read',args:{}},lan.connectionId))).body.code,'UNSUPPORTED_METHOD');assert.equal(adb.commands.length,adbAfterConnect);
+      assert.equal((await rpc('devices',call('agent.request.write',{target,op:'events_read',args:{}},lan.connectionId))).body.code,'CONTROL_REQUIRED');
+      const write=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
+      assert.equal(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.methods['agent.request.write'],undefined,'M1 event fixture does not advertise controller writes');
+      assert.equal(write.code,'CAPABILITY_UNSUPPORTED');assert.equal(write._operation.state,'failed');assert.equal(write._operation.mayHaveExecuted,false);assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;
     const schema=tools.result.tools.find((row:any)=>row.name==='devices').inputSchema;

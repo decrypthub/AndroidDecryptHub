@@ -60,7 +60,9 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       for(const patch of [{deviceId:'00000000-0000-4000-8000-000000000099'},{bootId:'00000000-0000-4000-8000-000000000099'}])assert.equal((await rpc('devices',call('agent.request.read',{...read,target:{...target,...patch}}))).body.code,'TARGET_CHANGED');
       for(const key of ['t','id','op','target'])assert.equal((await rpc('devices',call('agent.request.read',{...read,args:{[key]:'override'}}))).body.code,'INVALID_ARGUMENT');
       for(const op of ['write','capture_drain','compat_probe','got_enum','search','scan_magic','art_dexfiles','events_read'])assert.equal((await rpc('devices',call('agent.request.read',{...read,op}))).body.code,'UNSUPPORTED_AGENT_OPERATION');
-      assert.equal((await rpc('devices',call('agent.request.write',read))).body.code,'UNSUPPORTED_METHOD');
+      assert.equal((await rpc('devices',call('agent.request.write',read))).body.code,'CONTROL_REQUIRED','Host now knows M2 and requires write CAS even when the selected M1 Agent cannot write');
+      const unsupported=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}}))).body;
+      assert.equal(unsupported.code,'CAPABILITY_UNSUPPORTED');assert.equal(unsupported._operation.state,'failed');assert.equal(unsupported._operation.mayHaveExecuted,false,'versioned M2 intent still cannot reach an M1-only peer');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     await t.test('published CLI call, persistent run and stdio MCP proxy consume the same runtime result',async cliTest=>{
@@ -98,7 +100,10 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       const lan=(await rpc('devices',{action:'connect',transport:'lan',deviceId:peer.deviceId,address:'127.0.0.1',port:configured.result.result.port,_operation:meta(resource)})).body;assert.equal(lan._operation.state,'succeeded');
       const ping=(await rpc('devices',call('agent.request.read',read,lan.connectionId))).body;assert.equal(ping.result.response.ok,true);
       const denied=(await rpc('devices',await intent('host.set',{endpoint:'192.0.2.1:1234'},lan.connectionId))).body;assert.equal(denied.code,'PERMISSION_DENIED');assert.equal(denied._operation.state,'failed');
-      assert.equal((await rpc('devices',call('agent.request.write',read,lan.connectionId))).body.code,'UNSUPPORTED_METHOD');
+      assert.equal((await rpc('devices',call('agent.request.write',read,lan.connectionId))).body.code,'CONTROL_REQUIRED');
+      const runtimeWrite=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
+      assert.equal(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.methods['agent.request.write'],undefined,'this selected Agent is M1-only even though the Host now understands M2');
+      assert.equal(runtimeWrite.code,'CAPABILITY_UNSUPPORTED');assert.equal(runtimeWrite._operation.state,'failed');assert.equal(runtimeWrite._operation.mayHaveExecuted,false,'read-only LAN cannot dispatch a versioned controller effect; host.set above independently proves grant denial');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;
