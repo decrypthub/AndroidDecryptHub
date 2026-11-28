@@ -2,6 +2,7 @@
 // 三层失败原因完全不同（手机没插 / 手机侧 device daemon 没起 / 目标 App 没重开），
 // 面板必须能分别说清楚，不能把「设备域连不上」显示成「设备离线」。
 import { AGENT_PORT } from './config.ts';
+import {legacyDeviceCompatibility} from './legacy_device.ts';
 import { adbExec } from './adb_wire.ts';
 import { connectDevice,deviceSerial } from './device_bridge.ts';
 import {usbAgentRoutes} from './usb_agent_routes.ts';
@@ -21,6 +22,8 @@ export function isNetTarget(value: string): boolean {
 export interface AgentView { online: boolean; pid: number; sessionId: string; connectedAt: number }
 
 export interface ReconnectDeps {
+  /** Trusted explicit opt-in for the old Agent reverse/re-dial lifecycle; never a JSON claim. */
+  legacyCompatibility?: boolean;
   adb: (args: string[], opts?: { timeout?: number }) => Promise<{ stdout: string; stderr: string }>;
   connectDomain: (serial: string) => Promise<{ deviceId?: string }>;
   addReverse: (serial: string, port: number) => Promise<void>;
@@ -135,7 +138,8 @@ export async function reconnectDevice(serialRaw: string, deps: ReconnectDeps = d
     return { ...result, code: 'SERIAL_REQUIRED', error: '需要一个设备串号或网络地址' };
   }
 
-  const observed = deps.observed();
+  const legacy = legacyDeviceCompatibility(deps.legacyCompatibility);
+  const observed = legacy ? deps.observed() : null;
   const isObserved = !!observed && observed.serial === serial;
 
   let rows;
@@ -181,11 +185,15 @@ export async function reconnectDevice(serialRaw: string, deps: ReconnectDeps = d
     } as ReconnectResult;
   }
 
-  try {
-    result.reverse = await ensureReverse(serial, deps);
-  } catch (error) {
-    result.reverse = 'skipped';
-    result.warnings.push(`reverse 隧道没补上：${(error as Error).message}`);
+  // Explicit ADB network enrollment is still a transport adapter in platform mode. It must
+  // not also create a tunnel for the disabled legacy Agent TCP listener or drop its streams.
+  if (legacy) {
+    try {
+      result.reverse = await ensureReverse(serial, deps);
+    } catch (error) {
+      result.reverse = 'skipped';
+      result.warnings.push(`reverse 隧道没补上：${(error as Error).message}`);
+    }
   }
 
   let domainOk = false;

@@ -46,6 +46,7 @@ function harness(opts: HarnessOptions = {}) {
   const script = [...(opts.agentScript ?? [])];
   const calls = { addReverse: 0, dropAgent: 0, connectDomain: 0 };
   const deps: ReconnectDeps = {
+    legacyCompatibility: true, // These original cases describe the explicitly retained legacy path.
     adb: fakeAdb(state),
     connectDomain: async (serial) => {
       calls.connectDomain++;
@@ -72,6 +73,28 @@ test('网络串号只认 host:port', () => {
   assert.equal(isNetTarget('192.168.1.50'), false);
   assert.equal(isNetTarget('192.168.1.50:0'), false);
   assert.equal(isNetTarget('192.168.1.50:70000'), false);
+});
+
+test('default platform network enrollment never creates legacy reverse mappings or drops an old Agent stream',async()=>{
+  const old=process.env.ADH_LEGACY_DEVICE_COMPAT;delete process.env.ADH_LEGACY_DEVICE_COMPAT;
+  const h=harness({rows:'',reverse:'',observed:{serial:'192.168.1.50:5555',pkg:'com.adh.fixture'}});
+  try{
+    const result=await connectNetDevice('192.168.1.50:5555',{...h.deps,legacyCompatibility:false});
+    assert.equal(result.ok,true);assert.equal(result.rpc,true);assert.equal(result.reverse,'skipped');
+    assert.equal(h.calls.addReverse,0);assert.equal(h.calls.dropAgent,0);assert.equal(h.calls.connectDomain,1);
+    assert.equal(h.state.seen.some(c=>c.includes('reverse')),false);assert.equal(result.agent,undefined);
+  }finally{if(old===undefined)delete process.env.ADH_LEGACY_DEVICE_COMPAT;else process.env.ADH_LEGACY_DEVICE_COMPAT=old;}
+});
+
+test('default enrollment reports Device authentication failure without a legacy tunnel or Agent fallback',async()=>{
+  const old=process.env.ADH_LEGACY_DEVICE_COMPAT;delete process.env.ADH_LEGACY_DEVICE_COMPAT;
+  const h=harness({reverse:'',domain:'fail',observed:{serial:'aa165071',pkg:'com.adh.fixture'}});
+  try{
+    const result=await reconnectDevice('aa165071',{...h.deps,legacyCompatibility:false});
+    assert.equal(result.ok,false);assert.equal(result.code,'DOMAIN_UNAVAILABLE');assert.equal(result.reverse,'skipped');
+    assert.equal(h.calls.addReverse,0);assert.equal(h.calls.dropAgent,0);assert.equal(h.calls.connectDomain,1);
+    assert.equal(h.state.seen.some(c=>c.includes('reverse')),false);
+  }finally{if(old===undefined)delete process.env.ADH_LEGACY_DEVICE_COMPAT;else process.env.ADH_LEGACY_DEVICE_COMPAT=old;}
 });
 
 test('设备不在花名册：USB 报 DEVICE_ABSENT，网络串号先 adb connect', async () => {
