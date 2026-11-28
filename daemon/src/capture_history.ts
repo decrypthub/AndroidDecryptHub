@@ -29,7 +29,7 @@ export class CaptureHistory {
    const search=[c.algo,c.op,c.func,c.javaTarget,c.captureMethodId,c.path,c.preview].filter(Boolean).join(' ').toLowerCase();insert.run(c.id,key,String(c.category??''),Number(c.ts)||0,displayId,search,JSON.stringify({...c,displayId,captureGeneration}));committed.push({record,displayId,captureGeneration});
   }for(const [key,s]of scopes)this.statement('UPDATE history_scopes SET next_display=? WHERE scope=?').run(s.next_display,key);this.statement("UPDATE history_meta SET value=? WHERE key='high_water'").run(high);this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}
   // Do not advertise durable display numbers to callers when the transaction rolled back.
-  for(const c of committed){c.record.displayId=c.displayId;c.record.captureGeneration=c.captureGeneration;}return records;
+  for(const c of committed)Object.assign(c.record,{displayId:c.displayId,captureGeneration:c.captureGeneration});return records;
  }
  page(q:HistoryQuery){
   const scope=this.scope(q.serial,q.package,q.kind),where=['scope=?'],args:any[]=[scope.scope];
