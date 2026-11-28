@@ -67,7 +67,10 @@ export function deviceRpcLive(serial:string):boolean{return !!connecting.get(ser
 export async function dropDevice(serial:string):Promise<boolean>{
   const devices=await registry();let c:DeviceConnection;
   try{c=devices.connectionFor({serial});}catch(error){if((error as any).code==='DEVICE_OFFLINE')return false;throw error;}
-  await devices.disconnect(c.peer.deviceId,c.id);known.delete(serial);return true;
+  await devices.disconnect(c.peer.deviceId,c.id);
+  // A concurrent explicit reconnect may already have installed a new generation.
+  // Completing the old close must not erase that replacement's live cache.
+  if(known.get(serial)===c)known.delete(serial);return true;
 }
 export async function deviceRpc(serial:string):Promise<DeviceConnection|null>{
   try{return await requireDeviceConnection(serial);}catch(error){if(legacyDeviceCompatibility())return null;throw error;}
