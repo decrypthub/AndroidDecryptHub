@@ -1,0 +1,231 @@
+{
+  "contract": "adh.platform.m234/1",
+  "frozen": true,
+  "scope": "M2/M3/M4 successor to accepted M1/M1E; same target repositories, default old builds remain explicit legacy, final new candidate enables platform only after gates",
+  "runtime": {
+    "baseProtocol": "adh.runtime/1",
+    "buildFlags": {
+      "local": "ADH_AGENT_LOCAL_RUNTIME",
+      "controller": "ADH_AGENT_CONTROL_LEASE",
+      "defaults": "controller OFF initially; requires local ON; root switches official new-candidate build path only after gates, no silent mixed deployment"
+    },
+    "readOps": [
+      "ping",
+      "maps",
+      "read",
+      "list_dir",
+      "read_file"
+    ],
+    "exclusiveOps": [
+      "write",
+      "jni_hook",
+      "jni_onload",
+      "jni_env_hook",
+      "java_hook",
+      "java_enum",
+      "java_call",
+      "java_call_result",
+      "hw_watch",
+      "native_hook",
+      "native_call",
+      "got_enum",
+      "stealth",
+      "javahook_probe",
+      "gothook_selftest",
+      "capture_start",
+      "capture_stop",
+      "trigger",
+      "load_so",
+      "file_probe",
+      "qbdi_trace",
+      "qbdi_read",
+      "compat_probe",
+      "object_inspect",
+      "object_set",
+      "object_invoke",
+      "art_dexfiles",
+      "scan_magic",
+      "mem_backend",
+      "search",
+      "frame_echo",
+      "module_watch",
+      "capture_policy",
+      "capture_methods",
+      "java_capture"
+    ],
+    "retiredForPlatform": [
+      "capture_drain"
+    ],
+    "legacyFence": "When controller flag ON all legacy TCP exclusive/POP/control requests are denied before handler; JSON fields cannot install trusted TLS/controller context. New Host writes must use authenticated Device gateway. Reads may remain explicitly legacy read view; no write or POP fallback.",
+    "helloControl": {
+      "protocol": "adh.control/1",
+      "scope": "one-exclusive-controller-per-Agent-instance",
+      "minTtlMs": 1000,
+      "maxTtlMs": 60000,
+      "replay": "strict-monotonic-writeSeq",
+      "writeOps": [
+        "write",
+        "jni_hook",
+        "jni_onload",
+        "jni_env_hook",
+        "java_hook",
+        "java_enum",
+        "java_call",
+        "java_call_result",
+        "hw_watch",
+        "native_hook",
+        "native_call",
+        "got_enum",
+        "stealth",
+        "javahook_probe",
+        "gothook_selftest",
+        "capture_start",
+        "capture_stop",
+        "trigger",
+        "load_so",
+        "file_probe",
+        "qbdi_trace",
+        "qbdi_read",
+        "compat_probe",
+        "object_inspect",
+        "object_set",
+        "object_invoke",
+        "art_dexfiles",
+        "scan_magic",
+        "mem_backend",
+        "search",
+        "frame_echo",
+        "module_watch",
+        "capture_policy",
+        "capture_methods",
+        "java_capture"
+      ]
+    },
+    "leaseFields": {
+      "ownerId": "64 lowercase hex, injected by authenticated Device session only; never params/meta.actor",
+      "leaseId": "random unguessable 32bytes hex; never public status/log field",
+      "leaseEpoch": "uint64 decimal string, monotonically increasing per Agent instance",
+      "writeSeq": "uint64 decimal string >=1; strictly increases, reserved before handler execution; repeated/out-of-order never executes",
+      "ttlMs": "integer1000..60000"
+    },
+    "controlOps": [
+      "controller_acquire",
+      "controller_renew",
+      "controller_status",
+      "controller_release"
+    ],
+    "writeOp": "request_write",
+    "writeWire": "existing cmd/id frame; op=request_write, ownerId,leaseId,leaseEpoch,writeSeq,command={op:exclusiveOp,args:object}; all reserved fields rejected in args",
+    "lifecycle": [
+      "Lease is Agent state, not per short-lived local Agent socket.",
+      "Recheck authority under shared command lock; active handler pins lease so expiration/disconnect cannot hand control to another owner mid-execution.",
+      "No automatic stop/reset on lease timeout. Expired lease fences new writes; active owned effects prevent another owner acquiring.",
+      "A still-retained same-owner token may renew only if no other epoch/current owner replaced it; Device UNKNOWN quarantine still applies.",
+      "Release does not erase unknown receipts. It requires no in-flight work and no active owned effects; otherwise CLEANUP_REQUIRED with non-secret handle/state detail. Caller explicitly stops/unhooks its effects first.",
+      "Native retired allocations may remain; effectsRestored and resourcesReclaimed are different. Never claim byte restore/free when backend only soft-disables.",
+      "Native/Java/JNI/watch/trace persistent handles tagged owner+epoch at real backend creation; cross-owner and bootstrap/foreign handle remove/change denied, including global/batch actions.",
+      "Global capture/Java policy commands allowed only as exclusive controller operations; their active state must be explicitly neutralized before handoff. No multi-controller fiction.",
+      "Local capture_start must not set shared legacy sender to ephemeral local fd; platform event source independent of legacy sender.",
+      "One-shot memory/invoke/load effects are reported non-reversible but are not silently undone; handler completion is separate from resource cleanup.",
+      "Unimplementable/unsafe sub-action must fail explicitly and stay in migration matrix, never advertised as proven."
+    ]
+  },
+  "device": {
+    "readMethods": [
+      "agent.routes",
+      "agent.request.read",
+      "agent.events.read",
+      "agent.controller.status",
+      "agent.bulk.read"
+    ],
+    "writeMethods": [
+      "agent.controller.acquire",
+      "agent.controller.renew",
+      "agent.controller.release",
+      "agent.request.write"
+    ],
+    "params": {
+      "agent.controller.acquire": [
+        "target",
+        "ttlMs"
+      ],
+      "agent.controller.renew": [
+        "target",
+        "leaseId",
+        "leaseEpoch",
+        "ttlMs"
+      ],
+      "agent.controller.status": [
+        "target",
+        "leaseId?",
+        "leaseEpoch?"
+      ],
+      "agent.controller.release": [
+        "target",
+        "leaseId",
+        "leaseEpoch"
+      ],
+      "agent.request.write": [
+        "target",
+        "leaseId",
+        "leaseEpoch",
+        "writeSeq",
+        "op",
+        "args"
+      ],
+      "agent.bulk.read": [
+        "target",
+        "op",
+        "args",
+        "leaseId?",
+        "leaseEpoch?"
+      ]
+    },
+    "target": "unchanged complete M1 target; before/after proc, scope, package attribution, socket peer, boot, Agent instance all remain required",
+    "authenticatedOwner": "SHA256 authenticated principal + server-created DeviceRpcSession id; USB/root SDK same access token does NOT mean same owner; LAN from verified client/grant; never clientNonce, caller owner string or meta.actor. Reconnect is a new stream owner, not automatic recovery.",
+    "ledger": "M2 writes same durable DeviceOperations CAS/operationId/unknown pipeline; bind principal+server owner into fingerprint and receipt. Another owner cannot use operations.get/reconcile to retrieve lease secrets or result. No re-dispatch on timeout.",
+    "releaseQuarantine": "Only narrowly authenticated exact-lease authority reduction may bypass UNKNOWN to release already-inactive control; cannot clear/reconcile original unknown, cannot clean other resources, runtime still denies busy/dirty.",
+    "sdk": "TrustedLocalDeviceClient exposes same methods/meta, keeps authenticated stream for lease lifetime; no PC dependence, no arbitrary-App authorization widening.",
+    "manager": "Keep existing thin UI. Migrate process control to common snapshot/expectedProcesses/CAS path rather than Binder legacy.process bypass. Preserve old AIDL transaction numbering; no phoneAI or professional analysis UI."
+  },
+  "data": {
+    "protocol": "adh.data/1",
+    "socket": "adh.runtime.data.<pid>.<starttimeTicks>",
+    "hello": "runtimeDataHello; same exact process identity and Agent instance as control",
+    "rootPeerProof": "same peer PID/UID checks as control, max2 active data clients, bounded frames/time, no command-handler global lock for event snapshots",
+    "events": "reuse adh.events/1 shape/uint64 strings/nonconsuming cursor; existing CapRec/JCapRec/producer serializers only, no duplicate algorithm analysis; controller-enabled capacity64,maxPage8 (old M1E capacity16 preserved for controlOFF); all overwrite/busy gaps explicit",
+    "bulkOps": [
+      "read",
+      "read_file",
+      "qbdi_read"
+    ],
+    "bulk": "bounded chunks <=64KiB raw per request (existing lower bound wins), offset/index/source identity explicit; no unlimited MCP JSON. trace read nonconsuming, exact traceId+offset and current owner/epoch lease proof, no release action on data channel. read_file keeps M1 inode/type/filesystem safeguards.",
+    "trace": "One current backend trace belongs to creating owner+epoch; never free/overwrite another live trace; release only explicit owned write action; passive data pages have no POP side effects.",
+    "persistence": "Agent/Device has NO analysis DB. Host/caller durable spool keyed exact full target+consumer, persist page/record first then advance cursor atomically; reconnect/restart resumes only same target/Agent instance; explicit gap/partial/unknown failure. Preserve all original fields and old history."
+  },
+  "host": {
+    "actions": [
+      "runtime_bind",
+      "runtime_unbind",
+      "runtime_controller",
+      "runtime_poll"
+    ],
+    "runtime_bind": "existing devices tool action; deviceId+connectionId+full observed target; revalidate via agent.routes; create/update explicit runtime-bound AgentSession, no fake Agent socket/source. Do not infer target from same pid/serial or current UI choice.",
+    "runtime_controller": "explicit acquire/renew/release for bound sid via same Devices.call, bind secret authority internally, do not publish in session/status. No ordinary write replay or unannounced takeover.",
+    "runtime_poll": "bounded explicit event/bulk ingestion for bound session/consumer, same state store/crypto/network/history implementation; background read polling allowed only explicitly bound valid session.",
+    "sendCmd": "single shared service entry routes runtime-bound sessions through authenticated Device path and appropriate read/exclusive/data methods. Missing control or extension fails explicitly. Old sessions remain explicit legacy compatibility, new owner-fenced runtime never write/POP fallback.",
+    "operations": "Adapt operation_host resource mapping for runtime-bound session to exact device resource, retaining Host CAS/epoch/operator guards; never bypass context mismatch.",
+    "autoarm": "No legacy capture/POP/auto-arm before platform caps negotiated or on owner-fenced Agent. Legitimate controller commands must be explicit authorized actions.",
+    "migration": "Inventory all actual legacy op families and all shared sendCmd consumers. Existing Hook/trace/dump/recipes/MCP/REST reuse same executor; retirement of capture_drain replaced by nonconsuming event ingest, not advertised as still safe. CLI stays existing Python stdio MCP proxy unless actual gap demands change."
+  },
+  "acceptance": [
+    "Same real Hook operation via no-PC local SDK and PC CLI using same Device implementation; same actual event readable by two cursors.",
+    "Agent rejects old TCP write and forged JSON authority; cross-owner ids and bootstrap resources not removable.",
+    "Lease expiry/inflight, UNKNOWN/no replay, same opId other owner, connection change, stale boot/PID/instance, scope revoked, invalid args/frame/UTF8 all concrete negative signals.",
+    "Global capture sender not stolen; legacy POP not used by platform ingestion; Host durable data/checkpoint crash order and lost intervals visible.",
+    "Native GOT exact unhook, trace ownership/non-consuming pages/release, Java/preset current functionality representative tests; do not restore retired Native crypto.",
+    "Physical only dedicated own fixture/isolation, preserve8088 uptime/oldDemo PID/scope/reverse/boot and original generated HTML.",
+    "Default legacy and platform-enabled NDK/Android builds both tested; root owns actual deployment and compiled APK-vs-mapped ELF provenance.",
+    "Context-none independent consumer review, fix real blockers, different final reviewer; same original four roles baseline/modified/rollback/reapply, source original bytes and protections verified."
+  ]
+}
