@@ -17,6 +17,8 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { memoryMaps, memoryRead, memoryDump, dumpDownloadUrl } from '../api';
 import type { MapsRegion, MapsStats } from '../api';
 import { fmtSize } from '../capview';
+import { NPagination, NAlert } from 'naive-ui';
+import { SearchOutline, RefreshOutline, CloseOutline } from '@vicons/ionicons5';
 
 const props = defineProps<{ session: string }>();
 
@@ -362,239 +364,89 @@ const EMPTY_HINT = computed(() => {
 
 <template>
   <div class="mempane">
-    <div class="mem-toolbar">
-      <input v-model="q" class="mem-input mono" type="search" aria-label="筛选路径或定位地址"
-        placeholder="路径关键字；输入 0x… 地址定位所在段">
-      <select v-model="sort" class="mem-select" aria-label="排序">
-        <option value="addr">按地址排</option>
-        <option value="size">按大小排</option>
-      </select>
-      <select v-model.number="minSize" class="mem-select" aria-label="最小大小">
-        <option :value="0">不限大小</option>
-        <option :value="4096">≥ 4K</option>
-        <option :value="65536">≥ 64K</option>
-        <option :value="1048576">≥ 1M</option>
-        <option :value="16777216">≥ 16M</option>
-      </select>
-      <button type="button" class="mem-refresh" :disabled="loading" @click="load()">{{ loading ? '读取中…' : '刷新' }}</button>
-    </div>
-
-    <div class="mem-chips" role="group" aria-label="按类别筛选">
-      <button type="button" :aria-pressed="mode === 'all'" @click="mode = 'all'">全部 <b>{{ counts.all }}</b></button>
-      <button type="button" :aria-pressed="mode === 'exec'" @click="mode = 'exec'">可执行 <b>{{ counts.exec }}</b></button>
-      <button type="button" :aria-pressed="mode === 'anon'" @click="mode = 'anon'">匿名 <b>{{ counts.anon }}</b></button>
-      <button type="button" class="hot" :aria-pressed="mode === 'anonExec'" @click="mode = 'anonExec'"
-        title="没有文件背衬且可执行：解压后的载荷、VMP 解释器通常在这里">
-        匿名可执行 <b>{{ counts.anonExec }}</b>
-      </button>
-      <button type="button" :class="{ fresh: counts.new > 0 }" :aria-pressed="mode === 'new'"
-        :title="hasBaseline ? `与上次加载相比新增 ${diff?.added ?? 0} 段、消失 ${diff?.gone ?? 0} 段` : '还没有基线：点一次刷新后再刷新一次即可对比'"
-        :disabled="!hasBaseline" @click="mode = 'new'">
-        {{ hasBaseline ? '新增' : '对比' }} <b>{{ hasBaseline ? counts.new : '—' }}</b>
-      </button>
-      <span class="mem-meta">{{ fmtBig(stats?.mappedBytes ?? 0) }}<template v-if="stats"> · 可写可执行 {{ stats.writableExecutable }}</template> · 读取 {{ loadLabel }}<template v-if="truncated"> · 应答被截断</template></span>
-    </div>
-
-    <div v-if="error" class="dump-callout">{{ error }}</div>
-
-    <div class="mem-main">
-      <div class="mem-left">
-        <div class="mem-pager" role="group" aria-label="内存映射分页">
-          <span class="muted">共 {{ filtered.length }} 段<template v-if="filtered.length !== regions.length"> / {{ regions.length }}</template></span>
-          <span class="mem-pager-nav">
-            <button type="button" :disabled="page <= 1" aria-label="第一页" @click="page = 1">«</button>
-            <button type="button" :disabled="page <= 1" aria-label="上一页" @click="page--">‹</button>
-            <span class="mono">{{ page }} / {{ pageCount }}</span>
-            <button type="button" :disabled="page >= pageCount" aria-label="下一页" @click="page++">›</button>
-            <button type="button" :disabled="page >= pageCount" aria-label="最后一页" @click="page = pageCount">»</button>
-          </span>
-          <select v-model.number="pageSize" class="mem-select" aria-label="每页条数">
-            <option :value="50">50 行</option>
-            <option :value="100">100 行</option>
-            <option :value="200">200 行</option>
-          </select>
-        </div>
-        <div class="mem-scroll">
-          <table class="mem-table">
-            <thead>
-              <tr>
-                <th class="w-new"></th>
-                <th class="w-range">范围</th>
-                <th class="w-size">大小</th>
-                <th class="w-perm">权限</th>
-                <th>映射 / 路径</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in pageRows" :key="`${r.start}-${r.path}`"
-                :class="{ selected: selected && selected.start === r.start && selected.path === r.path }"
-                @click="selectRegion(r)">
-                <td class="w-new"><span v-if="newStarts.has(r.start)" class="mem-new" title="与上次加载相比是新出现的">NEW</span></td>
-                <td class="mono mem-range">{{ r.start }}</td>
-                <td class="mono">{{ fmtSize(r.size) }}</td>
-                <td class="mono" :class="permClass(r)">{{ r.perms }}</td>
-                <td class="mem-path" :title="r.path || '(匿名映射)'">{{ r.path || '(匿名映射)' }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-if="!pageRows.length && !loading" class="empty">{{ EMPTY_HINT }}</div>
-
-
+    <header class="mem-toolbar">
+      <n-input v-model:value="q" size="small" clearable class="mem-search" aria-label="筛选路径或定位地址" placeholder="搜索路径或输入 0x 地址"><template #prefix><n-icon :component="SearchOutline" /></template></n-input>
+      <n-select v-model:value="sort" size="small" class="mem-sort" aria-label="排序" :options="[{label:'按地址排序',value:'addr'},{label:'按大小排序',value:'size'}]" />
+      <n-select v-model:value="minSize" size="small" class="mem-min-size" aria-label="最小大小" :options="[{label:'不限大小',value:0},{label:'≥ 4K',value:4096},{label:'≥ 64K',value:65536},{label:'≥ 1M',value:1048576},{label:'≥ 16M',value:16777216}]" />
+      <n-button size="small" :loading="loading" :disabled="loading" aria-label="刷新内存映射" @click="load()"><template #icon><n-icon :component="RefreshOutline" /></template>刷新</n-button>
+    </header>
+    <div class="mem-filterbar">
+      <div class="mem-chips" role="group" aria-label="按类别筛选">
+        <n-button size="tiny" :tertiary="mode === 'all'" :quaternary="mode !== 'all'" :aria-pressed="mode === 'all'" @click="mode = 'all'">全部 <span class="mem-count">{{ counts.all }}</span></n-button>
+        <n-button size="tiny" :tertiary="mode === 'exec'" :quaternary="mode !== 'exec'" :aria-pressed="mode === 'exec'" @click="mode = 'exec'">可执行 <span class="mem-count">{{ counts.exec }}</span></n-button>
+        <n-button size="tiny" :tertiary="mode === 'anon'" :quaternary="mode !== 'anon'" :aria-pressed="mode === 'anon'" @click="mode = 'anon'">匿名 <span class="mem-count">{{ counts.anon }}</span></n-button>
+        <n-button size="tiny" :tertiary="mode === 'anonExec'" :quaternary="mode !== 'anonExec'" :aria-pressed="mode === 'anonExec'" @click="mode = 'anonExec'">匿名可执行 <span class="mem-count">{{ counts.anonExec }}</span></n-button>
+        <n-button size="tiny" :type="counts.new ? 'success' : 'default'" :tertiary="mode === 'new'" :quaternary="mode !== 'new'" :aria-pressed="mode === 'new'" :disabled="!hasBaseline" :title="hasBaseline ? `新增 ${diff?.added ?? 0} 段 · 消失 ${diff?.gone ?? 0} 段` : '刷新后与上次快照对比'" @click="mode = 'new'">新增 <span class="mem-count">{{ hasBaseline ? counts.new : '—' }}</span></n-button>
       </div>
-
-      <aside ref="detailEl" class="mem-right" aria-label="选中区域与转储">
-        <template v-if="selected">
-          <div class="mem-right-head">
-            <span class="mem-perm mono" :class="permClass(selected)">{{ selected.perms }}</span>
-            <span class="mono mem-addr">{{ selected.start }}<template v-if="selected.path"> · {{ compactOffset(selected.offset) }}</template></span>
-          </div>
-          <div class="mem-kv"><span>大小</span><b>{{ fmtSize(selected.size) }}</b></div>
-          <div class="mem-kv"><span>结束</span><b class="mono">{{ selected.end }}</b></div>
-          <div class="mem-kv path"><span>路径</span><b>{{ selected.path || '(匿名映射)' }}</b></div>
-
-          <div class="mem-fields">
-            <label>地址<input v-model="addrInput" class="mono" @keyup.enter="preview()"></label>
-            <label>长度<input v-model="sizeInput" class="mono" @keyup.enter="preview()"></label>
-          </div>
-          <div class="mem-btns">
-            <button type="button" :disabled="busy || !session" @click="preview()">预览</button>
-            <button type="button" class="primary" :disabled="busy || !session" @click="dumpRange()">
-              转储{{ plannedSpan ? ` ${fmtSize(plannedSpan)}` : '' }}
-            </button>
-            <button type="button" :disabled="busy" :title="wholeTooBig ? '超过转储上限' : '长度设为整段'" @click="useWhole()">整段</button>
-          </div>
-          <p class="mem-hint">
-            产物写入「脱壳 → 记录」，可下载；预览一次最多 {{ fmtSize(PREVIEW_MAX) }}。
-            <template v-if="wholeTooBig">该段 {{ fmtSize(selected.size) }}，超过 {{ fmtSize(DUMP_CAP) }} 上限，请缩小长度。</template>
-          </p>
-        </template>
-        <template v-else>
-          <div class="mem-right-empty">
-            <b>没有选中区域</b>
-            <span>点左边任意一行，这里显示地址、权限、偏移，并可以预览或转储。</span>
-            <span class="muted">也可以直接在上面输入 0x 地址定位。</span>
-          </div>
-        </template>
-
-        <div v-if="noteKind === 'ok' && lastDump" class="mem-note ok">
-          已转储 {{ fmtSize(lastDump.size) }}<template v-if="!lastDump.complete">（读取不完整）</template>
-          · <a :href="dumpDownloadUrl(lastDump.sha, lastDump.name)" class="dl-link">下载</a>
-          <template v-if="lastDump.recorded">· 已写入「脱壳」记录</template>
-          <template v-else>· 内容与已有产物相同，未新增记录</template>
+      <span class="mem-meta">{{ fmtBig(stats?.mappedBytes ?? 0) }}<template v-if="stats"> · W+X {{ stats.writableExecutable }}</template><template v-if="truncated"> · 已截断</template></span>
+    </div>
+    <n-alert v-if="error" type="error" :show-icon="false" class="mem-error">{{ error }}</n-alert>
+    <div class="mem-main" :class="{ 'with-detail': !!selected }">
+      <section class="mem-left" aria-label="内存区域列表">
+        <div class="mem-scroll" :aria-busy="loading">
+          <table class="mem-table" aria-label="内存映射">
+            <colgroup><col class="w-new"><col class="w-range"><col class="w-size"><col class="w-perm"><col></colgroup>
+            <thead><tr><th></th><th>起始地址</th><th class="numeric">大小</th><th>权限</th><th>映射 / 路径</th></tr></thead>
+            <tbody><tr v-for="r in pageRows" :key="`${r.start}-${r.path}`" tabindex="0" :aria-selected="!!selected && selected.start === r.start && selected.path === r.path"
+              :class="{ selected: selected && selected.start === r.start && selected.path === r.path }"
+              @click="selectRegion(r)" @keydown.enter.prevent="selectRegion(r)" @keydown.space.prevent="selectRegion(r)">
+              <td><span v-if="newStarts.has(r.start)" class="mem-new" title="新增区域">+</span></td>
+              <td class="mono mem-range">{{ r.start }}</td><td class="mono numeric">{{ fmtSize(r.size) }}</td><td class="mono" :class="permClass(r)">{{ r.perms }}</td><td class="mem-path" :title="r.path || '(匿名映射)'">{{ r.path || '(匿名映射)' }}</td>
+            </tr></tbody>
+          </table>
+          <n-empty v-if="!pageRows.length && !loading" class="mem-empty" :description="error ? '内存映射不可用' : EMPTY_HINT" />
         </div>
-        <div v-else-if="actionStatus" class="mem-note">{{ actionStatus }}</div>
+        <footer class="mem-pager" aria-label="内存映射分页">
+          <span>共 {{ filtered.length }} 段<template v-if="filtered.length !== regions.length"> / {{ regions.length }}</template><span class="mem-read-time"> · {{ loadLabel }}</span></span>
+          <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="filtered.length" :page-sizes="[{label:'50 行',value:50},{label:'100 行',value:100},{label:'200 行',value:200}]" :page-slot="3" size="small" show-size-picker />
+        </footer>
+      </section>
+      <aside v-if="selected" ref="detailEl" class="mem-right" aria-label="选中区域与转储">
+        <header class="mem-detail-head"><h3>区域详情</h3><n-button text size="small" aria-label="关闭区域详情" @click="selected = null; hexdump = ''; lastDump = null; actionStatus = ''"><template #icon><n-icon :component="CloseOutline" /></template></n-button></header>
+        <div class="mem-detail-body">
+          <div class="mem-right-head"><n-tag size="small" :bordered="false" class="mono">{{ selected.perms }}</n-tag><span class="mono">{{ fmtSize(selected.size) }}</span></div>
+          <dl class="mem-facts"><dt>起始</dt><dd class="mono">{{ selected.start }}</dd><dt>结束</dt><dd class="mono">{{ selected.end }}</dd><dt>偏移</dt><dd class="mono">{{ compactOffset(selected.offset) }}</dd><dt>路径</dt><dd class="mono mem-detail-path">{{ selected.path || '(匿名映射)' }}</dd></dl>
+          <div class="mem-fields"><label>地址<n-input v-model:value="addrInput" size="small" aria-label="转储起始地址" @keyup.enter="preview()" /></label><label>长度<n-input v-model:value="sizeInput" size="small" aria-label="转储长度" @keyup.enter="preview()" /></label></div>
+          <div class="mem-btns"><n-button size="small" :disabled="busy || !session" @click="preview()">预览</n-button><n-button size="small" type="primary" :disabled="busy || !session" :loading="busy" @click="dumpRange()">转储{{ plannedSpan ? ` ${fmtSize(plannedSpan)}` : '' }}</n-button><n-button size="small" text :disabled="busy || wholeTooBig" :title="wholeTooBig ? '超过转储上限' : '长度设为整段'" @click="useWhole()">整段</n-button></div>
+          <span v-if="wholeTooBig" class="mem-note">该段超过 {{ fmtSize(DUMP_CAP) }} 上限，请缩小长度。</span>
+          <div v-if="noteKind === 'ok' && lastDump" class="mem-note ok" role="status">已转储 {{ fmtSize(lastDump.size) }}<template v-if="!lastDump.complete">（读取不完整）</template><n-button tag="a" :href="dumpDownloadUrl(lastDump.sha, lastDump.name)" text size="small">下载</n-button><span>{{ lastDump.recorded ? '已写入导出记录' : '内容相同，未新增记录' }}</span></div>
+          <div v-else-if="actionStatus" class="mem-note" role="status">{{ actionStatus }}</div>
+          <section v-if="hexdump" class="mem-hex-wrap"><div class="mem-hex-head"><b>内存预览</b><span class="mono">{{ fmtSize(previewBytes) }}</span></div><div class="mem-hex-nav"><n-button size="tiny" :disabled="busy" @click="previewPage(-1)">上一块</n-button><n-button size="tiny" :disabled="busy" @click="previewPage(1)">下一块</n-button><n-button size="tiny" text @click="hexdump = ''">收起</n-button></div><pre class="mem-hex">{{ hexdump }}</pre></section>
+        </div>
       </aside>
     </div>
-
-    <section v-if="hexdump" class="mem-hex-wrap">
-      <div class="mem-hex-head">
-        <b>内存预览</b>
-        <span class="muted mono">{{ previewBase !== null ? hexAddr(previewBase) : '' }} · {{ fmtSize(previewBytes) }}</span>
-        <span class="mem-hex-nav">
-          <button type="button" :disabled="busy" @click="previewPage(-1)">‹ 上一块</button>
-          <button type="button" :disabled="busy" @click="previewPage(1)">下一块 ›</button>
-          <button type="button" @click="hexdump = ''">收起</button>
-        </span>
-      </div>
-      <pre class="mem-hex">{{ hexdump }}</pre>
-    </section>
   </div>
 </template>
 
 <style scoped>
-.mempane { display: flex; flex-direction: column; gap: 10px; }
-.mem-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.mem-input { flex: 1 1 300px; min-width: 200px; min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 12px; }
-.mem-input:focus { border-color: var(--ink); outline: 2px solid rgba(17, 19, 21, .08); }
-.mem-select { min-height: 32px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink-2); font-size: 12px; }
-.mem-refresh { min-height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--ink-2); font-size: 12px; cursor: pointer; }
-.mem-refresh:hover:not(:disabled) { color: var(--ink); background: rgba(255, 255, 255, .04); border-color: var(--muted); }
-.mem-refresh:disabled { opacity: .45; cursor: default; }
-
-/* chips：既是统计也是筛选——数字可点，不再有纯装饰的统计卡 */
-.mem-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.mem-chips button { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 10px; border: 1px solid var(--line-soft); border-radius: 5px; background: var(--chrome); color: var(--muted); font-size: 11.5px; cursor: pointer; }
-.mem-chips button:hover:not(:disabled) { color: var(--ink); border-color: var(--line); }
-.mem-chips button[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); background: var(--surface-2); }
-.mem-chips button:disabled { opacity: .45; cursor: default; }
-.mem-chips button b { font-weight: 600; font-variant-numeric: tabular-nums; }
-.mem-chips button.hot b { color: var(--amber); }
-.mem-chips button.fresh { border-color: var(--green); color: var(--green); }
-.mem-chips button.fresh b { color: var(--green); }
-.mem-meta { margin-left: auto; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-
-.mem-main { display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
-.mem-left { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-.mem-scroll { max-height: 46vh; overflow: auto; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
-.mem-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
-.mem-table th, .mem-table td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
-.mem-table th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 600; }
-.mem-table tbody tr { cursor: pointer; }
-.mem-table tbody tr:hover { background: var(--surface-2); }
-.mem-table tbody tr.selected { background: var(--surface-2); box-shadow: inset 2px 0 0 var(--blue); }
-.mem-table .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; font-variant-numeric: tabular-nums; }
-.mem-range { white-space: nowrap; }
-.mem-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
-.w-new { width: 42px; padding-right: 0 !important; }
-.w-range { width: 128px; }
-.w-size { width: 62px; }
-.w-perm { width: 54px; }
-.mem-new { display: inline-block; padding: 0 4px; border-radius: 3px; background: rgba(64, 170, 110, .14); color: var(--green); font-size: 9px; font-weight: 700; letter-spacing: .02em; }
-
-.mem-pager { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; }
-.mem-pager-nav { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
-.mem-pager-nav button { min-width: 26px; min-height: 26px; padding: 0 6px; border: 1px solid var(--line-soft); border-radius: 4px; background: var(--chrome); color: var(--muted); font-size: 12px; cursor: pointer; }
-.mem-pager-nav button:hover:not(:disabled) { color: var(--ink); border-color: var(--line); }
-.mem-pager-nav button:disabled { opacity: .35; cursor: default; }
-.mem-pager-nav span { color: var(--muted); font-size: 11px; }
-
-/* 右栏固定：点行不用滚就能看到详情与操作 */
-.mem-right { flex: 0 0 332px; display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); position: sticky; top: 0; }
-.mem-right-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.mem-perm { padding: 1px 6px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink-2); font-size: 11px; }
-.mem-addr { color: var(--ink); font-size: 11.5px; overflow-wrap: anywhere; }
-.mem-kv { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; font-size: 11.5px; }
-.mem-kv span { color: var(--muted); }
-.mem-kv b { color: var(--ink-2); font-weight: 500; overflow-wrap: anywhere; }
-.mem-kv.path { align-items: start; }
-.mem-kv.path b { font-size: 11px; color: var(--ink-2); }
-.mem-fields { display: flex; gap: 8px; }
-.mem-fields label { flex: 1 1 0; display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--muted); font-size: 11px; }
-.mem-fields input { width: 100%; min-height: 28px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); font-size: 11.5px; }
-.mem-fields input:focus { border-color: var(--ink); outline: 2px solid rgba(17, 19, 21, .08); }
-.mem-btns { display: flex; gap: 6px; flex-wrap: wrap; }
-.mem-btns button { min-height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--ink-2); font-size: 12px; cursor: pointer; }
-.mem-btns button:hover:not(:disabled) { color: var(--ink); background: rgba(255, 255, 255, .04); border-color: var(--muted); }
-.mem-btns button.primary { color: var(--bg); background: var(--blue); border-color: var(--blue); font-weight: 600; }
-.mem-btns button.primary:hover:not(:disabled) { background: var(--ink-2); }
-.mem-btns button:disabled { opacity: .45; cursor: default; }
-.mem-hint { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.55; }
-.mem-right-empty { display: flex; flex-direction: column; gap: 5px; padding: 6px 2px; }
-.mem-right-empty b { color: var(--ink-2); font-size: 12.5px; }
-.mem-right-empty span { color: var(--muted); font-size: 11.5px; line-height: 1.6; }
-.mem-note { font-size: 11px; line-height: 1.55; color: var(--muted); }
-.mem-note.ok { color: var(--green); }
-
-.mem-hex-wrap { display: flex; flex-direction: column; gap: 6px; }
-.mem-hex-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ink-2); }
-.mem-hex-head b { font-size: 12px; }
-.mem-hex-nav { margin-left: auto; display: inline-flex; gap: 6px; }
-.mem-hex-nav button { min-height: 26px; padding: 0 9px; border: 1px solid var(--line-soft); border-radius: 4px; background: var(--chrome); color: var(--muted); font-size: 11.5px; cursor: pointer; }
-.mem-hex-nav button:hover:not(:disabled) { color: var(--ink); border-color: var(--line); }
-.mem-hex { max-height: 240px; overflow: auto; margin: 0; padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg); color: var(--ink-2); white-space: pre; font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
-
-.perm-hot { color: var(--amber); }
-.perm-anon-exec { color: var(--blue); }
-
-@media (max-width: 1240px) {
-  .mem-right { flex-basis: 300px; }
-  .w-range { width: 140px; }
-}
-@media (max-width: 1060px) {
-  .mem-main { flex-direction: column; }
-  .mem-right { position: static; flex-basis: auto; width: 100%; }
-  .mem-scroll { max-height: 40vh; }
-  .mem-meta { margin-left: 0; }
-}
+.mempane{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;height:100%;container:memory / inline-size}
+.mem-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:14px 20px;border-bottom:1px solid var(--line-soft)}
+.mem-search{flex:1;min-width:180px}.mem-sort{width:128px}.mem-min-size{width:116px}
+.mem-filterbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line-soft)}
+.mem-chips{display:flex;align-items:center;flex-wrap:wrap;gap:4px}.mem-count{font-variant-numeric:tabular-nums;margin-left:6px;color:var(--muted)}
+.mem-meta{margin-left:auto;color:var(--muted);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mem-error{margin:10px 20px;width:auto;flex:none}
+.mem-main{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-height:0;min-width:0;overflow:hidden}
+.mem-main.with-detail{grid-template-columns:minmax(0,1fr) 320px}
+.mem-left{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.mem-scroll{flex:1;min-height:0;overflow:auto}
+.mem-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12px}
+.mem-table th,.mem-table td{text-align:left;padding:10px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+.mem-table th{position:sticky;top:0;z-index:1;background:var(--bg);color:var(--muted);font-size:11px;font-weight:500}
+.mem-table tr{height:38px}.mem-table tbody tr{cursor:pointer}.mem-table tbody tr:hover{background:var(--surface-2)}.mem-table tbody tr.selected{background:var(--surface-2);box-shadow:inset 2px 0 0 var(--ink)}
+.mono{font-family:var(--mono);font-size:11px;font-variant-numeric:tabular-nums}.numeric{text-align:right!important;white-space:nowrap;color:var(--muted)}
+.mem-range{white-space:nowrap}.mem-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);font-family:var(--mono);font-size:11px}
+.w-new{width:26px}.w-range{width:142px}.w-size{width:82px}.w-perm{width:64px}.mem-table th:first-child,.mem-table td:first-child{padding:0 0 0 12px}.mem-new{color:var(--green);font-weight:600;font-size:14px}
+.mem-empty{padding:80px 20px}.mem-pager{flex:none;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 16px;border-top:1px solid var(--line-soft);color:var(--muted);font-size:11px}
+.mem-right{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:auto;background:var(--bg);border-left:1px solid var(--line-soft)}
+.mem-detail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line-soft)}.mem-detail-head h3{font-size:13px;font-weight:500;margin:0}
+.mem-detail-body{display:flex;flex-direction:column;gap:16px;padding:16px}.mem-right-head{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted)}
+.mem-facts{display:grid;grid-template-columns:32px minmax(0,1fr);gap:10px 12px;margin:0;font-size:11px}.mem-facts dt{color:var(--muted)}.mem-facts dd{margin:0;overflow-wrap:anywhere;color:var(--ink-2)}.mem-detail-path{line-height:1.7}
+.mem-fields{display:flex;gap:10px}.mem-fields label{display:flex;flex:1;min-width:0;flex-direction:column;gap:6px;color:var(--muted);font-size:11px}.mem-fields :deep(input){font-family:var(--mono);font-size:11px}
+.mem-btns{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.mem-note{color:var(--muted);font-size:11px;line-height:1.7}.mem-note.ok{color:var(--green);display:flex;flex-wrap:wrap;align-items:center;gap:8px}.mem-note.ok>span{width:100%;color:var(--muted)}
+.mem-hex-wrap{display:flex;flex-direction:column;gap:10px;min-width:0;border-top:1px solid var(--line-soft);padding-top:16px}.mem-hex-head{display:flex;justify-content:space-between;font-size:12px}.mem-hex-head b{font-weight:500}.mem-hex-head span{color:var(--muted)}.mem-hex-nav{display:flex;gap:8px}
+.mem-hex{max-height:320px;overflow:auto;margin:0;padding:10px;border:1px solid var(--line-soft);border-radius:6px;background:var(--surface);color:var(--ink-2);white-space:pre;font:11px/1.65 var(--mono)}
+.perm-hot{color:var(--amber)}.perm-anon-exec{color:var(--green)}
+@container memory (max-width:780px){.mem-main.with-detail{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(200px,1fr) minmax(0,.9fr)}.mem-right{border-left:0;border-top:1px solid var(--line-soft)}.mem-detail-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.mem-facts,.mem-hex-wrap,.mem-note{grid-column:1/-1}.mem-right-head{grid-column:1/-1}.mem-meta{display:none}.mem-pager{padding:10px 12px}}
+@media(max-width:760px){.mem-toolbar{padding:12px;gap:8px}.mem-filterbar{padding:8px 12px}.mem-search{flex-basis:100%}.mem-sort{flex:1}.mem-min-size{flex:1}.mem-scroll .mem-table{min-width:540px}.mem-read-time{display:none}}
 </style>
