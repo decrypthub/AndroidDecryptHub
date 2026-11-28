@@ -47,6 +47,44 @@ struct CapRec {
     int nkey; int niv; unsigned char key[CAP_KEY]; unsigned char iv[CAP_IV];
     unsigned char data[CAP_BYTES];
 };
+/* Built-in GOT wrappers belong to one immutable capture installation. Never
+ * recover their authority from the dispatch thread's current/global owner at
+ * publication: an old read/property callback can outlive stop/start or retain.
+ * Writers are serialized control effects; target hits only use bounded atomic
+ * loads and the controller's lock-free published epoch/deadline (no wait).
+ * Odd generations are an update in progress, zero/exhaustion fail closed. */
+struct CapturePermit { uint64_t epoch, generation; int enabled; };
+static uint64_t g_native_capture_epoch, g_native_capture_generation;
+static int g_native_capture_enabled;
+static int capture_permit_valid(const struct CapturePermit *p) {
+    if (!p) return 1; /* Independent producers have their own lifecycle gate. */
+    if (!p->enabled || !p->epoch || !p->generation || (p->generation & 1)) return 0;
+    uint64_t generation=__atomic_load_n(&g_native_capture_generation,__ATOMIC_ACQUIRE);
+    if (generation!=p->generation || !__atomic_load_n(&g_native_capture_enabled,__ATOMIC_RELAXED) ||
+        __atomic_load_n(&g_native_capture_epoch,__ATOMIC_RELAXED)!=p->epoch ||
+        !adh_controller_epoch_active(p->epoch)) return 0;
+    return __atomic_load_n(&g_native_capture_generation,__ATOMIC_ACQUIRE)==generation;
+}
+static struct CapturePermit capture_permit_snapshot(void) {
+    struct CapturePermit p;
+    p.generation=__atomic_load_n(&g_native_capture_generation,__ATOMIC_ACQUIRE);
+    p.epoch=__atomic_load_n(&g_native_capture_epoch,__ATOMIC_RELAXED);
+    p.enabled=__atomic_load_n(&g_native_capture_enabled,__ATOMIC_RELAXED);
+    if (!capture_permit_valid(&p)) p.enabled=0;
+    return p;
+}
+static void capture_permit_set(uint64_t epoch, int enabled) {
+    uint64_t generation=__atomic_load_n(&g_native_capture_generation,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_native_capture_enabled,0,__ATOMIC_RELEASE);
+    if (generation>UINT64_MAX-2 || (generation & 1)) return;
+    __atomic_store_n(&g_native_capture_generation,generation+1,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_native_capture_epoch,epoch,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_native_capture_enabled,enabled&&epoch!=0,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_native_capture_generation,generation+2,__ATOMIC_RELEASE);
+}
+static void capture_permit_stop_owned(uint64_t epoch) {
+    if (__atomic_load_n(&g_native_capture_epoch,__ATOMIC_ACQUIRE)==epoch) capture_permit_set(epoch,0);
+}
 #define JCAP_MAX 1024
 // Decode/encode bounded text once at publication, not byte-truncate UTF-8 and
 // hope a client decoder silently repairs it. JNI strings use Modified UTF-8.
@@ -129,6 +167,9 @@ struct LocalEvent {
     union { struct CapRec native; struct JCapRec java; } record;
 };
 static struct LocalEvent g_events[ADH_BULK_EVENTS_CAPACITY];
+/* Scratch is protected by the same TRY lock. An expiry during target reads
+ * discards scratch, never overwrites a retained historical slot. */
+static struct CapRec g_events_native_pending;
 static pthread_mutex_t g_events_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_events_write, g_events_count;
 static unsigned long long g_events_seq, g_events_busy, g_events_overwritten, g_events_published;
@@ -163,9 +204,15 @@ static void events_publish(void) {
 }
 static void events_native(const char *func, const unsigned char *in, int inl,
                           const unsigned char *key, int nkey, const unsigned char *iv, int niv,
-                          unsigned long long conn, const char *path, long long ts) {
-    struct LocalEvent *event=events_reserve(); if (!event) return;
-    event->kind=0; struct CapRec *r=&event->record.native;
+                          unsigned long long conn, const char *path, long long ts,
+                          const struct CapturePermit *permit) {
+    if (!capture_permit_valid(permit)) return;
+    if (pthread_mutex_trylock(&g_events_lock)) {
+        if (capture_permit_valid(permit) && events_next_seq()) __atomic_add_fetch(&g_events_busy,1,__ATOMIC_RELAXED);
+        return;
+    }
+    if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct CapRec *r=&g_events_native_pending;
     r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
     r->inl=inl; r->n=inl<CAP_BYTES?inl:CAP_BYTES; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
     r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
@@ -174,6 +221,11 @@ static void events_native(const char *func, const unsigned char *in, int inl,
     if (r->nkey) memcpy(r->key,key,(size_t)r->nkey);
     if (r->niv) memcpy(r->iv,iv,(size_t)r->niv);
     memcpy(r->data,in,(size_t)r->n);
+    if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
+    unsigned long long seq=events_next_seq();
+    if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq; event->kind=0;
+    memcpy(&event->record.native,r,offsetof(struct CapRec,data)+(size_t)r->n);
     events_publish();
 }
 static void events_java(const struct JCapRec *r) {
@@ -186,6 +238,7 @@ static int g_jcap_head = 0, g_jcap_tail = 0, g_njcaps = 0;
 static unsigned long long g_jcap_dropped = 0;   // WS-C: honest drop accounting (Java rich path)
 static volatile int g_java_active = 0;
 static struct CapRec g_ring[CAP_RING];
+static struct CapRec g_cap_pending; /* g_cap_lock, never a retained ring slot */
 static int g_ring_head = 0, g_ring_tail = 0, g_ring_count = 0;   // ring: head=write, tail=read (under g_cap_lock)
 static unsigned long long g_cap_seq = 0;       // total capture() attempts — ATOMIC (read/written off-lock)
 // Records the drain has POPPED out of the ring, cumulative. Reported so the identity
@@ -209,8 +262,8 @@ static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cap_cond = PTHREAD_COND_INITIALIZER;
 static void capture_keyed(const char *func, const unsigned char *in, int inl,
                           const unsigned char *key, int nkey, const unsigned char *iv, int niv,
-                          unsigned long long conn, const char *path) {
-    if (inl <= 0 || !in) return;
+                          unsigned long long conn, const char *path, const struct CapturePermit *permit) {
+    if (!capture_permit_valid(permit) || inl <= 0 || !in) return;
     // Runs on the target's own crypto/TLS thread — must NEVER block or sleep here (any
     // injected latency is an ANR risk and a timing-based anti-debug surface). Count every
     // attempt atomically, then TRY the lock without waiting: if a sender batch or another
@@ -220,7 +273,7 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
 #endif
     long long ts = now_ns();
 #ifdef ADH_AGENT_LOCAL_RUNTIME
-    events_native(func,in,inl,key,nkey,iv,niv,conn,path,ts);
+    events_native(func,in,inl,key,nkey,iv,niv,conn,path,ts,permit);
 #endif
 #ifndef ADH_AGENT_LEGACY_TCP
     return; /* Default product has exactly the retained journal, no unused POP copy. */
@@ -231,8 +284,12 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
         g_cap_last_drop_ns = ts;
         return;
     }
+    if (!capture_permit_valid(permit)) {
+        __atomic_add_fetch(&g_cap_dropped,1,__ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_cap_lock); return;
+    }
     if (g_ring_count < CAP_RING) {
-        struct CapRec *r = &g_ring[g_ring_head];
+        struct CapRec *r = &g_cap_pending;
         r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
         r->inl = inl; r->n = inl < CAP_BYTES ? inl : CAP_BYTES;
         r->tid = (int)gettid(); r->ts_ns = ts; r->conn = conn;
@@ -241,6 +298,11 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
         if (key && nkey > 0) { r->nkey = nkey < CAP_KEY ? nkey : CAP_KEY; memcpy(r->key, key, r->nkey); }
         if (iv && niv > 0)   { r->niv  = niv  < CAP_IV  ? niv  : CAP_IV;  memcpy(r->iv,  iv,  r->niv); }
         memcpy(r->data, in, r->n);
+        if (!capture_permit_valid(permit)) {
+            __atomic_add_fetch(&g_cap_dropped,1,__ATOMIC_RELAXED);
+            pthread_mutex_unlock(&g_cap_lock); return;
+        }
+        memcpy(&g_ring[g_ring_head],r,offsetof(struct CapRec,data)+(size_t)r->n);
         g_ring_head = (g_ring_head + 1) % CAP_RING;
         g_ring_count++;
         if (g_ring_count == 1) pthread_cond_signal(&g_cap_cond);
@@ -254,13 +316,13 @@ static void capture_keyed(const char *func, const unsigned char *in, int inl,
 
 // Keyless form — every pre-existing caller (digest/TLS/file/sys wrappers, push_text) keeps using it.
 static void capture(const char *func, const unsigned char *in, int inl) {
-    capture_keyed(func, in, inl, NULL, 0, NULL, 0, 0, NULL);
+    capture_keyed(func, in, inl, NULL, 0, NULL, 0, 0, NULL, NULL);
 }
 // TLS records carry the SSL* so the host can concatenate one connection's plaintext.
 // The pointer is the same value Conscrypt passes into SSL_read / SSL_write (socket and
 // SSLEngine direct paths both end there). It is not a stable id across process restart.
-static void capture_conn(const char *func, const unsigned char *in, int inl, const void *ssl) {
-    capture_keyed(func, in, inl, NULL, 0, NULL, 0, (unsigned long long)(uintptr_t)ssl, NULL);
+static void capture_conn(const char *func, const unsigned char *in, int inl, const void *ssl, const struct CapturePermit *permit) {
+    capture_keyed(func, in, inl, NULL, 0, NULL, 0, (unsigned long long)(uintptr_t)ssl, NULL, permit);
 }
 
 // Empty the ring (used by the one-shot probes in place of the old `g_ncaps = 0`). Discarded
@@ -510,14 +572,18 @@ static int tls_control_only(const unsigned char *p, int n) {
     return off == n;
 }
 static int my_SSL_write(void *ssl, void *buf, int num) {
-    if (num > 0 && buf && !tls_control_only((const unsigned char *)buf, num))
-        capture_conn("SSL_write", (const unsigned char *)buf, num, ssl);
-    return g_orig_ssl_write(ssl, buf, num);
+    struct CapturePermit permit=capture_permit_snapshot();
+    SSL_rw_t original=__atomic_load_n(&g_orig_ssl_write,__ATOMIC_ACQUIRE);
+    if (capture_permit_valid(&permit) && num > 0 && buf && !tls_control_only((const unsigned char *)buf, num))
+        capture_conn("SSL_write", (const unsigned char *)buf, num, ssl, &permit);
+    return original(ssl, buf, num);
 }
 static int my_SSL_read(void *ssl, void *buf, int num) {
-    int ret = g_orig_ssl_read(ssl, buf, num);
-    if (ret > 0 && buf && !tls_control_only((const unsigned char *)buf, ret))
-        capture_conn("SSL_read", (const unsigned char *)buf, ret, ssl);
+    struct CapturePermit permit=capture_permit_snapshot();
+    SSL_rw_t original=__atomic_load_n(&g_orig_ssl_read,__ATOMIC_ACQUIRE);
+    int ret = original(ssl, buf, num);
+    if (capture_permit_valid(&permit) && ret > 0 && buf && !tls_control_only((const unsigned char *)buf, ret))
+        capture_conn("SSL_read", (const unsigned char *)buf, ret, ssl, &permit);
     return ret;
 }
 
@@ -547,35 +613,43 @@ static void io_path(int fd, const char *fallback, char *out, size_t n) {
     if (fallback && fallback[0]) snprintf(out, n, "%s", fallback);
     else if (fd >= 0) snprintf(out, n, "fd %d", fd);
 }
-static void capture_io(const char *func, int fd, const char *fallback, const unsigned char *bytes, int n) {
+static void capture_io(const char *func, int fd, const char *fallback, const unsigned char *bytes, int n, const struct CapturePermit *permit) {
     // Four-byte lookahead lets the final record crop at a full UTF-8 boundary
     // and report truncation, rather than first splitting a character here.
     char path[244];
-    if (n <= 0 || !bytes) return;
+    if (!capture_permit_valid(permit) || n <= 0 || !bytes) return;
     io_path(fd, fallback, path, sizeof(path));
     if (strncmp(path, "socket:", 7) == 0) return;
-    capture_keyed(func, bytes, n, NULL, 0, NULL, 0, 0, path);
+    capture_keyed(func, bytes, n, NULL, 0, NULL, 0, 0, path, permit);
 }
 static int my_open(const char *pathname, int flags, ...) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    open_t original=__atomic_load_n(&g_orig_open,__ATOMIC_ACQUIRE);
     va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
-    int fd = g_orig_open(pathname, flags, mode);
-    if (fd >= 0 && pathname) capture_io("open", fd, pathname, (const unsigned char *)pathname, (int)strlen(pathname));
+    int fd = original(pathname, flags, mode);
+    if (capture_permit_valid(&permit) && fd >= 0 && pathname) capture_io("open", fd, pathname, (const unsigned char *)pathname, (int)strlen(pathname), &permit);
     return fd;
 }
 static int my_openat(int dirfd, const char *pathname, int flags, ...) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    openat_t original=__atomic_load_n(&g_orig_openat,__ATOMIC_ACQUIRE);
     va_list ap; va_start(ap, flags); mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
-    int fd = g_orig_openat(dirfd, pathname, flags, mode);
-    if (fd >= 0 && pathname) capture_io("openat", fd, pathname, (const unsigned char *)pathname, (int)strlen(pathname));
+    int fd = original(dirfd, pathname, flags, mode);
+    if (capture_permit_valid(&permit) && fd >= 0 && pathname) capture_io("openat", fd, pathname, (const unsigned char *)pathname, (int)strlen(pathname), &permit);
     return fd;
 }
 static ssize_t my_read(int fd, void *buf, size_t count) {
-    ssize_t ret = g_orig_read(fd, buf, count);
-    if (ret > 0) capture_io("read", fd, NULL, (const unsigned char *)buf, (int)ret);
+    struct CapturePermit permit=capture_permit_snapshot();
+    rw_t original=__atomic_load_n(&g_orig_read,__ATOMIC_ACQUIRE);
+    ssize_t ret = original(fd, buf, count);
+    if (ret > 0) capture_io("read", fd, NULL, (const unsigned char *)buf, (int)ret, &permit);
     return ret;
 }
 static ssize_t my_write(int fd, const void *buf, size_t count) {
-    if (count > 0) capture_io("write", fd, NULL, (const unsigned char *)buf, (int)count);
-    return g_orig_fwrite_sys(fd, (void *)buf, count);
+    struct CapturePermit permit=capture_permit_snapshot();
+    rw_t original=__atomic_load_n(&g_orig_fwrite_sys,__ATOMIC_ACQUIRE);
+    if (count > 0) capture_io("write", fd, NULL, (const unsigned char *)buf, (int)count, &permit);
+    return original(fd, (void *)buf, count);
 }
 
 // libopenjdk.so imports open/openat/read/write/close (confirmed via dynsym), but Android
@@ -600,18 +674,21 @@ static syscall_t g_orig_syscall = NULL;
 #endif
 
 static long my_syscall(long number, ...) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    syscall_t original=__atomic_load_n(&g_orig_syscall,__ATOMIC_ACQUIRE);
     va_list ap; va_start(ap, number);
     long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long);
     long a4 = va_arg(ap, long), a5 = va_arg(ap, long), a6 = va_arg(ap, long);
     va_end(ap);
-    long ret = g_orig_syscall(number, a1, a2, a3, a4, a5, a6);
+    long ret = original(number, a1, a2, a3, a4, a5, a6);
+    if (!capture_permit_valid(&permit)) return ret;
     if (number == __NR_openat) {
         const char *path = (const char *)a2;
-        if (ret >= 0 && path) capture_io("openat", (int)ret, path, (const unsigned char *)path, (int)strlen(path));
+        if (ret >= 0 && path) capture_io("openat", (int)ret, path, (const unsigned char *)path, (int)strlen(path), &permit);
     } else if (number == __NR_write) {
-        if (a3 > 0) capture_io("write", (int)a1, NULL, (const unsigned char *)a2, (int)a3);
+        if (a3 > 0) capture_io("write", (int)a1, NULL, (const unsigned char *)a2, (int)a3, &permit);
     } else if (number == __NR_read && ret > 0) {
-        capture_io("read", (int)a1, NULL, (const unsigned char *)a2, (int)ret);
+        capture_io("read", (int)a1, NULL, (const unsigned char *)a2, (int)ret, &permit);
     }
     return ret;
 }
@@ -631,13 +708,17 @@ static read_chk_t g_orig_read_chk = NULL;
 static write_chk_t g_orig_write_chk = NULL;
 
 static ssize_t my_read_chk(int fd, void *buf, size_t count, size_t buflen) {
-    ssize_t ret = g_orig_read_chk(fd, buf, count, buflen);
-    if (ret > 0) capture_io("read", fd, NULL, (const unsigned char *)buf, (int)ret);
+    struct CapturePermit permit=capture_permit_snapshot();
+    read_chk_t original=__atomic_load_n(&g_orig_read_chk,__ATOMIC_ACQUIRE);
+    ssize_t ret = original(fd, buf, count, buflen);
+    if (ret > 0) capture_io("read", fd, NULL, (const unsigned char *)buf, (int)ret, &permit);
     return ret;
 }
 static ssize_t my_write_chk(int fd, const void *buf, size_t count, size_t buflen) {
-    if (count > 0) capture_io("write", fd, NULL, (const unsigned char *)buf, (int)count);
-    return g_orig_write_chk(fd, buf, count, buflen);
+    struct CapturePermit permit=capture_permit_snapshot();
+    write_chk_t original=__atomic_load_n(&g_orig_write_chk,__ATOMIC_ACQUIRE);
+    if (count > 0) capture_io("write", fd, NULL, (const unsigned char *)buf, (int)count, &permit);
+    return original(fd, buf, count, buflen);
 }
 
 // Recon: for open/openat/read/write/close (libc.so), report which loaded modules'
@@ -978,65 +1059,75 @@ static void capture_sender_stop_current(int terminate_io) {
 static void scrub_field(char *s) {
     for (; s && *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
 }
-static void cap_text(const char *func, const char *line) {
-    if (!func || !line || !line[0]) return;
-    capture(func, (const unsigned char *)line, (int)strlen(line));
+static void cap_text(const char *func, const char *line, const struct CapturePermit *permit) {
+    if (!capture_permit_valid(permit) || !func || !line || !line[0]) return;
+    capture_keyed(func, (const unsigned char *)line, (int)strlen(line), NULL, 0, NULL, 0, 0, NULL, permit);
 }
 
 typedef long (*ptrace_t)(int, void *, void *, void *);
 static ptrace_t g_orig_ptrace = NULL;
 static long my_ptrace(int req, void *pid, void *addr, void *data) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    ptrace_t original=__atomic_load_n(&g_orig_ptrace,__ATOMIC_ACQUIRE);
     unsigned long long lr = (unsigned long long)(uintptr_t)__builtin_return_address(0);
-    long ret = g_orig_ptrace(req, pid, addr, data);
+    long ret = original(req, pid, addr, data);
+    if (!capture_permit_valid(&permit)) return ret;
     char d[160];
     snprintf(d, sizeof(d), "request=%d\tpid=%lld\tret=%ld\tlr=0x%llx%s",
              req, (long long)(intptr_t)pid, ret, lr, req == 0 ? "\tnote=PTRACE_TRACEME" : "");
-    cap_text("ptrace", d);
+    cap_text("ptrace", d, &permit);
     return ret;
 }
 typedef int (*access_t)(const char *, int);
 static access_t g_orig_access = NULL;
 static int my_access(const char *p, int m) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    access_t original=__atomic_load_n(&g_orig_access,__ATOMIC_ACQUIRE);
     unsigned long long lr = (unsigned long long)(uintptr_t)__builtin_return_address(0);
-    int ret = g_orig_access(p, m);
-    if (p) {
+    int ret = original(p, m);
+    if (capture_permit_valid(&permit) && p) {
         char path[192];
         snprintf(path, sizeof(path), "%s", p);
         scrub_field(path);
         char d[280];
         snprintf(d, sizeof(d), "mode=%d\tret=%d\tlr=0x%llx\tpath=%s", m, ret, lr, path);
-        cap_text("access", d);
+        cap_text("access", d, &permit);
     }
     return ret;
 }
 typedef int (*faccessat_t)(int, const char *, int, int);
 static faccessat_t g_orig_faccessat = NULL;
 static int my_faccessat(int dirfd, const char *p, int mode, int flags) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    faccessat_t original=__atomic_load_n(&g_orig_faccessat,__ATOMIC_ACQUIRE);
     unsigned long long lr = (unsigned long long)(uintptr_t)__builtin_return_address(0);
-    int ret = g_orig_faccessat(dirfd, p, mode, flags);
-    if (p) {
+    int ret = original(dirfd, p, mode, flags);
+    if (capture_permit_valid(&permit) && p) {
         char path[192];
         snprintf(path, sizeof(path), "%s", p);
         scrub_field(path);
         char d[320];
         snprintf(d, sizeof(d), "dirfd=%d\tmode=%d\tflags=%d\tret=%d\tlr=0x%llx\tpath=%s",
                  dirfd, mode, flags, ret, lr, path);
-        cap_text("faccessat", d);
+        cap_text("faccessat", d, &permit);
     }
     return ret;
 }
 typedef int (*prop_t)(const char *, char *);
 static prop_t g_orig_prop = NULL;
 static int my_prop(const char *name, char *value) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    prop_t original=__atomic_load_n(&g_orig_prop,__ATOMIC_ACQUIRE);
     unsigned long long lr = (unsigned long long)(uintptr_t)__builtin_return_address(0);
-    int ret = g_orig_prop(name, value);
+    int ret = original(name, value);
+    if (!capture_permit_valid(&permit)) return ret;
     char nb[96], vb[96], d[280];
     snprintf(nb, sizeof(nb), "%s", name ? name : "");
     snprintf(vb, sizeof(vb), "%s", (ret > 0 && value) ? value : "");
     scrub_field(nb);
     scrub_field(vb);
     snprintf(d, sizeof(d), "ret=%d\tlr=0x%llx\tname=%s\tvalue=%s", ret, lr, nb, vb);
-    cap_text("sysprop", d);
+    cap_text("sysprop", d, &permit);
     return ret;
 }
 // __system_property_read_callback delivers the name and value to a callback, synchronously,
@@ -1044,25 +1135,33 @@ static int my_prop(const char *name, char *value) {
 typedef void (*prop_cb_t)(void *, const char *, const char *, uint32_t);
 typedef void (*prop_read_t)(const void *, prop_cb_t, void *);
 static prop_read_t g_orig_prop_read = NULL;
-struct PropHop { prop_cb_t cb; void *cookie; unsigned long long lr; };
+struct PropHop { prop_cb_t cb; void *cookie; unsigned long long lr; struct CapturePermit permit; };
 static void my_prop_read_cb(void *cookie, const char *name, const char *value, uint32_t serial) {
     struct PropHop *hop = (struct PropHop *)cookie;
+    if (!capture_permit_valid(&hop->permit)) {
+        if (hop->cb) hop->cb(hop->cookie, name, value, serial);
+        return;
+    }
     char nb[96], vb[96], d[280];
     snprintf(nb, sizeof(nb), "%s", name ? name : "");
     snprintf(vb, sizeof(vb), "%s", value ? value : "");
     scrub_field(nb);
     scrub_field(vb);
     snprintf(d, sizeof(d), "lr=0x%llx\tname=%s\tvalue=%s", hop->lr, nb, vb);
-    cap_text("propread", d);
+    cap_text("propread", d, &hop->permit);
     if (hop->cb) hop->cb(hop->cookie, name, value, serial);
 }
 static void my_prop_read(const void *pi, prop_cb_t cb, void *cookie) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    prop_read_t original=__atomic_load_n(&g_orig_prop_read,__ATOMIC_ACQUIRE);
+    if (!capture_permit_valid(&permit)) { original(pi, cb, cookie); return; }
     unsigned long long lr = (unsigned long long)(uintptr_t)__builtin_return_address(0);
     struct PropHop hop;
     hop.cb = cb;
     hop.cookie = cookie;
     hop.lr = lr;
-    g_orig_prop_read(pi, my_prop_read_cb, &hop);
+    hop.permit = permit;
+    original(pi, my_prop_read_cb, &hop);
 }
 
 // Persistent-hook target modules (from adhd's capture_start params) — remembered so
@@ -1214,23 +1313,27 @@ void adh_cmd_capture_methods(int fd, const char *id, const char *request) {
         if (!error && bits != g_method_selected) { g_method_selected = bits; g_method_revision++; capture_method_results_reset(); }
     } else if (strcmp(action, "status")) error = "INVALID_ACTION";
     if (!g_method_results_initialized) capture_method_results_reset();
+    struct CapturePermit permit=capture_permit_snapshot();
+    int authorized=capture_permit_valid(&permit);
     uint32_t effective = adh_capture_method_effective(g_method_selected, capture_family_bits());
     char idj[128]; json_escape(id, idj, sizeof(idj));
     char out[16384];
-    int n = snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_methods\",\"ok\":%s,\"error\":%s%s%s,\"catalog\":\"%s\",\"revision\":\"%u\",\"on\":%s,\"installationEvidence\":\"live-slot-read\",\"methods\":[",
+    int n = snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_methods\",\"ok\":%s,\"error\":%s%s%s,\"catalog\":\"%s\",\"revision\":\"%u\",\"on\":%s,\"authorized\":%s,\"installationEvidence\":\"live-slot-read\",\"methods\":[",
         idj, error ? "false" : "true", error ? "\"" : "", error ? error : "null", error ? "\"" : "",
-        ADH_CAPTURE_CATALOG, g_method_revision, g_capture_on ? "true" : "false");
+        ADH_CAPTURE_CATALOG, g_method_revision, g_capture_on ? "true" : "false", authorized ? "true" : "false");
     for (int i = 0; i < ADH_CM_COUNT && n > 0 && (size_t)n < sizeof(out); i++) {
         const struct AdhCaptureMethod *m = &adh_capture_methods[i];
         struct AdhCaptureSlotState ownership; adh_capture_got_state(capture_method_wrapper(i), &ownership);
         int result = g_method_results[i];
         const char *state = ownership.unreadable ? "ownership-unknown" : ownership.changed ? "ownership-lost" :
-            ownership.owned ? "installed" : (g_capture_on && result > 0) ? "not-owned" : result == -2 ? "not-armed" : result == -4 ? "no-module" : result == -1 ? "disabled" :
+            ownership.owned ? (authorized ? "installed" : "inactive-retained") : (g_capture_on && result > 0) ? "not-owned" : result == -2 ? "not-armed" : result == -4 ? "no-module" : result == -1 ? "disabled" :
             result == -3 ? "install-error" : result == 0 ? "not-found" : "installed-at-last-attempt";
-        int w = snprintf(out+n, sizeof(out)-(size_t)n, "%s{\"id\":\"native.%s\",\"symbol\":\"%s\",\"families\":%u,\"requested\":%s,\"effective\":%s,\"dependency\":%s,\"state\":\"%s\",\"lastAttemptSlots\":%d,\"ownedSlots\":%u,\"changedSlots\":%u,\"unreadableSlots\":%u,\"restoreConflicts\":%u,\"restoreFailures\":%u,\"capacityFailures\":%u,\"requires\":[",
+        int w = snprintf(out+n, sizeof(out)-(size_t)n, "%s{\"id\":\"native.%s\",\"symbol\":\"%s\",\"families\":%u,\"requested\":%s,\"effective\":%s,\"dependency\":%s,\"state\":\"%s\",\"active\":%s,\"lastAttemptSlots\":%d,\"ownedSlots\":%u,\"changedSlots\":%u,\"unreadableSlots\":%u,\"restoreConflicts\":%u,\"restoreFailures\":%u,\"capacityFailures\":%u,\"requires\":[",
             i ? "," : "", m->symbol, m->symbol, m->families,
             (g_method_selected & (UINT32_C(1)<<i)) ? "true" : "false", (effective & (UINT32_C(1)<<i)) ? "true" : "false",
-            ((effective & ~g_method_selected) & (UINT32_C(1)<<i)) ? "true" : "false", state, result > 0 ? result : 0, ownership.owned, ownership.changed, ownership.unreadable, ownership.restoreConflicts, ownership.restoreFailures, ownership.capacityFailures);
+            ((effective & ~g_method_selected) & (UINT32_C(1)<<i)) ? "true" : "false", state,
+            authorized && ownership.owned && !ownership.unreadable && !ownership.changed ? "true" : "false",
+            result > 0 ? result : 0, ownership.owned, ownership.changed, ownership.unreadable, ownership.restoreConflicts, ownership.restoreFailures, ownership.capacityFailures);
         if (w < 0 || (size_t)w >= sizeof(out)-(size_t)n) { n = -1; break; } n += w;
         int first = 1;
         for (int j = 0; j < ADH_CM_COUNT; j++) if (m->dependencies & (UINT32_C(1)<<j)) {
@@ -1311,6 +1414,7 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     if(!adh_controller_resource_allowed("capture",NULL,adh_controller_current_epoch())) {
         char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
     }
+    capture_permit_set(adh_controller_current_epoch(),0);
     if (g_capture_on) { int previous[17]; capture_native_restore(previous); }
     if (adh_capture_got_pending()) {
         char failed[256]; snprintf(failed, sizeof(failed), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESTORE_INCOMPLETE\",\"pendingSlots\":%u}", idj, adh_capture_got_pending());
@@ -1320,8 +1424,8 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     g_method_effective = adh_capture_method_effective(g_method_selected, capture_family_bits());
     void *ow = adh_resolve_sym("libssl.so", "SSL_write");
     void *orr = adh_resolve_sym("libssl.so", "SSL_read");
-    if (ow) g_orig_ssl_write = (SSL_rw_t)ow;
-    if (orr) g_orig_ssl_read = (SSL_rw_t)orr;
+    if (ow) __atomic_store_n(&g_orig_ssl_write,(SSL_rw_t)ow,__ATOMIC_RELEASE);
+    if (orr) __atomic_store_n(&g_orig_ssl_read,(SSL_rw_t)orr,__ATOMIC_RELEASE);
     // Crypto collection is Java-only. Native capture is TLS, file and system only.
     strncpy(g_crypto_mod, (cryptoModule && cryptoModule[0]) ? cryptoModule : "", sizeof(g_crypto_mod)-1);
     g_crypto_mod[sizeof(g_crypto_mod)-1]=0;
@@ -1344,9 +1448,9 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
         int r_ok = nr == 1 && old_r && old_r != (void *)my_SSL_read;
         if (!w_ok && nw > 0) adh_capture_got_restore((void *)my_SSL_write);
         if (!r_ok && nr > 0) adh_capture_got_restore((void *)my_SSL_read);
-        if (w_ok) { g_orig_ssl_write = (SSL_rw_t)old_w; rw = nw; }
+        if (w_ok) { __atomic_store_n(&g_orig_ssl_write,(SSL_rw_t)old_w,__ATOMIC_RELEASE); rw = nw; }
         else if (ow && capture_method_wanted(ADH_CM_SSL_WRITE)) rw = adh_capture_got_replace(g_crypto_mod, ow, (void *)my_SSL_write);
-        if (r_ok) { g_orig_ssl_read = (SSL_rw_t)old_r; rr = nr; }
+        if (r_ok) { __atomic_store_n(&g_orig_ssl_read,(SSL_rw_t)old_r,__ATOMIC_RELEASE); rr = nr; }
         else if (orr && capture_method_wanted(ADH_CM_SSL_READ)) rr = adh_capture_got_replace(g_crypto_mod, orr, (void *)my_SSL_read);
     } else {
         rw = (ow && capture_method_wanted(ADH_CM_SSL_WRITE)) ? adh_capture_got_replace(g_crypto_mod, ow, (void *)my_SSL_write) : -1;
@@ -1362,10 +1466,10 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
         void *ord=adh_resolve_sym("libc.so","read"),  *owr=adh_resolve_sym("libc.so","write");
         void *osc=adh_resolve_sym("libc.so","syscall");
         void *orc=adh_resolve_sym("libc.so","__read_chk"), *owv=adh_resolve_sym("libc.so","__write_chk");
-        if (oo)  g_orig_open       = (open_t)oo;    if (ooa) g_orig_openat = (openat_t)ooa;
-        if (ord) g_orig_read       = (rw_t)ord;     if (owr) g_orig_fwrite_sys = (rw_t)owr;
-        if (osc) g_orig_syscall    = (syscall_t)osc;
-        if (orc) g_orig_read_chk   = (read_chk_t)orc; if (owv) g_orig_write_chk = (write_chk_t)owv;
+        if (oo)  __atomic_store_n(&g_orig_open,(open_t)oo,__ATOMIC_RELEASE);    if (ooa) __atomic_store_n(&g_orig_openat,(openat_t)ooa,__ATOMIC_RELEASE);
+        if (ord) __atomic_store_n(&g_orig_read,(rw_t)ord,__ATOMIC_RELEASE);     if (owr) __atomic_store_n(&g_orig_fwrite_sys,(rw_t)owr,__ATOMIC_RELEASE);
+        if (osc) __atomic_store_n(&g_orig_syscall,(syscall_t)osc,__ATOMIC_RELEASE);
+        if (orc) __atomic_store_n(&g_orig_read_chk,(read_chk_t)orc,__ATOMIC_RELEASE); if (owv) __atomic_store_n(&g_orig_write_chk,(write_chk_t)owv,__ATOMIC_RELEASE);
         fo  = (oo && capture_method_wanted(ADH_CM_OPEN))  ? adh_capture_got_replace(g_file_mod, oo,  (void *)my_open)     : -1;
         foa = (ooa && capture_method_wanted(ADH_CM_OPENAT)) ? adh_capture_got_replace(g_file_mod, ooa, (void *)my_openat)   : -1;
         frd = (ord && capture_method_wanted(ADH_CM_READ)) ? adh_capture_got_replace(g_file_mod, ord, (void *)my_read)     : -1;
@@ -1390,11 +1494,11 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
         void *ofa=adh_resolve_sym("libc.so","faccessat");
         void *og=adh_resolve_sym("libc.so","__system_property_get");
         void *ogr=adh_resolve_sym("libc.so","__system_property_read_callback");
-        if (op) g_orig_ptrace = (ptrace_t)op;
-        if (oa) g_orig_access = (access_t)oa;
-        if (ofa) g_orig_faccessat = (faccessat_t)ofa;
-        if (og) g_orig_prop = (prop_t)og;
-        if (ogr) g_orig_prop_read = (prop_read_t)ogr;
+        if (op) __atomic_store_n(&g_orig_ptrace,(ptrace_t)op,__ATOMIC_RELEASE);
+        if (oa) __atomic_store_n(&g_orig_access,(access_t)oa,__ATOMIC_RELEASE);
+        if (ofa) __atomic_store_n(&g_orig_faccessat,(faccessat_t)ofa,__ATOMIC_RELEASE);
+        if (og) __atomic_store_n(&g_orig_prop,(prop_t)og,__ATOMIC_RELEASE);
+        if (ogr) __atomic_store_n(&g_orig_prop_read,(prop_read_t)ogr,__ATOMIC_RELEASE);
         sp = op ? 0 : -1; sa = oa ? 0 : -1; sf = ofa ? 0 : -1; sg = og ? 0 : -1; sr = ogr ? 0 : -1;
         for (int i = 0; i < g_sys_nmods; i++) {
             const char *m = g_sys_mods[i];
@@ -1421,6 +1525,7 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     g_method_results[ADH_CM_PROP_READ] = !capture_method_wanted(ADH_CM_PROP_READ) ? -1 : !g_sys_nmods ? -4 : sr < 0 ? -3 : sr;
     g_capture_on = 1;
     adh_controller_resource("capture","native",adh_controller_current_epoch());
+    capture_permit_set(adh_controller_current_epoch(),1);
     int fd_type = 0;
     socklen_t fd_type_len = sizeof(fd_type);
     if (adh_controller_legacy_sender_allowed() && fd >= 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &fd_type, &fd_type_len) == 0 && fd_type == SOCK_STREAM)
@@ -1458,6 +1563,7 @@ void adh_cmd_capture_stop(int fd, const char *id) {
        !adh_controller_resource_allowed("java-capture",NULL,adh_controller_current_epoch())) {
         char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_stop\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
     }
+    capture_permit_stop_owned(adh_controller_current_epoch());
     capture_sender_stop_current(0);
     int java_pending = 0;
 #ifdef ADH_HAVE_LSPLANT
