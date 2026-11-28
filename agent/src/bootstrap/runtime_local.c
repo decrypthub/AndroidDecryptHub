@@ -25,7 +25,7 @@ static const char *const READ_OPS[] = {
 static struct {
     pid_t pid;
     uid_t uid;
-    char ticks[24], instance[33], package[512], process[512], socket_name[108];
+    char ticks[24], instance[33], package[512], process[512], socket_name[108],bulk_name[108];
 } g_identity;
 static pthread_mutex_t g_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_started;
@@ -33,6 +33,8 @@ static int g_active;
 static pthread_mutex_t g_connection_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_connection_done;
 static int g_connection_ready;
+static int g_bulk_active;
+static int start_bulk_listener(void);
 static void connection_release(void) {
     pthread_mutex_lock(&g_connection_lock);
     if(g_active>0)g_active--; pthread_cond_broadcast(&g_connection_done);
@@ -372,6 +374,15 @@ static int read_deadline(int fd, unsigned char *out, size_t n, long long deadlin
     }
     return 0;
 }
+static int utf8_valid(const unsigned char *p,size_t n) {
+    for(size_t i=0;i<n;) {
+        unsigned c=p[i++];if(c<0x80)continue;
+        unsigned count=c>=0xc2&&c<=0xdf?1:c>=0xe0&&c<=0xef?2:c>=0xf0&&c<=0xf4?3:0;
+        if(!count||count>n-i)return 0;uint32_t cp=c&((1u<<(6-count))-1);
+        for(unsigned j=0;j<count;j++){unsigned d=p[i++];if((d&0xc0)!=0x80)return 0;cp=(cp<<6)|(d&0x3f);}
+        if((count==1&&cp<0x80)||(count==2&&cp<0x800)||(count==3&&cp<0x10000)||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff))return 0;
+    }return 1;
+}
 static int hello(int fd) {
     char pj[1024], processj[1024], ops[256] = "", out[8192];
     char *controller_manifest=adh_command_controller_manifest();
@@ -384,9 +395,9 @@ static int hello(int fd) {
         "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
         "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u,\"maxControlConnections\":4},"
         "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"},"
-        "\"controller\":%s}",
+        "\"controller\":%s,\"bulk\":{\"protocol\":\"adh.bulk/1\",\"socketName\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"capacity\":128,\"maxPage\":8,\"maxChunkBytes\":65536}}",
         pj,processj,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,ops,
-        ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT,controller_manifest);
+        ADH_RUNTIME_LOCAL_MAX_IN,ADH_RUNTIME_LOCAL_MAX_OUT,controller_manifest,g_identity.bulk_name);
     free(controller_manifest);
     return n > 0 && (size_t)n < sizeof(out) ? send_line(fd,out) : -1;
 }
@@ -407,7 +418,7 @@ static void *serve(void *arg) {
         if (!line) break;
         if (read_deadline(fd,(unsigned char *)line,n,deadline)) { free(line); break; }
         line[n] = 0;
-        int rc = memchr(line,0,n) ? -1 : dispatch_local(fd,line,n);
+        int rc = memchr(line,0,n)||!utf8_valid((const unsigned char*)line,n) ? -1 : dispatch_local(fd,line,n);
         free(line);
         if (rc < 0) break;
     }
@@ -416,6 +427,90 @@ static void *serve(void *arg) {
     shutdown(fd,SHUT_RDWR); close(fd);
     connection_release();
     return NULL;
+}
+static int bulk_hello(int fd) {
+    char package[1024],process[1024],out[3072];json_escape(g_identity.package,package,sizeof(package));json_escape(g_identity.process,process,sizeof(process));
+    int n=snprintf(out,sizeof(out),"{\"t\":\"bulkHello\",\"protocol\":\"adh.bulk/1\",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"streamId\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"limits\":{\"maxRequestBytes\":65536,\"maxResponseBytes\":98304,\"maxEventPageBytes\":65536,\"maxChunkBytes\":65536,\"maxBulkConnections\":4}}",package,process,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,g_identity.instance);
+    return n>0&&(size_t)n<sizeof(out)?send_line(fd,out):-1;
+}
+static int decimal_value(struct value value,unsigned long long *out) {
+    char text_value[21];if(!text(value,text_value,sizeof(text_value))||!text_value[0]||(text_value[0]=='0'&&text_value[1]))return 0;
+    *out=0;for(const char*p=text_value;*p;p++){if(*p<'0'||*p>'9'||*out>(ULLONG_MAX-(unsigned)(*p-'0'))/10)return 0;*out=*out*10+(unsigned)(*p-'0');}return 1;
+}
+static int small_integer(struct value v,size_t *out,size_t max) {
+    if(!v.begin||v.end-v.begin<1||v.end-v.begin>6||(v.end-v.begin>1&&*v.begin=='0'))return 0;*out=0;
+    for(const char*p=v.begin;p<v.end;p++){if(*p<'0'||*p>'9')return 0;*out=*out*10+(unsigned)(*p-'0');}return *out>0&&*out<=max;
+}
+static int bulk_dispatch(int fd,const char*line,size_t size) {
+    struct parser p={line,line+size,0};struct member m[16];size_t n=0;char id[64]="",op[32]="";space(&p);
+    if(!object(&p,m,16,&n)){error_reply(fd,id,op,"INVALID_REQUEST");return -1;}space(&p);
+    if(p.p!=p.end||!same_text(find(m,n,"t"),"cmd")||!text(find(m,n,"id"),id,sizeof(id))||!id[0]||!text(find(m,n,"op"),op,sizeof(op))){error_reply(fd,id,op,"INVALID_REQUEST");return -1;}
+    if(!target_matches(find(m,n,"target"))){error_reply(fd,id,op,"TARGET_MISMATCH");return -1;}
+    if(!strcmp(op,"events_read")) {
+        char after[21];struct value limit=find(m,n,"limit");
+        if(n!=6||!text(find(m,n,"afterSeq"),after,sizeof(after))||!limit.begin||limit.end-limit.begin!=1||*limit.begin<'1'||*limit.begin>'8'){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}
+        adh_cmd_bulk_events_read(fd,id,after,*limit.begin-'0',g_identity.instance);return 0;
+    }
+    if(!strcmp(op,"bulk_read")) {
+        char source[32]="",addr[40]="";struct value count=find(m,n,"size");size_t amount=0;
+        if(!text(find(m,n,"source"),source,sizeof(source))){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}
+        if(!strcmp(source,"memory")) {
+            if(n!=7||!text(find(m,n,"addr"),addr,sizeof(addr))){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}
+            if(!small_integer(count,&amount,65536)){error_reply(fd,id,op,"INVALID_MEMORY_RANGE");return 0;}
+            adh_cmd_bulk_memory(fd,id,addr,amount);return 0;
+        }
+        if(strcmp(source,"file")&&strcmp(source,"trace")){error_reply(fd,id,op,"UNSUPPORTED_SOURCE");return 0;}
+        char principal[129],controller[65],epoch_text[21],token[65];unsigned long long epoch_value,offset;
+        if(n!=12||!text(find(m,n,"principalId"),principal,sizeof(principal))||!text(find(m,n,"controllerId"),controller,sizeof(controller))||!text(find(m,n,"epoch"),epoch_text,sizeof(epoch_text))||!text(find(m,n,"leaseToken"),token,sizeof(token))||!decimal_value(find(m,n,"epoch"),&epoch_value)||!decimal_value(find(m,n,"offset"),&offset)){error_reply(fd,id,op,"CONTROLLER_PROOF_REQUIRED");return 0;}
+        struct AdhControllerRequest proof={.principal_id=principal,.controller_id=controller,.epoch=epoch_text,.token=token};
+        if(!adh_controller_proof_valid(&proof)){error_reply(fd,id,op,"CONTROLLER_PROOF_INVALID");return 0;}
+        uint64_t previous=adh_controller_context_enter((uint64_t)epoch_value);
+        if(!strcmp(source,"file")) {
+            char ticket[65];if(!text(find(m,n,"transferId"),ticket,sizeof(ticket))||!small_integer(count,&amount,65536))error_reply(fd,id,op,"INVALID_FILE_RANGE");
+            else adh_cmd_bulk_file(fd,id,ticket,offset,amount);
+        } else {
+            unsigned long long trace;size_t limit;
+            if(!decimal_value(find(m,n,"traceId"),&trace)||!small_integer(find(m,n,"limit"),&limit,128))error_reply(fd,id,op,"INVALID_TRACE_RANGE");
+            else adh_cmd_bulk_trace(fd,id,trace,offset,(int)limit);
+        }
+        adh_controller_context_leave(previous);return 0;
+    }
+    error_reply(fd,id,op,"UNSUPPORTED_OPERATION");return 0;
+}
+static void *bulk_serve(void *arg) {
+    int fd=(int)(intptr_t)arg;adh_frame_single_writer_begin(fd,98304,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
+    struct ucred peer;socklen_t peer_size=sizeof(peer);
+    if(!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&peer_size)&&peer_size==sizeof(peer))adh_controller_peer_begin(peer.pid,peer.uid);
+    if(!bulk_hello(fd))for(;;) {
+        unsigned char header[5];long long deadline=now_ns()+(long long)ADH_RUNTIME_LOCAL_TIMEOUT_MS*1000000;
+        if(read_deadline(fd,header,5,deadline))break;
+        size_t n=((size_t)header[0]<<24)|((size_t)header[1]<<16)|((size_t)header[2]<<8)|header[3];
+        if(header[4]!=FRAME_JSON||!n||n>65536)break;
+        char *line=malloc(n+1);if(!line)break;
+        if(read_deadline(fd,(unsigned char*)line,n,deadline)){free(line);break;}line[n]=0;
+        int rc=memchr(line,0,n)||!utf8_valid((const unsigned char*)line,n)?-1:bulk_dispatch(fd,line,n);free(line);if(rc<0)break;
+    }
+    adh_frame_single_writer_end();adh_controller_peer_end();shutdown(fd,SHUT_RDWR);close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);return NULL;
+}
+static void *bulk_accept(void *arg) {
+    int listener=(int)(intptr_t)arg;
+    for(;;){int fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(fd<0){if(errno==EINTR)continue;break;}
+        struct ucred peer;socklen_t length=sizeof(peer);int old=__atomic_load_n(&g_bulk_active,__ATOMIC_RELAXED),claimed=0;
+        if(!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length)&&length==sizeof(peer)&&peer.uid==0&&peer.pid>0)
+            while(old<4){if(__atomic_compare_exchange_n(&g_bulk_active,&old,old+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){claimed=1;break;}}
+        if(!claimed){close(fd);continue;}pthread_t thread;
+        if(pthread_create(&thread,NULL,bulk_serve,(void*)(intptr_t)fd)){close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);}else pthread_detach(thread);
+    }close(listener);return NULL;
+}
+static int start_bulk_listener(void) {
+    struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;
+    int n=snprintf(g_identity.bulk_name,sizeof(g_identity.bulk_name),"adh.bulk.%d.%s",(int)g_identity.pid,g_identity.ticks);
+    if(n<1||(size_t)n>=sizeof(g_identity.bulk_name))return -1;
+    memcpy(address.sun_path+1,g_identity.bulk_name,(size_t)n);
+    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if(listener<0)return -1;
+    if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+n))||listen(listener,4)){close(listener);return -1;}
+    pthread_t thread;if(pthread_create(&thread,NULL,bulk_accept,(void*)(intptr_t)listener)){close(listener);return -1;}pthread_detach(thread);return 0;
 }
 static void *accept_connections(void *arg) {
     int listener = (int)(intptr_t)arg;
@@ -494,6 +589,7 @@ int adh_runtime_local_start(void) {
     listener = socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     if (listener < 0 || bind(listener,(struct sockaddr *)&address,
         (socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+length)) || listen(listener,1)) goto done;
+    if(start_bulk_listener())goto done;
     pthread_t thread;
     if (pthread_create(&thread,NULL,accept_connections,(void *)(intptr_t)listener)) goto done;
     pthread_detach(thread); listener = -1; g_started = 1; rc = 0;

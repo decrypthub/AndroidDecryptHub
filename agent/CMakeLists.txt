@@ -23,6 +23,7 @@ set(AGENT_SOURCES
     src/bootstrap/agent_cmds.c
     src/bootstrap/runtime_control.cpp
     src/bootstrap/runtime_resources.c
+    src/bootstrap/runtime_transfers.c
     src/bootstrap/early_plan.cpp
     src/bootstrap/util.c
     src/bootstrap/io.c
@@ -58,6 +59,7 @@ set(AGENT_SOURCES
     src/runtime/java_call.cpp
     src/trace/commands.c
     src/trace/qbdi_trace.c
+    src/trace/paged_store.c
 )
 if(ADH_AGENT_LOCAL_RUNTIME)
     list(APPEND AGENT_SOURCES src/bootstrap/runtime_local.c)

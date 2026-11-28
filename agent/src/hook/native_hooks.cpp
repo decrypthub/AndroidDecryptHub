@@ -411,6 +411,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         g_native_hooks[slot].active = 2;
         g_native_hooks[slot].used = 1;
         g_native_hooks[slot].id = id;
+        g_native_hooks[slot].controller_epoch=owner_epoch;
         g_native_hook_slot_ids[slot].store(id, std::memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_native_hooks_lock);
@@ -519,6 +520,10 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             NativeHookContext &old = g_native_hooks[i];
             if (i == slot || old.active != 0 || old.target != target || (old.mode != 1 && old.mode != 2 && old.mode != 3) || !old.replacement) continue;
             if (old.retired) continue;
+            if(old.controller_epoch!=owner_epoch) {
+                pthread_mutex_unlock(&g_native_hooks_lock);
+                return fail("retained native trampoline belongs to a previous controller epoch; cross-owner reactivation refused");
+            }
             // Post-call and plain hooks use DIFFERENT stubs, and the installed one cannot be swapped
             // without touching Dobby again. Only reuse the slot when the shape matches; otherwise let
             // the normal install path report that this target is already patched.
@@ -757,6 +762,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
     ctx.after_len = after_len;
     copy_cstr(ctx.after_spec, sizeof(ctx.after_spec), after_canon);
     ctx.mode = hook_mode;
+    ctx.controller_epoch=owner_epoch;
     ctx.target = target;
     ctx.original = original;
     if (hook_mode == 2) ctx.replacement = adh_site_hook_page(slot) ? adh_site_hook_page(slot) : stub;

@@ -128,10 +128,10 @@ struct LocalEvent {
     int kind;
     union { struct CapRec native; struct JCapRec java; } record;
 };
-static struct LocalEvent g_events[ADH_LOCAL_EVENTS_CAPACITY];
+static struct LocalEvent g_events[ADH_BULK_EVENTS_CAPACITY];
 static pthread_mutex_t g_events_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_events_write, g_events_count;
-static unsigned long long g_events_seq, g_events_busy, g_events_overwritten;
+static unsigned long long g_events_seq, g_events_busy, g_events_overwritten, g_events_published;
 static int g_events_exhausted;
 static unsigned long long events_next_seq(void) {
     // Lock-free atomic allocation also covers a producer rejected by trylock.
@@ -155,8 +155,9 @@ static struct LocalEvent *events_reserve(void) {
     return event;
 }
 static void events_publish(void) {
-    g_events_write=(g_events_write+1)%ADH_LOCAL_EVENTS_CAPACITY;
-    if (g_events_count < ADH_LOCAL_EVENTS_CAPACITY) g_events_count++;
+    g_events_write=(g_events_write+1)%ADH_BULK_EVENTS_CAPACITY;
+    g_events_published++;
+    if (g_events_count < ADH_BULK_EVENTS_CAPACITY) g_events_count++;
     else g_events_overwritten++;
     pthread_mutex_unlock(&g_events_lock);
 }
@@ -344,7 +345,7 @@ static size_t emit_jcaprec(char *out, size_t len, size_t cap, const struct JCapR
 struct EventsSnapshot {
     unsigned long long head, busy, overwritten;
     int count;
-    struct LocalEvent events[ADH_LOCAL_EVENTS_CAPACITY];
+    struct LocalEvent events[ADH_BULK_EVENTS_CAPACITY];
 };
 static void events_error(int fd, const char *id, const char *error) {
     char ij[128], out[384]; json_escape(id,ij,sizeof(ij));
@@ -366,34 +367,39 @@ static int events_append(char *out, size_t cap, size_t *len, const char *format,
     if (n<0 || (size_t)n>=cap-*len) return 0;
     *len+=(size_t)n; return 1;
 }
-void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limit) {
+static void events_read_window(int fd, const char *id, const char *after_seq, int limit,
+                              int window,size_t budget,const char *stream_id) {
     unsigned long long after;
     if (!events_u64(after_seq,&after) || limit<1 || limit>ADH_LOCAL_EVENTS_MAX_PAGE) { events_error(fd,id,"INVALID_REQUEST"); return; }
     struct EventsSnapshot *s=malloc(sizeof(*s));
     if (!s) { events_error(fd,id,"OOM"); return; }
     if (pthread_mutex_trylock(&g_events_lock)) { free(s); events_error(fd,id,"BUSY"); return; }
-    s->count=g_events_count;
-    int oldest=(g_events_write-g_events_count+ADH_LOCAL_EVENTS_CAPACITY)%ADH_LOCAL_EVENTS_CAPACITY;
-    for (int i=0;i<s->count;i++) memcpy(&s->events[i],&g_events[(oldest+i)%ADH_LOCAL_EVENTS_CAPACITY],sizeof(s->events[i]));
-    s->overwritten=g_events_overwritten;
+    s->count=g_events_count<window?g_events_count:window;
+    int oldest=(g_events_write-s->count+ADH_BULK_EVENTS_CAPACITY)%ADH_BULK_EVENTS_CAPACITY;
+    for (int i=0;i<s->count;i++) memcpy(&s->events[i],&g_events[(oldest+i)%ADH_BULK_EVENTS_CAPACITY],sizeof(s->events[i]));
+    s->overwritten=g_events_published>(unsigned)window?g_events_published-(unsigned)window:0;
     s->busy=__atomic_load_n(&g_events_busy,__ATOMIC_RELAXED);
     s->head=__atomic_load_n(&g_events_seq,__ATOMIC_RELAXED);
     int exhausted=__atomic_load_n(&g_events_exhausted,__ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_events_lock);
     if (exhausted || after>s->head) { free(s); events_error(fd,id,exhausted?"SEQUENCE_EXHAUSTED":"FUTURE_CURSOR"); return; }
     int first=0; while (first<s->count && s->events[first].seq<=after) first++;
-    int take=s->count-first; int more=take>limit; if (take>limit) take=limit;
+    int available=s->count-first,take=available; if(take>limit)take=limit;
+    size_t reserved=4096;int fit=0;
+    for(;fit<take;fit++){const struct LocalEvent*r=&s->events[first+fit];size_t next=r->kind?JCAP_RECORD_RESERVE:((size_t)r->record.native.n*2+4096);if(next>budget-reserved)break;reserved+=next;}
+    take=fit;int more=take<available;
+    if(more&&!take){free(s);events_error(fd,id,"RESPONSE_OVERFLOW");return;}
     unsigned long long next=more?s->events[first+take-1].seq:s->head;
     // Eight worst-case native hex payloads fit comfortably below 768KiB. Keep
     // per-record reserve checks BEFORE the legacy serializer (no partial JSON).
-    size_t cap=4096+(size_t)limit*(2*CAP_BYTES+4096), len=0;
+    size_t cap=budget, len=0;
     char *out=malloc(cap), ij[128]; json_escape(id,ij,sizeof(ij));
     if (!out) { free(s); events_error(fd,id,"OOM"); return; }
     int ok=events_append(out,cap,&len,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"events_read\",\"ok\":true,\"schema\":\"adh.events/1\",\"afterSeq\":\"%llu\",\"nextSeq\":\"%llu\",\"headSeq\":\"%llu\",\"oldestSeq\":\"%llu\",\"records\":[",ij,after,next,s->head,s->count?s->events[0].seq:0);
     for (int i=0;i<take&&ok;i++) {
         struct LocalEvent *r=&s->events[first+i];
         ok=events_append(out,cap,&len,"%s{\"seq\":\"%llu\",\"kind\":\"%s\",\"payload\":",i?",":"",r->seq,r->kind?"java":"native");
-        size_t reserve=r->kind?JCAP_RECORD_RESERVE:(2*CAP_BYTES+4096);
+        size_t reserve=r->kind?JCAP_RECORD_RESERVE:((size_t)r->record.native.n*2+4096);
         if (!ok || len>=cap || cap-len<reserve) { ok=0; break; }
         len=r->kind?emit_jcaprec(out,len,cap,&r->record.java,1):emit_caprec(out,len,cap,&r->record.native,1);
         if (len>=cap) { ok=0; break; }
@@ -407,9 +413,17 @@ void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limi
         cursor=seq;
     }
     if (ok && cursor<next) ok=events_append(out,cap,&len,"%s{\"fromSeq\":\"%llu\",\"toSeq\":\"%llu\",\"reason\":\"not-retained\"}",gaps++?",":"",cursor+1,next);
-    if (ok) ok=events_append(out,cap,&len,"],\"more\":%s,\"dropped\":{\"busy\":\"%llu\",\"overwritten\":\"%llu\"}}",more?"true":"false",s->busy,s->overwritten);
+    if (ok) ok=events_append(out,cap,&len,"],\"more\":%s,\"dropped\":{\"busy\":\"%llu\",\"overwritten\":\"%llu\"}",more?"true":"false",s->busy,s->overwritten);
+    if(ok&&stream_id)ok=events_append(out,cap,&len,",\"streamId\":\"%s\",\"capacity\":%d",stream_id,window);
+    if(ok)ok=events_append(out,cap,&len,"}");
     if (!ok) events_error(fd,id,"RESPONSE_OVERFLOW"); else send_line(fd,out);
     free(out); free(s);
+}
+void adh_cmd_events_read(int fd,const char *id,const char *after,int limit) {
+    events_read_window(fd,id,after,limit,ADH_LOCAL_EVENTS_CAPACITY,786432,NULL);
+}
+void adh_cmd_bulk_events_read(int fd,const char *id,const char *after,int limit,const char *stream) {
+    events_read_window(fd,id,after,limit,ADH_BULK_EVENTS_CAPACITY,65536,stream);
 }
 #endif
 // Generic GOT recon: scan every readable non-exec .so region for pointers matching the given

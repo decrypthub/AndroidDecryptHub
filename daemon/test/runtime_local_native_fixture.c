@@ -22,6 +22,9 @@
 #include "capture/capture.h"
 #ifdef ADH_TEST_LOCAL_RUNTIME
 #include "bootstrap/runtime_local.h"
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+#include "bootstrap/runtime_control.h"
+#endif
 #endif
 
 char g_entry[16] = "fixture";
@@ -33,10 +36,14 @@ const char *adh_early_status_json(void) { return "{}"; }
 int adh_capture_got_restore(void *wrapper) { (void)wrapper; return 0; }
 unsigned adh_capture_got_pending(void) { return 0; }
 static pthread_mutex_t *first_trylock;
+static pthread_mutex_t *second_trylock;
 extern int __real_pthread_mutex_trylock(pthread_mutex_t *lock);
 int __wrap_pthread_mutex_trylock(pthread_mutex_t *lock) {
     pthread_mutex_t *expected=NULL;
     if (!__atomic_load_n(&first_trylock,__ATOMIC_RELAXED)) __atomic_compare_exchange_n(&first_trylock,&expected,lock,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+    if(lock!=__atomic_load_n(&first_trylock,__ATOMIC_RELAXED)&&!__atomic_load_n(&second_trylock,__ATOMIC_RELAXED)) {
+        expected=NULL;__atomic_compare_exchange_n(&second_trylock,&expected,lock,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+    }
     return __real_pthread_mutex_trylock(lock);
 }
 int __android_log_print(int priority, const char *tag, const char *format, ...) {
@@ -102,10 +109,14 @@ static void closed(int fd) {
 }
 static int session(void) {
     int fd = connect_local();
-    char h[4096], ticks[24], instance[64], process[512], package[512], actual[512]; receive_json(fd,h,sizeof(h));
+    char h[8192], ticks[24], instance[64], process[512], package[512], actual[512]; receive_json(fd,h,sizeof(h));
     assert(strstr(h,"\"t\":\"runtimeHello\"") && strstr(h,"\"protocol\":\"adh.runtime/1\""));
     assert(strstr(h,"\"maxRequestBytes\":65536") && strstr(h,"\"maxResponseBytes\":786432"));
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    assert(strstr(h,"\"maxControlConnections\":4")&&strstr(h,"\"protocol\":\"adh.controller/1\""));
+#else
     assert(!strstr(h,"compat_probe") && !strstr(h,"capture_") && !strstr(h,"native_hook"));
+#endif
 #ifdef ADH_LOCAL_FS_MAX_BYTES
     assert(strstr(h,"\"readOps\":[\"ping\",\"maps\",\"read\",\"list_dir\",\"read_file\"]"));
 #endif
@@ -225,9 +236,19 @@ static void busy(void) {
     puts("PASS production shared dispatcher returns bounded BUSY then recovers");
 }
 static void one_connection(void) {
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    int fds[ADH_RUNTIME_LOCAL_MAX_CONNECTIONS];
+    for(int i=0;i<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS;i++)fds[i]=session();
+    int extra=connect_local();closed(extra);
+    for(int i=0;i<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS;i++)local_exchange(fds[i],"ping","","\"ok\":true");
+    close(fds[0]);fds[0]=session();local_exchange(fds[0],"ping","","\"ok\":true");
+    for(int i=0;i<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS;i++)close(fds[i]);
+    puts("PASS production four control slots reject fifth, keep active peers, release and hand off real slot");
+#else
     int fd=session(); int extra=connect_local(); closed(extra);
     local_exchange(fd,"ping","","\"ok\":true"); close(fd);
     puts("PASS production listener refuses second concurrent local connection");
+#endif
 }
 static void handoff_fast(void) {
     int fd=session();close(fd);
@@ -237,7 +258,13 @@ static void handoff_fast(void) {
         close(fd);
     }
     fd=connect_local();char hello[4096];receive_json(fd,hello,sizeof(hello));
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    int held[ADH_RUNTIME_LOCAL_MAX_CONNECTIONS-1];for(int i=0;i<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS-1;i++)held[i]=session();
+#endif
     long long start=now_ns();int extra=connect_local();closed(extra);assert(now_ns()-start<1500000000LL);
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    for(int i=0;i<ADH_RUNTIME_LOCAL_MAX_CONNECTIONS-1;i++)close(held[i]);
+#endif
     local_exchange(fd,"ping","","\"ok\":true");close(fd);
     fd=connect_local();receive_json(fd,hello,sizeof(hello));local_exchange(fd,"ping","","\"ok\":true");close(fd);
     puts("PASS production 300 immediate root handshakes hand off without sleep; held-active peer still bounded-rejected");
@@ -421,7 +448,15 @@ static void events_sources(void) {
     int s[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);adh_cmd_capture_stop(s[1],"stop");char response[4096];receive_json(s[0],response,sizeof(response));assert(strstr(response,"\"ok\":true"));close(s[0]);close(s[1]);
     a=events_response(fd,"0",8);seq_equal(a,"headSeq","4");persist_json(a);free(a);
     adh_capture_push_text("AFTER_STOP","fifth");
-    assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);adh_capture_sender_start(s[1]);receive_json(s[0],response,sizeof(response));assert(strstr(response,"\"t\":\"captureBatch\""));adh_capture_sender_stop(1);close(s[0]);close(s[1]);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    uint64_t legacy=adh_controller_legacy_begin(s[1]);assert(adh_controller_legacy_authorize(s[1],"sender-owner","capture_start","",0));
+#endif
+    adh_capture_sender_start(s[1]);receive_json(s[0],response,sizeof(response));assert(strstr(response,"\"t\":\"captureBatch\""));adh_capture_sender_stop(1);
+#ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
+    adh_controller_legacy_end(s[1],legacy);
+#endif
+    close(s[0]);close(s[1]);
     a=events_response(fd,"0",8);seq_equal(a,"headSeq","5");persist_json(a);close(fd);
     fd=session();b=events_response(fd,"0",8);assert(!strcmp(a,b));free(a);free(b);close(fd);
     puts("PASS production native/Java-rich mirror before Host and independent cursor/drain/stop/reset/sender lifetimes");

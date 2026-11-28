@@ -50,6 +50,7 @@ static const char *ADH_AGENT_OPS[] = {
     "capture_drain", "capture_stop", "trigger", "load_so", "file_probe", "qbdi_trace", "qbdi_read",
     "compat_probe", "object_inspect", "object_set", "object_invoke", "art_dexfiles", "list_dir",
     "read_file", "scan_magic", "mem_backend", "search", "frame_echo", "ping", "module_watch", "capture_policy", "capture_methods", "java_capture",
+    "bulk_prepare", "bulk_release",
 };
 
 int adh_command_known(const char *op) {
@@ -960,6 +961,10 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "maxAddr", hi, sizeof(hi));
             long long lim = json_get_num(line, "limit");
             cmd_search(fd, id, pat, (int)lim, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
+        } else if (strcmp(op, "bulk_prepare") == 0) {
+            adh_cmd_bulk_prepare(fd,id,line);
+        } else if (strcmp(op, "bulk_release") == 0) {
+            adh_cmd_bulk_release(fd,id,line);
         } else if (strcmp(op, "frame_echo") == 0) {
             cmd_frame_echo(fd, id, line);
         } else if (strcmp(op, "ping") == 0) {

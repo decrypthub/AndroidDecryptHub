@@ -61,6 +61,10 @@ static int local_open(const char *path, int directory, const char **error) {
     return f;
 }
 
+int adh_fs_open_local_regular(const char *path,const char **error) {
+    return local_open(path,0,error);
+}
+
 // List directory `path`: one JSON object per entry with name/type/size/mode/mtime.
 // Bounded to MAXENT entries — `truncated:true` beyond (no silent under-report). opendir
 // failure replies ok:false with strerror(errno). type: "d" dir / "f" file / "l" symlink / "o" other.

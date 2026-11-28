@@ -36,6 +36,8 @@ int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t ep
     } else if(!strcmp(kind,"hardware-watch")) {
         char body[4096];int rc=adh_hw_watch_cmd("clear","",8,"",(int)strtol(key,NULL,10),body,sizeof(body));
         result=rc==0&&strstr(body,"\"ok\":true")?1:0;
+    } else if(!strcmp(kind,"file-transfer")) {
+        result=adh_bulk_release_owned(key,epoch);
     } else if(!strcmp(kind,"trace")) {
         char body[4096];result=adh_qbdi_read(strtoull(key,NULL,10),0,1,1,body,sizeof(body))>=0;
     }

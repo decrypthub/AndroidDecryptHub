@@ -41,8 +41,11 @@ int adh_capture_text_json(char *out, size_t cap, const char *in, size_t length);
 #ifdef ADH_AGENT_LOCAL_RUNTIME
 #define ADH_LOCAL_EVENTS_CAPACITY 16
 #define ADH_LOCAL_EVENTS_MAX_PAGE 8
+#define ADH_BULK_EVENTS_CAPACITY 128
 // Independent, stateless local observer. Never drains/resets the legacy queues.
 void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limit);
+void adh_cmd_bulk_events_read(int fd, const char *id, const char *after_seq, int limit,
+                              const char *stream_id);
 #endif
 
 #ifdef __cplusplus

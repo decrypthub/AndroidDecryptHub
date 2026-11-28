@@ -304,6 +304,23 @@ void cmd_read(int fd, const char *id, const char *addr_hex, long long size, cons
     free(b64);
 }
 
+void adh_cmd_bulk_memory(int fd,const char *id,const char *addr_hex,size_t size) {
+    char idj[128],out[512];json_escape(id,idj,sizeof(idj));unsigned long long addr=0;
+    if(!size||size>65536||!parse_mem_addr(addr_hex,&addr)) {
+        snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"ok\":false,\"error\":\"INVALID_MEMORY_RANGE\"}",idj);send_line(fd,out);return;
+    }
+    unsigned char *raw=malloc(size);char *encoded=malloc(size*4/3+8);
+    if(!raw||!encoded){free(raw);free(encoded);send_oom(fd,idj,"bulk_read");return;}
+    /* Reuse the shipping checked reader, but never acquire/release the shared
+     * command-thread /proc/self/mem fd from this independent transport. */
+    ssize_t got=adh_mem_read_direct(raw,size,addr);
+    if(got<=0){free(raw);free(encoded);snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"ok\":false,\"error\":\"MEMORY_UNREADABLE\"}",idj);send_line(fd,out);return;}
+    b64_encode(raw,(size_t)got,encoded);free(raw);
+    size_t cap=strlen(encoded)+512;char *message=malloc(cap);
+    if(message){snprintf(message,cap,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"ok\":true,\"source\":\"memory\",\"addr\":\"%llx\",\"read\":%zd,\"size\":%zd,\"requested\":%zu,\"complete\":%s,\"consistency\":\"live-nonatomic\",\"b64\":\"%s\"}",idj,addr,got,got,size,(size_t)got==size?"true":"false",encoded);send_line(fd,message);free(message);}else send_oom(fd,idj,"bulk_read");
+    free(encoded);
+}
+
 // Scan readable regions of /proc/self/maps for known container magics.
 // Bounded: <=64MB scanned per region, <=512MB total, <=256 hits. Collect-only.
 void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned long long win_hi) {

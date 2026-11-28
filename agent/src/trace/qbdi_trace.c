@@ -12,6 +12,7 @@
 #endif
 
 #include "qbdi_trace.h"
+#include "paged_store.h"
 #include "../hook/native_hooks.h"
 #include "../bootstrap/agent_internal.h"
 
@@ -268,15 +269,14 @@ static struct ExecMap *exec_map_for(unsigned long long pc) {
 // --- run engine ----------------------------------------------------------------------------------
 
 #define QTRACE_MAX 8192
-struct QInsn { unsigned long long addr; char text[56]; };
 // Standalone collection buffer. Kept for the command-thread path only: an in-hook run fills a small
 // summary instead, because 512 KB of static array is not something to hand to every target thread.
 static struct QInsn g_qtrace[QTRACE_MAX];
 // Allocated only by an explicit paged command (<=4 MiB), never on a target hook thread.
 // No instruction analysis/index lives here: the Host drains and persists the record.
-static struct QInsn *g_paged = NULL;
-static int g_paged_count = 0;
-static unsigned long long g_paged_id = 0;
+#define g_paged adh_trace_paged_records
+#define g_paged_count adh_trace_paged_count
+#define g_paged_id adh_trace_paged_id
 
 // Hard bound for the standalone path. The collector cap alone never stopped execution.
 #define ADH_QTRACE_BUDGET 200000
@@ -1116,35 +1116,8 @@ int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
         snprintf(out, outsz, "\"ok\":false,\"error\":\"budget 1..1000000, timeMs 1..10000, capacity 1..65536 required\"");
         return -1;
     }
-    struct QInsn *next = calloc((size_t)capacity, sizeof(*next));
-    if (!next) { snprintf(out, outsz, "\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
-    free(g_paged); g_paged = next; g_paged_count = 0; g_paged_id++;
+    if(adh_trace_paged_begin(capacity,out,outsz))return -1;
     int result = trace_collect(func, args, argc, out, outsz, 1, budget, time_ms, capacity);
-    if (result < 0) { free(g_paged); g_paged = NULL; g_paged_count = 0; }
+    adh_trace_paged_end(result>=0);
     return result;
-}
-
-int adh_qbdi_read(unsigned long long trace_id, int offset, int limit, int release, char *out, int outsz) {
-    if (!g_paged || !trace_id || trace_id != g_paged_id) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"trace expired, released or replaced; do not join pages from different runs\""); return -1;
-    }
-    if (release) {
-        free(g_paged); g_paged = NULL; g_paged_count = 0;
-        return snprintf(out, outsz, "\"ok\":true,\"released\":true,\"traceId\":%llu", trace_id);
-    }
-    if (offset < 0 || offset > g_paged_count || limit < 1 || limit > 128) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"offset outside recording or limit outside 1..128\""); return -1;
-    }
-    int end = offset + limit; if (end > g_paged_count) end = g_paged_count;
-    int o = snprintf(out, outsz, "\"ok\":true,\"traceId\":%llu,\"offset\":%d,\"nextOffset\":%d,\"total\":%d,\"insns\":[",
-        trace_id, offset, end, g_paged_count);
-    for (int i = offset; i < end; i++) {
-        int n = snprintf(out + o, (size_t)(outsz - o), "%s{\"seq\":%d,\"addr\":\"0x%llx\",\"text\":\"%s\"}",
-            i == offset ? "" : ",", i, g_paged[i].addr, g_paged[i].text);
-        if (n < 0 || n >= outsz - o - 2) {
-            snprintf(out, outsz, "\"ok\":false,\"error\":\"trace page does not fit\""); return -1;
-        }
-        o += n;
-    }
-    return o + snprintf(out + o, (size_t)(outsz - o), "]");
 }

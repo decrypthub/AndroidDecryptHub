@@ -319,6 +319,7 @@ extern "C" const char *adh_compute_shorty(JNIEnv *env, jobject method) {
 #define ADH_JAVA_MAX_HOOKS ADH_JAVA_HOOK_MAX   // shared with agent_main.c through the header
 
 struct JavaHookContext {
+    uint64_t controller_epoch;
     int id;
     int owner;
     int active;                 // 0 free, 1 active, 2 reserved
@@ -999,7 +1000,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
         const JavaHookContext &old = g_java_hooks[i];
         if (i != slot && old.patched && old.target_name == signature &&
-                (old.active != 0 || old.owner != owner)) {
+                (old.active != 0 || old.owner != owner || old.controller_epoch!=runtime_epoch)) {
             pthread_mutex_unlock(&g_java_hooks_lock);
             env->DeleteLocalRef(target);
             return fail_hook("Java method already owned; stop it through its owning controller");
@@ -1130,6 +1131,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     JavaHookContext &ctx = g_java_hooks[slot];
     ctx.id = hook_id;
     ctx.owner = owner;
+    ctx.controller_epoch=runtime_epoch;
     ctx.active = 0;
     ctx.used = 1;
     ctx.target_method = target_global;

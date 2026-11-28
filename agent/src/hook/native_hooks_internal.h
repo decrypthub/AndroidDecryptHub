@@ -57,6 +57,7 @@ extern "C" int adh_mem_write_checked(unsigned long long addr, const void *src, s
 // command parser in agent_main.c and this file cannot drift apart.
 
 struct NativeHookContext {
+    uint64_t controller_epoch;
     int id;
     int active;              // 0 inactive/unused, 1 observing, 2 installation reserved
     int used;                // physical slot consumed; exposed slots never move to a different target

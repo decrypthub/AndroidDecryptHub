@@ -69,6 +69,7 @@ int adh_frame_single_writer_end(void);
 // ---- mem.c ----
 char *build_maps_json(int limit, int *total, int *truncated);
 void cmd_read(int fd, const char *id, const char *addr_hex, long long size, const char *via);
+void adh_cmd_bulk_memory(int fd,const char *id,const char *addr_hex,size_t size);
 // Deliberate host-driven write (up to 4096 bytes). force:1 may patch a non-writable page; the
 // original protection is restored immediately, code pages get an I-cache flush, and the reply
 // carries the bytes that were replaced so the host can undo it. No force + a read-only page is
@@ -118,6 +119,14 @@ void cmd_mem_backend(int fd, const char *id, const char *backend);
 // ---- fs.c ----
 void cmd_list_dir(int fd, const char *id, const char *path);
 void cmd_read_file(int fd, const char *id, const char *path);
+int adh_fs_open_local_regular(const char *path,const char **error);
+void adh_cmd_bulk_prepare(int fd,const char *id,const char *request);
+void adh_cmd_bulk_release(int fd,const char *id,const char *request);
+void adh_cmd_bulk_file(int fd,const char *id,const char *transfer_id,
+                       unsigned long long offset,size_t size);
+void adh_cmd_bulk_trace(int fd,const char *id,unsigned long long trace_id,
+                        unsigned long long offset,int limit);
+int adh_bulk_release_owned(const char *transfer_id,unsigned long long epoch);
 // Local-only filesystem policy. The legacy Host does not enter this TLS scope.
 // Cooperative checks bound work between syscalls, NOT uninterruptible kernel I/O.
 #define ADH_LOCAL_FS_MAX_BYTES (256u << 10)

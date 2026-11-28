@@ -62,6 +62,18 @@ never mixes trace IDs. The hook-time path remains replay with incomplete context
 
 ## Naming
 
+### 2026-11-28 controller / independent bulk
+
+`bootstrap/runtime_control.cpp` owns process-exclusive leases, broker pidfd/proc-generation proof,
+operation sequence high-water/deduplication and residual/unknown history. `runtime_local.c` serves
+four bounded control connections plus a separate four-connection `adh.bulk.<pid>.<ticks>` listener;
+the one real command dispatcher still executes effects. The five M1 reads retain their budgets.
+`capture.c` retains one 128-record non-POP journal; M1 reads are its latest16 projection and bulk
+pages have a 64KiB JSON budget. `bootstrap/runtime_transfers.c` owns at most8 fixed-inode file FDs
+and bounded memory/file/trace bulk chunks. `trace/paged_store.c` is the single real QBDI page
+buffer/reader/owner lock, shared by command-thread recording and independent non-consuming bulk.
+It contains no tracer, disassembler, HTTP/MCP or database. Compatibility POP remains legacy-only.
+
 `libadh_agent.so` is the single shipped agent name; the exported entry point is `adh_agent_start`. New code, commands, logs, and UI copy use `ADH` / `adh_*`. The fixed `com.idh.probe` / `IDH_PROBE_OK` fixture is intentionally hash-bound.
 
 ## Phase 3 extraction rule

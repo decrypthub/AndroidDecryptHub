@@ -24,6 +24,8 @@ char *adh_command_controller_manifest(void);
 int adh_controller_peer_begin(pid_t pid, uid_t uid);
 void adh_controller_peer_end(void);
 const char *adh_controller_peer_identity_mode(void);
+int adh_controller_proof_valid(const struct AdhControllerRequest *request);
+int adh_controller_random_token(char out[65]);
 int adh_controller_control(int fd, const char *id, const char *op,
                            const struct AdhControllerRequest *request);
 int adh_controller_dispatch(int fd, const char *id, const char *command_op,

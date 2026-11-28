@@ -190,6 +190,12 @@ extern "C" void adh_controller_peer_end(void) {peer=Peer{};}
 extern "C" const char*adh_controller_peer_identity_mode(void) {
     return peer.pidfd>=0?"pidfd":!peer.ticks.empty()?"proc-starttime":"unavailable";
 }
+extern "C" int adh_controller_proof_valid(const AdhControllerRequest*r) {
+    std::lock_guard<std::mutex>g(lock);expire();return r&&proof(*r)&&!owner.fenced;
+}
+extern "C" int adh_controller_random_token(char out[65]) {
+    std::string token;if(!random_hex(token,32))return 0;memcpy(out,token.c_str(),65);return 1;
+}
 extern "C" uint64_t adh_controller_current_epoch(void) {return context_epoch;}
 extern "C" uint64_t adh_controller_context_enter(uint64_t epoch) {uint64_t old=context_epoch;context_epoch=epoch;return old;}
 extern "C" void adh_controller_context_leave(uint64_t old) {context_epoch=old;}
