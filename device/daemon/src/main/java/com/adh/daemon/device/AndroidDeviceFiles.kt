@@ -52,20 +52,19 @@ internal class AndroidDeviceFiles(private val context: Context, private val scop
         val grants = mutableListOf<DeviceFileGrant>()
         fun root(raw: String?, writable: Boolean) {
             if (raw.isNullOrBlank()) return
-            val file = File(raw); val canonical = file.canonicalPath
+            val file = File(raw); val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return
             grants.add(DeviceFileGrant(canonical, setOf(file.absolutePath, canonical), writable))
         }
         root(app.dataDir, true); root(app.deviceProtectedDataDir, true)
         if (app.uid / 100000 == 0 && app.dataDir?.startsWith("/data/user/0/") == true) {
-            val canonical = File(app.dataDir).canonicalPath
-            grants.add(DeviceFileGrant(canonical, setOf("/data/data/$pkg"), true))
+            runCatching { File(app.dataDir).canonicalPath }.getOrNull()?.let { canonical -> grants.add(DeviceFileGrant(canonical, setOf("/data/data/$pkg"), true)) }
         }
         // User and package come from the installed UID, not a caller-selected substring.
         val user = app.uid / 100000
         root("/storage/emulated/$user/Android/data/$pkg", true)
         root(app.nativeLibraryDir, false)
         for (apk in listOfNotNull(app.sourceDir) + app.splitSourceDirs.orEmpty()) {
-            val file = File(apk).canonicalFile
+            val file = runCatching { File(apk).canonicalFile }.getOrNull() ?: continue
             grants.add(DeviceFileGrant(checkNotNull(file.parent), setOf(checkNotNull(file.parent)), false, file.name))
         }
         val match = grants.mapNotNull { grant -> grant.relative(path)?.let { grant to it } }.maxByOrNull { it.first.anchor.length }

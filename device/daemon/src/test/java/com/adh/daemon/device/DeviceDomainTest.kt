@@ -86,6 +86,7 @@ class DeviceDomainTest {
         assertEquals(1, DeviceRpc.read(stream)!!.getInt("x")); assertEquals(2, DeviceRpc.read(stream)!!.getInt("x")); assertNull(DeviceRpc.read(stream))
         assertTrue(runCatching { DeviceRpc.read(ByteArrayInputStream(byteArrayOf(127, 127, 127, 127))) }.isFailure)
         assertTrue(runCatching { DeviceRpc.read(ByteArrayInputStream(frame(JSONObject().put("x", 1)).dropLast(1).toByteArray())) }.isFailure)
+        assertTrue(runCatching { DeviceRpc.read(ByteArrayInputStream(byteArrayOf(0, 0, 0, 2, 0xc3.toByte(), 0x28))) }.isFailure)
     }
     @Test fun sessionRejectsWrongCredentialAndWrongBootBeforeCallingBackend() {
         val dir = root(); val id = identity(dir); var hits = 0

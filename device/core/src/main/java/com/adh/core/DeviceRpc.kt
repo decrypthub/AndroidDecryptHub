@@ -25,7 +25,8 @@ object DeviceRpc {
         require(length in 1..MAX_FRAME) { "invalid device RPC frame length" }
         val payload = ByteArray(length)
         data.readFully(payload)
-        return JSONObject(String(payload, Charsets.UTF_8))
+        val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return JSONObject(utf8.decode(java.nio.ByteBuffer.wrap(payload)).toString())
     }
     fun write(output: OutputStream, value: JSONObject) {
         val payload = value.toString().toByteArray(Charsets.UTF_8)

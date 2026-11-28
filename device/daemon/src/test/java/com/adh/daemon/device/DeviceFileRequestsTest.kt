@@ -10,7 +10,7 @@ class DeviceFileRequestsTest {
 
     @Test fun typedFileInputsRejectTraversalCommandsUnboundedReadsAndNonCanonicalRevisions() {
         DeviceFileRequests.validate("files.read", read())
-        for (path in listOf("relative", "/", "/data//file", "/data/../other", "/data/./file", "/data/\u0000file", "/data/\\escape")) invalid("files.read", read(path))
+        for (path in listOf("relative", "/", "/data//file", "/data/../other", "/data/./file", "/data/\u0000file", "/data/\\escape", "/data/\uD800file")) invalid("files.read", read(path))
         invalid("files.read", read().put("maxBytes", 65537)); invalid("files.read", read().put("offset", -1)); invalid("files.read", read().put("offset", 0.5))
         invalid("files.read", read().put("command", "su -c arbitrary")); invalid("files.read", read().put("revision", "forged"))
         invalid("files.read", read().put("package", "com.adh.manager"))

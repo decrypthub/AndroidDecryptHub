@@ -9,6 +9,7 @@ internal object DeviceFileRequests {
     val writeMethods = setOf("files.writeText")
     private val textName = Regex(".*\\.(?:txt|log|md|json|jsonl|csv|tsv|xml|yaml|yml|ini|properties)$", RegexOption.IGNORE_CASE)
     fun path(value: String): String {
+        Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(value))
         require(value.startsWith('/') && value.toByteArray(Charsets.UTF_8).size in 1..2048 && value.none { it.code < 32 || it == '\\' || it == '\u007f' })
         val parts = value.removePrefix("/").split('/')
         require(parts.size <= 64 && parts.all { it.isNotEmpty() && it != "." && it != ".." && it.toByteArray(Charsets.UTF_8).size <= 255 })
