@@ -11,6 +11,9 @@ internal object DeviceArguments {
     fun validate(method: String, params: JSONObject) {
         try {
             when (method) {
+                in DeviceFileRequests.readMethods, in DeviceFileRequests.writeMethods -> DeviceFileRequests.validate(method, params)
+                "applications.metadata" -> require(params.keys().asSequence().toSet() == setOf("package") && PackageControl.mayControl(params.getString("package")))
+                "device.metrics" -> require(params.length() == 0)
                 "agent.routes", "agent.request.read", "agent.events.read" -> AgentRequests.validate(method, params)
                 "scope.patch", "scope.replace" -> {
                     if (method == "scope.replace") packages(params.getJSONObject("document"), "packages")

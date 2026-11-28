@@ -207,6 +207,25 @@ class DaemonScopeRepositoryTest {
         assertEquals(before, old.scopeJson)
     }
 
+    @Test fun connectionMaintenanceUsesVersionedBinderAndNeverReplaysUnknownWrites() {
+        val old = DaemonScopeRepository { FakeDaemonClient(protocol = 20) }
+        assertEquals(null, old.connectionState()); assertTrue(old.configureLan(true, "0.0.0.0", 8762, 0).isFailure)
+        var writes = 0; var revokes = 0
+        val client = object : DaemonClient by FakeDaemonClient(protocol = 21) {
+            override val connectionStateJson = """{"stateRevision":7,"lan":{"configured":{"enabled":false,"address":"0.0.0.0","port":8762}},"grants":[]}"""
+            override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String {
+                writes++; assertTrue(enabled); assertEquals(7L, stateRevision); return """{"state":"unknown"}"""
+            }
+            override fun revokePairing(grantId: String, stateRevision: Long): String {
+                revokes++; assertEquals("explicit-grant", grantId); assertEquals(7L, stateRevision); return """{"state":"succeeded"}"""
+            }
+        }
+        val repository = DaemonScopeRepository { client }
+        assertTrue(repository.connectionState()!!.contains("stateRevision"))
+        assertTrue(repository.configureLan(true, "0.0.0.0", 8762, 7).isFailure); assertEquals(1, writes)
+        assertTrue(repository.revokePairing("explicit-grant", 7).isSuccess); assertEquals(1, revokes)
+    }
+
     private class FakeDaemonClient(
         protocol: Int = 19,
     ) : DaemonClient {

@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -34,6 +35,7 @@ import com.adh.manager.data.ScopeWriter
 import com.adh.manager.data.WebUiRepository
 import com.adh.manager.ui.Routes
 import com.adh.manager.ui.cert.CaCertScreen
+import com.adh.manager.ui.connection.ConnectionScreen
 import com.adh.manager.ui.home.HomeScreen
 import com.adh.manager.ui.scope.ScopeDraft
 import com.adh.manager.ui.scope.ScopeScreen
@@ -79,7 +81,7 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
         }
     }
     val route = nav.currentBackStackEntryAsState().value?.destination?.route
-    val showTabs = route == null || route == Routes.HOME || route == Routes.SCOPE || route == Routes.CERTS
+    val showTabs = route == null || route == Routes.HOME || route == Routes.SCOPE || route == Routes.CERTS || route == Routes.CONNECTIONS
     fun openTab(target: String) {
         nav.navigate(target) {
             popUpTo(nav.graph.findStartDestination().id) { saveState = true }
@@ -105,6 +107,12 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
                         label = { Text(stringResource(R.string.tab_apps)) },
                     )
                     NavigationBarItem(
+                        selected = route == Routes.CONNECTIONS,
+                        onClick = { openTab(Routes.CONNECTIONS) },
+                        icon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                        label = { Text(stringResource(R.string.tab_connections)) },
+                    )
+                    NavigationBarItem(
                         selected = route == Routes.CERTS,
                         onClick = { openTab(Routes.CERTS) },
                         icon = { Icon(Icons.Rounded.Security, contentDescription = null) },
@@ -128,6 +136,7 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
         composable(Routes.CERTS) {
             CaCertScreen(repository = repo)
         }
+        composable(Routes.CONNECTIONS) { ConnectionScreen(repository = repo) }
         composable(Routes.SCOPE) {
             ScopeScreen(
                 repository = repo,

@@ -18,6 +18,7 @@ android {
             "MANAGER_CERT_SHA256",
             "\"${providers.gradleProperty("adhManagerCertSha256").orElse("").get()}\"",
         )
+        buildConfigField("String", "ROOT_WATCH_SHA256", "\"${providers.gradleProperty("adhRootWatchSha256").orElse("").get()}\"")
     }
 
     buildFeatures {

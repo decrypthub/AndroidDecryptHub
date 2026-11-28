@@ -25,6 +25,13 @@ internal object AgentRequests {
                 target(params.getJSONObject("target")); AgentEvents.sequence(params.get("afterSeq")); require(integer(params.get("limit"), 1, AgentBulk.MAX_PAGE.toLong()))
                 return
             }
+            if (method == "agent.bulk.read") {
+                if (params.optString("source") != "memory") throw DeviceFault("UNSUPPORTED_SOURCE", "bulk source is not implemented; no control/ADB fallback")
+                require(params.keys().asSequence().toSet() == setOf("target", "source", "addr", "size"))
+                target(params.getJSONObject("target")); require(params.get("addr") is String && Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(params.getString("addr")))
+                require(integer(params.get("size"), 1, AgentBulk.MAX_BYTES.toLong()))
+                return
+            }
             if (method == "agent.routes") {
                 require(params.keys().asSequence().toSet() == setOf("package") && PackageControl.mayControl(params.getString("package")))
                 return

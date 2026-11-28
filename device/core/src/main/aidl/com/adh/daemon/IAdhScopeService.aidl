@@ -41,4 +41,8 @@ interface IAdhScopeService {
     String getHookPlanStateJson(String packageName);
     String revokeHookPlanJson(String packageName, String deploymentId, long cacheRevision, long stateRevision);
     String patchScopePackagesJson(String packagesJson, String scopeRevision, long stateRevision);
+    /** v21: connection/authorization maintenance only; all previous transaction IDs stay fixed. */
+    String getConnectionStateJson();
+    String configureLanJson(boolean enabled, String address, int port, long stateRevision);
+    String revokePairingJson(String grantId, long stateRevision);
 }

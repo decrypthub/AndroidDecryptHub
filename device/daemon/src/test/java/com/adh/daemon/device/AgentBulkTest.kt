@@ -36,7 +36,15 @@ class AgentBulkTest {
                         .put("limits", JSONObject().put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES))
                     override fun close() {}
                     override fun request(command: JSONObject): JSONObject {
-                        if (bulk) { bulkCalls++; beforeBulk(); assertEquals("events_read", command.getString("op")); return SyntheticAgentEvents.reply(command).also { mutate(it) } }
+                        if (bulk) {
+                            bulkCalls++; beforeBulk()
+                            if (command.getString("op") == "bulk_read") {
+                                val bytes = ByteArray(command.getInt("size")) { 0x5a }
+                                return JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", "bulk_read").put("ok", true).put("source", "memory")
+                                    .put("b64", java.util.Base64.getEncoder().encodeToString(bytes)).put("read", bytes.size).put("complete", true).put("consistency", "live-nonatomic").also { mutate(it) }
+                            }
+                            assertEquals("events_read", command.getString("op")); return SyntheticAgentEvents.reply(command).also { mutate(it) }
+                        }
                         controlCalls++; throw AssertionError("bulk must not enter control")
                     }
                 }
@@ -78,5 +86,16 @@ class AgentBulkTest {
         val principal = DevicePrincipal("fixture-key", "lan-client-key", "fixture-session") { if (denied) throw DeviceFault("AUTH_REVOKED", "test grant revoked") }
         f.mutate = {}; f.beforeBulk = { denied = true }
         assertEquals("AUTH_REVOKED", (runCatching { f.operations.read("agent.bulk.events", JSONObject().put("target", target).put("afterSeq", "0").put("limit", 8), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+    }
+
+    @Test fun raw64KiBMemoryIsBoundedButNotConfusedWithItsLargerBase64WireSize() {
+        val f = Fixture(); val target = f.target()
+        val params = JSONObject().put("target", target).put("source", "memory").put("addr", "0x1234").put("size", 65536)
+        val result = f.operations.read("agent.bulk.read", params, principal = f.principal)
+        assertEquals(65536, java.util.Base64.getDecoder().decode(result.getJSONObject("response").getString("b64")).size)
+        assertEquals(1, f.bulkCalls); assertEquals(0, f.controlCalls)
+        f.mutate = { it.put("read", 1) }
+        assertEquals("AGENT_INVALID_REPLY", (runCatching { f.operations.read("agent.bulk.read", params, principal = f.principal) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("UNSUPPORTED_SOURCE", (runCatching { f.operations.read("agent.bulk.read", JSONObject(params.toString()).put("source", "shell"), principal = f.principal) }.exceptionOrNull() as DeviceFault).code)
     }
 }

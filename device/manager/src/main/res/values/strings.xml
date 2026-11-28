@@ -94,4 +94,19 @@
     <string name="cert_reboot_failed">无法重启设备</string>
     <string name="cert_delete_failed">无法删除证书</string>
     <string name="cancel">取消</string>
+    <string name="tab_connections">连接</string>
+    <string name="connection_title">连接与设备授权</string>
+    <string name="connection_lan">启用局域网 TLS</string>
+    <string name="connection_address">监听地址</string>
+    <string name="connection_port">端口</string>
+    <string name="connection_apply">应用连接设置</string>
+    <string name="connection_grants">已授权电脑</string>
+    <string name="connection_no_grants">暂无配对授权</string>
+    <string name="connection_revoked">已撤销</string>
+    <string name="connection_revoke">撤销授权</string>
+    <string name="connection_refresh">刷新</string>
+    <string name="connection_unsupported">连接授权不可用，请连接支持此功能的设备服务。</string>
+    <string name="connection_confirm_apply">确认更改设备连接？</string>
+    <string name="connection_confirm_revoke">确认撤销这台电脑的授权？</string>
+    <string name="connection_confirm">确认</string>
 </resources>

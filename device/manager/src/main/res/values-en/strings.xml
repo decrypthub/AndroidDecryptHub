@@ -94,4 +94,19 @@
     <string name="cert_reboot_failed">Could not reboot the device</string>
     <string name="cert_delete_failed">Could not delete the certificate</string>
     <string name="cancel">Cancel</string>
+    <string name="tab_connections">Connections</string>
+    <string name="connection_title">Connections and device access</string>
+    <string name="connection_lan">Enable LAN TLS</string>
+    <string name="connection_address">Listen address</string>
+    <string name="connection_port">Port</string>
+    <string name="connection_apply">Apply connection settings</string>
+    <string name="connection_grants">Authorized computers</string>
+    <string name="connection_no_grants">No paired clients</string>
+    <string name="connection_revoked">Revoked</string>
+    <string name="connection_revoke">Revoke access</string>
+    <string name="connection_refresh">Refresh</string>
+    <string name="connection_unsupported">Connection authorization is unavailable. Connect an updated device service.</string>
+    <string name="connection_confirm_apply">Change device connectivity?</string>
+    <string name="connection_confirm_revoke">Revoke this computer access?</string>
+    <string name="connection_confirm">Confirm</string>
 </resources>

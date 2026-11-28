@@ -13,6 +13,9 @@ import com.adh.daemon.device.DeviceFault
 import com.adh.daemon.device.DeviceArguments
 import com.adh.daemon.device.ScopeDocuments
 import com.adh.daemon.device.ProcessCatalog
+import com.adh.daemon.device.AndroidDeviceFiles
+import com.adh.daemon.device.AndroidAgentPackageVerifier
+import com.adh.daemon.device.DeviceRuntimeDiagnostics
 import org.json.JSONObject
 import org.json.JSONArray
 import android.os.Build
@@ -28,8 +31,11 @@ internal class AndroidDeviceBackend(
     private val scopes: ScopeDocuments = ScopeDocuments(File(AdhPaths.SCOPE_PATH), files),
 ) : DeviceBackend {
     private val processes = ProcessCatalog()
+    private val appFiles = AndroidDeviceFiles(context, scopes)
+    private val diagnostics = DeviceRuntimeDiagnostics(scopes, processes, AndroidAgentPackageVerifier(context))
     override fun validate(method: String, params: JSONObject) {
         DeviceArguments.validate(method, params)
+        if (method in diagnostics.readMethods) diagnostics.validate(method, params)
         if (method == "process.control") {
             val pkg = params.getString("package")
             val app = try { context.packageManager.getApplicationInfo(pkg, 0) } catch (_: android.content.pm.PackageManager.NameNotFoundException) { throw DeviceFault("TARGET_NOT_FOUND", "package no longer installed") }
@@ -39,6 +45,10 @@ internal class AndroidDeviceBackend(
     }
     override fun execute(method: String, params: JSONObject): JSONObject = when (method) {
         "device.info" -> JSONObject().put("model", Build.MODEL).put("manufacturer", Build.MANUFACTURER).put("android", Build.VERSION.RELEASE).put("sdk", Build.VERSION.SDK_INT).put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown").put("binderProtocol", AdhProtocol.VERSION)
+        "device.metrics" -> metrics(params)
+        "applications.metadata" -> metadata(params)
+        in appFiles.readMethods, in appFiles.writeMethods -> appFiles.execute(method, params)
+        in diagnostics.readMethods -> diagnostics.execute(method, params)
         "module.status" -> JSONObject().put("present", isModulePresent()).put("loaderActive", isLoaderActive()).put("version", getModuleVersion())
         "scope.get" -> scopes.snapshot()
         "scope.patch" -> scopes.patch(params)
@@ -48,7 +58,13 @@ internal class AndroidDeviceBackend(
             val requestedRevision = params.optLong("revision", 0)
             if (requestedRevision != 0L && requestedRevision != snapshot.revision) throw DeviceFault("STALE_CATALOG", "application catalog changed during pagination; restart the listing")
             val all = JSONArray(snapshot.json); val offset = params.optInt("offset", 0).coerceIn(0, 100000); val limit = params.optInt("limit", 200).coerceIn(1, 500)
-            JSONObject().put("applications", JSONArray((offset until minOf(offset + limit, all.length())).map { all.get(it) })).put("total", all.length()).put("revision", snapshot.revision).put("nextOffset", if (offset + limit < all.length()) offset + limit else JSONObject.NULL)
+            val running = runCatching { (context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).runningAppProcesses.orEmpty() }.getOrDefault(emptyList())
+            val states = mutableMapOf<String, String>()
+            for (process in running) for (pkg in process.pkgList.orEmpty()) {
+                val value = if (process.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) "foreground" else "background"
+                if (states[pkg] != "foreground") states[pkg] = value
+            }
+            JSONObject().put("applications", JSONArray((offset until minOf(offset + limit, all.length())).map { all.getJSONObject(it).apply { put("running", states[optString("p")] ?: "unknown") } })).put("total", all.length()).put("revision", snapshot.revision).put("nextOffset", if (offset + limit < all.length()) offset + limit else JSONObject.NULL)
         }
         "processes.list" -> processes.list(params.optString("package"), params.optInt("offset").coerceIn(0, 100000), params.optInt("limit", 200).coerceIn(1, 500))
         "process.control" -> {
@@ -71,6 +87,33 @@ internal class AndroidDeviceBackend(
         "legacy.process" -> controlPackage(params.getString("package"), params.getString("action")).let { JSONObject().put("verdict", it).put("ok", it == "ok") }
         "legacy.reboot" -> JSONObject().put("ok", rebootDevice())
         else -> throw DeviceFault("UNSUPPORTED_METHOD", "device capability is not implemented")
+    }
+
+    private fun metadata(params: JSONObject): JSONObject {
+        DeviceArguments.validate("applications.metadata", params)
+        val pkg = params.getString("package")
+        val info = try { context.packageManager.getPackageInfo(pkg, 0) } catch (_: Exception) { throw DeviceFault("TARGET_NOT_FOUND", "installed package metadata is unavailable") }
+        val app = info.applicationInfo ?: throw DeviceFault("TARGET_NOT_FOUND", "installed application info missing")
+        val version = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else { @Suppress("DEPRECATION") info.versionCode.toLong() }
+        return JSONObject().put("package", pkg).put("label", context.packageManager.getApplicationLabel(app).toString())
+            .put("system", app.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+            .put("versionCode", version).put("apkPaths", JSONArray(listOfNotNull(app.sourceDir) + app.splitSourceDirs.orEmpty())).put("nativeLibraryDir", app.nativeLibraryDir ?: JSONObject.NULL)
+    }
+
+    private fun metrics(params: JSONObject): JSONObject {
+        DeviceArguments.validate("device.metrics", params)
+        val result = JSONObject().put("model", Build.MODEL).put("manufacturer", Build.MANUFACTURER).put("android", Build.VERSION.RELEASE).put("sdk", Build.VERSION.SDK_INT)
+            .put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown").put("observedAtMs", System.currentTimeMillis())
+        val unavailable = JSONArray()
+        runCatching { val memory = android.app.ActivityManager.MemoryInfo(); (context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(memory)
+            result.put("ramBytes", memory.totalMem).put("availableRamBytes", memory.availMem) }.onFailure { unavailable.put("memory") }
+        runCatching { val storage = android.os.StatFs("/data"); result.put("storageTotalBytes", storage.totalBytes).put("storageFreeBytes", storage.availableBytes) }.onFailure { unavailable.put("storage") }
+        runCatching { val display = context.resources.displayMetrics; result.put("display", JSONObject().put("width", display.widthPixels).put("height", display.heightPixels).put("density", display.density.toDouble())) }.onFailure { unavailable.put("display") }
+        runCatching { val battery = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            if (battery == null) throw IllegalStateException("battery unavailable")
+            val level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+            result.put("battery", JSONObject().put("percent", if (level >= 0 && scale > 0) level * 100.0 / scale else JSONObject.NULL).put("plugged", battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0))) }.onFailure { unavailable.put("battery") }
+        return result.put("unavailable", unavailable)
     }
 
     private fun applicationIcon(params: JSONObject): JSONObject {

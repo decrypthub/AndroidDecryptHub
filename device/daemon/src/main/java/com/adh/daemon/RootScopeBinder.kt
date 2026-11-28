@@ -43,4 +43,9 @@ internal class RootScopeBinder(private val verifier: ManagerCallerVerifier, priv
         return runCatching { operations.write("scope.replace", JSONObject().put("document", JSONObject(json ?: "")).put("scopeRevision", scopeRevision ?: ""), java.util.UUID.randomUUID().toString(), stateRevision, principal, 60000).toString() }
             .getOrElse { JSONObject().put("state", "failed").put("code", (it as? com.adh.daemon.device.DeviceFault)?.code ?: "DEVICE_ERROR").toString() }
     }
+    override fun getConnectionStateJson(): String = operations.managerConnections(verifier.enforce()).toString()
+    override fun configureLanJson(enabled: Boolean, address: String?, port: Int, stateRevision: Long): String = operations.write("lan.configure",
+        JSONObject().put("enabled", enabled).put("address", address ?: "").put("port", port), java.util.UUID.randomUUID().toString(), stateRevision, verifier.enforce(), 60000).toString()
+    override fun revokePairingJson(grantId: String?, stateRevision: Long): String = operations.write("pairings.revoke", JSONObject().put("grantId", grantId ?: ""),
+        java.util.UUID.randomUUID().toString(), stateRevision, verifier.enforce(), 60000).toString()
 }

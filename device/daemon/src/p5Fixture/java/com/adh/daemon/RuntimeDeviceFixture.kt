@@ -6,6 +6,8 @@ import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import com.adh.core.AgentRuntime
+import com.adh.core.AgentControl
+import com.adh.core.AgentBulk
 import com.adh.core.ScopeConfig
 import com.adh.core.ScopeJson
 import com.adh.core.TrustedLocalDeviceClient
@@ -24,7 +26,7 @@ import java.io.RandomAccessFile
  */
 object RuntimeDeviceFixture {
     private const val PACKAGE = "com.adh.p5sandbox"
-    private val methods = setOf("device.info", "device.state", "device.capabilities", "scope.get", "operations.get", "operations.reconcile", "agent.routes", "agent.request.read", "agent.events.read")
+    private val methods = setOf("device.info", "device.metrics", "device.state", "device.capabilities", "scope.get", "operations.get", "operations.reconcile", "agent.routes", "agent.request.read", "agent.events.read", "applications.metadata", "files.list", "files.read", "files.writeText", "runtime.diagnostics") + AgentControl.METHODS + AgentBulk.READ_METHODS
 
     internal fun root(args: Array<String>): Pair<File, String> {
         require(args.size == 2)

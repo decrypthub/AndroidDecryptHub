@@ -4,9 +4,10 @@ package com.adh.core
 object AgentBulk {
     const val PROTOCOL = "adh.bulk/1"
     const val MAX_BYTES = 64 * 1024
+    const val MAX_WIRE_BYTES = 96 * 1024
     const val MAX_PAGE = 8
     const val CAPACITY = 128
-    val READ_METHODS = setOf("agent.bulk.events")
+    val READ_METHODS = setOf("agent.bulk.events", "agent.bulk.read")
     fun socketName(pid: Int, starttimeTicks: String): String {
         require(pid > 0 && Regex("[0-9]{1,24}").matches(starttimeTicks))
         return "adh.bulk.$pid.$starttimeTicks"

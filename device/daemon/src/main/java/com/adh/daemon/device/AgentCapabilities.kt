@@ -45,7 +45,7 @@ internal class AgentCapabilities(
             "agent.routes" -> routes(params.getString("package"))
             "agent.request.read" -> request(params)
             "agent.events.read" -> request(params, events = true)
-            "agent.bulk.events" -> bulkEvents(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated bulk context required"))
+            in AgentBulk.READ_METHODS -> bulkRead(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated bulk context required"))
             in AgentControl.READ_METHODS -> controllers.read(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated controller context required"))
             else -> throw DeviceFault("UNSUPPORTED_METHOD", "Agent writes require the shared durable Device operation path")
         }
@@ -98,9 +98,11 @@ internal class AgentCapabilities(
         return route
     }
 
-    private fun bulkEvents(params: JSONObject, principal: DevicePrincipal): JSONObject {
+    private fun bulkRead(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject {
+        val memory = method == "agent.bulk.read"
+        val op = if (memory) "bulk_read" else "events_read"
         val target = params.getJSONObject("target"); val actual = verifyProcess(target)
-        principal.authorize("agent.bulk.events")
+        principal.authorize(method)
         if (!bulkSlots.tryAcquire()) throw DeviceFault("BULK_BUSY", "bounded bulk workers are busy; control capacity remains available")
         try {
             connector.connectBulk(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
@@ -108,15 +110,24 @@ internal class AgentCapabilities(
                 if (hello.optString("protocol") != AgentBulk.PROTOCOL || hello.optString("t") !in setOf("bulkHello", "runtimeHello")) throw DeviceFault("UNSUPPORTED_AGENT_PROTOCOL", "independent bulk hello is not negotiated")
                 if (listOf("package", "process", "starttimeTicks", "agentInstanceId").any { hello.opt(it) !is String } || listOf("pid", "uid").any { hello.opt(it) !is Int && hello.opt(it) !is Long }) throw DeviceFault("AGENT_INVALID_REPLY", "bulk identity field types differ")
                 for (key in listOf("package", "process", "pid", "uid", "starttimeTicks", "agentInstanceId")) if (hello.opt(key)?.toString() != target.get(key).toString()) throw DeviceFault("TARGET_CHANGED", "bulk Agent generation differs")
-                verifyProcess(target); principal.authorize("agent.bulk.events")
+                verifyProcess(target); principal.authorize(method)
                 val id = UUID.randomUUID().toString()
-                val command = JSONObject().put("t", "cmd").put("id", id).put("op", "events_read").put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
+                val command = JSONObject().put("t", "cmd").put("id", id).put("op", op)
                     .put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") })
+                if (memory) command.put("source", "memory").put("addr", params.getString("addr")).put("size", params.getInt("size"))
+                else command.put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
                 val reply = connection.request(command)
-                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != "events_read" || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > AgentBulk.MAX_BYTES)
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > (if (memory) AgentBulk.MAX_WIRE_BYTES else AgentBulk.MAX_BYTES))
                     throw DeviceFault("AGENT_INVALID_REPLY", "bulk page identity or byte cap differs")
-                AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
-                verifyProcess(target); principal.authorize("agent.bulk.events")
+                if (memory && reply.getBoolean("ok")) {
+                    try {
+                        val bytes = java.util.Base64.getDecoder().decode(reply.getString("b64"))
+                        require(java.util.Base64.getEncoder().encodeToString(bytes) == reply.getString("b64") && bytes.size <= params.getInt("size"))
+                        require(reply.getString("source") == "memory" && reply.getInt("read") == bytes.size && reply.opt("complete") is Boolean && reply.getBoolean("complete") == (bytes.size == params.getInt("size")))
+                        require(reply.getString("consistency") == "live-nonatomic")
+                    } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "bulk memory byte count or completeness differs") }
+                } else if (!memory) AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
+                verifyProcess(target); principal.authorize(method)
                 return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentBulk.PROTOCOL).put("response", reply).put("ok", reply.getBoolean("ok"))
             }
         } catch (error: DeviceFault) { throw error }
@@ -194,6 +205,7 @@ internal class AgentCapabilities(
     fun prepareWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
         AgentRequests.validate(method, params)
         verifyProcess(params.getJSONObject("target"))
+        if (method in setOf("agent.controller.release", "agent.controller.recover")) operations.rootWatch?.assertNoActive(params.getJSONObject("target"))
         return controllers.prepare(method, params, principal, operationId)
     }
     fun renew(params: JSONObject, principal: DevicePrincipal, operationId: String): JSONObject {

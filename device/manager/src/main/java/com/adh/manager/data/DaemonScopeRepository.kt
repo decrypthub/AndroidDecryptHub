@@ -24,6 +24,9 @@ interface DaemonClient {
     fun putCaCert(encoded: ByteArray): Int
     fun deleteCaCert(fileName: String): Boolean
     fun rebootDevice(): Boolean
+    val connectionStateJson: String get() = ""
+    fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String = ""
+    fun revokePairing(grantId: String, stateRevision: Long): String = ""
     val scopeSnapshotJson:String get()=""
     fun patchScopePackages(packagesJson:String,scopeRevision:String,stateRevision:Long):String = ""
     fun hookPlanState(packageName:String):String = ""
@@ -67,6 +70,18 @@ class DaemonScopeRepository(
             "package-only scope CAS requires an updated Device Daemon; no policy-replacing fallback"
         }
         save(ScopeConfig(packages = packages)).getOrThrow()
+    }
+    override fun connectionState(): String? {
+        val client = requireClient()
+        return if (client.protocolVersion >= AdhProtocol.MIN_CONNECTION_AUTH_VERSION) client.connectionStateJson else null
+    }
+    override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): Result<Unit> = runCatching {
+        val client = requireClient(); check(client.protocolVersion >= AdhProtocol.MIN_CONNECTION_AUTH_VERSION)
+        check(org.json.JSONObject(client.configureLan(enabled, address, port, stateRevision)).getString("state") == "succeeded") { "connection write unconfirmed; refresh actual state, do not retry old intent" }
+    }
+    override fun revokePairing(grantId: String, stateRevision: Long): Result<Unit> = runCatching {
+        val client = requireClient(); check(client.protocolVersion >= AdhProtocol.MIN_CONNECTION_AUTH_VERSION)
+        check(org.json.JSONObject(client.revokePairing(grantId, stateRevision)).getString("state") == "succeeded") { "revocation unconfirmed; refresh actual state" }
     }
 
     override fun listApplications(): List<InstalledApp> {

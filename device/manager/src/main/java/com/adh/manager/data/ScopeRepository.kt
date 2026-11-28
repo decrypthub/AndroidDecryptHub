@@ -30,6 +30,9 @@ interface ScopeRepository {
         PackageControl.RESULT_FAILED
     fun isModulePresent(): Boolean
     fun moduleStatus(): ModuleStatus = ModuleStatus(installed = isModulePresent())
+    fun connectionState(): String? = null
+    fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): Result<Unit> = Result.failure(UnsupportedOperationException("connection authorization unsupported"))
+    fun revokePairing(grantId: String, stateRevision: Long): Result<Unit> = Result.failure(UnsupportedOperationException("connection authorization unsupported"))
 
     /**
      * Remember the computer an injected process should dial when USB reverse is absent.

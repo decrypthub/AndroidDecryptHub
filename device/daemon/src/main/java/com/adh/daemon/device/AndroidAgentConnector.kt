@@ -35,7 +35,7 @@ internal class AndroidAgentConnector : AgentConnector {
                 override fun request(command: JSONObject): JSONObject {
                     val limit = hello.getJSONObject("limits").getInt("maxRequestBytes")
                     AgentFrame.write(socket.outputStream, command, minOf(limit, AgentFrame.MAX_REQUEST_BYTES))
-                    return readAgentReply(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), if (bulk) AgentBulk.MAX_BYTES else AgentFrame.MAX_RESPONSE_BYTES))
+                    return readAgentReply(socket.inputStream, minOf(hello.getJSONObject("limits").getInt("maxResponseBytes"), if (bulk) AgentBulk.MAX_WIRE_BYTES else AgentFrame.MAX_RESPONSE_BYTES))
                 }
                 override fun close() { deadline.cancel(false); socket.close() }
             }

@@ -92,6 +92,9 @@ class DaemonBinderProvider : ContentProvider() {
                 override val protocolVersion: Int get() = service.protocolVersion
                 override val scopeJson: String get() = service.scopeJson
                 override val scopeSnapshotJson:String get()=service.scopeSnapshotJson
+                override val connectionStateJson: String get() = service.connectionStateJson
+                override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String = service.configureLanJson(enabled, address, port, stateRevision)
+                override fun revokePairing(grantId: String, stateRevision: Long): String = service.revokePairingJson(grantId, stateRevision)
                 override fun patchScopePackages(packagesJson:String,scopeRevision:String,stateRevision:Long):String=service.patchScopePackagesJson(packagesJson,scopeRevision,stateRevision)
                 override fun hookPlanState(packageName:String):String=service.getHookPlanStateJson(packageName)
                 override fun revokeHookPlan(packageName:String,deploymentId:String,cacheRevision:Long,stateRevision:Long):String=service.revokeHookPlanJson(packageName,deploymentId,cacheRevision,stateRevision)
