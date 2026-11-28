@@ -18,6 +18,9 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     private val stateFile = File(files.directory, "operations.json")
     private val lock = Any()
     private var state: JSONObject
+    // Only publish a revision after the corresponding persistence call succeeds.
+    // Neutral liveness and DATA metadata never inspect the mutable ledger JSON.
+    @Volatile private var durableRevision = 0L
     private var storageUnavailable = false
     var network: DeviceNetwork? = null
     var hookCache: HookPlanCache? = null
@@ -33,15 +36,16 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             if (record.getString("state") == "running") record.put("state", "unknown").put("code", "DAEMON_RESTARTED").put("uncertain", true)
         }
         save()
+        durableRevision = state.getLong("revision")
     }
     private fun records() = state.getJSONObject("operations")
     private fun encoded(value: JSONObject): String { val text = value.toString(); if (text.toByteArray().size > 2 * 1024 * 1024) throw DeviceFault("LEDGER_FULL", "device operation ledger full; no automatic pruning"); return text }
     private fun save() { files.write(stateFile, encoded(state)) }
-    fun revision(): Long = synchronized(lock) { state.getLong("revision") }
+    fun revision(): Long = durableRevision
     fun capabilities(): JSONObject = JSONObject().put("protocol", DeviceRpc.PROTOCOL).put("maxFrameBytes", DeviceRpc.MAX_FRAME).put("maxBudgetMs", DeviceRpc.MAX_BUDGET_MS)
         .put("methods", JSONObject().also { methods -> DeviceRpc.READ_METHODS.filter { available(it) }.forEach { methods.put(it, "read") }; DeviceRpc.WRITE_METHODS.filter { available(it) }.forEach { methods.put(it, "write") } })
         .put("transports", JSONObject().put("usb", true).put("lanTls", network != null))
-        .put("unsupported", JSONObject().put("agent.events.history", "bounded source window, not unlimited history or POP/drain").put("fs.arbitrary", "only installed package authorized roots are available").put("root.helper", if (rootWatch?.enabled == true) "only the fixed SHA-pinned rootWatch collector is available" else "collector build SHA pin is not configured").put("shell", "no arbitrary remote root shell").put("reboot", "Manager-only").put("bulk.sources", "events and live memory only; unimplemented file/trace sources are not advertised"))
+        .put("unsupported", JSONObject().put("agent.events.history", "bounded source window, not unlimited history or POP/drain").put("fs.arbitrary", "only installed package authorized roots are available").put("root.helper", if (rootWatch?.enabled == true) "only the fixed SHA-pinned rootWatch collector is available" else "collector build SHA pin is not configured").put("shell", "no arbitrary remote root shell").put("reboot", "Manager-only").put("bulk.sources", "events/memory/file/trace require per-Runtime advertised bulk capabilities; undeclared sources are rejected without fallback"))
     private fun enabled(method: String) { if (allowedMethods != null && method !in allowedMethods) throw DeviceFault("UNSUPPORTED_METHOD", "method is not enabled in this device domain; nothing dispatched") }
     private fun available(method: String): Boolean {
         if (allowedMethods != null && method !in allowedMethods) return false
@@ -50,6 +54,15 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     }
     private fun execute(method: String, params: JSONObject,sourceGrant:String?=null, principal: DevicePrincipal? = null): JSONObject = if (method.startsWith("agent.")) (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent local routing is not configured")).execute(method, params, principal) else if (method.startsWith("rootWatch.")) (rootWatch ?: throw DeviceFault("UNSUPPORTED_METHOD", "fixed collector is not configured")).execute(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated collector context required")) else if(method in(hookCache?.methods?:emptySet()))hookCache!!.execute(method,params,sourceGrant)else if (method in (network?.methods ?: emptySet())) network!!.execute(method, params) else backend.execute(method, params, principal)
     fun read(method: String, params: JSONObject = JSONObject(), authorize: () -> Unit = {}, principal: DevicePrincipal? = null): JSONObject {
+        if (method == "device.state") {
+            // A neutral heartbeat must not queue behind another stream's Agent
+            // I/O or durable writer. Identity is immutable; revision is a scalar
+            // last-durable snapshot, not a concurrent JSONObject traversal.
+            principal?.authorize(method); authorize(); enabled(method)
+            val result = identity.descriptor().put("stateRevision", revision())
+            principal?.authorize(method); authorize()
+            return result
+        }
         // Bulk package metadata does not touch the operation ledger. Keep it out
         // of the writer lock so icon/catalog traffic cannot block scope or control.
         if (method in setOf("legacy.icon", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
@@ -65,7 +78,6 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             when (method) {
                 "device.info" -> identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
                 "device.capabilities" -> capabilities().put("stateRevision", revision())
-                "device.state" -> identity.descriptor().put("stateRevision", revision())
                 "operations.get" -> {
                     val id = params.getString("operationId")
                     val record = records().optJSONObject(id) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no recorded device operation")
@@ -138,6 +150,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "reservation persistence failed; no business operation dispatched")
         }
         state = candidate // durable reservation BEFORE side effects
+        durableRevision = candidate.getLong("revision")
         try {
             val result = if (method == "operations.resolve") {
                 val old = records().optJSONObject(params.getString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no uncertain operation")
