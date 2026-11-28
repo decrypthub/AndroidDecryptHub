@@ -297,8 +297,7 @@ extern "C" int adh_controller_epoch_active(uint64_t epoch) {
     for(auto&s:liveness_slots) {
         if(s.active_epoch.load(std::memory_order_acquire)!=epoch)continue;
         uint64_t last=s.last_check_ms.load(std::memory_order_relaxed);
-        uint64_t interval=s.pidfd>=0?10:25;
-        if(now>=last+interval&&s.last_check_ms.compare_exchange_strong(last,now,std::memory_order_relaxed)) {
+        if(now>=last+20&&s.last_check_ms.compare_exchange_strong(last,now,std::memory_order_relaxed)) {
             s.readers.fetch_add(1,std::memory_order_seq_cst);
             if(s.active_epoch.load(std::memory_order_seq_cst)==epoch) {
                 bool alive=false;

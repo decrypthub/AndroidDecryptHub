@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-28 Runtime 生命周期围栏收口（Java 在途回调双检与 Broker 静默退出活性收敛）
+
+- Java 采集许可世代双检（`agent/src/hook/java_crypto.h`、`java_crypto.cpp`、`agent/src/capture/capture.c`、`agent/src/hook/java_lsplant.cpp`）：为 Java 采集增加无锁单调递增世代与 `AdhJavaCapturePermit` 快照，`report_java_capture` 在入口与出版前（`events_java` 锁内分配序号前及兼容环 `g_jcaps` 入队前）双检 `epoch + generation + observing + controller_epoch_active`；手动 Java Hook 的 `adh_java_hook_native_report` 同步增加槽位 `active + controller_epoch + generation` 校验，阻断跨 `stop/start`、租约过期、换 owner 或 Broker 退出后的在途 JNI 回调写入陈旧事件。
+- Broker 对端静默退出无锁活性抽检与后台维护（`agent/src/bootstrap/runtime_control.h`、`runtime_control.cpp`、`runtime_local.c`）：`adh_controller_epoch_active` 引入免锁 Dekker 引用计数槽按间隔执行非阻塞 `pidfd` `poll` / `/proc/<pid>/stat` 抽检，失活时立即 CAS 归零 `published_epoch`；`accept_connections` 接入非阻塞唤醒管道与按需超时 `adh_controller_maintenance`（无活跃 controller 时 `poll(-1)` 零空闲唤醒，活跃期间 `<=50ms` 自动收敛 `expire()`）。
+- 验证：原始复现夹具 `runtime_java_publication_fixture.c`（3 模式）与 `runtime_peer_liveness_fixture.c` 重跑全部通过；新增/扩展持久原生回归 `runtime_controller_native`（11 项）、`runtime_java_publication_native`（8 项）及周边 Runtime/Capture/Bridge/Caps 全套 151 项测试、TypeScript `tsc` 与 Android NDK `arm64-v8a` `libadh_agent.so` 完整构建全部通过（0 fail, 0 skip）。
+
 ## 2026-11-28 最终复核：保留真实 SQLITE_FULL 诊断
 
 - 通过 SQLite 页配额实际触发 `SQLITE_FULL`，不填满系统磁盘。旧捕获 archive／Runtime event 事务在 SQLite 已自动回滚后再次执行 ROLLBACK，原 errcode=13 被掩盖为 errcode=1「no transaction is active」。

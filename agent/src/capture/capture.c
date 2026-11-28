@@ -158,6 +158,19 @@ struct JCapRec {
     int algo_len, op_len, origin_len, algo_truncated, op_truncated, algo_invalid, op_invalid, origin_invalid;
     unsigned char key[JCAP_KEY], iv[JCAP_IV], in[JCAP_DATA], out[JCAP_DATA];
 };
+#ifdef ADH_HAVE_LSPLANT
+typedef struct AdhJavaCapturePermit JavaReportPermit;
+static int java_report_permit_valid(const JavaReportPermit *p) {
+    return adh_java_crypto_permit_valid(p);
+}
+#else
+typedef struct { struct CapturePermit native; int bootstrap; } JavaReportPermit;
+static int java_report_permit_valid(const JavaReportPermit *p) {
+    if (!p) return 0;
+    if (p->bootstrap) return __atomic_load_n(&g_native_capture_generation,__ATOMIC_ACQUIRE)==0 && adh_controller_epoch_active(0);
+    return capture_permit_valid(&p->native);
+}
+#endif
 #ifdef ADH_AGENT_LOCAL_RUNTIME
 // Compiled opt-in only; ready before Agent start/Host connect (early GOT hits).
 // No consumer state, pointers into target memory, producer malloc or JSON here.
@@ -182,18 +195,6 @@ static unsigned long long events_next_seq(void) {
         if (old == ULLONG_MAX) { __atomic_store_n(&g_events_exhausted,1,__ATOMIC_RELAXED); return 0; }
         if (__atomic_compare_exchange_n(&g_events_seq,&old,old+1,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return old+1;
     }
-}
-static struct LocalEvent *events_reserve(void) {
-    if (pthread_mutex_trylock(&g_events_lock)) {
-        if (events_next_seq()) __atomic_add_fetch(&g_events_busy,1,__ATOMIC_RELAXED);
-        return NULL;
-    }
-    // Retained seq is allocated INSIDE the publication lock. A reader cannot
-    // advance past a reserved event which then publishes late with an old seq.
-    unsigned long long seq=events_next_seq();
-    if (!seq) { pthread_mutex_unlock(&g_events_lock); return NULL; }
-    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq;
-    return event;
 }
 static void events_publish(void) {
     g_events_write=(g_events_write+1)%ADH_BULK_EVENTS_CAPACITY;
@@ -228,9 +229,19 @@ static void events_native(const char *func, const unsigned char *in, int inl,
     memcpy(&event->record.native,r,offsetof(struct CapRec,data)+(size_t)r->n);
     events_publish();
 }
-static void events_java(const struct JCapRec *r) {
-    struct LocalEvent *event=events_reserve(); if (!event) return;
-    event->kind=1; memcpy(&event->record.java,r,sizeof(*r)); events_publish();
+static void events_java(const struct JCapRec *r, const JavaReportPermit *permit) {
+    if (!java_report_permit_valid(permit)) return;
+    if (pthread_mutex_trylock(&g_events_lock)) {
+        if (java_report_permit_valid(permit) && events_next_seq()) __atomic_add_fetch(&g_events_busy,1,__ATOMIC_RELAXED);
+        return;
+    }
+    if (!java_report_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
+    // Retained seq is allocated INSIDE the publication lock after rechecking permit.
+    unsigned long long seq=events_next_seq();
+    if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq; event->kind=1;
+    memcpy(&event->record.java,r,sizeof(*r));
+    events_publish();
 }
 #endif
 static struct JCapRec g_jcaps[JCAP_MAX];
@@ -761,6 +772,12 @@ static void report_java_capture(
 #ifdef ADH_HAVE_LSPLANT
     // Self-reporting providers and in-flight Java callbacks obey the same stop gate.
     if (!adh_java_crypto_running()) return;
+    JavaReportPermit permit = adh_java_crypto_permit_snapshot();
+    if (!java_report_permit_valid(&permit)) return;
+#else
+    int bootstrap = __atomic_load_n(&g_native_capture_generation, __ATOMIC_ACQUIRE) == 0 && adh_controller_epoch_active(0);
+    JavaReportPermit permit = { .native = bootstrap ? (struct CapturePermit){0, 0, 0} : capture_permit_snapshot(), .bootstrap = bootstrap };
+    if (!java_report_permit_valid(&permit)) return;
 #endif
     g_java_active = 1;
     // Build the bounded Java record off-lock: the JNI string/array copies can take far longer
@@ -786,13 +803,18 @@ static void report_java_capture(
     rec.nin  = copy_jba(env, jin, rec.in, JCAP_DATA, &rec.in_total);
     rec.nout = copy_jba(env, jout, rec.out, JCAP_DATA, &rec.out_total);
 #ifdef ADH_AGENT_LOCAL_RUNTIME
-    events_java(&rec);
+    events_java(&rec, &permit);
 #endif
 #ifndef ADH_AGENT_LEGACY_TCP
     return;
 #endif
+    if (!java_report_permit_valid(&permit)) return;
     if (pthread_mutex_trylock(&g_cap_lock) != 0) {
-        __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);
+        if (java_report_permit_valid(&permit)) __atomic_add_fetch(&g_jcap_dropped, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (!java_report_permit_valid(&permit)) {
+        pthread_mutex_unlock(&g_cap_lock);
         return;
     }
     if (g_njcaps < JCAP_MAX) {

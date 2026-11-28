@@ -320,6 +320,7 @@ extern "C" const char *adh_compute_shorty(JNIEnv *env, jobject method) {
 
 struct JavaHookContext {
     uint64_t controller_epoch;
+    uint64_t generation;
     int id;
     int owner;
     int active;                 // 0 free, 1 active, 2 reserved
@@ -334,6 +335,7 @@ struct JavaHookContext {
 };
 
 static JavaHookContext g_java_hooks[ADH_JAVA_MAX_HOOKS];
+static uint64_t g_next_java_hook_generation = 0;
 static pthread_mutex_t g_java_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_install_lock;
 static pthread_once_t g_install_once = PTHREAD_ONCE_INIT;
@@ -401,10 +403,49 @@ static std::string jstring_to_utf(JNIEnv *env, jstring value) {
     return out;
 }
 
+static bool java_hook_snapshot(int hook_id, uint64_t *epoch_out, uint64_t *gen_out) {
+    if (hook_id <= 0) return false;
+    bool ok = false;
+    uint64_t epoch = 0, gen = 0;
+    pthread_mutex_lock(&g_java_hooks_lock);
+    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
+        const JavaHookContext &hook = g_java_hooks[i];
+        if (hook.id == hook_id && hook.active == 1) {
+            epoch = hook.controller_epoch;
+            gen = hook.generation;
+            ok = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_java_hooks_lock);
+    if (!ok || !adh_controller_epoch_active(epoch)) return false;
+    if (epoch_out) *epoch_out = epoch;
+    if (gen_out) *gen_out = gen;
+    return true;
+}
+
+static bool java_hook_still_valid(int hook_id, uint64_t epoch, uint64_t gen) {
+    if (hook_id <= 0 || !adh_controller_epoch_active(epoch)) return false;
+    bool ok = false;
+    pthread_mutex_lock(&g_java_hooks_lock);
+    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
+        const JavaHookContext &hook = g_java_hooks[i];
+        if (hook.id == hook_id && hook.active == 1 &&
+            hook.controller_epoch == epoch && hook.generation == gen) {
+            ok = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_java_hooks_lock);
+    return ok && adh_controller_epoch_active(epoch);
+}
+
 static void JNICALL adh_java_hook_native_report(JNIEnv *env, jclass, jint hook_id,
                                                 jstring target, jstring arg,
                                                 jstring result, jstring error,
                                                 jstring stack) {
+    uint64_t epoch = 0, gen = 0;
+    if (!java_hook_snapshot((int)hook_id, &epoch, &gen)) return;
     std::string target_s = json_escape(jstring_to_utf(env, target));
     std::string arg_s = json_escape(jstring_to_utf(env, arg));
     std::string result_s = json_escape(jstring_to_utf(env, result));
@@ -421,6 +462,7 @@ static void JNICALL adh_java_hook_native_report(JNIEnv *env, jclass, jint hook_i
                        ",\"error\":\"" + error_s + "\"";
     if (!stack_s.empty()) json += ",\"stack\":\"" + stack_s + "\"";
     json += "}";
+    if (!java_hook_still_valid((int)hook_id, epoch, gen)) return;
     adh_capture_push_text("JAVA_HOOK", json.c_str());
 }
 
@@ -907,6 +949,7 @@ static int find_hook_slot_locked(int id) {
 
 static void reset_hook_slot(JavaHookContext &hook) {
     hook.id = 0;
+    hook.generation = ++g_next_java_hook_generation;
     hook.owner = ADH_JAVA_OWNER_MANUAL;
     hook.active = 0;
     hook.used = 0;
@@ -1053,6 +1096,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
 
         old.id = hook_id;
         old.controller_epoch=runtime_epoch;
+        old.generation = ++g_next_java_hook_generation;
         old.active = owner == ADH_JAVA_OWNER_MANUAL ? 1 : 0;
         old.used = 1;
         old.patched = 1;
@@ -1143,6 +1187,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     ctx.id = hook_id;
     ctx.owner = owner;
     ctx.controller_epoch=runtime_epoch;
+    ctx.generation = ++g_next_java_hook_generation;
     ctx.active = 0;
     ctx.used = 1;
     ctx.target_method = target_global;
@@ -1184,11 +1229,11 @@ extern "C" int adh_javahook_set_enabled(JNIEnv *env, int id, int owner, int enab
             if(observed)break;
             if(!enabled){ok=1;break;} // already inert: no cross-owner mutation
             env->SetLongField(hook.bridge,g_bridge_controller_epoch,(jlong)adh_controller_current_epoch());
-            if(set_bridge_enabled(env,hook.bridge,1)){hook.controller_epoch=adh_controller_current_epoch();hook.active=1;ok=1;}
+            if(set_bridge_enabled(env,hook.bridge,1)){hook.controller_epoch=adh_controller_current_epoch();hook.generation=++g_next_java_hook_generation;hook.active=1;ok=1;}
             break;
         }
         if (observed == !!enabled) { hook.active = observed ? 1 : 0; ok = 1; break; }
-        if (set_bridge_enabled(env, hook.bridge, enabled)) { hook.active = enabled ? 1 : 0; ok = 1; }
+        if (set_bridge_enabled(env, hook.bridge, enabled)) { hook.generation = ++g_next_java_hook_generation; hook.active = enabled ? 1 : 0; ok = 1; }
         break;
     }
     pthread_mutex_unlock(&g_java_hooks_lock);
@@ -1369,6 +1414,7 @@ extern "C" int adh_javahook_unhook_id(JNIEnv *env, int hook_id, char *error, siz
             // forward straight to the backup. This avoids LSPlant UnHook races and lets a
             // later install reactivate the same target without consuming a new slot.
             if (!set_bridge_enabled(env, hook.bridge, 0)) { failed++; continue; }
+            hook.generation = ++g_next_java_hook_generation;
             hook.active = 0;
             hook.id = 0;
             hook.patched = 1;
