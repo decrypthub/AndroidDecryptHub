@@ -24,6 +24,10 @@ test('real panel refresh keeps parallel authenticated stdio/forward identities a
  }
  for(const connectionId of ['stdio','forward'])f.store.sessions.set(connectionId,{sessionId:connectionId,package:pkg,process:pkg,online:true,pid:1,deviceBinding:{kind:'device-runtime',deviceId,connectionId,process:{starttimeTicks:'1'}}});
  assert.deepEqual(f.appSessions.value.map(s=>s.sessionId),['stdio'],'the board must not borrow a same-Agent session owned by the other CONTROL connection');
- assert.equal(f.liveSession.value.sessionId,'stdio');
- assert.deepEqual(f.calls,['list','list','list'],'polling only lists; it never invokes reconnect, start, apply or takeover');
+ assert.equal(f.liveSession.value,null,'a confirmed closed CONTROL cannot keep the old Agent snapshot live');
+ assert.equal(f.appSessions.value[0].online,false,'retain the exact historical selection without claiming it can still capture');
+ assert.equal(f.store.sessions.get('stdio').online,true,'connection liveness is a view, not a rewrite of retained Agent evidence');
+ f.reply(reply(true,false));await f.refreshDevices();
+ assert.equal(f.liveSession.value.sessionId,'stdio','only confirmed liveness of the same selected connection restores the view');
+ assert.deepEqual(f.calls,['list','list','list','list'],'polling only lists; it never invokes reconnect, start, apply or takeover');
 });

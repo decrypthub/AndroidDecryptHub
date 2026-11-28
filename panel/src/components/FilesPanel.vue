@@ -50,6 +50,7 @@ const entries = ref<FsEntry[]>([]);
 const limited = ref(false);
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle');
 const message = ref('');
+const failedPath = ref('');
 const filter = ref('');
 const sortKey = ref<SortKey>('name');
 const sortDir = ref<1 | -1>(1);
@@ -167,19 +168,28 @@ function modeTitle(e: FsEntry) {
   return `${modeText(e)} · ${octal}`;
 }
 
+function failDirectory(error: unknown, requested: string) {
+  const detail = error instanceof Error ? error.message : String(error || '读取目录失败');
+  const reason = /ENOENT|fixed-FD file operation failed \(2\)/i.test(detail) ? '目录不存在或已移除' : detail;
+  failedPath.value = requested;
+  pathInput.value = path.value || requested;
+  message.value = `无法打开 ${requested}：${reason}${path.value ? `；仍显示上次成功目录 ${path.value}` : ''}`;
+  state.value = 'error';
+}
+
 async function load(p: string) {
   const pkg = store.chosenPkg;
   if (!pkg) { message.value = '先选择应用。'; return; }
   const token = ++listSeq;
   state.value = 'loading';
   message.value = '';
+  failedPath.value = '';
   const norm = (p || sandboxRoot.value).trim() || sandboxRoot.value;
   try {
     const r = await fsList(pkg, norm);
     if (token !== listSeq) return;
     if (r.error) {
-      state.value = 'error';
-      message.value = r.error;
+      failDirectory(r.error, norm);
       return;
     }
     entries.value = (r.entries ?? []).map(e => ({ ...e, path: e.path || joinPath(norm, e.name) }));
@@ -187,12 +197,12 @@ async function load(p: string) {
     path.value = norm;
     pathInput.value = norm;
     filter.value = '';
+    readSeq++;
     preview.value = null;
     state.value = 'ready';
   } catch (e) {
     if (token !== listSeq) return;
-    state.value = 'error';
-    message.value = e instanceof Error ? e.message : '读取目录失败';
+    failDirectory(e, norm);
   }
 }
 
@@ -320,7 +330,7 @@ function sortIcon(key: SortKey) {
 }
 
 function retryLoad() {
-  void load(pathInput.value.trim() || path.value);
+  void load(failedPath.value || pathInput.value.trim() || path.value);
 }
 function go(p: string) { void load(p); }
 function goUp() { if (parentPath.value) void load(parentPath.value); }
@@ -338,6 +348,7 @@ watch([() => store.selectedDeviceKey, () => store.chosenPkg], () => {
   readSeq++;
   path.value = '';
   pathInput.value = '';
+  failedPath.value = '';
   entries.value = [];
   preview.value = null;
   filter.value = '';

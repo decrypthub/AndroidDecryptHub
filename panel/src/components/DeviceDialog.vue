@@ -71,6 +71,7 @@ function timeAgo(ts: number) {
 }
 function rowMeta(d: DeviceView) {
   const bits = [d.serial, linkText(d)];
+  if (d.connectionId) bits.push(`${isOnline(d)?'连接':'已断开连接'} ${d.connectionId.slice(0,8)}`);
   if (!isOnline(d) && d.seenAt) bits.push(`${timeAgo(d.seenAt)}在线过`);
   else bits.push(adbText(d));
   if (d.agent?.online) bits.push('Agent 在线');
@@ -85,6 +86,7 @@ const currentStatus = computed(() => {
   const bits = [linkText(d), adbText(d)];
   if (d.agent?.online) bits.push(`Agent 在线${d.agent.version ? ` v${d.agent.version}` : ''}`);
   if (d.observed) bits.push('观察中');
+  if (d.deviceId && !isOnline(d)) bits.push('原连接已断开；请显式选择已连接项，未自动切换或恢复采集');
   return bits.join(' · ');
 });
 

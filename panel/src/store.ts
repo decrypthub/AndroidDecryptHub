@@ -241,6 +241,11 @@ export function devicePref(key: string): DevicePref { return store.devicePrefs[k
 /** 显示名：用户命名优先，其次型号，最后串号。 */
 export function deviceLabel(d: DeviceView): string {
   const label=d.name||d.model||d.serial||d.deviceId||'Android';
+  const connections=d.deviceId&&d.connectionId?store.devices.filter(other=>other.deviceId===d.deviceId&&other.key!==d.key):[];
+  if(connections.length){
+    const id=d.connectionId!,short=id.slice(0,8),suffix=connections.some(other=>other.connectionId?.slice(0,8)===short)?id:short;
+    return `${label} · ${d.online===true&&d.rpc===true?'连接':'已断开连接'} ${suffix}`;
+  }
   const duplicates=store.devices.filter(other=>(other.name||other.model||other.serial)===label&&other.serial!==d.serial);
   if(!duplicates.length)return label;
   const identity=d.serial||d.deviceId||d.key,tail=identity.slice(-4),suffix=duplicates.some(other=>(other.serial||other.deviceId||other.key).slice(-4)===tail)?identity:tail;
@@ -491,7 +496,9 @@ export function startPolling() {
 
 export const appSessions = computed(() => {
   const connectionId=selectedIdentity().connectionId;
-  return [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&matchesSelectedDevice(s.deviceBinding)&&(!connectionId||s.deviceBinding?.connectionId===connectionId));
+  const device=store.devices.find(d=>d.key===store.selectedDeviceKey);
+  const closed=!!device?.deviceId&&(device.online===false||device.rpc===false);
+  return [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&matchesSelectedDevice(s.deviceBinding)&&(!connectionId||s.deviceBinding?.connectionId===connectionId)).map(s=>closed&&s.online?{...s,online:false}:s);
 });
 export const liveSession = computed(()=>{
   const online=appSessions.value.filter(s=>s.online),main=online.filter(s=>s.process===s.package);
