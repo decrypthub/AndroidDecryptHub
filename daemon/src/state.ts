@@ -160,8 +160,8 @@ export const dumps = new Map<string, DumpMeta>();                        // sha2
 // Remember which app a dump belongs to. The file name only has 16 hex chars of the sha, so a
 // restart used to adopt the bytes with an empty package and the Dump page then hid them behind
 // the selected app. The sidecar is the recorded provenance, not a guess.
-export function rememberDump(meta: DumpMeta): void {
-  dumps.set(meta.sha256, meta);
+export function rememberDump(meta: DumpMeta,options:{requireProvenance?:boolean}={}): void {
+  if(!options.requireProvenance)dumps.set(meta.sha256, meta);
   const prov: ArtifactProvenance = {
     sha256: meta.sha256, source: meta.source, addr: meta.addr, tag: meta.tag,
     sessionId: meta.sessionId, package: meta.package === '?' ? '' : (meta.package || ''),
@@ -170,8 +170,9 @@ export function rememberDump(meta: DumpMeta): void {
     ...(typeof meta.complete === 'boolean' ? { complete: meta.complete } : {}),
     ...(meta.note ? { note: meta.note } : {}),
   };
-  try { writeFileSync(artifactSidecarPath(meta.path), JSON.stringify(prov)); }
-  catch (e) { log(`[artifacts] 来源未写入 ${meta.path}:`, (e as Error).message); }
+  try { if(options.requireProvenance)atomicWriteJson(artifactSidecarPath(meta.path),prov);else writeFileSync(artifactSidecarPath(meta.path), JSON.stringify(prov)); }
+  catch (e) { if(options.requireProvenance)throw e;log(`[artifacts] 来源未写入 ${meta.path}:`, (e as Error).message); }
+  if(options.requireProvenance)dumps.set(meta.sha256,meta);
 }
 
 function readDumpProvenance(path: string, sha: string): ArtifactProvenance | null {
@@ -889,7 +890,9 @@ export function captureHealth() {
     daemonLost += Math.max(0, dDrained - dEmitted);
   }
   const accountedFor = emitted + backlog + dropped;
-  return { seq, emitted, dropped, jdropped, backlog, complete, accountedFor,
+  const runtime=[...sessions.values()].filter(s=>s.dataHealth&&captureMatchesScope(s)).map(s=>({sessionId:s.sessionId,package:s.package,deviceId:s.route?.kind==='device-runtime'?s.route.target.deviceId:undefined,...s.dataHealth}));
+  complete=complete&&runtime.every(r=>r.gaps===0&&!['failed','backpressure'].includes(r.state));
+  return { seq, emitted, dropped, jdropped, backlog, complete, accountedFor,runtime,
     unaccounted: Math.max(0, seq - accountedFor), agentLost, daemonLost,
     agentResidual, staleSessions, staleResidual, sessions: capStats.size, liveSessions: capStats.size - staleSessions,
     baseline: { seq: baseSeq, dropped: baseDropped },
@@ -1097,7 +1100,7 @@ function stampPackage(data: unknown):unknown {
 export function broadcast(event: string, data: unknown) {
   const stamped = stampPackage(data);
   const msg = JSON.stringify({ event, data: stamped, ts: Date.now() });
-  for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+  for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) sendBoundedLive(c,msg);
   if (event !== 'snapshot') recordEvent(event, stamped);   // persist for record/replay
 }
 // Live-only channel for high-frequency progress. Same socket and envelope as broadcast, but it is
@@ -1107,7 +1110,12 @@ export function broadcast(event: string, data: unknown) {
 export function broadcastLive(event: string, data: unknown) {
   if (wss.clients.size === 0) return;                       // nobody listening: skip the work entirely
   const msg = JSON.stringify({ event, data, ts: Date.now() });
-  for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+  for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) sendBoundedLive(c,msg);
+}
+export const LIVE_CLIENT_BUFFER_MAX=1024*1024;
+function sendBoundedLive(client:WebSocket,message:string){
+  if(client.bufferedAmount>LIVE_CLIENT_BUFFER_MAX){client.terminate();return;}
+  client.send(message);
 }
 export function log(...a: unknown[]) {
   console.log(`[adhd ${new Date().toISOString()}]`, ...a);

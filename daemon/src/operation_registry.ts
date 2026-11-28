@@ -23,6 +23,7 @@ const readActions: Record<string, readonly string[]> = {
   oracle:['list'],stealth:['status'],
 };
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
+  if(name==='fs_read'&&args.mode==='artifact')return{name,mode:'write',session:args.session};
   if(name==='capture_controls')return {name,mode:(args.action??'get')==='get'?'read':'write',session:args.session,global:args.action==='save'||!args.session};
   if(name==='hook_plans'){
     const action=args.action||'list',device=action.startsWith('early-')||action.startsWith('migration-');
@@ -32,7 +33,7 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   if(name==='devices'){
     const action=args.action||'list';
     const mode:Mode=['list','discover','info','capabilities'].includes(action)?'read':action==='reconcile'?'analysis':action==='call'?deviceMethodMode(args.method):'write';
-    return {name,mode,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false)};
+    return {name,mode,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'&&typeof args.params?.id==='string'&&args.params.id.length>0)};
   }
   if(name!=='operations'&&(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan')){
     const target=args.session?sessions.get(args.session):undefined,r=target?.route;

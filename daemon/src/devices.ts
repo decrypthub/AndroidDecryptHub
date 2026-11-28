@@ -153,7 +153,7 @@ export class Devices {
       if(ctx.resource!=='device:'+args.deviceId)deviceFail('TARGET_CHANGED','Host operation is bound to another resource; no cross-device dispatch');
       if(args.bootId!==c.peer.bootId||args.daemonInstanceId!==c.peer.daemonInstanceId)deviceFail('TARGET_CHANGED','send the observed device bootId and daemonInstanceId; no automatic rebinding');
       if(!Number.isSafeInteger(args.expectedDeviceRevision)||args.expectedDeviceRevision < 0)deviceFail('DEVICE_VERSION_REQUIRED','send the observed device stateRevision');
-      if(args.method==='operations.resolve'&&ctx.principalRole!=='operator')deviceFail('OPERATOR_REQUIRED','only an authenticated operator can reconcile unknown device effects');
+      if(['operations.resolve','agent.controller.recover'].includes(args.method)&&ctx.principalRole!=='operator')deviceFail('OPERATOR_REQUIRED','only an authenticated Host operator can explicitly recover unknown device/runtime effects');
     }
     const budget=Math.min(60000,Math.max(1,Math.floor(args.budgetMs||15000)),ctx?.remainingMs?.()??60000);
     const target={deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId};

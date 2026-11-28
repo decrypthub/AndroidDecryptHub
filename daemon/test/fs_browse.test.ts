@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { listDeviceDir, readDeviceFile, summarizeFile } from '../src/fs_browse.ts';
+import {sessions,type AgentSession} from '../src/state.ts';
 
 test('an empty path is refused before anything is sent to the agent', async () => {
   let calls = 0;
@@ -85,4 +86,14 @@ test('includeText returns the whole text file, and omits it with a reason when i
   const quiet = await readDeviceFile('s1', '/f', {}, { send: send(Buffer.from('abc')) });
   assert.equal(quiet.text, undefined);
   assert.equal(quiet.textOmitted, undefined);   // not asked for, so nothing to explain
+});
+
+test('new Runtime previews remain owner-free and bounded with real base64/size evidence, never implicit artifact writes',async()=>{
+  const sid='runtime-file-preview',session:AgentSession={sessionId:sid,pid:1,uid:10001,package:'com.adh.previewfixture',process:'com.adh.previewfixture',abi:'arm64-v8a',android:'fixture',sdk:35,entry:'fixture',agentVer:'fixture',connectedAt:1,lastSeen:1,online:true,mapsCount:0,regionsSample:[],route:{kind:'device-runtime',connectionId:'preview-control',daemonInstanceId:'daemon',target:{deviceId:'device',bootId:'boot',package:'com.adh.previewfixture',process:'com.adh.previewfixture',pid:1,uid:10001,starttimeTicks:'1',agentInstanceId:'a'.repeat(32)}}};sessions.set(sid,session);
+  let calls=0;const body=Buffer.alloc(65536,65),reply={ok:true,path:'/large.txt',size:body.length,fsize:90000,truncated:true,b64:body.toString('base64')};
+  try{
+    const value=await readDeviceFile(sid,'/large.txt',{includeText:true,previewBytes:100000},{send:async(_sid,op,args)=>{calls++;assert.equal(op,'read_file');assert.deepEqual(args,{path:'/large.txt'});return reply;}});
+    assert.equal(calls,1);assert.equal(value.size,65536);assert.equal(value.bytes,65536);assert.equal(value.fsize,90000);assert.equal(value.truncated,true);assert.equal(value.lineCountComplete,false);assert.ok(value.textPreview.length<=4096);assert.equal(value.artifact,undefined);
+    for(const patch of [{size:65535},{fsize:'90000'},{fsize:9007199254740992},{truncated:undefined},{b64:'AB=='},{b64:Buffer.alloc(65537).toString('base64'),size:65537}])await assert.rejects(()=>readDeviceFile(sid,'/large.txt',{}, {send:async()=>({...reply,...patch})}),/preview/);
+  }finally{sessions.delete(sid);}
 });

@@ -398,7 +398,7 @@ export function connectWs() {
   const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
   try { ws?.close(); } catch { /* noop */ }
   ws = new WebSocket(url);
-  ws.onopen = () => { store.wsState = 'live'; wsRetry = 0; void refreshApps(); };
+  ws.onopen = () => { store.wsState = 'live'; wsRetry = 0; void refreshApps();void capLoad();void refreshSessions(); };
   ws.onclose = () => {
     store.wsState = 'off';
     setTimeout(connectWs, Math.min(1500 * ++wsRetry, 8000));

@@ -8,6 +8,7 @@ import {Devices} from '../src/devices.ts';
 import {AdbDeviceTransport} from '../src/transport/adb_device.ts';
 import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,deviceMethodMode,validateRuntimeAgentParams,type DevicePeer,type RuntimeAgentTarget} from '../src/device_protocol.ts';
 import {describeTool} from '../src/operation_registry.ts';
+import {Operations} from '../src/operations.ts';
 
 const target:RuntimeAgentTarget={deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',package:'com.fixture.one',process:'com.fixture.one:worker',pid:71,uid:10001,starttimeTicks:'1234',agentInstanceId:'a'.repeat(32)};
 const params=()=>({target:{...target},op:'ping',args:{}});
@@ -144,5 +145,28 @@ test('dedicated event query deadlines never replay or route through legacy reads
   const f=await fixture({'agent.events.read':'read'},[],false);try{
     await assert.rejects(()=>f.call({method:'agent.events.read',params:{target,afterSeq:'0',limit:1},budgetMs:25}),(e:any)=>e.code==='DEVICE_RPC_TIMEOUT'&&e.uncertain===false);
     await new Promise(r=>setTimeout(r,35));assert.equal(f.frames.length,1);assert.equal(f.frames[0].method,'agent.events.read');assert.equal(f.adb.length,0);
+  }finally{f.close();}
+});
+
+test('recovery requires both observed resource/controller CAS versions and the actual Host operator, not JSON claims',async()=>{
+  const recovery={target,observedControllerVersion:'1',observedResourceVersion:'7',acknowledge:true,disposition:'cleanup',leaseMs:60000};
+  validateRuntimeAgentParams('agent.controller.recover',recovery,target);
+  for(const field of ['observedControllerVersion','observedResourceVersion'])for(const value of [undefined,0,7,'00','01','-1','18446744073709551616'])assert.throws(()=>validateRuntimeAgentParams('agent.controller.recover',{...recovery,[field]:value},target),(e:any)=>e.code==='INVALID_ARGUMENT');
+  for(const patch of [{acknowledge:false},{disposition:'adopt'},{leaseMs:0},{expectedResourceVersion:'0'}])assert.throws(()=>validateRuntimeAgentParams('agent.controller.recover',{...recovery,...patch},target),(e:any)=>e.code==='INVALID_ARGUMENT');
+  const f=await fixture({'agent.controller.recover':'write'}),dir=mkdtempSync(join(tmpdir(),'adh-recover-owner-')),engine=new Operations(dir,()=>{throw Error('runtime target is not a device resource');});
+  try{
+    const execute=(role:'ai'|'operator')=>{const snap=engine.snapshot('device:'+target.deviceId);return engine.execute({name:'devices',mode:'write',deviceId:target.deviceId},{method:'agent.controller.recover',params:recovery},{role,id:'recover-fixture-'+role,source:'test'},{expectedRevision:snap.revision,controlEpoch:snap.epoch,hostEpoch:snap.hostEpoch},()=>f.call({method:'agent.controller.recover',params:recovery,bootId:target.bootId,daemonInstanceId:'00000000-0000-4000-8000-000000000003',expectedDeviceRevision:0}));};
+    const denied=await execute('ai');assert.equal(denied.state,'failed');assert.equal(denied.error?.code,'OPERATOR_REQUIRED');assert.equal(f.frames.length,0);
+    const accepted=await execute('operator');assert.equal(accepted.state,'succeeded');assert.equal(f.frames.length,1);assert.deepEqual(f.frames[0].params,recovery);assert.equal(f.frames[0].meta.actor,'operator');
+  }finally{engine.close();f.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('invalid UTF-8 cannot be silently replaced inside an authenticated RPC reply',async()=>{
+  const f=await fixture(undefined,undefined,false);
+  try{
+    const pending=f.call(),id=f.frames[0].id;
+    const body=Buffer.concat([Buffer.from(JSON.stringify({protocol:DEVICE_PROTOCOL,id,ok:true,result:{text:''}}).replace('"text":""','"text":"')),Buffer.from([0xc3]),Buffer.from('"}}')]);
+    const header=Buffer.alloc(4);header.writeUInt32BE(body.length);f.stream.push(Buffer.concat([header,body]));
+    await assert.rejects(()=>pending,(e:any)=>e.code==='INVALID_FRAME'&&e.uncertain===false);assert.equal(f.frames.length,1);assert.equal(f.adb.length,0);
   }finally{f.close();}
 });

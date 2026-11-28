@@ -6,6 +6,10 @@
 // pure function over the instruction list (unit-tested without a device); the MCP handler adds
 // symbol names for call targets and hot addresses through module_symbols.
 import { loadModuleTable, symbolizeAddresses, parseHex, hex, type ModuleTable, type SymbolizedAddress } from './module_symbols.ts';
+import {sessions,DATA_DIR} from './state.ts';
+import {createReadStream} from 'node:fs';
+import {createInterface} from 'node:readline';
+import {join} from 'node:path';
 
 export interface TraceInsn { addr: string; text: string }
 
@@ -307,17 +311,26 @@ export async function traceDigest(session: string, opts: { symLib?: string; symb
   // exported at all (libjdg `main` is a RegisterNatives target), so symbol-only tracing could not
   // reach them.
   if (!opts.addr && !opts.symLib) throw new Error('trace_digest needs symLib (the module that defines the symbol) or addr');
-  const { sendCmd } = await import('./service.ts');
-  const raw = await sendCmd(session, 'qbdi_trace', {
+  const { sendCmd,recordRuntimeTrace } = await import('./service.ts');
+  let raw:any,insns:TraceInsn[];
+  if(sessions.get(session)?.route?.kind==='device-runtime'){
+    const receipt=await recordRuntimeTrace(session,{...opts});
+    const rows:TraceInsn[]=[],stream=createReadStream(join(DATA_DIR,'traces',receipt.id+'.jsonl')),lines=createInterface({input:stream,crlfDelay:Infinity});
+    try{for await(const line of lines){const row=JSON.parse(line);if(rows.length>=65536)throw new Error('stored trace exceeds its bounded instruction capacity');rows.push({addr:String(row.addr),text:String(row.text)});}}
+    finally{lines.close();stream.destroy();}
+    raw={...receipt,ok:true,count:rows.length,truncated:!receipt.complete};insns=rows;
+  }else{
+  raw = await sendCmd(session, 'qbdi_trace', {
     symLib: opts.symLib ?? '',
     symbol: opts.symbol ?? '',
     addr: opts.addr ?? '',
     args: Array.isArray(opts.args) ? opts.args.map((a) => String(a)).join(',') : '',
   }, 60_000);
   if (raw?.ok !== true) throw new Error(raw?.error ?? 'qbdi_trace failed');
-  const insns: TraceInsn[] = Array.isArray(raw.insns)
+  insns = Array.isArray(raw.insns)
     ? raw.insns.map((i: any) => ({ addr: String(i.addr ?? ''), text: String(i.text ?? '') }))
     : [];
+  }
   const digest = digestTrace(insns);
 
   // Symbolize what the analyst will look at: call targets and the hottest instructions.

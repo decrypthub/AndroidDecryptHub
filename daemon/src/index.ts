@@ -3,6 +3,7 @@
 import http from 'node:http';
 import {legacyDeviceCompatibility} from './legacy_device.ts';
 import {getDevices} from './device_host.ts';
+import {releaseRuntimeControllers} from './runtime_gateway.ts';
 import net from 'node:net';
 import {acceptAgentSocket} from './agent_transport.ts';
 import {UsbAgentRoutes,setUsbAgentRoutes} from './usb_agent_routes.ts';
@@ -15,7 +16,7 @@ import { handleHttp } from './http/router.ts';
 import { sendHttpError } from './http/response_error.ts';
 import { ensureAdbReverse } from './scope_list.ts';
 import { adbTrackDevices } from './adb_wire.ts';
-import { armSandboxCapture, setCapture, startCaptureLoop, forgetCaptureSession, clearCaptureArmProtect, ingestAgentCaptureFrame } from './service.ts';
+import { armSandboxCapture, setCapture, startCaptureLoop, forgetCaptureSession, clearCaptureArmProtect, ingestAgentCaptureFrame,stopRuntimeDataReceivers } from './service.ts';
 import { applyCaptureSettingsOnConnect } from './settings_service.ts';
 import { initializeHost } from './host_lifecycle.ts';
 import { initializeOperations } from './operation_host.ts';
@@ -39,6 +40,7 @@ const agentServer=net.createServer(sock=>{
 // -> 400; typed errors carry their own status (e.g. readBody's 413, dumpBuf's 404/400); anything
 // else -> 500.
 const httpServer = http.createServer((req, res) => {
+  if(shuttingDown){res.writeHead(503,{'content-type':'application/json'});res.end(JSON.stringify({ok:false,code:'HOST_CLOSED',error:'Host is shutting down'}));return;}
   const requestTarget = req.url ?? '/';
   const originPath = requestTarget.startsWith('/') && !requestTarget.startsWith('//') && !requestTarget.includes('\\');
   const foreignBrowser=(localObserver?.fileBrowserOnly || localObserver?.demoApiSerial) && (
@@ -54,7 +56,7 @@ const httpServer = http.createServer((req, res) => {
 
 httpServer.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url ?? '/', 'http://localhost');
-  if (pathname === '/ws' && (!localObserver ||
+  if (!shuttingDown && pathname === '/ws' && (!localObserver ||
     (observerHost(req.headers.host) && (!req.headers.origin || req.headers.origin === 'http://' + req.headers.host)))) {
     wss.handleUpgrade(req, socket, head, (ws) => {
       ws.send(JSON.stringify({ event: 'snapshot', data: [...sessions.values()], ts: Date.now() }));
@@ -106,13 +108,18 @@ httpServer.listen(HTTP_PORT, bindAddress, () => {
     log('│  LAN   : (no LAN IPv4 found — console reachable locally only;');
     log(`│          the phone can still open it via \`adb reverse tcp:${HTTP_PORT}\`)`);
   }
-  log(`│  phone : adb reverse tcp:${AGENT_PORT} and tcp:${HTTP_PORT}, or the LAN address the Manager remembers for tcp:${AGENT_PORT}`);
+  if(legacyDeviceCompatibility())log(`│  compat: adb reverse tcp:${AGENT_PORT} and tcp:${HTTP_PORT} (explicit legacy only)`);
+  else log('│  phone : select an authenticated Device connection (USB or paired LAN); runtime commands and independent bulk use Device RPC');
   log('└─────────────────────────────────────────────────────────────');
 });
 
 let shuttingDown=false;
 async function shutdown(){if(shuttingDown)return;shuttingDown=true;log('shutting down');
-  const timer=setTimeout(()=>process.exit(1),10000);timer.unref();
+  httpServer.close();if(agentServer.listening)agentServer.close();for(const ws of wss.clients)ws.terminate();
+  for(const timer of captureTimers.values())clearInterval(timer);captureTimers.clear();stopRuntimeDataReceivers();
+  const timer=setTimeout(()=>process.exit(1),30000);timer.unref();
+  const released=await releaseRuntimeControllers();
+  for(const row of released)if(!row.released)log(`Runtime owned cleanup left for explicit inspection: ${row.session} ${row.code}`);
   await usbRoutes.closeAll();const cleanup=await getDevices().closeAll();
   if(cleanup.some(row=>!row.confirmed))log('Device forward cleanup unconfirmed; foreign/replaced mappings were left untouched');
   clearTimeout(timer);process.exit(cleanup.some(row=>!row.confirmed)?1:0);

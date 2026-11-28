@@ -1,5 +1,5 @@
 // Trace data belongs on the Host. Agent pages are drained before returning a small receipt.
-import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, createWriteStream, createReadStream, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, createWriteStream, createReadStream, rmSync,openSync,fsyncSync,closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -83,6 +83,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     }
   }
   if (writeError) error ||= (writeError as Error).message;
+  const dataFd=openSync(tmp,'r+');try{fsyncSync(dataFd);}finally{closeSync(dataFd);}
   renameSync(tmp, path);
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(path)) hash.update(chunk);
@@ -92,6 +93,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     transportComplete: offset === raw.count && !error, released, sha256: hash.digest('hex'), ...(error ? { error } : {}),
     limits: ['Invokes the function on a virtual stack with integer arguments; not the original call context.', 'Only instructions instrumented by QBDI are recorded; external modules and native transfers are outside this coverage.', 'The execution time guard runs at instrumented instructions and cannot interrupt a blocking external native call.', 'Memory values and full register states are not recorded. Text fields are bounded to 55 characters.', 'Host page drain has a 30 second budget; incomplete transfers remain incomplete.'] };
   writeFileSync(file(root, id, 'json.tmp'), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+  const metaFd=openSync(file(root,id,'json.tmp'),'r+');try{fsyncSync(metaFd);}finally{closeSync(metaFd);}
   renameSync(file(root, id, 'json.tmp'), file(root, id, 'json'));
   return receipt;
 }

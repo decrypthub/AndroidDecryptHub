@@ -8,7 +8,9 @@
 // Reading a target file is an analysis capability, not a convenience: shared_prefs, keystores,
 // certificates, config files and extraction scripts all live here. The agent caps a read at 1 MB
 // and reports `truncated` honestly; the host never pretends a truncated read is complete.
-import { sendCmd } from './service.ts';
+import { sendCmd,downloadRuntimeFile } from './service.ts';
+import {sessions} from './state.ts';
+import {open} from 'node:fs/promises';
 
 export interface BrowseDeps { send: typeof sendCmd }
 const defaultDeps: BrowseDeps = { send: sendCmd };
@@ -72,24 +74,50 @@ export interface FileRead extends ReturnType<typeof summarizeFile> {
   textOmitted?: string;
   /** Present only when includeBase64 is set: the raw bytes, for binary targets. */
   b64?: string;
+  base64Omitted?:string;
+  lineCountComplete?:boolean;
+  previewTruncated?:boolean;
+  artifact?:{sha256:string;path:string;size:number;complete:boolean;released:boolean;releaseError?:string;consistency:string};
 }
 
-export async function readDeviceFile(session: string, path: string, opts: { includeBase64?: boolean; includeText?: boolean; previewBytes?: number } = {}, deps: BrowseDeps = defaultDeps): Promise<FileRead> {
+export interface FileReadOptions {mode?:'preview'|'artifact';includeBase64?:boolean;includeText?:boolean;previewBytes?:number}
+/** Explicit owned transfer. The full file stays on the Host; JSON contains only a small preview/receipt. */
+export async function readRuntimeFileArtifact(session:string,path:string,opts:FileReadOptions={}):Promise<FileRead>{
+  if(sessions.get(session)?.route?.kind!=='device-runtime')throw new Error('artifact mode requires a negotiated Runtime bulk source; legacy previews remain separate');
+  const result=await downloadRuntimeFile(session,path),meta=result.meta,file=await open(meta.path,'r');
+  const prefix=Buffer.alloc(Math.min(meta.size,65536));let read=0;
+  try{while(read<prefix.length){const next=await file.read(prefix,read,prefix.length-read,read);if(!next.bytesRead)break;read+=next.bytesRead;}}finally{await file.close();}
+  if(read!==prefix.length)throw new Error('Host artifact preview is missing committed bytes');
+  const summary=summarizeFile(prefix,Math.min(4096,Math.max(0,Math.floor(Number(opts.previewBytes) || 2048))));
+  const complete=meta.complete===true,all=prefix.length===meta.size;
+  const value:FileRead={ok:true,path,size:meta.size,fsize:meta.requestedSize??meta.size,truncated:!complete,...summary,lineCountComplete:all,previewTruncated:!all,artifact:{sha256:meta.sha256,path:meta.path,size:meta.size,complete,released:result.released,...(result.releaseError?{releaseError:result.releaseError}:{}),consistency:'fixed-inode-live-version-checked; not an immutable snapshot'}};
+  if(opts.includeBase64){if(all)value.b64=prefix.toString('base64');else value.base64Omitted='full file is a Host artifact; inline base64 is limited to 65536 bytes';}
+  if(opts.includeText){if(!all)value.textOmitted='full file is a Host artifact; inline text is limited to 65536 bytes';else if(summary.binary)value.textOmitted='binary content (NUL byte present): use the Host artifact';else value.text=prefix.toString('utf8');}
+  return value;
+}
+
+export async function readDeviceFile(session: string, path: string, opts: FileReadOptions = {}, deps: BrowseDeps = defaultDeps): Promise<FileRead> {
   const p = String(path ?? '');
   if (!p) throw new Error('need path');
+  if(opts.mode==='artifact')return readRuntimeFileArtifact(session,p,opts);
   const r = await deps.send(session, 'read_file', { path: p }, 25_000);
   if (!r?.ok) throw new Error(`read_file ${p} failed: ${r?.error ?? 'unknown error'}`);
   if (typeof r.b64 !== 'string' || r.b64.length % 4 !== 0) throw new Error(`read_file ${p} returned a malformed base64 payload`);
+  const runtime=sessions.get(session)?.route?.kind==='device-runtime';
+  if(runtime&&r.b64.length>4*Math.ceil(65536/3))throw new Error('Runtime preview exceeds the 65536 byte cap; use fs_read mode:artifact');
   const buf = Buffer.from(r.b64, 'base64');
-  const summary = summarizeFile(buf, opts.previewBytes ?? 2048);
+  if(runtime&&(buf.length>65536||buf.toString('base64')!==r.b64||r.size!==buf.length||!Number.isSafeInteger(r.fsize)||r.fsize<0||typeof r.truncated!=='boolean'))throw new Error('Runtime preview has malformed base64/size/fsize/truncation evidence');
+  const truncated=r.truncated===true||runtime&&r.fsize!==buf.length;
+  const summary = summarizeFile(buf, runtime?Math.min(4096,Math.max(0,Math.floor(Number(opts.previewBytes) || 2048))):opts.previewBytes??2048);
   const base = {
     ok: true as const,
     path: String(r.path ?? p),
     size: Number(r.size ?? buf.length),
     fsize: Number.isFinite(Number(r.fsize)) ? Number(r.fsize) : buf.length,
-    truncated: r.truncated === true,
+    truncated,
     ...summary,
     ...(opts.includeBase64 ? { b64: r.b64 } : {}),
+    ...(runtime?{lineCountComplete:!truncated,previewTruncated:truncated}:{}),
   };
   if (!opts.includeText) return base;
   // Binary content and huge files are where a full text field would be actively misleading (or

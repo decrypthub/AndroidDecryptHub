@@ -1,16 +1,20 @@
 /** The transport-neutral gateway behind all existing service.sendCmd callers. */
 import {createHash} from 'node:crypto';
-import {sessions,broadcast,broadcastLive,type AgentSession} from './state.ts';
+import {join} from 'node:path';
+import {sessions,broadcast,broadcastLive,DATA_DIR,type AgentSession} from './state.ts';
 import {freezeDeviceBinding,withDeviceScope,deviceRequestScope,verifyAgentBinding,type RuntimeAgentDeviceBinding} from './agent_scope.ts';
 import {getDevices} from './device_host.ts';
 import {callDeviceCapability,requireDeviceConnection} from './device_bridge.ts';
 import {DeviceError,canonicalUint64,validateRuntimeAgentParams,type RuntimeAgentTarget} from './device_protocol.ts';
-import {executionContext,checkpoint} from './execution_context.ts';
+import {executionContext,checkpoint,detached} from './execution_context.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {callDeviceDataCapability,openDeviceDataConnection} from './device_data.ts';
+import {RuntimeLeaseStore,type LeaseIdentity,type LeaseMetadata} from './runtime_lease_store.ts';
 
-type Controller={handle:string;epoch:string;version:string;renewalVersion:string;expiresAt:number;hostEpoch:number;controlEpoch:number;unknown?:boolean;timer?:ReturnType<typeof setInterval>};
+type Controller={handle:string;epoch:string;version:string;renewalVersion:string;expiresAt:number;hostEpoch:number;controlEpoch:number;role:'ai'|'operator';unknown?:boolean;maintenanceError?:string;renewing?:Promise<boolean>;timer?:ReturnType<typeof setInterval>};
 const controllers=new Map<string,Controller>(),queues=new Map<string,Promise<unknown>>();
+const leaseStore=new RuntimeLeaseStore(join(DATA_DIR,'controller-leases'));
+let controllerShutdown=false;
 const dataTickets=new Map<string,{ticket:string;expiresAt:number}>();
 const safeReads=new Set(['ping','maps','read','list_dir','read_file']);
 const reserved=new Set(['t','id','op','target','principalId','controllerId','epoch','leaseToken','operationId','operationSeq','intentFingerprint','command']);
@@ -44,6 +48,49 @@ function commandResult(reply:any,op:string):any{
 async function contextVersions(session:AgentSession){
   const {getOperations,targetResource}=await import('./operation_host.ts');return getOperations().snapshot(targetResource(session.sessionId));
 }
+/** Fixed renew-only metadata path. No callback, arbitrary method or JSON role can enter it. */
+export async function maintainRuntimeController(sid:string,budgetMs=15000):Promise<boolean>{
+  const session=sessions.get(sid),route=session?.route,current=controllers.get(sid);
+  if(controllerShutdown||!session?.online||route?.kind!=='device-runtime'||!current)return false;
+  if(current.unknown)throw new DeviceError('UNKNOWN_EXECUTION','unconfirmed controller effects cannot be automatically renewed',true);
+  if(current.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_EXPIRED','expired controller cannot be adopted or renewed');
+  if(current.expiresAt-Date.now()>15000)return false;
+  if(current.renewing)return current.renewing;
+  const job=(async()=>{
+    const {getOperations,targetResource}=await import('./operation_host.ts'),engine=getOperations(),resource=targetResource(sid);
+    const fence={hostEpoch:current.hostEpoch,controlEpoch:current.controlEpoch,role:current.role};
+    const identity:LeaseIdentity={...fence,session:sid,target:route.target,connectionId:route.connectionId,daemonInstanceId:route.daemonInstanceId,epoch:current.epoch};
+    let reserved:LeaseMetadata|undefined,dispatched=false,acknowledged=false;
+    try{
+      engine.validateLeaseMaintenance(resource,fence);
+      const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
+      if(base.peer.bootId!==route.target.bootId||base.peer.daemonInstanceId!==route.daemonInstanceId)throw new DeviceError('TARGET_CHANGED','renewal connection generation changed');
+      if(base.peer.capabilities.deniedMethods?.includes('agent.controller.renew'))throw new DeviceError('PERMISSION_DENIED','renewal permission was not granted');
+      if(base.peer.capabilities.methods['agent.controller.renew']!=='write')throw new DeviceError('CAPABILITY_UNSUPPORTED','renewal is not advertised');
+      const target={deviceId:base.peer.deviceId,bootId:base.peer.bootId,daemonInstanceId:base.peer.daemonInstanceId},budget=Math.max(1,Math.min(15000,budgetMs));
+      const state=await base.rpc.request('device.state',{},target,undefined,budget);
+      if(!Number.isSafeInteger(state?.stateRevision)||state.stateRevision<0)throw new DeviceError('DEVICE_VERSION_REQUIRED','renewal requires an observed Device state version');
+      engine.validateLeaseMaintenance(resource,fence);
+      reserved=leaseStore.reserve(identity,current.renewalVersion,60000);
+      engine.validateLeaseMaintenance(resource,fence);
+      if(controllerShutdown||controllers.get(sid)!==current)throw new DeviceError('TARGET_CHANGED','controller was closed before lease dispatch');
+      dispatched=true;
+      const reply=checkedResponse(await base.rpc.request('agent.controller.renew',{target:route.target,handle:current.handle,leaseMs:60000,expectedRenewalVersion:current.renewalVersion},target,{operationId:reserved.attemptId,expectedRevision:state.stateRevision,budgetMs:budget},budget),route.target),c=reply.controller;
+      if(!canonicalUint64(c?.renewalVersion)||BigInt(c.renewalVersion)!==BigInt(current.renewalVersion)+1n||!Number.isInteger(c.expiresInMs)||c.expiresInMs<1||c.expiresInMs>60000)throw new DeviceError('AGENT_INVALID_REPLY','renewal acknowledgement lacks exact version/expiry',true);
+      leaseStore.settle(reserved,'acknowledged',{response:{renewalVersion:c.renewalVersion,expiresInMs:c.expiresInMs}});acknowledged=true;
+      engine.validateLeaseMaintenance(resource,fence);
+      current.renewalVersion=c.renewalVersion;current.expiresAt=Date.now()+c.expiresInMs;delete current.maintenanceError;return true;
+    }catch(error){
+      const code=(error as {code?:string}).code??'LEASE_METADATA_FAILED';
+      let uncertain=(error as {uncertain?:boolean}).uncertain===true||dispatched&&!acknowledged&&!(error instanceof DeviceError);
+      if(reserved&&!acknowledged){try{leaseStore.settle(reserved,uncertain?'unknown':'rejected',{error:{code,uncertain}});}catch{uncertain ||= dispatched;}}
+      if(uncertain){current.unknown=true;if(current.timer)clearInterval(current.timer);}
+      if(code!=='LEASE_MAINTENANCE_BUSY')current.maintenanceError=code;
+      throw error;
+    }
+  })();
+  current.renewing=job;try{return await job;}finally{if(current.renewing===job)delete current.renewing;}
+}
 async function mutate(method:string,params:any,session:AgentSession,budget:number){
   const ctx=executionContext.getStore();
   if(!ctx?.operationId||ctx.connectionOnly||ctx.securityOnly)throw new DeviceError('OPERATION_REQUIRED','runtime effects require the shared Host operation owner');
@@ -58,39 +105,65 @@ async function mutate(method:string,params:any,session:AgentSession,budget:numbe
   return callDeviceCapability(method,params,route.serial,{expectedRevision:revision,budgetMs:budget});
 }
 async function ensureController(session:AgentSession,budget:number):Promise<Controller>{
+  if(controllerShutdown)throw new DeviceError('HOST_CLOSED','Host is shutting down; no controller effects are accepted');
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','runtime route required');
   const version=await contextVersions(session);let current=controllers.get(session.sessionId);
   if(current?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation instead of renewing or claiming',true);
   if(current&&(current.hostEpoch!==version.hostEpoch||current.controlEpoch!==version.epoch))throw new DeviceError('STALE_CONTROL','Host control changed; the old runtime handle cannot be silently reused');
   if(current&&current.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_EXPIRED','controller lease expired; observe and explicitly recover, no automatic claim');
   if(current&&current.expiresAt-Date.now()<15000){
-    const r=checkedResponse(await mutate('agent.controller.renew',{target:route.target,handle:current.handle,leaseMs:60000,expectedRenewalVersion:current.renewalVersion},session,budget),route.target),c=r.controller;
-    if(!canonicalUint64(c?.renewalVersion))throw new DeviceError('AGENT_INVALID_REPLY','renewal version missing',true);
-    current={...current,renewalVersion:c.renewalVersion,expiresAt:Date.now()+Math.min(60000,Number(c.expiresInMs)||60000)};controllers.set(session.sessionId,current);
+    await maintainRuntimeController(session.sessionId,budget);
   }
   if(current)return current;
   const status=checkedResponse(await callDeviceCapability('agent.controller.status',{target:route.target},route.serial,{budgetMs:budget}),route.target).controller;
   if(!canonicalUint64(status?.controllerVersion))throw new DeviceError('AGENT_INVALID_REPLY','controller status lacks canonical observed version');
   const reply=checkedResponse(await mutate('agent.controller.claim',{target:route.target,leaseMs:60000,expectedControllerVersion:status.controllerVersion},session,budget),route.target),c=reply.controller;
   if(!/^[a-f0-9]{64}$/.test(c?.handle??'')||!canonicalUint64(c?.epoch)||!canonicalUint64(c?.controllerVersion)||!canonicalUint64(c?.renewalVersion))throw new DeviceError('AGENT_INVALID_REPLY','controller claim acknowledgement is incomplete',true);
-  current={handle:c.handle,epoch:c.epoch,version:c.controllerVersion,renewalVersion:c.renewalVersion,expiresAt:Date.now()+Math.min(60000,Number(c.expiresInMs)||60000),hostEpoch:version.hostEpoch,controlEpoch:version.epoch};
+  const role=executionContext.getStore()?.principalRole;
+  if(role!=='ai'&&role!=='operator')throw new DeviceError('OPERATION_REQUIRED','controller owner must come from the actual Host execution context',true);
+  current={handle:c.handle,epoch:c.epoch,version:c.controllerVersion,renewalVersion:c.renewalVersion,expiresAt:Date.now()+Math.min(60000,Number(c.expiresInMs)||60000),hostEpoch:version.hostEpoch,controlEpoch:version.epoch,role};
   controllers.set(session.sessionId,current);
   // A running Host may maintain its own lease, but never re-claim/adopt after expiry or an
-  // unknown. Host epoch/CAS checks still fence the automatic maintenance operation.
-  const boundVersion=version;
+  // unknown. Renewal is a separately fenced, durable single metadata slot, not a business row.
   current.timer=setInterval(()=>{
     const active=controllers.get(session.sessionId);if(!active||active.unknown||!session.online){if(active?.timer)clearInterval(active.timer);return;}
-    void import('./operation_host.ts').then(({runAutomatic})=>runAutomatic(session.sessionId,'runtime-controller-renew',boundVersion,async()=>{
-      await withDeviceScope({deviceId:route.target.deviceId,connectionId:route.connectionId,package:session.package,session:session.sessionId,...(route.serial?{serial:route.serial}:{})},()=>ensureController(session,15000));return {ok:true};
-    })).then(result=>{if(result.ok===false&&active.timer)clearInterval(active.timer);}).catch(()=>{if(active.timer)clearInterval(active.timer);});
+    if(active.expiresAt-Date.now()>15000)return;
+    void detached(()=>maintainRuntimeController(session.sessionId)).catch(error=>{if((error as {code?:string}).code!=='LEASE_MAINTENANCE_BUSY'&&active.timer)clearInterval(active.timer);});
   },25000);current.timer.unref();return current;
 }
 export async function claimRuntimeController(sid:string):Promise<any>{
   const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','select an authenticated Device runtime session');
   return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{const c=await ensureController(s,15000);return{ok:true,session:sid,controller:{epoch:c.epoch,expiresAt:c.expiresAt,hostEpoch:c.hostEpoch,controlEpoch:c.controlEpoch,heldByThisHost:true}};});
 }
-export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true};}
-export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);}
+export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true,...(c?.maintenanceError?{maintenanceError:c.maintenanceError}:{})};}
+export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);for(const key of dataTickets.keys())if(JSON.parse(key)[0]===sid)dataTickets.delete(key);}
+/** Best-effort exact owned cleanup, never recovery/adoption and never a forced unknown clear. */
+export async function releaseRuntimeControllers():Promise<{session:string;released:boolean;code?:string}[]>{
+  controllerShutdown=true;
+  const {getOperations,targetResource}=await import('./operation_host.ts'),engine=getOperations();
+  const rows:{session:string;released:boolean;code?:string}[]=[];
+  for(const [sid,current]of controllers){
+    if(current.timer)clearInterval(current.timer);
+    try{
+      if(current.unknown||current.renewing||queues.has(sid))throw new DeviceError('UNKNOWN_OR_INFLIGHT','unconfirmed/in-flight owner was left for explicit inspection');
+      const session=sessions.get(sid),route=session?.route;if(!session?.online||route?.kind!=='device-runtime')throw new DeviceError('TARGET_OFFLINE','owned route is no longer online');
+      const resource=targetResource(sid),fence={hostEpoch:current.hostEpoch,controlEpoch:current.controlEpoch,role:current.role};
+      engine.validateLeaseMaintenance(resource,fence);
+      const snapshot=engine.snapshot(resource);if(snapshot.active||engine.snapshot('host').active||engine.snapshot('device:'+route.target.deviceId).active)throw new DeviceError('OPERATION_RUNNING','an active Host owner was not interrupted for shutdown cleanup');
+      const result=await engine.execute({name:'runtime-controller-release',mode:'write',session:sid},{session:sid,cleanup:'owned-only'},
+        {role:current.role,id:'host-controller-owner',source:'host-shutdown'},
+        {expectedRevision:snapshot.revision,controlEpoch:snapshot.epoch,hostEpoch:snapshot.hostEpoch},()=>withDeviceScope({deviceId:route.target.deviceId,connectionId:route.connectionId,package:session.package,session:sid,...(route.serial?{serial:route.serial}:{})},async()=>{
+          await verifyAgentBinding(session);
+          const status=checkedResponse(await callDeviceCapability('agent.controller.status',{target:route.target},route.serial,{budgetMs:3000}),route.target).controller;
+          if(status?.epoch!==current.epoch||!canonicalUint64(status.controllerVersion))throw new DeviceError('CONTROLLER_CHANGED','observed owner does not match this exact acquired epoch');
+          return checkedResponse(await mutate('agent.controller.release',{target:route.target,handle:current.handle,expectedControllerVersion:status.controllerVersion,cleanup:'owned-only'},session,3000),route.target);
+        }));
+      if(result.state!=='succeeded'){if(result.state==='unknown')current.unknown=true;throw new DeviceError(result.error?.code??'RELEASE_FAILED','owned release was not confirmed',result.state==='unknown');}
+      forgetRuntimeController(sid);rows.push({session:sid,released:true});
+    }catch(error){rows.push({session:sid,released:false,code:(error as {code?:string}).code??'RELEASE_FAILED'});}
+  }
+  return rows;
+}
 /** Trusted Host-only delegation. Never serialize this return value into a task, UI or MCP. */
 export async function getRuntimeControllerDelegation(sid:string):Promise<{target:Readonly<RuntimeAgentTarget>;handle:string;epoch:string;base:DeviceConnection}>{
   const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','authenticated runtime session required');
@@ -130,6 +203,9 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
   if(!op||Object.keys(args).some(k=>reserved.has(k)))throw new DeviceError('INVALID_ARGUMENT','command args cannot override the runtime/controller envelope');
   if(op==='capture_drain'||op==='events_read')throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','shared POP is explicit legacy only; use independent bulk data');
   if(op==='qbdi_read'&&args.release!==true&&args.release!=='true')args={...args,release:false};
+  // New traces always stay in the bounded owner store; a control acknowledgement is a
+  // descriptor, never an unbounded instruction array. Existing Host workflows drain bulk.
+  if(op==='qbdi_trace')args={...args,paged:'true'};
   const requestBytes=Buffer.byteLength(JSON.stringify({target:route.target,op,args}));
   if(requestBytes>Math.min(Number(session.caps?.limits?.maxRequestBytes)||65536,65536))throw new DeviceError('FRAME_LIMIT','runtime command exceeds negotiated request budget');
   const run=async()=>withDeviceScope({deviceId:route.target.deviceId,connectionId:route.connectionId,package:route.target.package,session:session.sessionId,...(route.serial?{serial:route.serial}:{})},async()=>{
@@ -144,6 +220,7 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
     if(safeReads.has(op)){
       if(!session.caps?.ops?.includes(op))throw new DeviceError('UNSUPPORTED_AGENT_OPERATION','Agent did not advertise this safe read');
       if(op==='read'&&session.controller?.protocol==='adh.controller/1'){
+          if(args.via!==undefined&&args.via!=='auto')throw new DeviceError('UNSUPPORTED_MEMORY_BACKEND','negotiated memory bulk does not advertise a per-read backend override; use an explicit controlled mem_backend intent instead of silently changing semantics');
         const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
         const reply=checkedResponse(await callDeviceDataCapability('agent.bulk.read',{target:route.target,source:'memory',addr:args.addr,size:args.size},base,budget),route.target);
         return {...reply,op:'read',sourceOp:'bulk_read'};
@@ -159,6 +236,9 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
     try{const wrapped=pure?await callDeviceCapability(method,params,route.serial,{budgetMs:budget}):await mutate(method,params,session,budget);return commandResult(checkedResponse(wrapped,route.target),op);}
     catch(error){if((error as {uncertain?:boolean}).uncertain&&!pure){owner!.unknown=true;if(owner!.timer)clearInterval(owner!.timer);}throw error;}
   });
+  // The independent bulk plane must not sit behind a Host control queue (nor block ping/status
+  // behind a slow memory/trace reader). Its own RPC/window budgets provide backpressure.
+  if(op==='read'&&session.controller?.protocol==='adh.controller/1'||op==='qbdi_read'&&args.release===false)return run();
   const previous=queues.get(session.sessionId)??Promise.resolve(),job=previous.catch(()=>{}).then(run);
   queues.set(session.sessionId,job);try{return await job;}finally{if(queues.get(session.sessionId)===job)queues.delete(session.sessionId);}
 }

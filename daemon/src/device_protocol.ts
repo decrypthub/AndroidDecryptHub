@@ -46,7 +46,7 @@ export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<De
   if(method==='agent.controller.claim'){exact(['target','leaseMs','expectedControllerVersion']);lease();if(!canonicalUint64(params.expectedControllerVersion))deviceFail('INVALID_ARGUMENT','observed controller version required');return;}
   if(method==='agent.controller.renew'){exact(['target','handle','leaseMs','expectedRenewalVersion']);handle();lease();if(!canonicalUint64(params.expectedRenewalVersion))deviceFail('INVALID_ARGUMENT','observed renewal version required');return;}
   if(method==='agent.controller.release'){exact(['target','handle','expectedControllerVersion','cleanup']);handle();if(!canonicalUint64(params.expectedControllerVersion)||params.cleanup!=='owned-only')deviceFail('INVALID_ARGUMENT','release requires observed version and owned-only cleanup');return;}
-  if(method==='agent.controller.recover'){if(!canonicalUint64(params.observedControllerVersion)||params.acknowledge!==true)deviceFail('INVALID_ARGUMENT','recovery requires observed version and explicit acknowledgement');return;}
+  if(method==='agent.controller.recover'){exact(['target','observedControllerVersion','observedResourceVersion','acknowledge','disposition','leaseMs']);lease();if(!canonicalUint64(params.observedControllerVersion)||!canonicalUint64(params.observedResourceVersion)||params.acknowledge!==true||!['retain','cleanup'].includes(params.disposition))deviceFail('INVALID_ARGUMENT','recovery requires observed controller/resource versions and explicit acknowledgement');return;}
   if(method==='agent.bulk.authorize'){
     handle();const source=params.source;exact(['target','handle','source',source==='file'?'transferId':'traceId']);
     if(source!=='file'&&source!=='trace'||source==='file'&&!/^[a-f0-9]{64}$/.test(params.transferId)||source==='trace'&&!canonicalUint64(params.traceId))deviceFail('INVALID_ARGUMENT','bulk authorization requires an exact file or trace source');return;
@@ -75,7 +75,7 @@ export function verifyHello(reply:any,bootstrap:Bootstrap,id:string,nonce:string
     const der=Buffer.from(reply.publicKey,'base64');if(createHash('sha256').update(der).digest('hex')!==bootstrap.identityFingerprint)throw Error();
     const key=createPublicKey({key:der,type:'spki',format:'der'});if(key.asymmetricKeyType!=='rsa')throw Error();
     const payload=Buffer.from(reply.payload,'base64');if(!verify('sha256',payload,key,Buffer.from(reply.signature,'base64')))throw Error();
-    const peer=JSON.parse(payload.toString('utf8'));
+    const peer=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(payload));
     if(peer.protocol!==DEVICE_PROTOCOL||peer.requestId!==id||peer.clientNonce!==nonce||peer.deviceId!==bootstrap.deviceId||peer.identityFingerprint!==bootstrap.identityFingerprint||!uuid(peer.bootId)||!uuid(peer.daemonInstanceId))throw Error();
     if(!peer.capabilities?.methods||typeof peer.capabilities.methods!=='object')throw Error();
     for(const [method,mode]of Object.entries(peer.capabilities.methods))if(deviceMethodMode(method)!==mode)throw Error();
@@ -94,7 +94,7 @@ export class DeviceRpcClient {
     stream.on('data',(chunk:Buffer)=>{
       this.buffer=Buffer.concat([this.buffer,chunk]);
       while(this.buffer.length>=4){const size=this.buffer.readUInt32BE();if(size<1||size>DEVICE_FRAME_MAX){this.fail('FRAME_LIMIT');return;}if(this.buffer.length<size+4)return;
-        let value:any;try{value=JSON.parse(this.buffer.subarray(4,size+4).toString('utf8'));}catch{this.fail('INVALID_FRAME');return;}this.buffer=this.buffer.subarray(4+size);
+        let value:any;try{value=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(this.buffer.subarray(4,size+4)));}catch{this.fail('INVALID_FRAME');return;}this.buffer=this.buffer.subarray(4+size);
         if(value.protocol!==DEVICE_PROTOCOL||typeof value.id!=='string'||typeof value.ok!=='boolean'){this.fail('INVALID_FRAME');return;}
         const entry=this.pending.get(value.id);if(!entry)continue;this.pending.delete(value.id);clearTimeout(entry.timer);
         if(value.ok)entry.resolve(value.result);else entry.reject(new DeviceError(String(value.error?.code||'DEVICE_ERROR'),String(value.error?.message||'device rejected request'),value.error?.uncertain===true));

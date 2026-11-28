@@ -1,5 +1,5 @@
 import {captureHistory} from './state.ts';
-import {sendRuntimeCommand,refreshRuntimeSessions} from './runtime_gateway.ts';
+import {sendRuntimeCommand,refreshRuntimeSessions,readRuntimeOwnedBulk} from './runtime_gateway.ts';
 import {RuntimeEventStore,runtimeSourceKey,type RuntimeEvent} from './runtime_event_store.ts';
 import {RuntimeEventReceiver} from './runtime_event_receiver.ts';
 import {callDeviceDataCapability} from './device_data.ts';
@@ -15,10 +15,10 @@ import { captureFile } from './storage.ts';
 // Imported by mcp.ts (MCP handlers) and index.ts (REST routes + agent TCP + boot).
 // Imports ONLY from state.ts (+ dex.ts / so_select.ts pure layers + dex_index.ts for artifact
 // retention + node builtins) — no circular refs.
-import { readFile } from 'node:fs/promises';
+import { readFile,open,rename,unlink } from 'node:fs/promises';
 import { writeFileSync, existsSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash,randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
@@ -121,6 +121,10 @@ export async function refreshRuntimeTarget(pkg?:string):Promise<AgentSession[]>{
   const rows=await refreshRuntimeSessions(pkg);
   for(const row of rows)startRuntimeCaptureLoop(row.sessionId);
   return rows;
+}
+export async function recordRuntimeTrace(sid:string,options:Record<string,unknown>){
+  const {recordTrace}=await import('./trace_store.ts');
+  return recordTrace(DATA_DIR,sid,{...options,confirm:true},(op,args,budget)=>sendCmd(sid,op,args,budget));
 }
 export async function agentCmd(sid: string | undefined, op: string, args: Record<string, unknown> = {}, timeout = 15_000) {
   const s = pickSid(sid); if (!s) throw new Error('no online agent session');
@@ -776,6 +780,39 @@ export async function persistArtifact(
   return { meta, dedup: false };
 }
 
+/** Streamed artifact commit shared by memory/file bulk. No concatenated whole dump or inline MCP
+ * result: sync the temporary file, then publish its verified hash/size/provenance after rename. */
+async function persistArtifactStream(chunks:AsyncIterable<Buffer>,fields:Pick<DumpMeta,'source'|'addr'|'tag'|'sessionId'|'package'>,requestedSize:number,note:string):Promise<{meta:DumpMeta;dedup:boolean;recorded:boolean}>{
+  const tmp=captureFile('bulk-'+randomUUID()+'.partial'),file=await open(tmp,'wx',0o600),hash=createHash('sha256');let size=0,prefix=Buffer.alloc(0),closed=false;
+  try{
+    for await(const chunk of chunks){checkpoint(fields.sessionId);if(chunk.length>65536||size+chunk.length>requestedSize)throw new Error('bulk artifact exceeded its fixed byte budget');if(prefix.length<16)prefix=Buffer.concat([prefix,chunk.subarray(0,16-prefix.length)]);hash.update(chunk);let offset=0;while(offset<chunk.length){const written=await file.write(chunk,offset,chunk.length-offset);if(written.bytesWritten<1)throw new Error('artifact write made no progress');offset+=written.bytesWritten;}size+=chunk.length;}
+    await file.sync();await file.close();closed=true;checkpoint(fields.sessionId);
+    const sha=hash.digest('hex'),existing=dumps.get(sha),complete=size===requestedSize;
+    if(existing){await unlink(tmp);return{meta:{...existing,...fields,size,requestedSize,complete,note},dedup:true,recorded:false};}
+    const kind=inferKind(prefix),path=captureFile(`${sha}.${kind}.bin`);
+    await rename(tmp,path);
+    const meta:DumpMeta={sha256:sha,size,requestedSize,complete,...fields,path,kind,capturedAt:Date.now(),note};
+    localEffect(()=>rememberDump(meta,{requireProvenance:true}),{kind:'host',action:'artifact.bulk.commit',session:fields.sessionId});broadcast('dump.new',meta);return{meta,dedup:false,recorded:true};
+  }catch(error){if(!closed)await file.close().catch(()=>{});await unlink(tmp).catch(()=>{});throw error;}
+}
+function bulkBytes(reply:any,want:number):Buffer {
+  if(!reply||reply.ok!==true||typeof reply.b64!=='string')throw new Error(reply?.error??'bulk read failed');
+  const body=Buffer.from(reply.b64,'base64');
+  if(body.toString('base64')!==reply.b64||body.length>want||reply.read!==undefined&&reply.read!==body.length)throw new Error('bulk bytes/count are invalid');
+  return body;
+}
+export async function downloadRuntimeFile(sid:string,path:string):Promise<{meta:DumpMeta;dedup:boolean;recorded:boolean;released:boolean;releaseError?:string}>{
+  const session=sessions.get(sid);if(session?.route?.kind!=='device-runtime')throw new Error('authenticated Runtime file source required');
+  const prepared=await sendCmd(sid,'bulk_prepare',{source:'file',path},15000);
+  if(prepared.ok!==true||!/^[a-f0-9]{64}$/.test(prepared.transferId??''))throw new Error('invalid prepared file identity; no guessed resource was released');
+  const size=Number(prepared.size),transferId=prepared.transferId;
+  async function* chunks(){let offset=0;while(offset<size){const want=Math.min(65536,size-offset),reply=await readRuntimeOwnedBulk(sid,'file',transferId,{offset:String(offset),size:want},15000),body=bulkBytes(reply,want);if(reply.transferId!==transferId||reply.offset!==String(offset)||reply.nextOffset!==String(offset+body.length)||reply.totalBytes!==String(size)||!body.length)throw new Error('prepared file source changed or a bulk chunk is missing');offset+=body.length;yield body;if(body.length<want)break;}}
+  let result:Awaited<ReturnType<typeof persistArtifactStream>>|undefined,error:unknown,released=false,releaseError:string|undefined;
+  try{if(typeof prepared.size!=='string'||!/^(0|[1-9][0-9]*)$/.test(prepared.size)||BigInt(prepared.size)>512n*1024n*1024n)throw new Error('invalid or oversized prepared file descriptor');result=await persistArtifactStream(chunks(),{source:'agent-file',addr:'',tag:path,sessionId:sid,package:session.package},size,'fixed-inode-live-version-checked; source is not an immutable snapshot');}catch(e){error=e;}
+  finally{try{released=(await sendCmd(sid,'bulk_release',{transferId},5000)).ok===true;if(!released)releaseError='Runtime did not acknowledge exact prepared file release';}catch(e){releaseError=(e as Error).message;}}
+  if(error)throw error;return{...result!,released,...(releaseError?{releaseError}:{})};
+}
+
 // Dump [addr, addr+size) by orchestrating chunked agent reads, then sha256 + dedup + persist.
 export async function dumpRegion(sid: string, addrHex: string, size: number, tag: string): Promise<{ meta: DumpMeta; dedup: boolean; recorded?: boolean }> {
   // Validate before doing anything: Number(undefined) is NaN, and `while (remaining > 0)` with NaN
@@ -783,6 +820,11 @@ export async function dumpRegion(sid: string, addrHex: string, size: number, tag
   if (!Number.isSafeInteger(size) || size <= 0) throw new Error(`dump size must be a positive integer (got ${size})`);
   const DUMP_MAX = 512 * 1024 * 1024;
   if (size > DUMP_MAX) throw new Error(`dump size ${size} exceeds the ${DUMP_MAX} byte cap`);
+  const runtime=sessions.get(sid);
+  if(runtime?.route?.kind==='device-runtime'){
+    async function* chunks(){let addr=BigInt('0x'+addrHex),remaining=size;while(remaining>0){const want=Math.min(65536,remaining),reply=await sendCmd(sid,'read',{addr:addr.toString(16),size:want},20000),body=bulkBytes(reply,want);if(!body.length)break;yield body;addr+=BigInt(body.length);remaining-=body.length;if(body.length<want)break;}}
+    return persistArtifactStream(chunks(),{source:'memory',addr:addrHex,tag,sessionId:sid,package:runtime.package},size,'live-nonatomic memory read; complete describes transferred bytes, not a process snapshot');
+  }
   const CHUNK = 1 << 20;                          // matches agent per-read cap
   let addr = BigInt('0x' + addrHex);
   const parts: Buffer[] = [];
@@ -1315,6 +1357,7 @@ function processCaptureFrame(sid: string, r: any, now: number,projectOnly=false,
 
 let runtimeEventStore:RuntimeEventStore|undefined;
 const runtimeReceivers=new Map<string,RuntimeEventReceiver<Capture>>();
+export function stopRuntimeDataReceivers(){for(const receiver of runtimeReceivers.values())receiver.close();}
 function runtimeProject(sid:string,event:RuntimeEvent,nextId:()=>number):Capture[]{
   const s=sessions.get(sid),route=s?.route;if(!s||route?.kind!=='device-runtime')throw new Error('Runtime capture session changed');
   const frame=event.kind==='java'?{jcaptures:[event.payload]}:{captures:[event.payload]};
@@ -1593,6 +1636,7 @@ export async function runUnpackBundle(opts: {
     const waited = await waitForFreshSessions(
       () => onlineSessionsForPackage(pkg),
       {
+        ...{package:pkg},
         sinceMs,
         timeoutMs: opts.launchTimeoutMs ?? 45_000,
         // SecNeo needs a bit longer for real dex to finish loading after splash.

@@ -10,6 +10,7 @@
 // The agent only executes; the "what does this result mean" logic lives in the pure verdict
 // functions below so it is unit-tested without a device (the runner answers with raw fields).
 import { sendCmd } from './service.ts';
+import {sessions} from './state.ts';
 
 export interface ProbeDeps {
   send: typeof sendCmd;
@@ -115,11 +116,12 @@ export interface ProtocolSelftestResult extends FrameEchoVerdict {
 }
 
 /** Send one oversized frame and check it arrived whole. kb is clamped to 1..4096 (4MB). */
-export async function protocolSelfTest(session: string, kb = 64, deps: ProbeDeps = defaultDeps): Promise<ProtocolSelftestResult> {
+export async function protocolSelfTest(session: string, kb?:number, deps: ProbeDeps = defaultDeps): Promise<ProtocolSelftestResult> {
   // Same clamp as the REST route (they share this helper): 1..4096 KB, and only a MISSING size falls
   // back to the 64 KB default - an explicit 0 is clamped to 1 instead of silently meaning 64.
-  const requested = kb === undefined || kb === null || (kb as unknown) === '' ? 64 : Number(kb);
-  const n = Math.max(1, Math.min(4096, Number.isFinite(requested) ? Math.trunc(requested) : 64));
+  const fallback=sessions.get(session)?.route?.kind==='device-runtime'?16:64;
+  const requested = kb === undefined || kb === null || (kb as unknown) === '' ? fallback : Number(kb);
+  const n = Math.max(1, Math.min(4096, Number.isFinite(requested) ? Math.trunc(requested) : fallback));
   const padLen = n * 1024;
   const r = await deps.send(session, 'frame_echo', { pad: 'A'.repeat(padLen), tail: FRAME_ECHO_TAIL, padLen }, 30_000);
   const check = frameEchoVerdict(r ?? {}, { tail: FRAME_ECHO_TAIL, padLen });
