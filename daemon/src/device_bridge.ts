@@ -51,6 +51,7 @@ export async function requireDeviceConnection(serial?:string):Promise<DeviceConn
   if(previous)return devices.connectionFor({deviceId:previous.deviceId,connectionId:previous.id});
   try{const c=devices.connectionFor(selector);if(ctx&&implicit)implicitConnections.set(ctx,{id:c.id,...peerTarget(c)});return c;}catch(error){
     if((error as any).code!=='DEVICE_OFFLINE'||selector.deviceId||selector.connectionId||!selector.serial)throw error;
+    if(devices.hasConnectionHistory({serial:selector.serial}))throw error;
     return connectDevice(selector.serial);
   }
 }

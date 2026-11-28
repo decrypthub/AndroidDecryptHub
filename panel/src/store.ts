@@ -87,7 +87,7 @@ export const store = reactive({
 export function selectedSerial():string{return store.devices.find(d=>d.key===store.selectedDeviceKey)?.serial??'';}
 export function selectedIdentity():A.ApiScope{const d=store.devices.find(d=>d.key===store.selectedDeviceKey);return{serial:d?.serial||undefined,deviceId:d?.deviceId,connectionId:d?.connectionId};}
 export function selectedStorageKey():string{const d=store.devices.find(d=>d.key===store.selectedDeviceKey);return d?.deviceId??d?.serial??'';}
-export function targetKey():string{return selectedStorageKey()+'\n'+store.chosenPkg;}
+export function targetKey():string{return selectedStorageKey()+'\n'+(selectedIdentity().connectionId??'')+'\n'+store.chosenPkg;}
 A.setApiScopeProvider(()=>({...selectedIdentity(),package:store.chosenPkg||undefined}));
 export function matchesSelectedDevice(binding?:A.DeviceBinding):boolean{const d=selectedIdentity();return d.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===d.deviceId:!!d.serial&&binding?.serial===d.serial;}
 export function belongsToApp(c:A.Cap):boolean{
@@ -288,12 +288,19 @@ export async function refreshDevices() {
     // Authenticated installation/connection identities are not ADB serial aliases. In particular
     // paired LAN has no serial; retain that fact while still rendering the existing device card.
     for(const raw of r.devices as Array<Record<string,any>>??[]){
-      const links=(raw.connections??[]).filter((c:any)=>c.identityVerified===true&&c.online===true);
-      if(!links.length&&!live.some(d=>d.deviceId===raw.deviceId))live.push({key:String(raw.deviceId),deviceId:String(raw.deviceId),serial:'',model:String(raw.lastKnown?.info?.model??'Android'),state:'disconnected',link:'',online:false,rpc:false});
+      const verified=(raw.connections??[]).filter((c:any)=>c.identityVerified===true);
+      const links=verified.filter((c:any)=>c.online===true||store.selectedDeviceKey===String(raw.deviceId)+':'+String(c.connectionId));
+      // An ADB serial is discovery, not a replacement for a known authenticated connection.
+      // Preserve each CONTROL identity (including the selected closed one) so a poll cannot
+      // silently replace stdio with forward, or turn an offline installation into bootstrap.
+      const discovered=new Map<string,DeviceView>();
+      for(const c of verified){const index=live.findIndex(d=>!d.deviceId&&d.serial===c.serial);if(index>=0){discovered.set(c.serial,live[index]);live.splice(index,1);}}
+      const model=String(raw.lastKnown?.info?.info?.model??raw.lastKnown?.info?.model??'Android');
+      if(!links.length)live.push({key:String(raw.deviceId),deviceId:String(raw.deviceId),serial:'',model,state:'disconnected',link:'',online:false,rpc:false});
       for(const c of links){
-        const serial=typeof c.serial==='string'?c.serial:'',old=serial?live.findIndex(d=>d.serial===serial):-1;
-        const row:DeviceView={...(old>=0?live[old]:{}),key:String(raw.deviceId)+':'+String(c.connectionId),deviceId:String(raw.deviceId),connectionId:String(c.connectionId),transport:c.transport,serial,model:String(raw.lastKnown?.info?.model??(old>=0?live[old].model:'Android')),state:'device',link:c.transport==='lan'?'lan-tls':c.adbLink??'usb',net:c.transport==='lan'||c.adbLink==='adb-tcp',online:true,rpc:true};
-        if(old>=0)live.splice(old,1,row);else live.push(row);
+        const serial=typeof c.serial==='string'?c.serial:'',online=c.online===true;
+        const row:DeviceView={...discovered.get(serial),key:String(raw.deviceId)+':'+String(c.connectionId),deviceId:String(raw.deviceId),connectionId:String(c.connectionId),transport:c.transport,serial,model,state:online?'device':'disconnected',link:c.transport==='lan'?'lan-tls':c.adbLink??'usb',net:c.transport==='lan'||c.adbLink==='adb-tcp',online,rpc:online};
+        live.push(row);
       }
     }
     store.localUsb = usb;
@@ -370,7 +377,7 @@ export async function refreshScope() {
 
 export async function refreshSessions(){
   const key=targetKey(),identity=selectedIdentity(),pkg=store.chosenPkg;if(!selectedStorageKey()||!pkg)return;
-  try{const rows=await A.getAgents(pkg);if(key!==targetKey())return;for(const s of rows){if(s.package===pkg&&(!identity.deviceId||s.deviceBinding?.deviceId===identity.deviceId)){store.sessions.set(s.sessionId,s);stampSession(s);}}}
+  try{const rows=await A.getAgents(pkg);if(key!==targetKey())return;for(const s of rows){if(s.package===pkg&&(!identity.deviceId||s.deviceBinding?.deviceId===identity.deviceId)&&(!identity.connectionId||s.deviceBinding?.connectionId===identity.connectionId)){store.sessions.set(s.sessionId,s);stampSession(s);}}}
   catch{/* A failed discovery keeps the prior snapshot; it is not proof the Agent disappeared. */}
 }
 
@@ -482,8 +489,10 @@ export function startPolling() {
   }
 }
 
-export const appSessions = computed(() =>
-  [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&matchesSelectedDevice(s.deviceBinding)));
+export const appSessions = computed(() => {
+  const connectionId=selectedIdentity().connectionId;
+  return [...store.sessions.values()].filter(s => s.package === store.chosenPkg&&matchesSelectedDevice(s.deviceBinding)&&(!connectionId||s.deviceBinding?.connectionId===connectionId));
+});
 export const liveSession = computed(()=>{
   const online=appSessions.value.filter(s=>s.online),main=online.filter(s=>s.process===s.package);
   const rows=main.length?main:online;

@@ -91,6 +91,9 @@ export class DeviceRpcClient {
   /** Local transport scheduling only; no wire field or authority. */
   get pendingCount(){return this.pending.size;}
   private buffer=Buffer.alloc(0);private dead=false;
+  private failure?:Readonly<{code:string;at:number;streamCode?:string}>;
+  /** Bounded local diagnostics only: never retain frames, tokens, errors or payloads. */
+  get closedReason(){return this.failure;}
   constructor(stream:Duplex,onClose:()=>void=()=>{}) {
     this.stream=stream;
     stream.on('data',(chunk:Buffer)=>{
@@ -102,7 +105,7 @@ export class DeviceRpcClient {
         if(value.ok)entry.resolve(value.result);else entry.reject(new DeviceError(String(value.error?.code||'DEVICE_ERROR'),String(value.error?.message||'device rejected request'),value.error?.uncertain===true));
       }
     });
-    stream.on('error',()=>this.fail('DEVICE_DISCONNECTED'));stream.on('close',()=>{this.fail('DEVICE_DISCONNECTED');onClose();});
+    stream.on('error',(error:NodeJS.ErrnoException)=>this.fail('DEVICE_DISCONNECTED',error.code));stream.on('close',()=>{this.fail('DEVICE_DISCONNECTED');onClose();});
   }
   request(method:string,params:any,target?:any,meta?:any,budgetMs=15000,id:string=randomUUID()):Promise<any>{
     if(this.dead||this.stream.destroyed)return Promise.reject(new DeviceError('DEVICE_DISCONNECTED','device channel is closed'));
@@ -114,6 +117,6 @@ export class DeviceRpcClient {
       this.pending.set(id,{resolve,reject,timer,write});this.stream.write(frame,error=>{if(error)this.fail('DEVICE_DISCONNECTED');});
     });
   }
-  private fail(code:string){if(this.dead)return;this.dead=true;for(const entry of this.pending.values()){clearTimeout(entry.timer);entry.reject(new DeviceError(code,'device stream closed; no requests were replayed',entry.write));}this.pending.clear();this.stream.destroy();}
+  private fail(code:string,streamCode?:string){if(this.dead)return;this.dead=true;this.failure=Object.freeze({code,at:Date.now(),...(typeof streamCode==='string'&&/^[A-Z0-9_]{1,48}$/.test(streamCode)?{streamCode}:{})});for(const entry of this.pending.values()){clearTimeout(entry.timer);entry.reject(new DeviceError(code,'device stream closed; no requests were replayed',entry.write));}this.pending.clear();this.stream.destroy();}
   close(){this.fail('DEVICE_DISCONNECTED');}
 }

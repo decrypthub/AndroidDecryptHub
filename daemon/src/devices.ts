@@ -10,6 +10,7 @@ import {checkpoint,executionContext,detached} from './execution_context.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;pairing?:LanEnrollment;lanEndpoint?:{address:string;port:number}}
 interface BaseHeartbeat {timer?:ReturnType<typeof setInterval>;inFlight:boolean;stopped:boolean}
+interface ConnectionDiagnostic {registeredAt:number;heartbeat:{lastSentAt?:number;lastSuccessAt?:number;lastErrorCode?:string};closed?:{source:'heartbeat'|'transport'|'disconnect'|'shutdown';code:string;at:number}}
 /** Device identity is persistent; transport connections are deliberately ephemeral and replaceable. */
 export class Devices {
   private file:string;readonly adapter:AdbDeviceTransport;private generationChanged:(deviceId:string)=>void;
@@ -20,11 +21,28 @@ export class Devices {
   private dataClosing=new WeakMap<DeviceConnection,ReturnType<DeviceConnection['close']>>();
   private closeData(data:DeviceConnection){let job=this.dataClosing.get(data);if(!job){job=data.close();this.dataClosing.set(data,job);}return job;}
   private heartbeats=new Map<DeviceConnection,BaseHeartbeat>();
+  private diagnostics=new WeakMap<DeviceConnection,ConnectionDiagnostic>();
+  private dataPeers=new WeakMap<DeviceConnection,DeviceConnection>();
+  private noteClose(base:DeviceConnection,source:NonNullable<ConnectionDiagnostic['closed']>['source'],code:string){
+    const diagnostic=this.diagnostics.get(base);if(diagnostic&&!diagnostic.closed)diagnostic.closed={source,code:/^[A-Z0-9_]{1,48}$/.test(code)?code:'DEVICE_DISCONNECTED',at:Date.now()};
+  }
   private baseClosing=new WeakMap<DeviceConnection,ReturnType<DeviceConnection['close']>>();
   private stopHeartbeat(base:DeviceConnection){const state=this.heartbeats.get(base);if(state){state.stopped=true;if(state.timer)clearInterval(state.timer);this.heartbeats.delete(base);}}
   private closeBase(base:DeviceConnection){
     this.stopHeartbeat(base);let job=this.baseClosing.get(base);
-    if(!job){job=Promise.resolve().then(()=>base.close());this.baseClosing.set(base,job);}return job;
+    if(!job){
+      const pending=this.dataChannels.get(base);
+      job=Promise.resolve().then(async()=>{
+        let cleanup:Awaited<ReturnType<DeviceConnection['close']>>|undefined,failure:unknown;
+        try{cleanup=await base.close();}catch(error){failure=error;}
+        // An authentication already in progress also belongs to this exact base. Await its
+        // bounded handshake, then close it even if the base's close event happened earlier.
+        const data=await pending?.catch(()=>undefined);
+        if(data)try{const result=await this.closeData(data);if(!result.confirmed)failure??=new DeviceError('FORWARD_CLEANUP_UNCONFIRMED','owned data cleanup was not confirmed',true);}catch(error){failure??=error;}
+        if(this.dataChannels.get(base)===pending)this.dataChannels.delete(base);
+        if(failure)throw failure;return cleanup!;
+      });this.baseClosing.set(base,job);
+    }return job;
   }
   /** Keep only the already authenticated CONTROL stream alive. Device state is plane-neutral;
    * no operation/actor, controller authority, reconnect, target rebinding or business replay. */
@@ -32,6 +50,7 @@ export class Devices {
     if(this.heartbeats.has(base))return;
     const target=Object.freeze({deviceId:base.peer.deviceId,bootId:base.peer.bootId,daemonInstanceId:base.peer.daemonInstanceId}),fingerprint=base.peer.identityFingerprint,connectionId=base.id;
     const state:BaseHeartbeat={inFlight:false,stopped:false};this.heartbeats.set(base,state);
+    const diagnostic:ConnectionDiagnostic={registeredAt:Date.now(),heartbeat:{}};this.diagnostics.set(base,diagnostic);
     const samePeer=()=>base.peer.deviceId===target.deviceId&&base.peer.bootId===target.bootId&&base.peer.daemonInstanceId===target.daemonInstanceId&&base.peer.identityFingerprint===fingerprint;
     const poll=async()=>{
       if(state.stopped||state.inFlight)return;
@@ -43,16 +62,20 @@ export class Devices {
       try{
         if(base.id!==connectionId||!samePeer())deviceFail('TARGET_CHANGED','heartbeat never follows another authenticated connection/generation');
         if(base.peer.capabilities.deniedMethods?.includes('device.state')||base.peer.capabilities.methods['device.state']!=='read')deviceFail('PERMISSION_DENIED','neutral keepalive is not granted');
+        diagnostic.heartbeat.lastSentAt=Date.now();
         const result=await base.rpc.request('device.state',{},target,undefined,4000);
         if(state.stopped)return;
         if(base.id!==connectionId||!samePeer()||this.connections.get(connectionId)!==base)deviceFail('TARGET_CHANGED','connection generation changed during keepalive');
         if(!Number.isSafeInteger(result?.stateRevision)||result.stateRevision<0)deviceFail('INVALID_REPLY','neutral keepalive did not return a state version');
-      }catch{
-        if(!state.stopped){this.stopHeartbeat(base);try{await this.closeBase(base);}catch{/* The owned transport cleanup is unconfirmed, never retried on another link. */}finally{base.rpc.close();}}
+        diagnostic.heartbeat.lastSuccessAt=Date.now();
+      }catch(error){
+        const code=(error as {code?:string}).code??'HEARTBEAT_FAILED';diagnostic.heartbeat.lastErrorCode=/^[A-Z0-9_]{1,48}$/.test(code)?code:'HEARTBEAT_FAILED';
+        if(!state.stopped){this.noteClose(base,'heartbeat',diagnostic.heartbeat.lastErrorCode);this.stopHeartbeat(base);try{await this.closeBase(base);}catch{/* The owned transport cleanup is unconfirmed, never retried on another link. */}finally{base.rpc.close();}}
       }finally{state.inFlight=false;}
     };
     state.timer=setInterval(()=>{void detached(poll);},10000);state.timer.unref();
     base.rpc.stream.once('close',()=>{
+      this.noteClose(base,'transport',base.rpc.closedReason?.code??'DEVICE_DISCONNECTED');
       const active=this.heartbeats.has(base);this.stopHeartbeat(base);
       if(active)void detached(()=>this.closeBase(base)).catch(()=>{});
     });
@@ -69,7 +92,7 @@ export class Devices {
   list(){return {devices:Object.values(this.records).map(record=>({deviceId:record.deviceId,identityFingerprint:record.identityFingerprint,lastSeen:record.lastSeen,lastKnown:record.lastPeer,pairing:record.pairing?{...record.pairing,authorization:'cached enrollment; device rechecks every LAN request'}:undefined,lanEndpoint:record.lanEndpoint,
     online:[...this.connections.values()].some(c=>c.peer.deviceId===record.deviceId&&!c.rpc.stream.destroyed),connections:[...this.connections.values()].filter(c=>c.peer.deviceId===record.deviceId).map(c=>this.connectionView(c))})),
     legacyAgentAssociation:'unverified; no session is assigned by ADB serial',discoveryIsExplicit:true};}
-  private connectionView(c:DeviceConnection){return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,grantId:c.grantId,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online:!c.rpc.stream.destroyed};}
+  private connectionView(c:DeviceConnection){const data=this.dataPeers.get(c);return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,grantId:c.grantId,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online:!c.rpc.stream.destroyed,diagnostics:{...this.diagnostics.get(c),rpc:c.rpc.closedReason,data:data?{connectionId:data.id,online:!data.rpc.stream.destroyed,rpc:data.rpc.closedReason}:undefined}};}
   async discover(transport='adb'){
     if(transport==='lan')return {transports:Object.values(this.records).filter(r=>r.lanEndpoint).map(r=>({transport:'lan',deviceId:r.deviceId,...r.lanEndpoint,state:'last-known; not probed'})),...this.list()};
     if(transport!=='adb')deviceFail('UNSUPPORTED_TRANSPORT','only adb and paired LAN are implemented');return {transports:await this.adapter.discover(),...this.list()};
@@ -147,14 +170,19 @@ export class Devices {
     if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select one authenticated device connection explicitly; no failover');
     return matches[0];
   }
+  /** A later read may not turn a prior authenticated failure into an implicit reconnect. */
+  hasConnectionHistory(selector:{serial:string}){return [...this.connections.values()].some(c=>c.serial===selector.serial);}
   /** Independently authenticated read/data stream, intentionally not a selectable control handle. */
   async openDataConnection(selector:{deviceId:string;connectionId:string}):Promise<DeviceConnection> {
     const base=this.connectionFor(selector);let job=this.dataChannels.get(base);
+    if(this.baseClosing.has(base))deviceFail('DEVICE_OFFLINE','the selected base is closing; no replacement data stream was opened');
     if(!job){
       job=this.openFreshDataConnection(base);this.dataChannels.set(base,job);
       job.then(data=>{
+        this.dataPeers.set(base,data);
         data.rpc.stream.once('close',()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
         base.rpc.stream.once('close',()=>{void this.closeData(data).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+        if(base.rpc.stream.destroyed||this.baseClosing.has(base))void this.closeData(data).catch(()=>{});
       },()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
     }
     const data=await job;if(data.rpc.stream.destroyed)deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');return data;
@@ -167,14 +195,14 @@ export class Devices {
       data=await this.lan.connect(base.peer,record.pairing,this.clientIdentity.read(),base.address!,base.port);
     }
     if(data===base||data.rpc===base.rpc||data.id===base.id||data.peer.deviceId!==base.peer.deviceId||data.peer.bootId!==base.peer.bootId||data.peer.daemonInstanceId!==base.peer.daemonInstanceId||data.peer.identityFingerprint!==base.peer.identityFingerprint||base.rpc.stream.destroyed){
-      try{await data.close();}catch{/* Preserve the identity failure, never touch the control stream. */}
+      try{await this.closeData(data);}catch{/* Preserve the identity failure, never touch the control stream. */}
       deviceFail('TARGET_CHANGED','independent data stream has a different authenticated installation or generation');
     }
     return data;
   }
   async disconnect(deviceId:string,connectionId?:string){
     const c=this.connection(deviceId,connectionId,true),ctx=executionContext.getStore();checkpoint();const effect=ctx?.dispatched({kind:'device',action:'connection.close'});
-    try{const cleanup=await this.closeBase(c);if(!cleanup.confirmed)throw Error();this.connections.delete(c.id);ctx?.acknowledged(false,effect);return {ok:true,connectionId:c.id,cleanup};}
+    try{this.noteClose(c,'disconnect','LOCAL_CLOSE');const cleanup=await this.closeBase(c);if(!cleanup.confirmed)throw Error();ctx?.acknowledged(false,effect);return {ok:true,connectionId:c.id,cleanup};}
     catch{ctx?.acknowledged(true,effect,true);throw new DeviceError('FORWARD_CLEANUP_UNCONFIRMED','device connection closed but its owned forward cleanup is unconfirmed',true);}
   }
   async call(args:{deviceId:string;connectionId?:string;method:string;params?:any;bootId?:string;daemonInstanceId?:string;expectedDeviceRevision?:number;budgetMs?:number}){
@@ -213,8 +241,8 @@ export class Devices {
     for(const base of this.heartbeats.keys())this.stopHeartbeat(base);
     const data=await Promise.all([...this.dataChannels.values()].map(job=>job.catch(()=>undefined))),results=[];
     for(const c of data)if(c)results.push(await this.closeData(c));
-    for(const c of this.connections.values())results.push(await this.closeBase(c));
+    for(const c of this.connections.values()){this.noteClose(c,'shutdown','LOCAL_CLOSE');results.push(await this.closeBase(c));}
     this.connections.clear();this.dataChannels.clear();return results;
   }
-  close(){for(const base of this.heartbeats.keys())this.stopHeartbeat(base);for(const c of this.connections.values())c.rpc.close();this.connections.clear();}
+  close(){for(const base of this.heartbeats.keys())this.stopHeartbeat(base);for(const c of this.connections.values()){this.noteClose(c,'shutdown','LOCAL_CLOSE');c.rpc.close();void detached(()=>this.closeBase(c)).catch(()=>{});}this.connections.clear();}
 }
