@@ -1,5 +1,8 @@
 # ADH (Android DecryptHub) — 开发计划
 
+> **2026-11-29 现状校注**：本计划写于 TCP/ADB-reverse 时代，文中「MCP Streamable HTTP + SSE」「TCP 8761」「agent 回拨 Host」等传输描述已过时——现行事实：agent 只 listen 抽象 UDS 经认证 Device 拨入（`proto/PROTOCOL.md`），MCP 实为单 POST 请求-响应、AI 客户端走 `adh mcp` stdio（REQUIREMENTS §18.1），P3/P4 的「未迁移/未实施」清单也已被后续工作超越（见 P3/P4 文档各自的 2026-11-29 校注）。本文件保留作阶段规划史，事实以 `docs/architecture.md` 与 REQUIREMENTS.md 校注为准。
+
+
 > **2026-11-16 P4 实施**：P3 设备 RPC 已增加 opt-in LAN TLS、可信 USB 配对、持久 read/write/manage 授权与撤销，USB/LAN 共用设备业务。断线后显式恢复连接并持久对账，不重放、不自动解除 unknown；工作台展示证据及多个未知操作。迁移矩阵、初次配对、密钥与实机限制见 [P4_LAN_AUTH.md](P4_LAN_AUTH.md)。agent 本地路由、bulk 与旧 ADB-only 诊断/fs/helper 未迁移，明确 unsupported；当前分析实例不升级。
 
 > **2026-11-16 P3 实施**：设备域服务、安装身份、能力查询与 USB/ADB RPC 已在独立 worktree 实现。Binder/RPC 共用业务与 revision；Host 设备范围接入 P1 控制权，MCP/REST/公共 CLI 共用操作。详见 [P3_DEVICE_DOMAIN.md](P3_DEVICE_DOMAIN.md)。P4 配对/TLS、旧 ADB-only 能力迁移及 agent 本地路由未实施；原审计 P3 的真机 UDS/fd/SELinux 原型仍待独立设备验证，当前现场不升级。
