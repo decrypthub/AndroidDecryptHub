@@ -32,7 +32,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,23 +62,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.adh.manager.BuildConfig
 import com.adh.manager.R
-import com.adh.manager.data.HostWebUiRepository
+import com.adh.manager.data.CliConnectionInfo
 import com.adh.manager.data.ModuleStatus
 import com.adh.manager.data.RemoteUpdate
 import com.adh.manager.data.ScopeRepository
 import com.adh.manager.data.UpdateJson
-import com.adh.manager.data.WebUiRepository
-import com.adh.manager.data.WebUiStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
 fun HomeScreen(
     repository: ScopeRepository,
-    webUiRepository: WebUiRepository,
 ) {
     var status by remember { mutableStateOf(ModuleStatus()) }
-    var webStatus by remember { mutableStateOf<WebUiStatus?>(null) }
     var remoteUpdate by remember { mutableStateOf<RemoteUpdate?>(null) }
     var updateChecked by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableIntStateOf(0) }
@@ -88,13 +83,6 @@ fun HomeScreen(
 
     LaunchedEffect(repository, refreshVersion) {
         status = withContext(Dispatchers.IO) { repository.moduleStatus() }
-    }
-
-    LaunchedEffect(webUiRepository, repository, refreshVersion) {
-        val probed = withContext(Dispatchers.IO) { webUiRepository.probe() }
-        webStatus = probed
-        // The new Runtime uses the Device capability service. Finding an optional
-        // computer workbench must not silently change a legacy TCP callback endpoint.
     }
 
     LaunchedEffect(refreshVersion) {
@@ -151,7 +139,7 @@ fun HomeScreen(
                 ),
                 linkLast = changelog,
             )
-            WebUiSection(status = webStatus)
+            CliConnectionSection()
         }
     }
 }
@@ -196,44 +184,31 @@ private fun FactCard(rows: List<Pair<String, String>>, linkLast: String?) {
 }
 
 @Composable
-private fun WebUiSection(status: WebUiStatus?) {
+private fun CliConnectionSection() {
     val context = LocalContext.current
-    val url = status?.primaryUrl ?: HostWebUiRepository.LOCAL_URL
-    val stateText = when {
-        status == null -> stringResource(R.string.web_ui_checking)
-        status.reachable -> stringResource(R.string.web_ui_online)
-        else -> stringResource(R.string.web_ui_offline)
-    }
-    SectionLabel(text = stringResource(R.string.section_web_ui))
+    SectionLabel(text = stringResource(R.string.section_cli_connection))
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(HomeCorner),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 12.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.cli_connection_context), style = MaterialTheme.typography.bodyMedium)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stateText,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = url,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    Text(CliConnectionInfo.ADDRESS, style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                    Text(CliConnectionInfo.COMMAND, style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
                 }
                 IconButton(onClick = {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("ADH Web UI", url))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("ADH CLI", CliConnectionInfo.COMMAND))
                 }) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.copy_web_ui_url))
-                }
-                IconButton(onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                }) {
-                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = stringResource(R.string.open_web_ui))
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.copy_cli_command))
                 }
             }
         }

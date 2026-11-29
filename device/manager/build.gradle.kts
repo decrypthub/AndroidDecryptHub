@@ -12,13 +12,17 @@ android {
         applicationId = "com.adh.manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "2.0.0"
+        versionCode = 34
+        versionName = "2.0.1"
     }
 
     buildTypes {
         debug { isDebuggable = true }
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            // Keep the published Manager identity for in-place upgrades; release is not debuggable.
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {

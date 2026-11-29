@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync, writeFileSync, mkdirSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {runtimePackages, ownedChild, inventory} from './build_host_release.mjs';
+
+test('runtime dependency closure is locked, recursive and excludes development packages', () => {
+  const lock = {packages: {'node_modules/ws': {version: '1'}, 'node_modules/tool': {dev: true}, 'node_modules/a': {dependencies: {ws: '1'}}}};
+  assert.deepEqual(runtimePackages({dependencies: {a: '1'}}, lock), ['a', 'ws']);
+  assert.throws(() => runtimePackages({dependencies: {tool: '1'}}, lock));
+  assert.throws(() => runtimePackages({dependencies: {'../outside': '1'}}, lock));
+});
+
+test('all package output paths stay in a fresh release directory', () => {
+  assert.equal(ownedChild('/release', 'host'), resolve('/release', 'host'));
+  for (const child of ['..', '../other', '.']) assert.throws(() => ownedChild('/release', child));
+});
+
+test('payload inventory rejects private configuration and captures, hashes actual bytes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'adh-release-inventory-'));
+  try {
+    writeFileSync(join(root, 'source.ts'), 'source');
+    assert.equal(inventory(root)['source.ts'].bytes, 6);
+    writeFileSync(join(root, '.env.local'), 'private');
+    assert.throws(() => inventory(root), /private data/);
+    rmSync(join(root, '.env.local'));
+    mkdirSync(join(root, 'captures'));
+    writeFileSync(join(root, 'captures', 'sample'), 'private');
+    assert.throws(() => inventory(root), /private data/);
+  } finally {
+    // This path was returned by mkdtempSync, not derived from user input.
+    rmSync(root, {recursive: true});
+  }
+});

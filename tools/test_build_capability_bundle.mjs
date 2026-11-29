@@ -78,12 +78,12 @@ export ROOT SDK NDK ABI CMAKE NINJA TOOLCHAIN ADH_NDK_TOOLCHAIN ADH_NDK_STRIP AD
 set -eu
 printf '%s\\n' "$@" >> ${quote(join(root,'gradle-args.txt'))}
 case "$*" in
-  *:manager:assembleDebug*) mkdir -p manager/build/outputs/apk/debug; printf 'manager-fixture' > manager/build/outputs/apk/debug/manager-debug.apk ;;
-  *:daemon:assembleDebug*)
+  *:manager:assembleRelease*) mkdir -p manager/build/outputs/apk/release; printf 'manager-fixture' > manager/build/outputs/apk/release/manager-release.apk ;;
+  *:daemon:assembleRelease*)
     actual="$(sha256sum ${quote(join(root,'agent/build/adh-root-watch'))} | awk '{print $1}')"
     pin=''; for arg in "$@"; do case "$arg" in -PadhRootWatchSha256=*) pin="\${arg#*=}" ;; esac; done
     [ "$pin" = "$actual" ] || { echo 'collector pin missing or not the exact built binary' >&2; exit 43; }
-    mkdir -p daemon/build/outputs/apk/debug; printf 'daemon-fixture' > daemon/build/outputs/apk/debug/daemon-debug.apk ;;
+    mkdir -p daemon/build/outputs/apk/release; printf 'daemon-fixture' > daemon/build/outputs/apk/release/daemon-release.apk ;;
 esac
 `);
   put(join(root,'ndk/ndk-build'),`#!/usr/bin/env bash

@@ -29,7 +29,11 @@ bash tools/build_detect.sh
 bash tools/build_bundle.sh
 ```
 
-The bundle builder compiles the Zygisk companion, ADH Manager, and root Device Daemon. It requires a working Gradle environment and Android SDK build tools including `apksigner`, and uses local debug APK signing. The output is `injector/zygisk/dist/adh-bundle-v0.3.12.zip`. On a dedicated rooted arm64 test device with Zygisk enabled, install it through Magisk → Modules → Install from storage, then reboot. The installer tries to install Manager automatically; if it cannot, use the module Action or extract `manager.apk` from the ZIP and install it. Start `adhd` on the host, then select the target packages in Manager. The v0.3.12 release passed host build and ZIP checks but has not been flashed or exercised on a dedicated root device in this release run. The bundled Manager APK uses a build-local debug signing key, so a later differently signed APK cannot replace it in place.
+The bundle builder compiles the Agent, fixed collector, Zygisk companion, Manager and Device Daemon. It uses **non-debuggable release APKs** signed with the existing local Manager signing identity so published users can upgrade in place. Do not regenerate or replace that key. The actual Manager certificate SHA-256 is compiled into the Daemon; the collector hash is pinned separately. Gradle tests must run before the final bundle build so they cannot leave an empty development pin in the deployed APK.
+
+Output: `injector/zygisk/dist/adh-bundle-v2.0.1.zip`. Install in KernelSU/SukiSU or Magisk, then reboot. A successful module install alone does not prove that Manager updated: inspect its installed version, signing certificate and Device Binder availability. The installer preserves `/data/adb/adh/`; back it up privately before upgrading.
+
+The published update manifest must not point at a missing release. Build and test locally, commit and push the version tag without advancing `main`, upload/publish the assets and verify public downloads, then push `main` with the new update manifest. Keep the Markdown changelog reachable from the version tag. Only a real manager online update, a changed boot ID and mapped-ELF/own-Sandbox behavior close the physical release gate.
 
 ## Host daemon
 
@@ -41,7 +45,7 @@ npm ci
 npm start
 ```
 
-The Web viewer and MCP endpoint use port `8088`; the agent connects to TCP `8761`, normally via `adb reverse`. Use `ADH_HTTP_PORT`, `ADH_AGENT_PORT`, and `ADH_DATA_DIR` to override host defaults. Keep `ADH_DATA_DIR` on a local filesystem: concurrent SQLite writers on a shared network drive can corrupt the index.
+The Web viewer/CLI uses Host port `8088`, overridden with `ADH_HTTP_PORT`. Agent control/bulk use authenticated Device Runtime channels, not the retired Agent TCP listener. Set `ADH_DATA_DIR` and, where used, `ADH_CAPTURES_DIR` to preserve existing data. Keep `ADH_DATA_DIR` on a local filesystem: concurrent SQLite writers on a shared network drive can corrupt the index.
 
 ## Verification
 
@@ -50,4 +54,8 @@ cd daemon
 node --test test/*.test.ts
 ```
 
-The full acceptance runner is `bash tools/verify_all.sh`. It calls `tools/dev_up.sh`, establishes `adb reverse`, and many device scripts install or restart the sandbox. Set `ANDROID_SERIAL` to a **dedicated rooted test device** before running it. Do not run the device suite on a personal daily-use phone.
+Host tests, panel tests and Android JVM tests run without touching targets. The release also runs the current build-contract/operability gates; do not revive retired transport scripts from historical docs. Physical acceptance requires the dedicated rooted arm64 test phone and the owned Sandbox, not a daily-use phone.
+
+## Windows x64 prebuilt Host
+
+Build the panel and the independently versioned CLI first. The CLI entry is `from adh.cli import main; main()` from the `adh-cli` repository; use pinned PyInstaller 6.22.3. Then run `node tools/build_host_release.mjs --out OUTPUT --cli ADH_EXE --adb-dir PLATFORM_TOOLS --python-license PYTHON_LICENSE --pyinstaller-license PYINSTALLER_COPYING`. The output directory must be fresh. The builder bundles only locked production dependencies, the current panel, Node 24, ADB and the CLI. It rejects private configuration, data and links, inventories hashes and includes runtime licenses. `start.cmd` uses a stable per-user data directory for new installs; existing users must select their original data directory explicitly.

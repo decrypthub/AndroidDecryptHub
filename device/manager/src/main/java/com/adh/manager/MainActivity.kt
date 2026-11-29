@@ -29,10 +29,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.adh.core.ScopeConfig
 import com.adh.manager.data.DaemonScopeRepository
-import com.adh.manager.data.HostWebUiRepository
 import com.adh.manager.data.ScopeRepository
 import com.adh.manager.data.ScopeWriter
-import com.adh.manager.data.WebUiRepository
 import com.adh.manager.ui.Routes
 import com.adh.manager.ui.cert.CaCertScreen
 import com.adh.manager.ui.connection.ConnectionScreen
@@ -47,17 +45,16 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val repository: ScopeRepository = DaemonScopeRepository()
-        val webUiRepository: WebUiRepository = HostWebUiRepository()
         setContent {
             AdhTheme {
-                AdhApp(repository = repository, webUiRepository = webUiRepository)
+                AdhApp(repository = repository)
             }
         }
     }
 }
 
 @Composable
-fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
+fun AdhApp(repository: ScopeRepository) {
     val nav = rememberNavController()
     val repo = remember { repository }
     val draft = remember { ScopeDraft() }
@@ -130,7 +127,6 @@ fun AdhApp(repository: ScopeRepository, webUiRepository: WebUiRepository) {
         composable(Routes.HOME) {
             HomeScreen(
                 repository = repo,
-                webUiRepository = webUiRepository,
             )
         }
         composable(Routes.CERTS) {

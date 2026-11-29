@@ -11,14 +11,21 @@ android {
         applicationId = "com.adh.daemon"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "2.0.0"
+        versionCode = 34
+        versionName = "2.0.1"
         buildConfigField(
             "String",
             "MANAGER_CERT_SHA256",
             "\"${providers.gradleProperty("adhManagerCertSha256").orElse("").get()}\"",
         )
         buildConfigField("String", "ROOT_WATCH_SHA256", "\"${providers.gradleProperty("adhRootWatchSha256").orElse("").get()}\"")
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     buildFeatures {

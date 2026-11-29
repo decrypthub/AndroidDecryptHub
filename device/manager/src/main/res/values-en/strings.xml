@@ -17,7 +17,6 @@
     <string name="update_current">Up to date</string>
     <string name="update_available">Update %1$s</string>
     <string name="section_configuration">Configuration</string>
-    <string name="section_web_ui">Computer workbench (optional)</string>
     <string name="version_module">Module %1$s</string>
     <string name="version_app">App %1$s</string>
     <string name="status_title_running">ADH running</string>
@@ -35,11 +34,6 @@
     <string name="status_daemon_unavailable_detail">Ensure the ADH module is enabled, then reboot the device</string>
     <string name="back">Back</string>
     <string name="refresh_status">Refresh status</string>
-    <string name="web_ui_checking">Checking Web UI</string>
-    <string name="web_ui_online">Web UI online</string>
-    <string name="web_ui_offline">Web UI unavailable</string>
-    <string name="copy_web_ui_url">Copy Web UI address</string>
-    <string name="open_web_ui">Open Web UI</string>
     <string name="search_apps">Search apps</string>
     <string name="clear_search">Clear search</string>
     <string name="scope_filter_enabled">Enabled</string>
@@ -112,4 +106,7 @@
     <string name="connection_usb_pairing">Enroll the computer through a trusted USB connection first.</string>
     <string name="connection_listening">TLS is listening</string>
     <string name="connection_not_listening">TLS is not listening</string>
+    <string name="section_cli_connection">CLI connection</string>
+    <string name="cli_connection_context">Run in a terminal on the computer running Host</string>
+    <string name="copy_cli_command">Copy CLI connection command</string>
 </resources>

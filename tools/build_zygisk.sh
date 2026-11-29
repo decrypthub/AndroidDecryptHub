@@ -11,8 +11,8 @@ JNI="$ZY/jni"
 MOD="$ZY/module"
 DIST="$ZY/dist"
 AGENT_SO="$ROOT/agent/build/libadh_agent.so"
-MANAGER_APK="$ROOT/device/manager/build/outputs/apk/debug/manager-debug.apk"
-DAEMON_APK="$ROOT/device/daemon/build/outputs/apk/debug/daemon-debug.apk"
+MANAGER_APK="$ROOT/device/manager/build/outputs/apk/release/manager-release.apk"
+DAEMON_APK="$ROOT/device/daemon/build/outputs/apk/release/daemon-release.apk"
 ROOT_WATCH="$ROOT/agent/build/adh-root-watch"
 
 echo ">> checking incremental libadh_agent.so build and explicit transport configuration"
@@ -40,7 +40,7 @@ echo ">> version pairing ok: $MOD_VER"
 echo ">> building ADH Manager for daemon caller authentication"
 (
   cd "$ROOT/device"
-  bash ./gradlew :manager:assembleDebug --console=plain
+  bash ./gradlew :manager:assembleRelease --console=plain
 )
 [ -f "$MANAGER_APK" ] || { echo "!! Manager APK missing: $MANAGER_APK"; exit 1; }
 
@@ -56,7 +56,7 @@ fi
 echo ">> building Root Device Daemon (Manager signer $MANAGER_CERT_SHA256; collector $ROOT_WATCH_SHA256)"
 (
   cd "$ROOT/device"
-  bash ./gradlew :daemon:assembleDebug \
+  bash ./gradlew :daemon:assembleRelease \
     -PadhManagerCertSha256="$MANAGER_CERT_SHA256" \
     -PadhRootWatchSha256="$ROOT_WATCH_SHA256" \
     --console=plain

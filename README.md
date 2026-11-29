@@ -44,6 +44,10 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 - 一台运行 Host ADH Daemon 的电脑。设备管理支持 USB 和已配对的 LAN。
 - 从源码构建时还需要 Android SDK、NDK `28.2.13676358`、CMake、JDK 17 和 Node.js 24。脚本在 Git Bash 或 Linux 下运行。
 
+## 正式安装包
+
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.0.1.zip` 和 Windows x64 电脑包 `adh-host-v2.0.1-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB、编译后的面板及独立版本的 `adh` CLI；解压运行 `start.cmd`，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。手机首页显示的是在电脑终端执行的 CLI 命令，不再扫描或展示电脑局域网网页地址。
+
 ## 快速开始
 
 ### 1. 核对旧配置
@@ -137,13 +141,11 @@ adh connect 127.0.0.1:8088      # 按包固定：adh connect 127.0.0.1:8088/<包
 | 手机上的 Zygisk 模块和 ADH Manager | 决定注入哪些应用，查看模块状态，停止或重启目标进程 |
 | 电脑上的 Host ADH Daemon（`adhd`） | 保存记录，做 DEX 索引和反汇编，提供网页和 MCP |
 
-默认端口：网页和 MCP 是 `8088`，手机上的 agent 连接电脑用 `8761`。可以用 `ADH_HTTP_PORT` 和 `ADH_AGENT_PORT` 改。
-
-**这两个端口目前没有登录验证，并且监听所有网卡。** 只在你信任的网络里开，不要暴露到公网。
+默认 Host 网页/CLI 端口为 `8088`，用 `ADH_HTTP_PORT` 修改。Agent 通过认证的 Device/Runtime 本地通道通信；没有旧 Agent TCP 监听或自动 `adb reverse` 回退。Host 修改操作需要本机 operator 授权，不要将分析服务暴露到公网。
 
 ## 在 KernelSU 或 Magisk 里更新
 
-模块信息里有一条 `updateJson`。KernelSU、KernelSU Next 和 Magisk 会读取这个地址。远端的 `versionCode` 比手机上已安装的更高时，模块页面会出现更新。点更新会安装新的 zip，并在安装脚本里重新安装附带的 ADH Manager。已经勾选的注入范围留在 `/data/adb/adh/scope.json`，不会被清空。更新后重启手机。
+模块信息里有一条 `updateJson`。KernelSU、KernelSU Next 和 Magisk 会读取这个地址。远端的 `versionCode` 比手机上已安装的更高时，模块页面会出现更新。点更新会安装新的 zip，并在安装脚本里重新安装附带的 ADH Manager。已经勾选的注入范围留在 `/data/adb/adh/scope.json`，不会被清空。更新后重启手机。**KernelSU 只更新手机模块、Device Daemon 与随包 Manager，不会更新电脑 Host。** 本版不保留旧协议兼容，请同时更新配套 Host；已有 Host 必须继续指向原数据目录。
 
 没有 `updateJson` 的旧模块使用管理器里的「从本地安装」。按[快速开始](#快速开始)备份并核对旧配置。
 

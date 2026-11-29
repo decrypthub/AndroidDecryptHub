@@ -7,7 +7,7 @@ const version=prop.version.replace(/^v/,'');assert.match(version,/^\d+\.\d+\.\d+
 const update=JSON.parse(read('injector/zygisk/update.json'));
 assert.equal(update.version,'v'+version);assert.equal(update.versionCode,Number(prop.versionCode));
 assert.ok(update.zipUrl.endsWith(`/v${version}/adh-bundle-v${version}.zip`));
-assert.ok(update.changelog.endsWith('/v'+version));
+assert.equal(update.changelog,`https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/v${version}/docs/RELEASE_${version}.md`);
 for(const component of ['manager','daemon']){
   const source=read(`device/${component}/build.gradle.kts`);
   assert.equal(/versionName\s*=\s*"([^"]+)"/.exec(source)?.[1],version,component+' version');

@@ -6,7 +6,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/env.sh"
 ZY="$ROOT/injector/zygisk"
 DIST="$ZY/dist"
 MODULE_ZIP="$DIST/adh-zygisk.zip"
-APK="$ROOT/device/manager/build/outputs/apk/debug/manager-debug.apk"
+APK="$ROOT/device/manager/build/outputs/apk/release/manager-release.apk"
 VERSION="$(awk -F= '$1 == "version" { print $2 }' "$ZY/module/module.prop" | tr -d '\r')"
 [ -n "$VERSION" ] || { echo "!! module version is missing" >&2; exit 1; }
 
