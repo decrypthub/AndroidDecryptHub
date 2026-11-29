@@ -60,7 +60,7 @@ python tools/build_fonts.py
 - 只支持 arm64-v8a、必须有 root + Zygisk；
 - 16 个并发 hook 槽；
 - Keystore 密钥为空、分片 `update()` 的输入/输出缺口；
-- 8088 / 8761 无鉴权、监听所有网卡；
+- 8088 监听所有网卡，读不鉴权、写要 operator key（8761 agent TCP 已不存在）；
 - 硬件写观察点需要 SELinux permissive。
 
 ## 部署前

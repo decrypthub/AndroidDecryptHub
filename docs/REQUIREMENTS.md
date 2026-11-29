@@ -1,5 +1,18 @@
 # ADH (Android DecryptHub) — 功能需求说明
 
+> **2026-11-29 现状校注（代码对齐）**：2026-11-28 current-only 架构后，本规格多处正文与实现脱节，按模块标注如下；标注为「目标」的条目是未实现的规格意图，不代表现状。凡冲突以本校注与代码为准。
+> - **传输**：Agent TCP `8761`/`adb reverse`/NDJSON/POP 体系已删除。agent listen 抽象 UDS（`adh.runtime.<pid>.<ticks>` 控制 + `adh.bulk.<pid>.<ticks>` bulk），Device Daemon 认证拨入，Host 经认证 Device 通道路由；进程代际身份（starttimeTicks+agentInstanceId），无 Host sessionId。§20.1 关于 8761 信任模型的段落是死文字。协议现状见 `proto/PROTOCOL.md` 与 `capability-platform/CONTRACT.md`。
+> - **E/H（native crypto）**：agent 内建 crypto 采集**仅 Java**（`capture.c` 明确 nativeCryptoRetired）。§8.4 的 EVP/Digest/HMAC 内建持续采集与 §11 依赖 native 采集的分类体系**未实现**；native 侧只剩 TLS 明文（SSL_read/write）采集。Java JCA（Cipher/Mac/MessageDigest/Signature 含流式证据链）是实际主力。
+> - **F（文件）**：内建只有 open/openat/read/write + syscall/chk 变体；delete/rename/mkdir/close 事件无内建实现。
+> - **G（网络）**：无 OkHttp/HttpURLConnection/Retrofit/WebView 内建框架采集，无内建 connect hook；框架矩阵为**目标**。
+> - **I（Trace）**：实际是 QBDI 命中点 trace（每线程 VM 有界）+ 分页读取 + 软件写观察点 + hw_watch；§12.1 的 enter/exit 事件对/调用树与 DEX 指令级 trace 为**目标**。
+> - **M（事件）**：实现为 4 类 capture（crypto/net/file/system），非 12 类事件总线；detection 是派生分析；用户自定义 A→B 关联未实现（只有 crypto↔net tid+时间窗）。
+> - **O（MCP）**：实测 95 个工具（2026-11-29），POST-only JSON-RPC 无 SSE；命名是 snake_case 整词非点式；读不鉴权，写要 operator key；daemon HTTP 绑 `0.0.0.0`。§18.2 工具清单严重滞后，活清单见 `/api/mcp/doc`。
+> - **T（对象自省）**：实现为静态字段触达单对象的反射读写/调用；heap 枚举/objectId/对象图为**目标**。
+> - **W（注入）**：逐包 policy 不由 companion `policy` 动词送达——实例侧硬编码全 0 policy，真实策略由 early-plan/hook-plan-cache 体系覆盖（`injector/zygisk/jni/main.cpp`）。
+> - **device 域**：agent 路由/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache 已迁入 Device 能力（P3/P4 文档的"未迁移"清单已过时）；`host.get/host.set` 已退役。权威能力口径：`DeviceOperations.capabilities()`。
+> - **缺口（规格承诺未做）**：cdex 展开、伪 Java、静态函数候选/助记符搜索、CSV 导出、ARM32 反汇编（Capstone 仅 ARM64）、用户自定义事件关联。
+
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
 
 > **2026-11-21 分析页范围**：电脑端提供应用与会话摘要、六类算法设置、五类记录及详情、一键脱壳和任务结果。任务窗口按标题、状态和时间展示持久记录，可读取已保存结果。细粒度 Hook、任务控制及执行细节使用 MCP / `adh`。当前页面范围见 [P2_WORKBENCH.md](P2_WORKBENCH.md)。
@@ -453,7 +466,13 @@ HookBackend
 
 ### 8.4 Native 加密库监控
 
-**OpenSSL / BoringSSL**（若目标链接）：
+> **现状（2026-11-29 校注）**：agent 内建 crypto 采集**仅 Java**——native 内建采集已整体退役
+> （`agent/src/capture/capture.c`：capture_start 不安装 native crypto wrappers，注释
+> "Crypto collection is Java-only / nativeCryptoRetired"）。下列 native 符号表是**未实现的规格目标**，
+> 不代表现状；native 侧唯一保留的内建采集是 TLS 明文（`SSL_read`/`SSL_write`，见 §10）。
+> 要观测 native crypto，现状用显式 `native_hook`（got/inline/sites/vtable）手工挂点。
+
+**（目标，未实现）OpenSSL / BoringSSL**：
 
 ```text
 EVP_EncryptInit_ex / EVP_DecryptInit_ex / EVP_CipherInit_ex
@@ -464,18 +483,18 @@ EVP_DigestInit/Update/Final
 HMAC_Init/Update/Final
 ```
 
-**Java JCA**（注入进程内，与上面的 native EVP 同时采集）：
+**Java JCA**（已实现，注入进程内采集——这是当前唯一的内建 crypto 采集面）：
 
 ```text
-javax.crypto.Cipher            init / doFinal
-javax.crypto.Mac               init / doFinal
-java.security.MessageDigest    digest
-java.security.Signature        initSign / initVerify / sign / verify
+javax.crypto.Cipher            init / update / doFinal（含 updateAAD、流式证据链）
+javax.crypto.Mac               init / update / doFinal
+java.security.MessageDigest    digest / update
+java.security.Signature        initSign / initVerify / sign / verify / update
 ```
 
-记录算法名、操作（encrypt/decrypt/mac/digest/sign/verify）、key、iv、输入、输出，进同一条 `jcaptures`。原方法照常执行。作用域策略关掉的族不装钩子。
+记录算法名、操作（encrypt/decrypt/mac/digest/sign/verify）、key、iv、输入、输出，进同一条 `jcaptures`。原方法照常执行。流式事件带 object/flow id、input/output/AAD 总量、update 计数与初始化/doFinal 标志。依赖可选 LSPlant 后端（`ADH_HAVE_LSPLANT`），无后端时 `java_capture` 明确失败 `JAVA_BACKEND_UNAVAILABLE`。
 
-**其他**：
+**（目标，未实现）其他 native**：
 
 ```text
 AES_encrypt / AES_decrypt
@@ -982,7 +1001,13 @@ dex_sha256 + method_idx  -> callers[] / callees[]
 
 ### 16.1 事件类型
 
+> **现状（2026-11-29 校注）**：实现是 **4 个采集类别**——`crypto` / `net` / `file` / `system`
+> （`daemon/src/host_types.ts` 的 `Capture.category`）。JAVA_HOOK/JNI/NATIVE 命中按 `func` 字段折进这四类；
+> DETECTION 不是事件类型，是从捕获流事后派生的分析（`detect_summary`）；AUDIT 无独立分类 ring，
+> 只有 Host 侧 `events.jsonl`。下列 12 类总线是**未实现的规格目标**。
+
 ```text
+（目标，未实现）
 CRYPTO      — 加密 API 调用
 FILE        — 文件读写
 NETWORK     — 网络请求/响应
@@ -1096,11 +1121,17 @@ Event {
 **功能**：供 AI 客户端（Cursor、Claude 等）程序化操控工作台。
 **部署位置**：只在 `adhd`，不在目标进程。
 
-### 18.1 传输
+### 18.1 传输（2026-11-29 按代码改写）
 
-- MCP Streamable HTTP（POST/GET + SSE 流式）
-- 与 HTTP API 共享 Service Layer
-- Token 认证
+现状：
+
+- **POST-only JSON-RPC**（`daemon/src/mcp.ts` + `POST /mcp`），无 GET、无 SSE 流式。
+- 读操作不鉴权；operator 写操作要 `x-adh-operator-key`（无通用 token 门禁）。
+- **AI 客户端不直连 HTTP `/mcp`**：接入走已发布 `adh` CLI 的 stdio 网关（`adh connect` → `adh mcp`）。
+- 实测 95 个工具（2026-11-29）；命名是 snake_case 整词（`memory_maps`/`process_list`），
+  非下文 §18.2 的点式（`memory.maps`）——§18.2 清单整体滞后，活清单以 `/api/mcp/doc` 实时生成为准。
+
+目标（未实现）：MCP Streamable HTTP（POST/GET + SSE 流式）；与 HTTP API 共享 Service Layer；Token 认证。
 
 ### 18.2 Tool 列表
 
@@ -1241,16 +1272,20 @@ Android 在此基础上增加：全套 dex 操作、Java hook、native trace、m
 
 **功能**：工具能 dump 内存、读文件、hook 任意 API，必须防止未授权访问。
 
-### 20.1 网络监听
+### 20.1 网络监听（2026-11-29 按代码改写）
 
-- 默认只监听 `127.0.0.1`
-- 用户手动开启 LAN 访问
-- 开启 LAN 后**必须**设置 token
-- 可选：一次性访问码、IP 白名单
-- **agent 命令口（TCP `8761`）的信任模型 —— 仍待决策**（2026-10-01 复核未变）：当前监听 `0.0.0.0` 且无鉴权。
-  三条路各有代价：**加共享 token**（要改协议握手，Device Daemon 与验收同步改）、
-  **只绑 `127.0.0.1`**（最小改动，依赖 `adb reverse`，但去掉"手机浏览器直连局域网"那条路）、
-  **维持现状**（信任 LAN）。改动面跨 Device Daemon / Manager / adb reverse 三处，属产品决策，不是技术债。
+现状：
+
+- Host ADH Daemon HTTP+WS `8088` 绑 `0.0.0.0`（`daemon/src/index.ts`）：读操作不鉴权，
+  operator 写操作要求 `x-adh-operator-key`。LAN 暴露面即本网段可读——这是现状不是推荐，
+  收紧为默认回环属产品决策。
+- **agent 命令口 TCP `8761` 已不存在**（2026-11-28 current-only）：agent 只 listen 本地抽象 UDS，
+  仅内核认证的 root broker 对端可连；远端访问必经认证 Device 通道（USB 或显式授权的 LAN TLS，
+  durable grant 逐次派发检查）。原「信任模型待决策」段落随端口删除而作废。
+- MCP 不经 HTTP 直接暴露给 AI 客户端；接入走 stdio 网关（`adh mcp`）。
+
+目标（未实现）：默认只监听 `127.0.0.1`；用户手动开启 LAN 访问；开启 LAN 后必须设置 token；
+可选一次性访问码、IP 白名单。
 
 ### 20.2 危险操作
 
@@ -1659,7 +1694,7 @@ sandbox-app 启动 → System.loadLibrary("adh_agent") → JNI_OnLoad；注入�
 ADH Manager（普通 APK、无 Root）→ 受认证 AIDL Binder
 Root Device Daemon（模块随 boot 启动）→ 读写 /data/adb/adh/scope.json（allowlist）
 Zygisk 模块 (id=adh) → preAppSpecialize 读 scope/open agent fd/set package → postAppSpecialize android_dlopen_ext → DLCLOSE companion
-Agent → TCP 8761 → ADH Daemon（host，经 adb reverse）
+Agent listen 抽象 UDS（adh.runtime/adh.bulk）← Device Daemon 认证拨入 ← Host 经认证 Device 通道路由（无 TCP，无 adb reverse 业务通道）
 ```
 
 交付物：`injector/zygisk/dist/adh-zygisk.zip`、`device/manager` APK，以及二者合一且可由 Magisk 直接安装的版本化 `injector/zygisk/dist/adh-bundle-vX.Y.Z.zip`。Gadget 直载路径已落地（见 §30.5）。
@@ -1668,7 +1703,7 @@ Agent → TCP 8761 → ADH Daemon（host，经 adb reverse）
 - Agent 必须在 `preAppSpecialize` 内用 `getModuleDir()` + `openat` 打开 `libadh_agent.so`；`postAppSpecialize` 只用 `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` 加载，禁止在 post 阶段调 `getModuleDir()`（Zygisk Next 会死锁）。
 - Companion 必须在 `adh_agent_start()` 前调用 `adh_agent_set_package()` 传真实包名；early inject 不得把 `zygote64` 当目标包名上报。
 - scope 读取失败必须 fail-loud/no-inject；KernelSU 由 `post-fs-data.sh` 应用 `allow zygote adb_data_file` 的最小规则，Magisk 使用模块根 `sepolicy.rule`。
-- **逐包 Hook 策略**：`scope.json` 的可选 `policy` 段给每个已勾选包一份 `CaptureFamilies`（摘要 / HMAC / 对称 / 非对称 / TLS / AEAD 六个开关）。它是**安装期策略而非记录过滤器**——关掉的族在该进程里**根本不装钩子**（动机：2026-10-11 实测某个轻度混淆目标在钩子生效期间以 `SIGSEGV (SI_USER)` 自杀，改动面越小越好）。缺段 / 缺包 / 缺键一律按"开"处理，所以老 scope 文件与老 Daemon 不写该段即保持正确；`encode` 丢弃默认值与已出作用域的条目，该段只承载非默认项。策略经 companion 的 `policy <pkg>` 动词以单行紧凑标志（`d=1,h=0,…`）取回，在 `preAppSpecialize` 连同包名交给 `adh_agent_set_policy()`。**agent 只持有策略，不自己装钩子**：GOT 补丁需要一个模块名，而 agent 不携带任何模块名（WS-B 红线，`tools/verify_v87_mcp_operability.sh`），所以它把策略应用到**下一次由调用方发起的安装**上；安装回执里 `skipped` 列出被策略关掉的族、各族计数 `-1` 即"策略跳过"（区别于 `0`＝模块没导入该符号），daemon 侧由 `captureHooks` 观测。**诚实边界**：策略**决定**不需要主机（它存在手机上，经 companion → agent 送达），但**安装与观测仍然需要主机**（记录由 agent 的 ring 缓冲，主机不在时既没有人安装、填满即丢）。写入方必须按 `AdhProtocol.MIN_POLICY_VERSION`（= v15）门禁：Device Daemon 的 `setScopeJson` 是 decode→re-encode，低于该版本会**静默丢掉 `policy` 却照样回保存成功**。AI agent 读改同一份文件（`adb shell su -c 'cat …'` / 整份写回），与 Manager 界面**同源不分叉**。
+- **逐包 Hook 策略（2026-11-29 按代码改写）**：`scope.json` 的可选 `policy` 段仍存在为数据形态，但**不再是安装权威**。真实现状（`injector/zygisk/jni/main.cpp`）：companion 的 `policy` 动词分支仍在，但实例侧**不发送** policy 请求——specialize 时硬编码全 0 族标志（`d=0,h=0,s=0,a=0,t=0,e=0,y=0`）传给 `adh_agent_set_policy()`，随后由 early-plan 在 agent start 前重算并覆盖（`agent/src/bootstrap/early_plan.cpp`）；完整策略来自 Host 或经校验的分阶段缓存——Device 侧只在 validated cache、scope authority、绑定与 UID 全部匹配时才下发（`device/daemon/.../HookPlanCache.kt`）。源码注释原话："legacy family fields remain reversible data, never install authority."。**agent 只持有策略，不自己装钩子**：GOT 补丁需要模块名而 agent 不携带模块名（WS-B 红线），策略应用到下一次由调用方发起的安装。观察不再需要控制租约：v2.1.0 起专用观察接口不申请/续签租约即可读采集快照。下文 v15 的 `MIN_POLICY_VERSION` 门禁、`b` 旁路段（v16）、`setHostEndpoint`/host.endpoint（v17）在现行 device 代码中均已不存在，相关描述作废。
 - **SSL 绕过默认开**：应用被注入（已在作用域里）之后，agent 放行 Java 侧证书校验，让外部代理能看到 HTTPS。装钩前先 `Class.forName(name, true, loader)`。Android 12 及以上不钩 `Class::SetStatus`，也不钩 `ClassLinker::RegisterNative`（这台 Android 15 上钩了它，目标会在 `JNI_OnLoad` / `RegisterNatives` 里被 SIGSEGV）。每次握手走 `TrustManagerImpl.checkServerTrusted` / `getTrustedChainForServer` / `Platform.checkServerTrusted`（返回链的重载把对端证书当可信链返回，void 的直接跳过），另外改 `SSLContext.init`、`TrustManagerFactory.getTrustManagers`、OkHttp `CertificatePinner.check` 和 HostnameVerifier。类不存在就跳过。采集族 `t` 的 native `SSL_read` / `SSL_write` 照旧，和这次放行是两件事。
 - Companion 应设置 `DLCLOSE_MODULE_LIBRARY`，post-specialize 后卸载自身映射；agent `.so` 保持加载服务会话。
 - **作用域按包名匹配，覆盖该包的每一个进程**。Zygisk 交给模块的是**进程名**（`nice_name`），次要进程形如 `com.example.app:core`；模块必须把它拆出包名，再按"先进程名、后包名"向 companion 问 `scope` / `policy`（窄的优先，于是"只想盯某一个进程"仍然可用），hard-exclude 对两个 key 都要判。agent 上报的 `hello.package` 是包名、`hello.process` 是进程名，因此多进程 App 在 daemon/面板里归到一个包下、每个 session 仍能溯源到进程。**这条不是可选的**：按字面匹配进程名时，勾一个包只能覆盖它的主进程，而目标的网络栈可能在 `:core` 之类的次要进程里——抓包成不成功由"你碰巧写的是哪个名字"决定（2026-10-13 真机判定，见下）。

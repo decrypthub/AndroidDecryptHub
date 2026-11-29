@@ -75,7 +75,7 @@ Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbo
 
 ### 测试选择：别全跑（省时间，也是省别人的 token）
 
-`tools/verify_all.sh` 有 **136 个脚本（40 host + 96 device）**，其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
+`tools/verify_all.sh` 有 **139 个脚本（43 host + 96 device）**（2026-11-29 实测注册表），其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
 
 - **改什么跑什么**：`node tools/verify_pick.mjs`（按 `git status` 的改动反查候选，默认只打印、默认只列 host）。`--device` 才列真机脚本，`--run` 才执行。
 - 纯文档/注释改动：`cd daemon && npm run typecheck && npm test` 就够，不碰验收脚本。
@@ -145,7 +145,7 @@ Each layer has a `MAP.md` — read it before editing that layer:
 
 - **The handover machine gets a rooted, flashable phone from the user.** With it the normal path is open:
   `tools/flash_device.sh` (KernelSU/Magisk), `install_apk_root` (`su` + `pm install`), and the full
-  `tools/verify_all.sh` (136 = 40 host + 96 device). **Record the device facts** (model / API level / ABI /
+  `tools/verify_all.sh` (139 = 43 host + 96 device). **Record the device facts** (model / API level / ABI /
   root method / serial) in `docs/HANDOVER.md` §1.3 — the ART structure resolver is validated on **SDK 35
   (primary) / 36 (secondary)**, so a different API level means "extend the resolver" is your first task,
   not "the tool is broken".
@@ -153,7 +153,7 @@ Each layer has a `MAP.md` — read it before editing that layer:
   Android 15 / SDK 35 / arm64-v8a) is the user's **daily driver and deliberately unrooted** (verified
   2026-09-29: `id` → `uid=2000(shell)`, no `su`, `/data/adb` permission denied). Do not flash it, install
   anything on it, or start/stop apps on it; the retired automatic bootstrap used to run reverse against whatever was
-  attached, so skip it for host-only work. The sandbox app is not installed there, so all 81 device scripts
+  attached, so skip it for host-only work. The sandbox app is not installed there, so all 96 device scripts
   fail or hang waiting for an agent — **do not run the full `verify_all.sh` on that machine**; the host-subset
   recipe (36/36 on 2026-09-29) is in `docs/HANDOVER.md` §2.2.
 - **`docs/HANDOVER.md` is the onboarding doc** — environment truth by machine profile, the pitfalls not

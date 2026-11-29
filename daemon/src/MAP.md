@@ -10,7 +10,9 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | mcp.ts、cli.ts | MCP 目录与 CLI 客户端 |
 | operation_host.ts、operation_registry.ts、execution_context.ts | 操作身份、版本、控制权、未知结果和执行证据 |
 | devices.ts、device_host.ts、device_bridge.ts、transport/ | Device 身份、连接和 USB/LAN 适配 |
+| device_protocol.ts、device_data.ts、device_client_identity.ts、device_actions.ts | Device 认证协议主体、数据投影、客户端身份、设备操作 |
 | runtime_gateway.ts、runtime_event_receiver.ts、runtime_event_store.ts | Runtime 路由、独立 bulk、有界接收与原子事件/缺口/游标持久化 |
+| runtime_commands.ts、runtime_discovery.ts、runtime_diagnostics.ts、runtime_lease_store.ts | 命令通道/进度、只读发现、typed Device 诊断快照、controller 租约持久化 |
 
 ## 领域操作：直接导入所属模块
 
@@ -19,8 +21,9 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | runtime_commands.ts | sendCmd、agentCmd、目标选择与命令进度；无 TCP/ADB 降级 |
 | runtime_discovery.ts | 只读发现和接收器挂接，不隐式安装 Hook |
 | memory_service.ts | 有界内存读、确认写入、会话撤销 |
-| startup_hooks.ts | 显式启动策略与延后扩宽 |
 | capture_service.ts | 采集控制、接收器生命周期、已提交记录投影 |
+| capture_controls.ts、capture_observation.ts、capture_persist.ts、capture_history.ts | 采集开关投影、只读观察快照、JSONL 归档、SQLite 历史 |
+| hook_plans.ts、hook_plan_host.ts | Hook plan 宿主侧编排与下发 |
 | artifact_service.ts | 缓冲区/流式产物持久化与显式维护 |
 | dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
 | unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
@@ -42,7 +45,7 @@ service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。�
 | live_events.ts / http_body.ts | 有界 WS 发布 / HTTP 请求体单次有界读取 |
 | state.ts | 仅恢复、Session 维护与状态汇总组合；叶模块不得反向依赖 |
 
-根 shared/ 的 capture_boards.ts、crypto_view.ts 供浏览器与 Host 共用，保留单份纯实现；面板不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
+根 shared/ 的 capture_boards.ts、capture_snapshot.ts、crypto_view.ts 供浏览器与 Host 共用，保留单份纯实现；面板不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
 
 ## 验证
 

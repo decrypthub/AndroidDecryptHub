@@ -80,7 +80,7 @@ Web UI（浏览器）：
 │  - 会话、索引、脱壳、Capstone 反汇编        │
 │  - native_look：一次原生观察收成一条结果    │
 └─────────────────────▲──────────────────────┘
-                      │ TCP 8761（adb reverse）
+                      │ UDS（adh.runtime/adh.bulk）经认证 Device 通道——TCP 8761 已删除
 ┌─────────────────────┴──────────────────────┐
 │         目标 App 进程：libadh_agent.so      │
 │  - hook / 命中时拷贝 / dump / 轻量 RPC      │

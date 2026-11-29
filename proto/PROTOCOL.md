@@ -1,10 +1,22 @@
-# ADH Agent ↔ ADH Daemon 协议 v2（length-framed）
+# ADH Agent ↔ Host 协议现状（2026-11-29 按代码重写）
 
-传输：TCP。设备侧 agent 经 `adb reverse tcp:8761 tcp:8761` 连 host `127.0.0.1:8761`。
-**v2.0 (WS-D) 起：所有消息一律 length-framed**，取代 v0 的 NDJSON。控制/事件/命令/结果均为
-`FRAME_JSON`（payload 为一个 JSON 对象）；二进制/批量帧类型保留给后续（WS-C 采集批、分片 dump）。
+> **2026-11-29 校注**：本文件此前描述的「TCP `8761` + `adb reverse` + agent 主动连 Host + NDJSON/v2 帧 +
+> `hello`/`ack`/`pong`/`sessionId`」传输体系**已整体不存在**（全仓 `8761` 零匹配）。2026-11-28
+> current-only 决策后：无 Host 侧 Agent TCP 监听、无 POP、无 adb reverse 业务通道。
+> 唯一从旧协议存活下来的是**帧格式**（`u32 len BE` + `u8 type` + payload，`FRAME_JSON=0x01`）。
+> 设备运行时契约的展开描述见 `docs/capability-platform/CONTRACT.md`、`DATA.md`；
+> 本文件只记传输层事实。真源代码：`agent/src/bootstrap/runtime_local.c`、`runtime_control.cpp`、
+> `runtime_transfers.c`、`io.c`；Host 侧 `daemon/src/runtime_*.ts`。
 
-## 帧格式
+## 传输拓扑
+
+- agent **listen** 两个抽象 UDS（不发起任何外连；仅内核认证的 root broker 对端可连）：
+  - `adh.runtime.<pid>.<starttimeTicks>` — 控制通道（`adh.runtime/1`）
+  - `adh.bulk.<pid>.<starttimeTicks>` — bulk/事件通道（`adh.bulk/1`）
+- Device Daemon 认证后拨入；Host 的命令/采集经认证 Device 通道路由到 agent。
+- agent 与 Host 之间**没有直接连接**；ADB 只是 USB bootstrap/install/forward 适配器，不是业务通道。
+
+## 帧格式（沿用的部分）
 
 ```text
 ┌────────────┬────────┬───────────────────────┐
@@ -12,72 +24,39 @@
 └────────────┴────────┴───────────────────────┘
 ```
 
-- `len`：**payload 字节数**（不含 5 字节头）。大端序（网络序）。
-- `type`：帧类型。
-- payload：`type` 决定其含义。
+- `len`：payload 字节数（不含 5 字节头），大端序。`type`：`0x01 FRAME_JSON`（`0x02 FRAME_CAPTURE` 保留）。
+- 命令/结果均为 `FRAME_JSON`：`cmd {id, op, ...}` → `cmdResult {id, op, ok, ...}`。
 
-### 帧类型
+## 控制通道（adh.runtime/1）
 
-| 值 | 名称 | payload | 方向 |
-|----|------|---------|------|
-| `0x01` | `FRAME_JSON` | 一个 UTF-8 JSON 对象（下方所有 `t` 消息） | 双向 |
-| `0x02` | `FRAME_CAPTURE` | 采集批（WS-C，保留） | agent → Host ADH Daemon |
+- 首帧 agent→peer：`{"t":"runtimeHello","protocol":"adh.runtime/1","agentVer":...,"legacyTcp":false,
+  "package":...,"pid":...,"starttimeTicks":...,"agentInstanceId":...,"controller":...,
+  "bulk":{"protocol":"adh.bulk/1","socketName":...,"sources":["events","memory","file","trace"]}}`
+- 有界：入站 ≤ 64 KiB、出站 ≤ 768 KiB（`runtime_local.h`），超出 fail-loud 关连接。
+- **D06 本地通道收窄**：`got_enum`/`search`/`scan_magic`/`art_dexfiles` 在本地通道直接拒绝
+  `UNSUPPORTED_OPERATION`；其余未授权写操作拒绝 `READ_ONLY`。重型检查是 Host 经认证 Device 路径的功能。
+- 没有 `ack`/`pong`/心跳帧/推送式 `maps`；`ping`/`maps` 是有界读 op。
+- 本地通道另有 `events_read` 读 op（after + limit 1–8 页）。
 
-### 上限与 fail-loud（不胡乱兜底）
+## Bulk 通道（adh.bulk/1）
 
-- agent 入站（命令）payload 上限 `FRAME_MAX_IN = 16 MiB`；超出 → **关连接并上报**，不尝试重同步一条已损坏的流。
-- Host ADH Daemon 入站（响应）payload 上限 `FRAME_MAX = 64 MiB`；超出 → **destroy socket 并 log**。
-- 未知 `type` → 跳过该帧并 log（不静默）。
-- **取消** v0 的 8192 字节单行命令上限与"超长行丢弃"——命令/响应按 `len` 精确读取，任意大小完整送达。
-- 大 payload（dump/read）当前走多帧分片（`read` 每帧 ≤ 1 MiB base64）；后续大 region dump 走
-  memfd/ashmem 共享内存（PROGRESS 里一直说的"后续 shm"落地位）。
+- 首帧 `bulkHello`：`sources:["events","memory","file","trace"]`，上限：请求 64 KiB / 响应 96 KiB /
+  事件页 64 KiB / 分片 64 KiB / 同时连接 4；分页 capacity 128、maxPage 8。
+- 大 payload（内存/dump/文件）经此通道分片，不再有「read 每帧 1 MiB base64」的 TCP 时代形态。
+
+## 身份与会话
+
+- **进程代际身份**：`pid` + `uid` + `starttimeTicks` + `agentInstanceId` 精确匹配；
+  没有 Host 分配的 `sessionId`，同 pid 重用即不同代际，旧凭证被拒绝。
+- controller 租约（`adh.controller/1`）与控制 epoch 见 `docs/capability-platform/CONTRACT.md`；
+  写操作需持有控制租约，迟到写不入账。
 
 ## 端口
 
-- adhd HTTP + WebSocket：`8088`（对外称 **ADH Daemon**；npm 包名 `adhd`；与 iOS `idh` 同端口）
-- ADH Daemon Agent TCP：`8761`
+- adhd HTTP + WebSocket：`8088`（绑 `0.0.0.0`；operator 写操作要 `x-adh-operator-key`）。
+- ~~Agent TCP `8761`~~ —— **不存在**。MCP 经 stdio 网关（`adh mcp`），AI 客户端不直连 HTTP `/mcp`。
 
-## agent → Host ADH Daemon（均为 `FRAME_JSON`）
+## `frame_echo`（协议自测，无目标知识）
 
-```jsonc
-// 注册（连接后第一帧）
-{"t":"hello","agentVer":"0.2.0","pid":1234,"uid":10234,
- "package":"com.adh.sandbox","process":"com.adh.sandbox",
- "abi":"arm64-v8a","android":"16","sdk":36,"entry":"jni_onload|start"}
-
-// maps 快照
-{"t":"maps","count":812,"regions":[
-  {"start":"7f...","end":"7f...","perms":"r-xp","offset":"0","dev":"fd:00","inode":123,"path":"/system/lib64/libc.so"}
-]}
-
-// 心跳
-{"t":"ping","ts":170...}
-
-// 命令结果（对每个 Host ADH Daemon 下发的 cmd）
-{"t":"cmdResult","id":"c_ab12","op":"read","ok":true, ...}
-```
-
-## Host ADH Daemon → agent（均为 `FRAME_JSON`）
-
-```jsonc
-{"t":"ack","sessionId":"s_ab12"}   // 收到 hello 后回
-{"t":"pong"}                        // 回 ping
-{"t":"cmd","id":"c_ab12","op":"maps", ...}   // 命令；op 决定其余字段
-```
-
-命令 `op` 一览见 `agent_main.c` 的 `command_loop` 分发表（maps/read/scan_magic/search/
-crypto_*/capture_*/trigger/art_dexfiles/file_probe/load_so/qbdi_trace/object_*/
-compat_probe/frame_echo/ping…）。**注意（2026-10-01）**：`*_hook_test` / `flow_watch` /
-`detect_watch` / `trace_run` / `jni_probe` / `crypto_probe` / `inline_crypto_test` 这些
-"一次性触发"op 已删除，协议里不再有它们。
-
-### `frame_echo`（WS-D 协议自测，无目标知识）
-
-Host ADH Daemon `GET /api/debug/frame_echo?session=&kb=N` → 下发一个带 `pad`(N KiB)+`tail` 哨兵的命令帧；
-agent 回 `{recvBytes, tail, padLen}`。`tail` 置于 `pad` 之后（越过旧 8192 位），只有当入站
-framing 完整送达整帧时 `tail` 才非空。验收：`tools/verify_v21_frame.sh`。
-
-## 会话身份
-
-- Host ADH Daemon 为每个连接分配 `sessionId`；同 pid 重连视为同一逻辑目标，保留历史。
-- 事件持久化到 `adhd-data/events.jsonl`。
+仍在：`GET /api/debug/frame_echo` → 下发带 `pad`+`tail` 哨兵的命令帧，agent 回 `{recvBytes,tail,padLen}`。
+验收：`tools/verify_v21_frame.sh`。

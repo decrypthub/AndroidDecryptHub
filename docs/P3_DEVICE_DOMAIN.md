@@ -1,5 +1,9 @@
 # P3：设备域、稳定身份与 USB RPC（2026-11-16）
 
+
+> **2026-11-29 校注：历史切片**。本文的「未迁移/未实施」清单已过时——agent 路由/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache 已迁入 Device 能力域，`host.get/host.set` 已退役。当前能力真源：`device/daemon/.../DeviceOperations.kt` 的 `capabilities()`。正文保留作 2026-11-16 当轮证据。
+
+
 设备控制从传输中拆出：手机现有 Device Daemon 的 `DeviceOperations` 由签名校验后的 Binder 与 USB RPC 共用，Host 的 `Devices` 管理经过验证的安装身份、能力和连接。AI 默认拥有规划和执行权；不需要固定 recipe 或每次人工确认。人类的修改、暂停与接管继续由 P1/P2 的操作协调器约束。
 
 本轮在 `feat/adh-p3-device-domain-20261116` 独立 worktree 开发并验证，不发布、不部署、不替换当前进程或静态资源，不执行任何真实 ADB 命令，不调整现有 reverse/forward，不关联或迁移正在运行的 target session。

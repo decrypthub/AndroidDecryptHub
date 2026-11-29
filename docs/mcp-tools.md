@@ -1,6 +1,6 @@
 # ADH MCP Tools
 
-Generated from the source registry (94 tools). Endpoint: `POST /mcp` (JSON-RPC 2.0).
+Generated from the source registry (94 tools as of generation; **2026-11-29 实测注册 95**——本文件是生成物，数字以 `/api/mcp/doc` 实时为准). Endpoint: `POST /mcp` (JSON-RPC 2.0).
 
 Writes require `_operation` state/control versions: [P1_OPERATIONS.md](P1_OPERATIONS.md). Human workbench, task CAS, intent lookup and effect metadata: [P2_WORKBENCH.md](P2_WORKBENCH.md). Read queries remain compatible; unversioned writes fail closed.
 

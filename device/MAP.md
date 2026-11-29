@@ -3,8 +3,8 @@
 | 模块 | 职责 |
 |---|---|
 | :core | Device/Runtime、scope、身份和数据帧契约，AdhProtocol.VERSION 定义当前 Binder |
-| :daemon | root app_process：认证、身份/进程代际、DeviceOperations、scope/证书/文件、Agent 代理、固定 root collector |
-| :manager | Compose 管理 UI，经 Binder 调用 Device；不读 /data/adb、不执行 su、不承载分析 |
+| :daemon | root app_process：认证、身份/进程代际、DeviceOperations、scope/证书/文件（files.list/read/writeText 沙盒 scoped）、Agent 路由/controller/bulk 代理、只读 /proc runtime diagnostics、固定 SHA root collector、early/hook-plan cache |
+| :manager | Compose 管理 UI（底部四页：首页/应用/连接/证书），经 Binder 调用 Device；不读 /data/adb、不执行 su、不承载分析；hookPlanState/revokeHookPlan 管线已通到 Repository 但 UI 未接 |
 | :p5sandbox / p5Fixture | 显式启用的隔离验收，不在正常产品图 |
 
 Manager → DaemonBinderProvider → 当前 IAdhScopeService → RootScopeBinder → DeviceOperations。

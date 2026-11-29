@@ -1,5 +1,9 @@
 # P4：LAN、配对、TLS、授权撤销与断线对账（2026-11-16）
 
+
+> **2026-11-29 校注：历史切片**。本文的「未迁移/未实施」清单已过时——agent 路由/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache 已迁入 Device 能力域，`host.get/host.set` 已退役。当前能力真源：`device/daemon/.../DeviceOperations.kt` 的 `capabilities()`。正文保留作 2026-11-16 当轮证据。
+
+
 P4 在 P3 的安装身份和 `adh.device/1` 上增加 TLS 流。USB 和 LAN 进入同一个 dispatcher、设备业务服务、持久 revision 与操作日志，不建立第二套分析流程。AI 继续默认自主执行；人类凭据、接管、暂停和版本冲突仍由同一 Host 协调器处理。
 
 源码在 `feat/adh-p4-lan-20261116` 独立 worktree，基于 P3 `258e69a`。本轮没有部署到当前实例，没有启动正式 index、执行真实 ADB、重设 reverse/forward、安装 APK、启停目标或重启当前分析服务。

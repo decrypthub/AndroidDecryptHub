@@ -1,10 +1,8 @@
 # ADH 功能状态（2026-10-24 更新：通用原生分析与证据核验；各轮实测范围见 §2）
 
-> **2026-11-29 main 开发候选**：采集状态已拆出认证但不要求 controller 的专用快照；控制锁按设备/APP 归属，保留同 APP、整机及 unknown 写入围栏。Host999、面板296、CLI16及自有双 APP 真机联调通过。公开 Release/update feed 仍是 v2.0.1，未冒称已正式发布新版本。详见 [只读观察与精确控制域](CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)。
+## 当前正式发布：v2.1.0（2026-11-29）
 
-## 当前正式发布：v2.0.1（2026-11-29）
-
-当前发布、升级顺序与边界以 [v2.0.1 说明](RELEASE_2.0.1.md) 及 PROGRESS.md 的发布验收记录为准。模块与 Windows x64 Host 已发布，专用 API35/arm64 测试机已走 SukiSU Ultra 在线更新、重启及自有沙盒真实注入；不能将这些范围推广为所有 ROM/Provider/Root 管理器都通过。下方带旧日期的状态是历史验收快照，不是本次发布仍被旧 1.0.0 准备项阻塞。
+当前发布、升级顺序与边界以 [v2.1.0 说明](RELEASE_2.1.0.md) 及 PROGRESS.md 的发布验收记录为准。采集状态已拆出认证但不要求 controller 的专用快照；控制锁按设备/APP 归属，保留同 APP、整机及 unknown 写入围栏。模块与 Windows x64 Host 已发布，专用 API35/arm64 测试机已走 SukiSU Ultra 在线更新、重启及自有沙盒真实注入；不能将这些范围推广为所有 ROM/Provider/Root 管理器都通过。下方带旧日期的状态是历史验收快照。详见 [只读观察与精确控制域](CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)。
 
 
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
@@ -24,7 +22,7 @@
 > **2026-11-16 P0**：Host 作用域完整保留、MCP/面板共享设置、显式非破坏性初始化与独立维护已实现并纳入隔离回归；详情与验证见 [P0_HOST_STATE.md](P0_HOST_STATE.md) / PROGRESS.md。未部署、未重启当前服务、未执行真机升级验收；不要将源码状态当成当前运行实例状态。
 
 > 这份文件回答一个问题：**现在到底有什么、什么是验证过的、什么是没验证的、什么还没做完。**
-> 判定要有可复跑的 pass/fail 信号；优先跑命中的验收。`tools/verify_all.sh` 当前注册 **136 个脚本 = 40 host + 96 device**，这个数字不代表本轮全量通过。
+> 判定要有可复跑的 pass/fail 信号；优先跑命中的验收。`tools/verify_all.sh` 当前注册 **139 个脚本 = 43 host + 96 device**（2026-11-29 实测；`verify_v131_root_watch_mem.sh` 存在但未注册，待裁决），这个数字不代表本轮全量通过。
 > 规格见 `REQUIREMENTS.md`，架构与排期见 `DEVELOPMENT_PLAN.md`，跨会话进度见 `PROGRESS.md`。
 >
 > ### ✅ 2026-10-01 本轮：范围收口 + 沙盒耦合清零
@@ -92,7 +90,7 @@
 | 层 | 位置 | 承担什么 | 规模 |
 |---|---|---|---|
 | **Agent**（目标进程内） | `agent/` → `libadh_agent.so` | **33 个命令分支**（2026-10-01 删掉 9 条一次性触发命令后）：GOT/inline/addr/sites/vtable hook、Java(LSPlant) hook（单方法 + `hookAll` 批量 + 参数改写/返回值替换/skip/调用链）、JNI_OnLoad（含加载时 watch）/RegisterNatives/**JNIEnv 228/229 槽**、持续捕获 `capture_start/stop/drain`、函数与 QBDI trace、dex/so/内存 dump、maps/内存读写搜、ART 结构枚举、活体对象自省、主动触发、`load_so`、`native_call`（整数+浮点）、`native_backtrace`、`syscall_watch`、轻量 RPC —— **只采集/执行，不做分析** | C/C++，产物 1.0 MB |
-| **Host ADH Daemon**（主机） | `daemon/` | **78 个 MCP 工具 + 84 条 HTTP 路由**（工具数 2026-10-22 由 `/api/mcp/doc` 复算——此前这份文档一直写着 65，`docs/mcp-tools.md` 也跟着漂移了 12 个；路由数是 2026-10-01 计数）：dex 解析/索引(SQLite)/搜索/xref、Capstone 反汇编与 syscall 归因/参数解码、trace 摘要、syscall 摘要、脱壳编排与重建、工件存储、Web UI、MCP server | TypeScript（含 20 个单测文件、**180 条用例**（2026-10-12 实测 `node --test` = 180 pass / 0 fail）） |
+| **Host ADH Daemon**（主机） | `daemon/` | **95 个 MCP 工具 + 117 条 HTTP 路由注册**（2026-11-29 由源码复算；活清单以 `/api/mcp/doc` 实时生成为准，手抄数字必漂移——此前 65→78→86/93/94 各版本全部过时）：dex 解析/索引(SQLite)/搜索/xref、Capstone 反汇编与 syscall 归因/参数解码、trace 摘要、syscall 摘要、脱壳编排与重建、工件存储、Web UI、MCP server | TypeScript（含 20 个单测文件、**180 条用例**（2026-10-12 实测 `node --test` = 180 pass / 0 fail）） |
 | **Device**（手机侧） | `device/` | AIDL 作用域读写、模块状态、目标进程启停 —— **不做分析** | Kotlin |
 | **注入器** | `injector/zygisk` | 把 `.so` 送进目标进程（Zygisk 走 **memfd**，目标 maps 不出现模块路径）+ 传真实包名 | C++/Java |
 | **可选后端** | `tools/`（eCapture 等） | 实验/调试；**Frida Gadget 已退出产品面**（2026-10-20）；不进发布物 | 脚本 |
