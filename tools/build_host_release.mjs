@@ -65,6 +65,7 @@ function main() {
   for (const folder of ['daemon', 'runtime', 'bin', 'licenses']) mkdirSync(join(stage, folder));
   cpSync(join(repo, 'daemon/src'), join(stage, 'daemon/src'), {recursive: true});
   cpSync(join(repo, 'daemon/public'), join(stage, 'daemon/public'), {recursive: true});
+  cpSync(join(repo, 'shared'), join(stage, 'shared'), {recursive: true});
   // npm lifecycle scripts intentionally do not belong in a prebuilt runtime distribution.
   const runtimePkg = {...pkg, scripts: {start: 'node --env-file-if-exists=.env.local src/index.ts'}};
   delete runtimePkg.devDependencies;
