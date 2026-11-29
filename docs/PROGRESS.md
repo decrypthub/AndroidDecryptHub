@@ -1,9 +1,14 @@
 # PROGRESS — 跨会话进度看板
 
-## 2026-11-29 正式发布 v2.0.1（发布验收进行中）
+## 2026-11-29 正式发布 v2.0.1（发布验收完成）
 
-- 版本 2.0.1 / code 34；手机首页改 CLI 命令并移除旧网页发现/局域网扫描。release APK 沿用已发布签名，非 debuggable；Host 增加 Windows x64 自包含分发构建。
-- 本轮必须完成公网资产/清单下载一致、现有 SukiSU Ultra 在线更新、实际重启、当前模块来源的自有沙盒真实注入及加解密输入链验收，再将状态封账。未完成项以本机 release-20261129-v2.0.1/CHECKPOINT.json 为准，不将已过的旧版回归冒充本次发布已通过。
+- GitHub 正式版 v2.0.1 / code 34 已发布；模块 ZIP 与 Windows x64 自包含 Host ZIP 均已匿名下载核对 SHA-256。先推版本 tag、上传并发布可下载资产，再推进 main 更新清单，避免清单先指向 404；Markdown 更新日志也已实际显示于 SukiSU 更新确认页。
+- Manager 首页显示电脑终端命令 `adh connect 127.0.0.1:8088`，移除旧网页地址发现与局域网扫描；中英文资源与复制按钮随同交付。Manager/Device Daemon 使用非 debuggable release APK，沿用已发布 Manager 签名且核对 Daemon 的证书与 collector pin。手机与电脑配套更新，不保留旧协议兼容。
+- Windows Host ZIP 包含 Node24、ADB、已构建面板、shared 模块、锁定的两个生产依赖及独立版本0.2.1的CLI。全新解压、排除系统Node/Python PATH后，实际 start.cmd 启动、CLI connect/status/tools/USB发现全部通过，独立验证进程已退出；首次冷启动暴露的 shared 漏包和 onefile TEMP 提取问题均在公开发布前修复。
+- 专用 PGP110/API35 的 SukiSU Ultra 4.1.0（KernelSU系）实际点击在线更新，下载 SHA 与公网包一致，安装器确认 Manager 安装成功；点击重启后 boot ID 确实改变，5个活动模块载荷与发布 ZIP 字节一致。不是 adb 手工安装模块冒充在线更新，也不冒称所有 KernelSU/Magisk/ROM 实测。
+- 自有无Agent/无自加载/无自报Provider QA APK：完整 memfd ELF SHA 与发布模块一致，54方法目录及12项SHA/HMAC/AES分段输入、输出、AAD、Key/IV/模式通过独立Host密码学oracle核对。随后同签名/UID覆盖回日常Sandbox（携带本版Agent），同12项再次通过，未清空APP数据。
+- 本轮 Host983/983、面板及打包299/299、CLI16/16；JVM146项中145执行通过、1项既有RootWatch环境跳过，未将skip计通过。release tag和main的CI通过。浏览器实际读取加解密/系统/网络历史，加载反馈和有数据行均可见；controller租约到期会明确显示状态未确认，不自动抢回控制或重放写入。
+- 主Host仍从主仓运行，保留原数据/采集目录，原unknown及16项人工暂停未改。既有四角色继续延用并扩展本轮源代码/发行载荷和隔离回滚证据；完整发布证据在本机 ADH/_live/release-20261129-v2.0.1，不能将验收副本当第二主仓。
 
 ## 2026-11-29 工程收敛：分支、真实遗漏、运行入口与停用副本
 
