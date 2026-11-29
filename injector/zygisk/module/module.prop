@@ -1,7 +1,7 @@
 id=adh
 name=AndroidDecryptHub
-version=v2.1.0
-versionCode=35
+version=v2.1.1
+versionCode=36
 author=decrypthub.com
 description=状态：等待重启
 updateJson=https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/main/injector/zygisk/update.json

@@ -1,6 +1,6 @@
 {
   "name": "adhd",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "type": "module",
   "description": "ADH Daemon \u2014 HTTP/WebSocket/MCP/agent registry for Android DecryptHub",

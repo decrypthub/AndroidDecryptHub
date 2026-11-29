@@ -15,6 +15,10 @@ internal fun interface DeviceBackend {
 
 /** Single writer shared by authenticated Binder and RPC; device coordination, never analysis. */
 internal class DeviceOperations(val identity: DeviceIdentity, private val files: DeviceFiles, private val backend: DeviceBackend, private val allowedMethods: Set<String>? = null) {
+    private val maxLedgerBytes = 8 * 1024 * 1024
+    private val maxResultBytes = 32 * 1024
+    // Final state, result wrapper, error and completion metadata must fit before dispatch.
+    private val receiptReserveBytes = maxResultBytes + 4096
     private val stateFile = File(files.directory, "operations.json")
     private val lock = Any()
     private var state: JSONObject
@@ -27,7 +31,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     var agents: AgentCapabilities? = null
     var rootWatch: DeviceRootWatch? = null
     init {
-        check(!stateFile.exists() || stateFile.length() <= 2 * 1024 * 1024) { "device operation ledger exceeds limit" }
+        check(!stateFile.exists() || stateFile.length() <= maxLedgerBytes) { "device operation ledger exceeds limit" }
         state = if (stateFile.exists()) JSONObject(stateFile.readText()) else JSONObject().put("schemaVersion", 1).put("revision", 0L).put("operations", JSONObject())
         check(state.getInt("schemaVersion") == 1 && state.getLong("revision") >= 0)
         check(records().length() <= 1024)
@@ -39,7 +43,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         durableRevision = state.getLong("revision")
     }
     private fun records() = state.getJSONObject("operations")
-    private fun encoded(value: JSONObject): String { val text = value.toString(); if (text.toByteArray().size > 2 * 1024 * 1024) throw DeviceFault("LEDGER_FULL", "device operation ledger full; no automatic pruning"); return text }
+    private fun encoded(value: JSONObject): String { val text = value.toString(); if (text.toByteArray(Charsets.UTF_8).size > maxLedgerBytes) throw DeviceFault("LEDGER_FULL", "device operation ledger full; no automatic pruning"); return text }
     private fun save() { files.write(stateFile, encoded(state)) }
     fun revision(): Long = durableRevision
     fun capabilities(): JSONObject = JSONObject().put("protocol", DeviceRpc.PROTOCOL).put("maxFrameBytes", DeviceRpc.MAX_FRAME).put("maxBudgetMs", DeviceRpc.MAX_BUDGET_MS)
@@ -147,6 +151,9 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         val candidate = JSONObject(state.toString()).put("revision", revision() + 1)
         candidate.getJSONObject("operations").put(operationId, record)
         val reservation = encoded(candidate) // capacity rejection must not advance in-memory state
+        if (reservation.toByteArray(Charsets.UTF_8).size > maxLedgerBytes - receiptReserveBytes) {
+            throw DeviceFault("LEDGER_FULL", "device ledger has no receipt capacity; nothing dispatched; explicit archival required")
+        }
         try { files.write(stateFile, reservation) } catch (_: Exception) {
             storageUnavailable = true // rename/fsync may have reached disk; never retry a reservation
             throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "reservation persistence failed; no business operation dispatched")
@@ -160,7 +167,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
                 old.put("resolvedAt", System.currentTimeMillis()); JSONObject().put("ok", true).put("originalState", "unknown")
             } else agentWrite?.dispatch?.invoke() ?: execute(method, params,sourceGrant, principal)
             val encoded = result.toString().toByteArray()
-            record.put("result", if (encoded.size <= 32 * 1024) result else JSONObject().put("omitted", true).put("bytes", encoded.size).put("sha256", DeviceRpc.sha256(encoded)))
+            record.put("result", if (encoded.size <= maxResultBytes) result else JSONObject().put("omitted", true).put("bytes", encoded.size).put("sha256", DeviceRpc.sha256(encoded)))
             record.put("state", if (result.optBoolean("ok", true)) "succeeded" else "failed")
         } catch (error: DeviceFault) {
             record.put("state", if (error.uncertain) "unknown" else "failed").put("code", error.code).put("uncertain", error.uncertain)
