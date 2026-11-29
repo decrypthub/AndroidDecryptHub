@@ -23,9 +23,14 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: daemon/package-lock.json
+          cache-dependency-path: |
+            daemon/package-lock.json
+            panel/package-lock.json
       - name: Install
         working-directory: daemon
+        run: npm ci
+      - name: Install panel build dependencies
+        working-directory: panel
         run: npm ci
       # Node 24 strips the types at run time and never checks them; this is the only place a
       # missing import or a wrong property name becomes a failure instead of a runtime throw.
@@ -35,6 +40,9 @@ jobs:
       - name: Unit tests
         working-directory: daemon
         run: npm test
+      - name: Panel tests
+        working-directory: panel
+        run: node --test test/*.test.mjs
       # Host-only, no device: every agent op must remain reachable from the MCP import graph, and
       # no target-specific name may reappear in product code; the one owned-Demo declaration in local_observer.ts is the deliberate boundary.
       - name: Operability + red line

@@ -16,17 +16,17 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 | 接口 | 记下什么 |
 | --- | --- |
-| `javax.crypto.Cipher` | `init`、`doFinal`。包括 AES（CBC、GCM 等）和走 `Cipher` 的 RSA 加解密 |
-| `javax.crypto.Mac` | `init`、`doFinal`。例如 HmacSHA256 |
-| `java.security.MessageDigest` | `digest`。例如 MD5、SHA-256 |
+| `javax.crypto.Cipher` | `init`、`update`、`updateAAD`、`doFinal`。包括 AES（CBC、GCM 等）和走 `Cipher` 的 RSA 加解密 |
+| `javax.crypto.Mac` | `init`、`update`、`doFinal`、`reset`。例如 HmacSHA256 |
+| `java.security.MessageDigest` | `update`、`digest`、`reset`、`clone`。例如 MD5、SHA-256 |
 | `java.security.Signature` | `initSign`、`initVerify`、`sign`、`verify`。例如 SHA256withRSA |
 
 每条记录按接口能力包含算法名、操作、密钥、IV、输入和输出。Manager 仅负责连接／授权、APP 注入范围与模块维护，不再编辑算法策略。方法是否支持、是否实际安装，以目录、安装回执和事件为准。
 
 这些情况记不到，或只能记到一部分：
 
-- 数据是分片 `update()` 再空参收尾时，输出还在，输入不在。
-- 结果写进调用方自己缓冲区的重载，输入还在，输出不在。
+- MessageDigest、Mac、Cipher 已按对象与生命周期串联分片输入，输出缓冲区重载和 Cipher 流式输出也关联；输入、输出和独立 AAD 各最多保留 1024 字节。晚附加、覆盖缺口、异常和截断会明确标记，不能冒称完整。
+- Signature 的分片输入链、自定义 Provider 和未观察到的初始化不在上述完整性承诺内。
 - 密钥放在 Android Keystore 里时，`getEncoded()` 为空，密钥字段就是空的。
 - `Cipher.wrap` / `unwrap`、密钥协商、PBKDF2 / HKDF 没有钩。
 - 应用自己实现的算法，以及直接调用 `libcrypto` 的路径，不走上面四个 Java 接口。冷门 Native EVP 算法预设已移除；通用 Native 逆向能力仍可通过明确的 Hook 方案使用，不能把它当成自动算法覆盖。
@@ -59,10 +59,15 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 新版默认使用认证 Device RPC；Agent 的本地控制和独立数据通道由 Device 服务路由，不默认监听旧 Agent TCP，也不自动配置 `adb reverse`。首次连接、重新连接和目标选择是明确操作；连接失败不会静默换手机、换旧通道或重放写入。
 
 ```bash
-cd daemon
+cd panel
+npm ci
+cd ../daemon
 npm ci
 npm start
 ```
+
+`npm start` 会先构建当前面板，再启动同仓 Host；`npm test` 同样先构建，不依赖 Git 中的预编译 HTML。生成的 `daemon/public/` 不进版本控制。
+已有数据位置可写入不进 Git 的 `daemon/.env.local`：`ADH_DATA_DIR` 指向原数据根，外置捕获目录继续设置 `ADH_CAPTURES_DIR`。正常启动和 Host watch 使用同一文件，外部显式环境变量优先；不要把 operator 凭据放进示例或提交。
 
 用配套 `adh` CLI 发现 USB 设备，将返回的 `serial`、`transportId` 填入连接命令，然后用 `adh tasks get` 查看连接操作状态。示例用电脑上的默认 Host 地址。
 

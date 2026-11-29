@@ -23,6 +23,11 @@ const base = 'file:///' + String(root).replace(/\\/g, '/').replace(/^\//, '');
 const problems = [];
 const notes = [];
 const read = (rel) => fs.readFileSync(`${root}/${rel}`, 'utf8');
+const {agentDispatchOps,relativeImports}=await import(`${base}/tools/lib/mcp_op_reachability.mjs`);
+const parserTest=spawnSync(process.execPath,['--test',`${root}/tools/test_mcp_op_reachability.mjs`],{encoding:'utf8'});
+const parserOutput=`${parserTest.stdout??''}${parserTest.stderr??''}`;
+if(parserTest.status!==0 || Number(/pass (\d+)/.exec(parserOutput)?.[1]??0)<5 || Number(/fail (\d+)/.exec(parserOutput)?.[1]??-1)!==0)problems.push('dispatch/import parser positive and negative controls failed: '+parserOutput.slice(-1200));
+notes.push('dispatch/import parser positive and negative controls: '+(parserTest.status===0?'pass':'fail'));
 
 // ---- run the unit tests behind the new tools ----
 const t = spawnSync(process.execPath, ['--test', `${root}/daemon/test/agent_probe.test.ts`, `${root}/daemon/test/fs_browse.test.ts`, `${root}/daemon/test/flow.test.ts`], { encoding: 'utf8' });
@@ -46,7 +51,7 @@ if (!closurePass) problems.push('MCP callback/import reachability AST checks fai
 let agentSrc = '';
 try { agentSrc = read('agent/src/bootstrap/agent_cmds.c'); }
 catch { problems.push('agent dispatch source missing: agent/src/bootstrap/agent_cmds.c'); }
-const agentOps = [...agentSrc.matchAll(/strcmp\(op,\s*"([a-z0-9_]+)"\)/g)].map((m) => m[1]);
+const agentOps = agentDispatchOps(agentSrc);
 const manifestBlock = /ADH_AGENT_OPS\[\]\s*=\s*\{([\s\S]*?)\};/.exec(agentSrc)?.[1] ?? '';
 const manifestOps = [...manifestBlock.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]);
 if (!agentOps.length) problems.push('agent dispatch strcmp(op, ...) entries not found in agent_cmds.c');
@@ -58,9 +63,9 @@ const dispatchOnly = agentOps.filter((o) => !manifestOps.includes(o));
 if (manifestOnly.length || dispatchOnly.length) problems.push(`agent caps/dispatch drift: manifestOnly=${manifestOnly.join(',') || '-'} dispatchOnly=${dispatchOnly.join(',') || '-'}`);
 
 // ops the agent deliberately does NOT have to expose as tools
-const INTERNAL_OPS = {
-  capture_drain: 'the shared drainSession owns the ring - a tool that drained it directly is the java_trace P0 (capture_start / capture_stop ARE tools: setCapture is their one implementation)',
-};
+// The old destructive capture_drain operation is retired. Controller/bulk broker
+// protocol verbs are not raw dispatcher entries; no current raw op is exempt.
+const INTERNAL_OPS = {};
 if (agentOps.length) {
   for (const op of Object.keys(INTERNAL_OPS)) {
     if (!agentOps.includes(op)) problems.push(`INTERNAL_OPS lists ${op}, which the agent no longer has (stale entry)`);
@@ -86,8 +91,7 @@ function closure(entry) {
     seen.add(rel);
     let src;
     try { src = read(rel); } catch { problems.push(`import graph: cannot read ${rel}`); continue; }
-    for (const m of src.matchAll(/from\s+'(\.[^']+)'/g)) queue.push(resolveImport(rel, m[1]));
-    for (const m of src.matchAll(/import\('(\.\.[^']+)'\)/g)) queue.push(resolveImport(rel, m[1]));   // dynamic imports count too
+    for (const spec of relativeImports(src)) queue.push(resolveImport(rel, spec));
   }
   return seen;
 }

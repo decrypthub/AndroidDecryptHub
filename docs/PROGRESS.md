@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-29 工程收敛：分支、真实遗漏、运行入口与停用副本
+
+- 用户明确要求不再停在审计清单。本轮14个非main分支及14个旧备份引用全部对账退出，只保留main；不恢复被当前架构替代的M2兼容原型。唯一真实遗漏的Unicode/深度拒绝补回AgentRequests当前入口，并完成原版→修改→独立回滚→重施。
+- 主仓正常npm start/npm test先构建当前面板，生成HTML不进Git，私有.env.local保留原数据；构建用独立项目内TEMP并原子发布。8088已切换至主仓，Device APK已按原pin热更新，真实同一沙盒请求验证拒绝生效；不重启手机/Zygote/沙盒、不洗白原unknown和暂停。
+- 65份停用源码副本合并归档并核对60332个文件SHA；83个源码副本/缓存/旧安装包目录已清理，主仓依赖与原数据保留。旧可操作性门禁已迁移到真实dispatcher和完整imports，42/42可达、0豁免，正反解析门禁保留。
+- Host983、面板292、CLI16通过；JVM153项中152执行通过/1既有跳过，typecheck通过；实际Manager在线、浏览器三页均有真实列表。完整范围、分支去向及保留边界见[CONVERGENCE_CLOSEOUT.md](CONVERGENCE_CLOSEOUT.md)。本轮源码同步main，不新建正式Release。
+
+
 ## 2026-11-29 切页空白与读取反馈
 
 - 用户截图“已加载549条但表体空白”对应两处可确认缺陷：原加载态刻意只有cursor:progress且隐藏空态；virtualWindow直接使用旧scrollTop，不限制起点，549条/旧offset800000/高度700/行高88的真实Vue组件得到start9082>end549，渲染0行。KeepAlive重新挂回DOM时也没有同步原滚动位置。现收敛到clampScrollTop/virtualWindow有效窗口，并在onActivated、ResizeObserver及行高变化后同步DOM视口；切走取消旧读取的发布资格，不留下永久busy。

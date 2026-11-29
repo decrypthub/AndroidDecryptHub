@@ -21,6 +21,8 @@ local.properties
 
 # Node / Web
 node_modules/
+/daemon/public/
+/daemon/.env.local
 dist/
 .vite/
 

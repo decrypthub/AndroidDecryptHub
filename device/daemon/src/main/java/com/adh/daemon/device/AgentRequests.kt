@@ -17,8 +17,32 @@ internal object AgentRequests {
     private fun integer(value: Any, minimum: Long, maximum: Long) =
         value is Number && value !is Double && value !is Float && value.toLong() in minimum..maximum
 
+    private fun validateUnicode(value: Any, depth: Int = 0) {
+        require(depth <= 18)
+        when (value) {
+            is JSONObject -> for (key in value.keys()) {
+                validateUnicode(key, depth + 1)
+                validateUnicode(value.get(key), depth + 1)
+            }
+            is org.json.JSONArray -> for (index in 0 until value.length()) validateUnicode(value.get(index), depth + 1)
+            is String -> {
+                var index = 0
+                while (index < value.length) {
+                    val character = value[index++]
+                    require(!character.isLowSurrogate())
+                    if (character.isHighSurrogate()) {
+                        require(index < value.length && value[index].isLowSurrogate())
+                        index++
+                    }
+                }
+            }
+        }
+    }
+
     fun validate(method: String, params: JSONObject) {
         try {
+            // Reject malformed keys/values before JSON encoding can replace bytes or an effect is reserved.
+            validateUnicode(params)
             if (method in AgentControl.METHODS) { control(method, params); return }
             if (method == "agent.bulk.events") {
                 require(params.keys().asSequence().toSet() == setOf("target", "afterSeq", "limit"))

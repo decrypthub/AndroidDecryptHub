@@ -33,6 +33,8 @@ The bundle builder compiles the Zygisk companion, ADH Manager, and root Device D
 
 ## Host daemon
 
+先在 `panel/` 执行 `npm ci`，再使用下面的 Host 入口。`npm start` 与 `npm test` 都先构建当前面板；`daemon/public/` 是忽略的生成目录，不提交预编译 HTML。已有实例通过私有 `daemon/.env.local` 指向原 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`，不要因切换启动目录而换成空数据库。
+
 ```bash
 cd daemon
 npm ci
