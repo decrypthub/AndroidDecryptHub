@@ -43,6 +43,10 @@ jobs:
       - name: Panel tests
         working-directory: panel
         run: node --test test/*.test.mjs
+      - name: Release version and Host packaging contracts
+        run: |
+          node tools/check_release_versions.mjs
+          node --test tools/test_host_release.mjs
       # Host-only, no device: every agent op must remain reachable from the MCP import graph, and
       # no target-specific name may reappear in product code; the one owned-Demo declaration in local_observer.ts is the deliberate boundary.
       - name: Operability + red line
