@@ -1,7 +1,7 @@
 # ADH (Android DecryptHub) — 功能需求说明
 
 > **2026-11-29 现状校注（代码对齐）**：2026-11-28 current-only 架构后，本规格多处正文与实现脱节，按模块标注如下；标注为「目标」的条目是未实现的规格意图，不代表现状。凡冲突以本校注与代码为准。
-> - **传输**：Agent TCP `8761`/`adb reverse`/NDJSON/POP 体系已删除。agent listen 抽象 UDS（`adh.runtime.<pid>.<ticks>` 控制 + `adh.bulk.<pid>.<ticks>` bulk），Device Daemon 认证拨入，Host 经认证 Device 通道路由；进程代际身份（starttimeTicks+agentInstanceId），无 Host sessionId。§20.1 关于 8761 信任模型的段落是死文字。协议现状见 `proto/PROTOCOL.md` 与 `capability-platform/CONTRACT.md`。
+> - **传输**：Agent TCP `8761`/`adb reverse`/NDJSON/POP 体系已删除。agent listen 抽象 UDS（`adh.runtime.<pid>.<ticks>` 控制 + `adh.bulk.<pid>.<ticks>` bulk），Device Daemon 认证拨入，Host 经认证 Device 通道路由；进程代际身份（starttimeTicks+agentInstanceId），无 Host sessionId。§20.1 已随端口删除改写。协议现状见 `proto/PROTOCOL.md` 与 `capability-platform/CONTRACT.md`。
 > - **E/H（native crypto）**：agent 内建 crypto 采集**仅 Java**（`capture.c` 明确 nativeCryptoRetired）。§8.4 的 EVP/Digest/HMAC 内建持续采集与 §11 依赖 native 采集的分类体系**未实现**；native 侧只剩 TLS 明文（SSL_read/write）采集。Java JCA（Cipher/Mac/MessageDigest/Signature 含流式证据链）是实际主力。
 > - **F（文件）**：内建只有 open/openat/read/write + syscall/chk 变体；delete/rename/mkdir/close 事件无内建实现。
 > - **G（网络）**：无 OkHttp/HttpURLConnection/Retrofit/WebView 内建框架采集，无内建 connect hook；框架矩阵为**目标**。
@@ -1525,7 +1525,7 @@ MCP              →  AI 可编程操控，与 HTTP 同源
 
 > 口径修订（**已于 2026-10-01 确认并并入正文**，不再留第二份计划）：① 去特征对手面 → §26.3；
 > ② 问题对齐（不做 Frida 功能表对齐）→ §1.3；③ SKIP 语义分层 + ⑤ 验证写清"扫谁" + ④ 无样本不进排期 → §22.3；
-> ⑥ 钩子槽位写成产品语义 → §21.2；⑦ agent 命令口信任模型 → §20.1（**仍待决策**，是本节唯一未决项）。
+> ⑥ 钩子槽位写成产品语义 → §21.2；⑦ agent 命令口信任模型 → §20.1（已随 TCP 8761 删除结案：命令口只存在于本机抽象 UDS，由 Device Daemon 认证拨入）。
 >
 > 实现状态（v5.03，**实现 + host 验收完成，真机待做**）：**第十一轮评审收口（1 条 P1 + 7 条 P2）**。① 原始 `map_list` 读不全时**抛错**（此前会带着读到的条目继续重建并报 `mapRebuilt:true`，新 map 静默缺类型）；② `verifyDexLayout` 增加 `file_size` 与 `data_off+data_size` 一致性，并要求 header 中非零的固定区（string/type/proto/field/method/class_def + string_data）以及所有被引用的 class_data/code_item 区都出现在 map 里；③ 重复 midx 的 capture 回报 `duplicateCaptures`；④ `/api/dex/rebuild`、`/api/dex/recover` 与 MCP `dex_recover` 的回复补齐 `mapRebuilt/mapEntries/relocated*/unmatchedCaptures/skippedCaptures/duplicateCaptures/layout`；⑤ 5 个内联 class_data 循环加 `p > buf.length` 边界（恶意 `dm/vm` 曾可让请求线程空转约 60s/类）；⑥ REST 的 `native_call`/`native_hook` 也把原始 addr 交给守卫（`addr:0` 的回退此前只在 MCP 生效）；⑦ `num.ts:cursorNumber()` 统一 cursor 语义（null/''/[] 与非有限值都视为未给，避免 `Number(null)===0` 把时间窗变成全量）。
 >
