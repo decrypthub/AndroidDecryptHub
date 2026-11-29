@@ -1,5 +1,7 @@
 # ADH 功能状态（2026-10-24 更新：通用原生分析与证据核验；各轮实测范围见 §2）
 
+> **2026-11-29 main 开发候选**：采集状态已拆出认证但不要求 controller 的专用快照；控制锁按设备/APP 归属，保留同 APP、整机及 unknown 写入围栏。Host999、面板296、CLI16及自有双 APP 真机联调通过。公开 Release/update feed 仍是 v2.0.1，未冒称已正式发布新版本。详见 [只读观察与精确控制域](CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)。
+
 ## 当前正式发布：v2.0.1（2026-11-29）
 
 当前发布、升级顺序与边界以 [v2.0.1 说明](RELEASE_2.0.1.md) 及 PROGRESS.md 的发布验收记录为准。模块与 Windows x64 Host 已发布，专用 API35/arm64 测试机已走 SukiSU Ultra 在线更新、重启及自有沙盒真实注入；不能将这些范围推广为所有 ROM/Provider/Root 管理器都通过。下方带旧日期的状态是历史验收快照，不是本次发布仍被旧 1.0.0 准备项阻塞。

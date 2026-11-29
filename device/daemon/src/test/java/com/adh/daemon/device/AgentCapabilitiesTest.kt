@@ -374,4 +374,27 @@ class AgentCapabilitiesTest {
         }
         assertEquals(3, f.dispatches); assertEquals(0L, f.operations.revision())
     }
+    private fun snapshotReply(reply: JSONObject) {
+        reply.put("snapshot", JSONObject("""{"schemaVersion":1,"sampledAtUptimeMs":"1000","resourceVersion":"7","changing":false,"switches":{"native":{"on":false,"authorized":false,"activeFamilies":0,"uncertainFamilies":0},"java":{"on":true,"authorized":true,"activeFamilies":1,"uncertainFamilies":0}},"controller":{"state":"held","epoch":"2","version":"3"}}"""))
+    }
+    private fun observerPrincipal(guard: (String) -> Unit = {}) = DevicePrincipal("observer-A", "fixture", "separate-A", guard = guard)
+    @Test fun captureObservationIsDedicatedAndReadOnlyWithoutControllerOrDiscovery() {
+        val f=Fixture();f.mutateHello={it.put("captureSnapshot",JSONObject().put("protocol","adh.capture.snapshot/1"))};f.mutateReply=::snapshotReply
+        val p=JSONObject().put("target",f.params().getJSONObject("target"));val revision=f.operations.revision();val dispatches=f.dispatches
+        repeat(3) { val r=f.operations.read("agent.capture.snapshot",p,principal=observerPrincipal());assertEquals("2",r.getJSONObject("response").getJSONObject("snapshot").getJSONObject("controller").getString("epoch")) }
+        assertEquals(dispatches+3,f.dispatches);assertEquals(revision,f.operations.revision())
+        f.fault("INVALID_ARGUMENT") { f.service.execute("agent.capture.snapshot",JSONObject(p.toString()).put("handle","a".repeat(64)),observerPrincipal()) }
+        f.fault("INVALID_ARGUMENT") { f.service.execute("agent.capture.snapshot",JSONObject(p.toString()).put("op","java_capture"),observerPrincipal()) }
+        f.fault("UNSUPPORTED_AGENT_OPERATION") { f.service.execute("agent.request.read",JSONObject(p.toString()).put("op","capture_snapshot").put("args",JSONObject()),observerPrincipal()) }
+    }
+    @Test fun captureObservationRechecksRevocationAndFullGenerationAfterAgentReply() {
+        val f=Fixture();f.mutateHello={it.put("captureSnapshot",JSONObject().put("protocol","adh.capture.snapshot/1"))};f.mutateReply=::snapshotReply
+        val p=JSONObject().put("target",f.params().getJSONObject("target"));var allowed=true
+        val principal=observerPrincipal { if(!allowed)throw DeviceFault("PERMISSION_DENIED","revoked") }
+        f.beforeReply={allowed=false};f.fault("PERMISSION_DENIED") { f.operations.read("agent.capture.snapshot",p,principal=principal) }
+        allowed=true;f.beforeReply={f.generation(123456790)};f.fault("TARGET_CHANGED") { f.operations.read("agent.capture.snapshot",p,principal=principal) }
+        f.generation();f.beforeReply={};f.mutateHello={it.put("agentInstanceId","b".repeat(32))};f.fault("TARGET_CHANGED") { f.operations.read("agent.capture.snapshot",p,principal=principal) }
+        assertEquals(0L,f.operations.revision())
+    }
+
 }

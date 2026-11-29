@@ -40,9 +40,23 @@ static pthread_mutex_t *second_trylock;
 static pthread_mutex_t dispatch_pause_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dispatch_pause_cond=PTHREAD_COND_INITIALIZER;
 static int pause_effect_dispatch, effect_dispatch_paused;
+static int pause_before_effect, before_effect_paused;
+static long long fixture_mono_ms=-1;
+extern int __real_clock_gettime(clockid_t,struct timespec*);
+int __wrap_clock_gettime(clockid_t clock,struct timespec *out) {
+    long long ms=__atomic_load_n(&fixture_mono_ms,__ATOMIC_ACQUIRE);
+    if(clock==CLOCK_MONOTONIC&&ms>=0){out->tv_sec=ms/1000;out->tv_nsec=(ms%1000)*1000000;return 0;}
+    return __real_clock_gettime(clock,out);
+}
+
 static int lose_effect_reply;
 extern int __real_adh_command_dispatch(int,const char*);
 int __wrap_adh_command_dispatch(int fd,const char*line) {
+    if(strstr(line,"\"op\":\"write\"")) {
+        pthread_mutex_lock(&dispatch_pause_lock);
+        if(pause_before_effect){before_effect_paused=1;pthread_cond_broadcast(&dispatch_pause_cond);while(pause_before_effect)pthread_cond_wait(&dispatch_pause_cond,&dispatch_pause_lock);}
+        pthread_mutex_unlock(&dispatch_pause_lock);
+    }
     int rc=__real_adh_command_dispatch(fd,line);
     if(strstr(line,"\"op\":\"write\"")) {
         if(lose_effect_reply){char*bytes=NULL;size_t size=0;lose_effect_reply=0;adh_frame_capture_end(&bytes,&size);free(bytes);adh_frame_capture_begin(fd,0);}

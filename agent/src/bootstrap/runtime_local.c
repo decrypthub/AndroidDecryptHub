@@ -354,6 +354,10 @@ static int dispatch_local(int fd, const char *line, size_t size) {
         error_reply(fd,id,op,"INVALID_REQUEST"); return -1;
     }
     if (!target_matches(find(m,n,"target"))) { error_reply(fd,id,op,"TARGET_MISMATCH"); return -1; }
+    if(!strcmp(op,"capture_snapshot")) {
+        if(n!=4){error_reply(fd,id,op,"INVALID_REQUEST");return 0;}
+        adh_cmd_capture_snapshot(fd,id);return 0;
+    }
     if(controller_op(op))return controller_request(fd,id,op,m,n,size);
     if (!strcmp(op,"events_read")) {
         char after[21]; struct value limit=find(m,n,"limit");
@@ -426,6 +430,7 @@ static int hello(int fd) {
     int n = snprintf(out,sizeof(out),
         "{\"t\":\"runtimeHello\",\"protocol\":\"adh.runtime/1\",\"agentVer\":\"" AGENT_VER "\",\"agentAbi\":\"" ADH_RUNTIME_ABI "\",\"legacyTcp\":" ADH_RUNTIME_LEGACY_JSON ",\"package\":\"%s\",\"process\":\"%s\",\"pid\":%d,\"uid\":%u,"
         "\"starttimeTicks\":\"%s\",\"agentInstanceId\":\"%s\",\"readOps\":[%s],\"limits\":{\"maxRequestBytes\":%u,\"maxResponseBytes\":%u,\"maxControlConnections\":4},"
+        "\"captureSnapshot\":{\"protocol\":\"adh.capture.snapshot/1\"},"
         "\"events\":{\"protocol\":\"adh.events/1\",\"mode\":\"stateless-cursor\",\"capacity\":16,\"maxPage\":8,\"op\":\"events_read\"},"
         "\"controller\":%s,\"bulk\":{\"protocol\":\"adh.bulk/1\",\"socketName\":\"%s\",\"sources\":[\"events\",\"memory\",\"file\",\"trace\"],\"capacity\":128,\"maxPage\":8,\"maxChunkBytes\":65536}}",
         pj,processj,(int)g_identity.pid,(unsigned)g_identity.uid,g_identity.ticks,g_identity.instance,ops,

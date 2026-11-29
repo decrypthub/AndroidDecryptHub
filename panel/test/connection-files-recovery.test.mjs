@@ -49,12 +49,12 @@ test('a failed device-list read preserves the last confirmed connection rather t
   assert.equal(f.store.selectedDeviceKey,key('old-connection'));
 });
 
-function activeView(){return{config:{features:Object.fromEntries(Object.values(boards.BOARD_FEATURES).flat().map(k=>[k,{enabled:k==='digest',methods:k==='digest'?['java.digest']:[]}]))},runtime:{methods:[{backend:'java',active:true,families:1}]}};}
-test('board clears stale capture proof immediately on a confirmed connection close, with zero writes',async()=>{
+function activeView(){return{observation:{freshness:'fresh',receivedAt:Date.now(),ageMs:0,authority:'owned',snapshot:{changing:false,switches:{native:{activeFamilies:0,uncertainFamilies:0},java:{activeFamilies:1,uncertainFamilies:0}}}},config:{features:Object.fromEntries(Object.values(boards.BOARD_FEATURES).flat().map(k=>[k,{enabled:k==='digest',methods:k==='digest'?['java.digest']:[]}]))},runtime:{methods:[{backend:'java',active:true,families:1}]}};}
+test('board labels retained capture proof historical on confirmed connection close, with zero writes',async()=>{
   const store=Vue.reactive({chosenPkg:pkg,selectedDeviceKey:key('old-connection'),settingsOpen:false,wsState:'live',devices:[{key:key('old-connection'),deviceId,connectionId:'old-connection',serial:'test-phone',rpc:true,online:true}]}),sessions=Vue.ref([session('old-connection')]);let writes=0;
   const c=setupComponent('BoardCaptureControl.vue',{kind:'crypto'},{store,appSessions:sessions,selectedSerial:()=> 'test-phone',getCaptureControls:async()=>activeView(),setBoardCapture:async()=>{writes++;},...boards});
   try{await settle();assert.equal(c.state.value.checked,true);store.devices[0].online=false;store.devices[0].rpc=false;await settle();
-    assert.equal(c.state.value.checked,false);assert.equal(c.disabled.value,true);assert.match(c.hint.value,/连接已断开/);await c.toggle(true);assert.equal(writes,0);
+    assert.equal(c.state.value.checked,true);assert.equal(c.state.value.historical,true);assert.match(c.state.value.label,/历史/);assert.equal(c.disabled.value,true);assert.match(c.hint.value,/连接已断开/);await c.toggle(true);assert.equal(writes,0);
   }finally{c.dispose();}
 });
 
@@ -64,7 +64,7 @@ function fileModel(list,read=async()=>({text:'known bytes',b64:Buffer.from('know
 test('missing authoritative Runtime snapshot is unknown, never a false stopped state or enabled write switch',async()=>{
   const store=Vue.reactive({chosenPkg:pkg,selectedDeviceKey:key('new-connection'),settingsOpen:false,wsState:'live',devices:[{key:key('new-connection'),deviceId,connectionId:'new-connection',serial:'test-phone',rpc:true,online:true}]}),sessions=Vue.ref([session('new-connection')]);let writes=0;
   const c=setupComponent('BoardCaptureControl.vue',{kind:'crypto'},{store,appSessions:sessions,selectedSerial:()=> 'test-phone',getCaptureControls:async()=>({config:activeView().config,controller:{heldByThisHost:false}}),setBoardCapture:async()=>{writes++;},...boards});
-  try{await settle();assert.equal(c.state.value.uncertain,true);assert.equal(c.disabled.value,true);assert.match(c.hint.value,/运行时控制权.*状态未确认/);await c.toggle(false);assert.equal(writes,0);}finally{c.dispose();}
+  try{await settle();assert.equal(c.state.value.uncertain,true);assert.equal(c.disabled.value,true);assert.match(c.hint.value,/采集实况不可用/);await c.toggle(false);assert.equal(writes,0);}finally{c.dispose();}
 });
 for(const thrown of [false,true])test(`failed directory navigation restores the proven path and labels retained content (throw=${thrown})`,async()=>{
   const root=`/data/data/${pkg}/files`,missing=root+'/ADH_MISSING',calls=[];

@@ -24,6 +24,15 @@ async function fixture(options:any={}){
  return {c,calls,n,j,target,view,input,hold:()=>held=true,offline:()=>online=false,clean:()=>fs.rmSync(dir,{recursive:true,force:true})};
 }
 const config=(type='java')=>{const c=mod.emptyCaptureConfig();c.features.digest={enabled:true,methods:[type==='java'?'java.digest([B)':'native.shared']};return c;};
+test('authenticated UUID owns the stored configuration; USB/LAN serial metadata cannot corrupt a read',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'adh-capture-identity-'));let commands=0;
+ const c=new mod.CaptureControls(dir,{target:()=>null,command:async()=>{commands++;throw Error('no runtime command from an offline draft/read');},verify:async()=>{},held:()=>false,drain:async()=>{},pause:()=>{},resume:()=>{},ensureDrain:()=>{}});
+ const a={deviceId:'00000000-0000-4000-8000-000000000009',serial:'fixtureUsb',package:'com.adh.identity'};
+ try{await c.change({...a,expectedRevision:0,config:mod.emptyCaptureConfig()},false);const file=path.join(dir,fs.readdirSync(dir)[0]),before=fs.readFileSync(file);
+  for(const serial of [undefined,'newUsbTransport']){const v=await c.status({...a,serial});assert.equal(v.deviceId,a.deviceId);assert.equal(v.revision,1);assert.equal(v.runtime,null);assert.deepEqual(fs.readFileSync(file),before);}
+  assert.equal((await c.status({...a,deviceId:'00000000-0000-4000-8000-000000000008'})).revision,0);assert.equal(commands,0);
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
 test('new configuration is all-off and never automatically applies',()=>{assert.ok(mod);const c=mod.emptyCaptureConfig();assert.ok(Object.values(c.features).every((f:any)=>!f.enabled&&f.methods.length===0));});
 test('parent gate preserves child choices and dependency/shared-method union',async()=>{const f=await fixture();try{const c=config('native');c.features.digest.enabled=false;c.features.hmac={enabled:true,methods:['native.shared']};const d=mod.desiredCaptureMethods(c,[...f.n.methods,...f.j.methods]);assert.deepEqual([...d.chosen],['native.shared']);assert.deepEqual([...d.effective],['native.shared','native.init']);assert.deepEqual(c.features.digest.methods,['native.shared']);}finally{f.clean();}});
 test('Java exact-method apply drains, stops, sets versions, starts and reads actual state',async()=>{const f=await fixture();try{const r=await f.c.change(await f.input(config()),true);assert.equal(r.ok,true);assert.equal(r.state,'applied');const writes=f.calls.filter((x:any)=>!['status'].includes(x.args?.action)).map((x:any)=>x.op);assert.ok(writes.indexOf('host-drain')<writes.indexOf('capture_stop'));assert.ok(writes.indexOf('capture_stop')<writes.indexOf('java_capture'));assert.equal(f.j.methods[0].active,true);assert.equal(f.n.methods[0].ownedSlots,0);assert.equal((await f.view()).pending,false);}finally{f.clean();}});

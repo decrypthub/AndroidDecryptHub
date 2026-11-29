@@ -1,3 +1,4 @@
+import {deviceOperationPackage,deviceOperationResource} from './operation_scope.ts';
 // Authenticated Device capabilities are the one business transport. ADB is used
 // only by the explicit USB connection adapter, never as a rejected-call fallback.
 import type {DeviceConnection} from './transport/device_transport.ts';
@@ -100,10 +101,10 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
   const ctx=executionContext.getStore();
   if(!ctx?.operationId){
     if(!hasTrustedPanelIntent(method))throw new DeviceError('OPERATION_REQUIRED','设备写入必须进入共享 Host 操作层');
-    const {getOperations}=await import('./operation_host.ts');const engine=getOperations(),snap=engine.snapshot('device:'+c.peer.deviceId);
+    const {getOperations}=await import('./operation_host.ts');const engine=getOperations(),packageName=deviceOperationPackage(method,params),resource=deviceOperationResource(c.peer.deviceId,method,params),snap=engine.snapshot(resource);
     const previous=keyForRequest(),proof=previous?observed.get(previous)?.get(c.peer.deviceId):undefined;
     if(!proof)throw new DeviceError('DEVICE_OBSERVATION_REQUIRED','写入前需要在同一请求观察设备版本');
-    const op=await engine.execute({name:'panel_device',mode:'write',deviceId:c.peer.deviceId},{method,params},
+    const op=await engine.execute({name:'panel_device',mode:'write',deviceId:c.peer.deviceId,package:packageName},{method,params},
       {role:'ai',id:'panel-device',source:'same-origin-panel'},
       {expectedRevision:snap.revision,controlEpoch:snap.epoch,hostEpoch:snap.hostEpoch},async()=>{
         const nested=keyForRequest();if(nested)observed.set(nested,new Map([[proof.deviceId,proof]]));
@@ -115,7 +116,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
   checkpoint();
   if(ctx.connectionOnly||ctx.securityOnly&&method!=='rootWatch.stop')throw new DeviceError('OPERATION_REQUIRED','恢复/撤权上下文不可执行普通设备写入');
   const scope=deviceRequestScope();const pinned=scope?.session;
-  if(ctx.resource!=='device:'+c.peer.deviceId){
+  if(ctx.resource!=='device:'+c.peer.deviceId&&ctx.resource!==deviceOperationResource(c.peer.deviceId,method,params)){
     const {sessions}=await import("./session_store.ts");const session=pinned?sessions.get(pinned):undefined;
     const route=(session as any)?.route;
     const matches=route?.kind==='device-runtime'

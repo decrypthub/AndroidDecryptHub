@@ -49,7 +49,9 @@ export function setupComponent(file, props = {}, bindings = {}) {
   const selectedStorageKey=()=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId??target.serial??'';};
   const matchesSelectedDevice=binding=>{const target=(bindings.selectedIdentity??selectedIdentity)();return target.deviceId?binding?.kind==='device-runtime'&&binding.deviceId===target.deviceId:!!target.serial&&binding?.serial===target.serial;};
   const {captureMethodActive,captureMethodActivationKnown}=evaluate(boards,{});
+  const {captureObservationView}=evaluate(readFileSync(join(panel,'src/capture_observation.ts'),'utf8'),{BOARD_MASK:evaluate(boards,{}).BOARD_MASK});
   const context = {
+    captureObservationView,
     ...evaluate(timeline,{}),...evaluate(cache,{}),captureMethodActive,captureMethodActivationKnown,
     ...Vue,
     defineProps:() => props,

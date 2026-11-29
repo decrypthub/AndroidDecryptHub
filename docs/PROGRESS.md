@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-29 采集只读观察与设备/APP 控制隔离（main 开发候选）
+
+- 新增专用 `agent.capture.snapshot`，Agent 仅提供有界采集状态，Device 每次核验观察权限及完整进程代际，Host 的 `capture_controls observe` 由 HTTP、CLI、MCP 与面板共用。没有控制租约也可观察；不开放通用 controlledRead，不 discover、不创建采集 worker、不 claim/renew，不扩大 events/bulk 权限。
+- 控制协调从设备/目标前缀互斥改为明确的 deviceId + package 归属；同 APP 多进程仍互斥，整机写入仍与该设备 APP 冲突，其他设备/APP 不再误拦。父级接管/交还及设备失效会围住相关旧写入和续租凭据，unknown 不因快照吻合或缺失账本而成功、清除或重放。Host 级全局暂停与显式连接的操作员规则保留。
+- 配置草稿按认证设备/APP 锁定；UUID 是配置归属，USB/LAN 的可选 serial 仅是传输元数据。面板分别显示实况、控制权、上次操作结果，历史缓存不冒充实时。
+- Host999/999、面板296/296、CLI16/16、打包3/3；本轮 JVM163 项中162通过、1项既有 RootWatch 环境跳过。生产原生可控时钟与前/后效果屏障、独立授权 TLS 双调用方交接、慢 bulk、撤权、进程换代均验证。PGP110 两只自有 Sandbox 的真实 Zygisk 链路补验：A 接管不挡读取，B 实际重启/打开及草稿保存成功；CLI call/run/任务持久化/stdio MCP、HTTP 与真实浏览器均通过。
+- 8088 从主仓运行新代码，仍使用原私有数据根，原 unknown 对象原始哈希及18项人工暂停保持。未另发 Release，也未推进 v2.0.1 公网更新清单；本机热部署候选不得冒称公开 v2.0.1 原始载荷。四角色的累计和本轮命名回滚证据见本机同一账本；封账状态以实际回滚验证记录为准。
+
 ## 2026-11-29 正式发布 v2.0.1（发布验收完成）
 
 - GitHub 正式版 v2.0.1 / code 34 已发布；模块 ZIP 与 Windows x64 自包含 Host ZIP 均已匿名下载核对 SHA-256。先推版本 tag、上传并发布可下载资产，再推进 main 更新清单，避免清单先指向 404；Markdown 更新日志也已实际显示于 SukiSU 更新确认页。

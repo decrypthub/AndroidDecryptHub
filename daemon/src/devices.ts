@@ -1,3 +1,4 @@
+import {deviceOperationResource} from './operation_scope.ts';
 import {existsSync,readFileSync} from 'node:fs';
 import {atomicWriteJson} from './storage.ts';
 import {dirname,join} from 'node:path';
@@ -220,7 +221,7 @@ export class Devices {
       if(!ctx?.operationId)deviceFail('OPERATION_REQUIRED','device mutations must enter the shared Host operation coordinator');
       if(ctx.connectionOnly)deviceFail('OPERATION_REQUIRED','connection recovery cannot dispatch device mutations');
       if(ctx.securityOnly&&!(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'))deviceFail('OPERATION_REQUIRED','quarantined security control can only revoke grants/cache, disable LAN or stop an exact owned rootWatch');
-      if(ctx.resource!=='device:'+args.deviceId)deviceFail('TARGET_CHANGED','Host operation is bound to another resource; no cross-device dispatch');
+      if(ctx.resource!=='device:'+args.deviceId&&ctx.resource!==deviceOperationResource(args.deviceId,args.method,args.params))deviceFail('TARGET_CHANGED','Host operation is bound to another resource; no cross-device dispatch');
       if(args.bootId!==c.peer.bootId||args.daemonInstanceId!==c.peer.daemonInstanceId)deviceFail('TARGET_CHANGED','send the observed device bootId and daemonInstanceId; no automatic rebinding');
       if(!Number.isSafeInteger(args.expectedDeviceRevision)||args.expectedDeviceRevision < 0)deviceFail('DEVICE_VERSION_REQUIRED','send the observed device stateRevision');
       if(['operations.resolve','agent.controller.recover'].includes(args.method)&&ctx.principalRole!=='operator')deviceFail('OPERATOR_REQUIRED','only an authenticated Host operator can explicitly recover unknown device/runtime effects');

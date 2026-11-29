@@ -6,6 +6,10 @@
 #include "bootstrap/runtime_control.h"
 #include <poll.h>
 
+#include "../../agent/src/hook/got.h"
+#ifndef ADH_CONTROLLER_NATIVE_NO_MAIN
+void adh_capture_got_state(void *wrapper,struct AdhCaptureSlotState *out){(void)wrapper;memset(out,0,sizeof(*out));}
+#endif
 static char cid[65],epoch[21],token[65],version[21],resource_version[21];
 static char broker_identity[32];
 static char answer[786432];
@@ -185,11 +189,50 @@ static void controller_refusal_sequence(void) {
     close(fd);puts("PASS production rejected intent tombstones advance high-water; unsupported/POP/misrouted pure read then real write; rejected dedupe; unknown ID/sequence and burned holes never replay");
 }
 
+
+static void controller_observation_handoff(void) {
+    struct timespec real;assert(!__real_clock_gettime(CLOCK_MONOTONIC,&real));
+    long long start=(long long)real.tv_sec*1000+real.tv_nsec/1000000;
+    __atomic_store_n(&fixture_mono_ms,start,__ATOMIC_RELEASE);
+    int a=control_open();claim(a,1000);unsigned char byte=0x11;
+    char command[512],hash[65],p[512],delayed[2048],fields[2048];proof(p,sizeof(p));
+    snprintf(command,sizeof(command),"{\"op\":\"write\",\"args\":{\"addr\":\"%p\",\"hex\":\"42\"}}",(void*)&byte);
+    adh_controller_hash(command,strlen(command),hash);
+    snprintf(delayed,sizeof(delayed),"%s,\"operationId\":\"delayed-A\",\"operationSeq\":\"1\",\"intentFingerprint\":\"%s\",\"command\":%s",p,hash,command);
+    __atomic_store_n(&fixture_mono_ms,start+2000,__ATOMIC_RELEASE);
+    control_request(a,"capture_snapshot","","\"state\":\"expired\"");
+    assert(!strstr(answer,"leaseToken")&&!strstr(answer,"operationId")&&!strstr(answer,"methods"));
+    int b=control_open();control_request(b,"controller_status",",\"principalId\":\"principal-B\"","\"ok\":true");
+    assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));assert(json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
+    snprintf(fields,sizeof(fields),",\"principalId\":\"principal-B\",\"operationId\":\"recover-B\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\",\"leaseMs\":60000",version,resource_version);
+    control_request(b,"controller_recover",fields,"retainedPreviousEffects");
+    control_request(a,"controller_dispatch",delayed,"CONTROLLER_PROOF_INVALID");assert(byte==0x11);
+    for(int n=0;n<10;n++)control_request(a,"capture_snapshot","","\"state\":\"held\"");
+    assert(!strstr(answer,"leaseToken"));close(a);close(b);
+    puts("PASS production fake-clock expiry/B takeover/A read-only reconnect; delayed old write rejected at actual Runtime dispatch; no effect replay or observer lease");
+}
+static void controller_before_effect_barrier(void) {
+    int a=control_open();claim(a,60000);int b=control_open();unsigned char byte=0x11;struct BlockingEffect job={.fd=a};
+    snprintf(job.command,sizeof(job.command),"{\"op\":\"write\",\"args\":{\"addr\":\"%p\",\"hex\":\"42\"}}",(void*)&byte);
+    pthread_mutex_lock(&dispatch_pause_lock);pause_before_effect=1;before_effect_paused=0;pthread_mutex_unlock(&dispatch_pause_lock);
+    pthread_t worker;assert(!pthread_create(&worker,NULL,blocked_effect,&job));
+    pthread_mutex_lock(&dispatch_pause_lock);struct timespec until;clock_gettime(CLOCK_REALTIME,&until);until.tv_sec+=5;
+    while(!before_effect_paused)assert(!pthread_cond_timedwait(&dispatch_pause_cond,&dispatch_pause_lock,&until));pthread_mutex_unlock(&dispatch_pause_lock);
+    assert(byte==0x11);control_request(b,"capture_snapshot","","\"changing\":true");
+    control_request(b,"controller_status",",\"principalId\":\"principal-B\"","\"inflight\":1");
+    assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));assert(json_get_str(answer,"resourceVersion",resource_version,sizeof(resource_version)));
+    char fields[2048];snprintf(fields,sizeof(fields),",\"principalId\":\"principal-B\",\"operationId\":\"blocked-recover-B\",\"expectedControllerVersion\":\"%s\",\"expectedResourceVersion\":\"%s\",\"acknowledge\":true,\"disposition\":\"retain\",\"leaseMs\":60000",version,resource_version);
+    control_request(b,"controller_recover",fields,"INFLIGHT_UNRESOLVED");assert(byte==0x11);
+    pthread_mutex_lock(&dispatch_pause_lock);pause_before_effect=0;pthread_cond_broadcast(&dispatch_pause_cond);pthread_mutex_unlock(&dispatch_pause_lock);pthread_join(worker,NULL);
+    assert(byte==0x42);close(a);close(b);puts("PASS production pre-effect barrier exposes changing snapshot and refuses conflicting takeover until original effect receipt settles");
+}
 #ifndef ADH_CONTROLLER_NATIVE_NO_MAIN
 int main(int argc,char**argv) {
     assert(argc==2);signal(SIGPIPE,SIG_IGN);assert(getuid()==0);
     assert(adh_runtime_local_start()==0);assert(!adh_runtime_local_socket_name(listener_name,sizeof(listener_name)));
-    if(!strcmp(argv[1],"controller-core"))controller_core();
+    if(!strcmp(argv[1],"controller-observation"))controller_observation_handoff();
+    else if(!strcmp(argv[1],"controller-before-effect"))controller_before_effect_barrier();
+    else if(!strcmp(argv[1],"controller-core"))controller_core();
     else if(!strcmp(argv[1],"controller-expiry"))controller_expiry();
     else if(!strcmp(argv[1],"controller-capacity"))controller_capacity();
     else if(!strcmp(argv[1],"controller-unknown"))controller_unknown();

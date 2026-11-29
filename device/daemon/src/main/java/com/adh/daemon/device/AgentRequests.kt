@@ -43,6 +43,10 @@ internal object AgentRequests {
         try {
             // Reject malformed keys/values before JSON encoding can replace bytes or an effect is reserved.
             validateUnicode(params)
+            if (method == com.adh.core.AgentCaptureSnapshot.METHOD) {
+                require(params.keys().asSequence().toSet() == setOf("target"))
+                target(params.getJSONObject("target")); return
+            }
             if (method in AgentControl.METHODS) { control(method, params); return }
             if (method == "agent.bulk.events") {
                 require(params.keys().asSequence().toSet() == setOf("target", "afterSeq", "limit"))

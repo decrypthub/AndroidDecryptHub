@@ -439,6 +439,18 @@ extern "C" int adh_controller_control(int fd,const char*id,const char*op,const A
     ++version;return reply(fd,id,op,true,nullptr,",\"controller\":"+description()+",\"cleanupComplete\":"+(complete?"true":"false")+",\"cleanupStartResourceVersion\":"+q(std::to_string(start_resources))+",\"cleanupEndResourceVersion\":"+q(std::to_string(resource_generation)));
 }
 
+extern "C" int adh_controller_observe(struct AdhControllerObservation *out) {
+    if(!out)return 0;
+    std::unique_lock<std::mutex> g(lock,std::try_to_lock);
+    if(!g.owns_lock())return 0;
+    uint64_t now=mono_ms();
+    *out={resource_generation,version,owner.epoch,owner.high_water,now,
+        (inflight||async_jobs||cleanup_running)?1:0,
+        (owner.kind!=Owner::NONE&&!owner.fenced&&owner.expires>now)?1:0,
+        unknown_effect?1:0};
+    return 1;
+}
+
 extern "C" int adh_controller_dispatch(int fd,const char*id,const char*op,const char*action,int releases,
  const char*canonical,const char*line,const AdhControllerRequest*rptr) {
     DeferredReply output(fd);

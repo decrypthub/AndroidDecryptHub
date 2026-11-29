@@ -13,6 +13,11 @@ void adh_cmd_file_probe(int fd, const char *id);
 void adh_cmd_capture_start(int fd, const char *id, const char *crypto_module, const char *file_module, const char *sys_module);
 void adh_cmd_capture_stop(int fd, const char *id);
 void adh_cmd_capture_methods(int fd, const char *id, const char *request);
+/* Fixed scalar observation; no catalog/discovery, JNI attach or installer. */
+struct AdhCaptureSwitchState { int on, authorized; unsigned active_families, uncertain_families; };
+void adh_capture_switch_state(struct AdhCaptureSwitchState *out); /* command guard held */
+int adh_java_capture_switch_state(struct AdhCaptureSwitchState *out, int *changing);
+void adh_cmd_capture_snapshot(int fd, const char *id);
 int adh_capture_register_reporter(JNIEnv *env, const char *report_class);
 // Push a bounded, target-generated text event (for example a Java hook callback) into the existing capture ring.
 void adh_capture_push_text(const char *func, const char *text);

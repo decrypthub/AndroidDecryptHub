@@ -19,6 +19,12 @@ struct AdhControllerRequest {
 };
 enum AdhCommandMode { ADH_MODE_UNKNOWN=0, ADH_MODE_SAFE_READ=1,
     ADH_MODE_CONTROLLED_READ=2, ADH_MODE_EFFECT=3 };
+/* Observation only: no expire(), liveness renewal, token, principal or operation result. */
+struct AdhControllerObservation {
+    uint64_t resource_version, controller_version, epoch, sequence, sampled_ms;
+    int changing, held, unresolved;
+};
+int adh_controller_observe(struct AdhControllerObservation *out);
 int adh_command_mode(const char *op, const char *action, int releases);
 int adh_command_known(const char *op);
 char *adh_command_controller_manifest(void);

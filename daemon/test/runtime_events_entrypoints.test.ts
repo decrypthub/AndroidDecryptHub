@@ -1,3 +1,5 @@
+import {describeTool} from '../src/operation_registry.ts';
+import {applicationResource} from '../src/operation_scope.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -32,7 +34,7 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
   const eventArgs=(afterSeq:any='0',limit:any=1,eventTarget=target,connectionId=peer.connectionId)=>call('agent.events.read',{target:eventTarget,afterSeq,limit},connectionId);
   const intent=async(method:string,params:any,connectionId=peer.connectionId)=>{
     const state=(await rpc('devices',call('device.state',{},connectionId))).body.result;
-    return {...call(method,params,connectionId),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(resource)};
+    return {...call(method,params,connectionId),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(engine.resource(describeTool('devices',call(method,params,connectionId))))};
   };
   const scopeChange=async(add:boolean)=>{
     const scope=(await rpc('devices',call('scope.get',{}))).body.result;
@@ -87,7 +89,7 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
       assert.deepEqual(decode(a.stdout).result.response.records,decode(b.stdout).result.response.records);assert.equal(decode(a.stdout).result.response.synthetic,true);
       const run=await cli('run',['devices','--arguments',argument,'--idempotency-key','m1e-event-page-fixture','--json'],'a');const operation=JSON.parse(String(run.stdout)).operation;
       for(let n=0;n<200&&!engine.getOperation(operation.id).settled;n++)await pause(5);
-      const persisted=engine.getOperation(operation.id,true);assert.equal(persisted.state,'succeeded');assert.equal(persisted.mode,'read');assert.equal(persisted.resource,resource);assert.deepEqual(JSON.parse(readFileSync(persisted.resultFile,'utf8')),persisted.result);
+      const persisted=engine.getOperation(operation.id,true);assert.equal(persisted.state,'succeeded');assert.equal(persisted.mode,'read');assert.equal(persisted.resource,applicationResource(peer.deviceId,pkg));assert.deepEqual(JSON.parse(readFileSync(persisted.resultFile,'utf8')),persisted.result);
       const retrieved=await cli('tasks',['get',operation.id,'--include-result','--json'],'b');assert.deepEqual(JSON.parse(String(retrieved.stdout)).operation.result.result.response.records,decode(a.stdout).result.response.records);
       let rejected:any;try{await cli('call',['devices','--arguments',JSON.stringify(eventArgs('3')),'--json'],'b');assert.fail('CLI must not report a future cursor as success');}catch(error){rejected=error;}
       assert.equal(rejected.code,1);assert.equal(decode(rejected.stdout).code,'FUTURE_CURSOR');assert.equal(decode(rejected.stdout).result.response.error,'FUTURE_CURSOR');

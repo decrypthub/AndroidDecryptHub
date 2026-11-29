@@ -1,11 +1,12 @@
 import type {DeviceEffectEvidence} from './execution_context.ts';
+import {validResourceScope,type ResourceScope} from './operation_scope.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type Role = 'ai' | 'operator';
 export type OperationState = 'queued' | 'running' | 'cancel_requested' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
-export interface Control { revision: number; epoch: number; owner: Role; paused: boolean; active?: string; uncertain?: string }
+export interface Control { revision: number; epoch: number; owner: Role; paused: boolean; active?: string; uncertain?: string; scope?:ResourceScope }
 export interface Task {
   id: string; title: string; owner: Role; state: 'active' | 'paused' | 'cancel_requested' | 'cancelled' | 'completed' | 'unknown';
   createdAt: number; updatedAt: number; implicit: boolean;
@@ -57,6 +58,7 @@ export class TaskStore {
   read(): Ledger {
     const value = JSON.parse((this.db.prepare('SELECT data FROM operation_state WHERE id=1').get() as { data: string }).data);
     if (value.schemaVersion !== 1 || !value.controls || !value.tasks || !value.operations || !value.hosts) throw Error('unsupported or corrupt operation ledger');
+    if(Object.values(value.controls).some((c:any)=>c.scope!==undefined&&!validResourceScope(c.scope)))throw Error('corrupt operation resource scope; no scope is guessed');
     return value;
   }
   update<T>(fn: (data: Ledger) => T): T {

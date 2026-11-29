@@ -1,3 +1,5 @@
+import {describeTool} from '../src/operation_registry.ts';
+import {applicationResource} from '../src/operation_scope.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -32,7 +34,7 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
   const call=(method:string,params:any,connectionId=peer.connectionId)=>({action:'call',deviceId:peer.deviceId,connectionId,method,params});
   const intent=async(method:string,params:any,connectionId=peer.connectionId)=>{
     const state=(await rpc('devices',call('device.state',{},connectionId))).body.result;
-    return {...call(method,params,connectionId),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(resource)};
+    return {...call(method,params,connectionId),bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,_operation:meta(engine.resource(describeTool('devices',call(method,params,connectionId))))};
   };
   try{
     peer=(await rpc('devices',{action:'connect',serial:'runtime-usb',transportId:'41',_operation:meta()})).body;assert.equal(peer._operation.state,'succeeded');resource='device:'+peer.deviceId;
@@ -83,7 +85,7 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       const submitted=await cli('run',['devices','--arguments',argument,'--task-id',task.id,'--idempotency-key','m1-runtime-read-fixture','--json']);
       const operation=JSON.parse(String(submitted.stdout)).operation;
       for(let n=0;n<200&&!engine.getOperation(operation.id).settled;n++)await pause(5);
-      const persisted=engine.getOperation(operation.id,true);assert.equal(persisted.state,'succeeded');assert.equal(persisted.mode,'read');assert.equal(persisted.owner,'ai');assert.equal(persisted.resource,resource);
+      const persisted=engine.getOperation(operation.id,true);assert.equal(persisted.state,'succeeded');assert.equal(persisted.mode,'read');assert.equal(persisted.owner,'ai');assert.equal(persisted.resource,applicationResource(peer.deviceId,pkg));
       assert.ok(existsSync(persisted.resultFile));assert.deepEqual(JSON.parse(readFileSync(persisted.resultFile,'utf8')),persisted.result);assert.equal(persisted.result.result.response.ok,true);
       const retrieved=await cli('tasks',['get',operation.id,'--include-result','--json']);assert.equal(JSON.parse(String(retrieved.stdout)).operation.result.result.response.ok,true);
       const messages=[{jsonrpc:'2.0',id:'init',method:'initialize',params:{}},{jsonrpc:'2.0',id:'runtime',method:'tools/call',params:{name:'devices',arguments:JSON.parse(argument)}}];

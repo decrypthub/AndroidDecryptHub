@@ -1015,6 +1015,17 @@ static uint32_t capture_family_bits(void) {
         (g_families.system ? ADH_CF_SYSTEM : 0) | ADH_CF_FILE;
 }
 
+void adh_capture_switch_state(struct AdhCaptureSwitchState *out) {
+    struct CapturePermit permit=capture_permit_snapshot();
+    *out=(struct AdhCaptureSwitchState){g_capture_on, capture_permit_valid(&permit), 0, 0};
+    for(int i=0;i<ADH_CM_COUNT;i++) {
+        struct AdhCaptureSlotState slots;adh_capture_got_state(capture_method_wrapper(i),&slots);
+        unsigned families=adh_capture_methods[i].families;
+        if(slots.unreadable||slots.changed)out->uncertain_families|=families;
+        if(out->authorized&&slots.owned&&!slots.unreadable&&!slots.changed)out->active_families|=families;
+    }
+}
+
 void adh_cmd_capture_methods(int fd, const char *id, const char *request) {
     char action[16] = "", catalog[32] = "", revision[16] = "", selection[ADH_CM_COUNT + 2] = "";
     const char *error = NULL;

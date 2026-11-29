@@ -67,7 +67,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         // Never hold its writer lock while connecting to a frozen target process:
         // Binder module/scope reads must remain usable while Agent I/O is pending.
         // Controller reads and agent.operations.get retain their serialized authority path.
-        if (method in setOf("agent.routes", "agent.request.read", "agent.events.read", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
+        if (method == com.adh.core.AgentCaptureSnapshot.METHOD || method in setOf("agent.routes", "agent.request.read", "agent.events.read", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
             principal?.authorize(method); authorize()
             enabled(method)
             val result = execute(method, params, principal = principal)

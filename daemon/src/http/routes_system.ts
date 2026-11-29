@@ -4,6 +4,7 @@ import {markCaptureIdsDeleted} from '../capture_persist.ts';
 import {richCaptureEvidence,retainedByteEvidence} from '../capture_origin.ts';
 import {captureControlAction} from '../capture_controls.ts';
 import {getOperations} from '../operation_host.ts';
+import {describeTool} from '../operation_registry.ts';
 import {captureMatchesScope,deviceRequestScope,assertRequestedTarget,captureScopeKey,scopeSessionRows,withDeviceScope} from '../agent_scope.ts';
 import {hasTrustedPanelIntent} from '../panel_intent.ts';
 ﻿import { patchAppCaptureFamily, patchSettings, settingsHttpStatus } from '../settings_service.ts';
@@ -64,7 +65,9 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const result=await captureControlAction(args);
       const target=args.session?sessions.get(args.session):undefined;
       const resource=target?.online?getOperations().resource({name:'capture_controls',mode:'read',session:args.session}):'host';
-      return send(result.ok===false?409:200,{...result,control:getOperations().snapshot(resource),saveControl:getOperations().snapshot('host')});
+      const saveDeviceId=('deviceId' in result?result.deviceId:undefined)??args.deviceId??deviceRequestScope()?.deviceId;
+      const saveResource=getOperations().resource(describeTool('capture_controls',{...args,deviceId:saveDeviceId,action:'save'}));
+      return send(result.ok===false?409:200,{...result,control:getOperations().snapshot(resource),saveControl:getOperations().snapshot(saveResource)});
     }},
     { method: 'GET', path: '/api/apps/icon', handler: async () => {
       const pkg = url.searchParams.get('package') || '';

@@ -7,6 +7,7 @@ import { atomicWriteJson } from './storage.ts';
 import { executionContext, OperationError, type ExecutionContext } from './execution_context.ts';
 import { freshControl, TaskStore, type Control, type Ledger, type Operation, type Role, type Task } from './task_store.ts';
 import type { OperationSpec } from './operation_registry.ts';
+import {applicationResource,declaredResourceScope,validResourceScope,resourcesConflict as scopedConflict,type ResourceScope} from './operation_scope.ts';
 
 // Includes the HTTP envelope. Result bytes live in private files, never in the ledger.
 export const MAX_OPERATION_RESULT_BYTES=64*1024*1024;
@@ -26,10 +27,10 @@ function canonical(value: any): string {
 const fail = (code: string, message: string): never => { throw new OperationError(code, message); };
 function touchTask(task: Task) { task.revision=(task.revision ?? 0)+1;task.updatedAt=Date.now(); }
 function validResource(resource: string) {
-  if(resource!=='host' && !/^target:[\w:.-]{1,400}$/.test(resource) && !/^device:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(resource))fail('INVALID_RESOURCE','invalid control resource');
+  if(resource!=='host' && !/^target:[\w:.-]{1,400}$/.test(resource) && !declaredResourceScope(resource))fail('INVALID_RESOURCE','invalid control resource');
 }
-function resourcesConflict(a:string,b:string){return a==='host'||b==='host'||a===b||a.startsWith('device:')&&b.startsWith('target:')||b.startsWith('device:')&&a.startsWith('target:');}
-function crossHeld(data:Ledger,resource:string){return Object.entries(data.controls).some(([key,c])=>(c.owner==='operator'||c.paused)&&(resource.startsWith('device:')&&key.startsWith('target:')||resource.startsWith('target:')&&key.startsWith('device:')));}
+function resourcesConflict(data:Ledger,a:string,b:string){return scopedConflict(data.controls,a,b);}
+function crossHeld(data:Ledger,resource:string){return resource!=='host'&&Object.entries(data.controls).some(([key,c])=>key!==resource&&key!=='host'&&(c.owner==='operator'||c.paused)&&resourcesConflict(data,resource,key));}
 export function operationFailure(error: unknown) {
   return { ok: false, code: (error as any)?.code || 'OPERATION_FAILED', error: (error as Error)?.message || String(error) };
 }
@@ -45,9 +46,11 @@ export class Operations {
   private poll?: ReturnType<typeof setInterval>;
   private closed = false;
   private targetResource: (session: string) => string;
+  private targetScope?: (session:string)=>ResourceScope|undefined;
 
-  constructor(root: string, targetResource: (session: string) => string = session => `target:${session}`) {
+  constructor(root: string, targetResource: (session: string) => string = session => `target:${session}`,targetScope?:(session:string)=>ResourceScope|undefined) {
     this.targetResource=targetResource;
+    this.targetScope=targetScope;
     this.store = new TaskStore(root);
     this.store.update(data => {
       const dead = (id: string) => {
@@ -78,11 +81,28 @@ export class Operations {
     const data = this.store.read(), control = data.controls[resource] ?? freshControl();
     return { resource, ...control, hostEpoch: data.controls.host.epoch,uncertainOperations:Object.values(data.operations).filter(op=>op.resource===resource&&op.mode==='write'&&op.state==='unknown'&&!op.resolvedAt).map(op=>op.id) };
   }
-  resource(spec: OperationSpec) {const resource=spec.deviceId?'device:'+spec.deviceId:spec.global || !spec.session ? 'host' : this.targetResource(spec.session);validResource(resource);return resource;}
+  resource(spec: OperationSpec) {
+    const resource=spec.deviceId?spec.package?applicationResource(spec.deviceId,spec.package):'device:'+spec.deviceId:spec.global || !spec.session?'host':this.targetResource(spec.session);
+    validResource(resource);
+    if(spec.session&&resource.startsWith('target:')){const scope=this.targetScope?.(spec.session);if(scope)this.bindResource(resource,scope);}
+    return resource;
+  }
+  /** Only trusted route construction binds a target; never an RPC scope hint. */
+  bindResource(resource:string,scope:ResourceScope){
+    validResource(resource);if(!resource.startsWith('target:')||!validResourceScope(scope)||!scope.package)fail('INVALID_RESOURCE_SCOPE','verified device/APP target scope required');
+    const value={deviceId:scope.deviceId.toLowerCase(),package:scope.package},old=this.store.read().controls[resource]?.scope;
+    if(old){if(canonical(old)!==canonical(value))fail('RESOURCE_SCOPE_CHANGED','a resource cannot be rebound to another device/APP');return;}
+    this.store.update(data=>{const control=data.controls[resource]??=freshControl();if(control.scope&&canonical(control.scope)!==canonical(value))fail('RESOURCE_SCOPE_CHANGED','concurrent resource attribution differs');control.scope=value;});
+  }
   invalidateResource(resource:string){
     validResource(resource);this.store.update(data=>{const c=data.controls[resource]??=freshControl();c.epoch++;c.revision++;
-      for(const op of Object.values(data.operations))if(op.resource===resource&&op.state==='queued'){op.state='failed';op.settled=true;op.updatedAt=Date.now();op.error={code:'TARGET_CHANGED',message:'verified device generation changed; old work is not rebound'};data.tasks[op.taskId].state='paused';touchTask(data.tasks[op.taskId]);}
+      this.fenceRelated(data,resource);
+      for(const op of Object.values(data.operations))if(resourcesConflict(data,op.resource,resource)&&op.state==='queued'){op.state='failed';op.settled=true;op.updatedAt=Date.now();op.error={code:'TARGET_CHANGED',message:'verified device generation changed; old work is not rebound'};data.tasks[op.taskId].state='paused';touchTask(data.tasks[op.taskId]);}
     });this.pump();
+  }
+  private fenceRelated(data:Ledger,resource:string){
+    if(resource==='host')return; // Existing hostEpoch already fences every child.
+    for(const [key,c]of Object.entries(data.controls))if(key!==resource&&key!=='host'&&resourcesConflict(data,resource,key)){c.epoch++;c.revision++;}
   }
   createTask(title: string, principal: Principal, implicit = false): Task {
     return this.store.update(data => {
@@ -105,7 +125,7 @@ export class Operations {
     if(resource==='host' && principal.role!=='operator' && Object.values(data.controls).some(c=>c.owner==='operator'||c.paused)) {
       fail('CONTROL_HELD','a target is operator-held; Host-wide AI mutations are blocked');
     }
-    if(principal.role!=='operator'&&crossHeld(data,resource))fail('CONTROL_HELD','unassociated legacy targets/device control are operator-held; no identity is guessed');
+    if(principal.role!=='operator'&&crossHeld(data,resource))fail('CONTROL_HELD','operator holds this device or APP; unrelated targets remain available');
   }
   /** Narrow preflight for renewing an ALREADY owned Runtime lease. Does not
    * grant a write context, claim control, alter a task, or append a business op.
@@ -117,7 +137,7 @@ export class Operations {
     if(!['ai','operator'].includes(expected.role)||!Number.isSafeInteger(expected.hostEpoch)||!Number.isSafeInteger(expected.controlEpoch))fail('INVALID_CONTROL','lease maintenance requires the original authenticated owner and epoch');
     if(host.epoch!==expected.hostEpoch||control.epoch!==expected.controlEpoch||control.owner!==expected.role)fail('STALE_CONTROL','lease owner or Host epoch changed; old authority cannot be renewed');
     if(host.paused||control.paused||expected.role==='ai'&&(host.owner==='operator'||crossHeld(data,resource)))fail('CONTROL_HELD','lease maintenance is paused by current control');
-    const related=Object.values(data.operations).filter(op=>op.mode==='write'&&resourcesConflict(resource,op.resource));
+    const related=Object.values(data.operations).filter(op=>op.mode==='write'&&resourcesConflict(data,resource,op.resource));
     if(control.uncertain||related.some(op=>op.state==='unknown'&&!op.resolvedAt||op.uncertainEffect&&!op.resolvedAt))fail('UNKNOWN_EXECUTION','unknown effects block automatic lease maintenance');
     if(related.some(op=>!terminal.has(op.state)&&(op.inFlight>0||op.cancelRequested||Date.now()>=op.deadline||op.owner!==expected.role)))fail('LEASE_MAINTENANCE_BUSY','conflicting effect is still in flight; skip this renewal attempt');
     return {resource,revision:control.revision,controlEpoch:control.epoch,hostEpoch:host.epoch,role:control.owner};
@@ -125,8 +145,9 @@ export class Operations {
   private take(data: Ledger, resource: string) {
     const control = data.controls[resource] ??= freshControl();
     control.owner = 'operator'; control.epoch++; control.revision++; control.paused = true;
+    this.fenceRelated(data,resource);
     for (const op of Object.values(data.operations)) {
-      if (op.owner !== 'ai' || op.state !== 'queued' || resource !== 'host' && op.resource !== resource) continue;
+      if (op.owner !== 'ai' || op.state !== 'queued' || !resourcesConflict(data,resource,op.resource)) continue;
       op.state = 'failed'; op.error = { code: 'STALE_CONTROL', message: 'operator changed control before dispatch' };
       op.updatedAt = Date.now();op.finishedAt=Date.now();op.settled=true;
       if (data.tasks[op.taskId]) {data.tasks[op.taskId].state = 'paused';touchTask(data.tasks[op.taskId]);}
@@ -140,7 +161,7 @@ export class Operations {
       this.assertVersion(data, resource, principal, meta);
       let control = data.controls[resource] ??= freshControl();
       if (action === 'takeover' || action === 'pause') control = this.take(data, resource);
-      else if (action === 'release') { control.owner = 'ai'; control.paused = false; control.epoch++; control.revision++; }
+      else if (action === 'release') { control.owner = 'ai'; control.paused = false; control.epoch++; control.revision++;this.fenceRelated(data,resource); }
       else if (action === 'resolve') {
         if (!acknowledge) fail('ACKNOWLEDGEMENT_REQUIRED', 'inspect actual state and acknowledge unknown side effects explicitly');
         if (control.active) fail('OPERATION_RUNNING', 'a Host handler is still running; its later effects cannot be released');
@@ -229,7 +250,7 @@ export class Operations {
     if(children.size)return [...children];
     // Original devices.call used the parent id directly. This is a recorded
     // protocol rule for those two entry points, never a heuristic for old UI writes.
-    if(op.resource==='device:'+deviceId&&['devices','hook_plans'].includes(op.name))return [op.id];
+    if(declaredResourceScope(op.resource)?.deviceId===deviceId.toLowerCase()&&['devices','hook_plans'].includes(op.name))return [op.id];
     fail('RECONCILIATION_UNAVAILABLE','this operation has no recorded Device child ids for the selected installation; no ids were inferred');
   }
   findOperation(key: string, principal: Principal, includeResult = false) {
@@ -352,7 +373,7 @@ export class Operations {
       if (op.cancelRequested) { this.finish(op.id,'cancelled'); continue; }
       if (Date.now() >= op.deadline) { this.finish(op.id,'failed',undefined,{code:'DEADLINE_EXCEEDED',message:'deadline expired before dispatch'}); continue; }
       if (data.tasks[op.taskId].state === 'paused') continue;
-      const busy = Object.entries(data.controls).some(([key,c]) => c.active && resourcesConflict(op.resource,key));
+      const busy = Object.entries(data.controls).some(([key,c]) => c.active && resourcesConflict(data,op.resource,key));
       if (op.mode === 'write' && (busy || rootWaiting)) { if(op.resource === 'host')rootWaiting=true; continue; }
       this.queue = this.queue.filter(x => x.id !== item.id);
       void this.run(item).catch(error => {
@@ -371,8 +392,8 @@ export class Operations {
       if (op.mode === 'write') {
         this.assertVersion(data,op.resource,{role:op.owner,id:op.actorId,source:op.source},op);
         const control = data.controls[op.resource] ??= freshControl();
-        if(Object.entries(data.controls).some(([key,c])=>c.active && resourcesConflict(op.resource,key)))fail('OPERATION_BUSY','resource is in use by another Host operation');
-        if (!op.connectionOnly && !op.securityOnly && Object.entries(data.controls).some(([key,c])=>c.uncertain && resourcesConflict(op.resource,key))) fail('UNKNOWN_EXECUTION','resource has unresolved side effects; inspect and resolve first');
+        if(Object.entries(data.controls).some(([key,c])=>c.active && resourcesConflict(data,op.resource,key)))fail('OPERATION_BUSY','resource is in use by another Host operation');
+        if (!op.connectionOnly && !op.securityOnly && Object.entries(data.controls).some(([key,c])=>c.uncertain && resourcesConflict(data,op.resource,key))) fail('UNKNOWN_EXECUTION','resource has unresolved side effects; inspect and resolve first');
         control.revision++; control.active=op.id; op.appliedRevision=control.revision;
       }
       op.state='running'; op.startedAt=Date.now();op.updatedAt=Date.now(); return op;
@@ -389,7 +410,7 @@ export class Operations {
         if(current.cancelRequested)fail('CANCEL_REQUESTED','operation cancellation requested; no further effects');
         if(Date.now()>=current.deadline || terminal.has(current.state))fail('DEADLINE_EXCEEDED','operation deadline/state no longer permits effects');
         if(op.mode==='write') {
-          if(op.owner!=='operator'&&crossHeld(data,op.resource))fail('STALE_CONTROL','operator changed control across an unverified legacy/device boundary');
+          if(op.owner!=='operator'&&crossHeld(data,op.resource))fail('STALE_CONTROL','operator changed control of this device or APP');
           const control=data.controls[op.resource] ?? freshControl();
           if(control.epoch!==op.controlEpoch || control.revision!==op.appliedRevision || data.controls.host.epoch!==op.hostEpoch)fail('STALE_CONTROL','control changed during operation; later effects blocked');
           if(op.resource==='host' && op.owner!=='operator' && Object.values(data.controls).some(c=>c.owner==='operator'||c.paused))fail('STALE_CONTROL','operator took target control; later Host-wide effects blocked');

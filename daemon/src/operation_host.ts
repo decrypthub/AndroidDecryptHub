@@ -23,7 +23,7 @@ export function targetResource(session: string) {
   if(!target || !target.online)throw new OperationError('TARGET_OFFLINE','explicit online session required');
   return `target:${session}:${target.pid}:${target.uid}:${target.starttimeTicks || 'legacy'}`;
 }
-export function getOperations() { return coordinator ??= new Operations(operationsRoot,targetResource); }
+export function getOperations() { return coordinator ??= new Operations(operationsRoot,targetResource,sid=>{const target=sessions.get(sid),r=target?.route;if(r?.kind!=='device-runtime')return;assertSessionScope(target!);return {deviceId:r.target.deviceId,package:r.target.package};}); }
 export function initializeOperations() { initializeOperatorAccess(operationsRoot); return getOperations(); }
 export function automaticSnapshot(session: string) { return getOperations().snapshot(targetResource(session)); }
 export async function runAutomatic(session: string, name: string, meta: ReturnType<typeof automaticSnapshot>, fn:()=>Promise<any>) {

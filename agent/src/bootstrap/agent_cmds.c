@@ -893,6 +893,37 @@ static int dispatch_unlocked(int fd, const char *line) {
     return 0;
 }
 
+void adh_cmd_capture_snapshot(int fd,const char *id) {
+    struct AdhControllerObservation before,after;
+    char idj[128],out[2048],switches[512]="null";json_escape(id,idj,sizeof(idj));
+    if(!adh_controller_observe(&before)) {
+        snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_snapshot\",\"ok\":false,\"error\":\"SNAPSHOT_BUSY\"}",idj);
+        send_line(fd,out);return;
+    }
+    int changing=before.changing;
+    if(!pthread_mutex_trylock(&g_command_lock)) {
+        struct AdhCaptureSwitchState native,java={0};int java_changing=0,known=1;
+        adh_capture_switch_state(&native);
+#ifdef ADH_HAVE_LSPLANT
+        known=adh_java_capture_switch_state(&java,&java_changing);
+#endif
+        if(known)snprintf(switches,sizeof(switches),"{\"native\":{\"on\":%s,\"authorized\":%s,\"activeFamilies\":%u,\"uncertainFamilies\":%u},\"java\":{\"on\":%s,\"authorized\":%s,\"activeFamilies\":%u,\"uncertainFamilies\":%u}}",
+            native.on?"true":"false",native.authorized?"true":"false",native.active_families,native.uncertain_families,
+            java.on?"true":"false",java.authorized?"true":"false",java.active_families,java.uncertain_families);
+        changing|=java_changing||!known;
+        adh_commands_unlock();
+    }else changing=1;
+    if(!adh_controller_observe(&after)) { after=before;changing=1;strcpy(switches,"null"); }
+    if(before.resource_version!=after.resource_version||before.controller_version!=after.controller_version||before.sequence!=after.sequence) {
+        changing=1;strcpy(switches,"null");
+    }
+    changing|=after.changing;
+    snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_snapshot\",\"ok\":true,\"snapshot\":{\"schemaVersion\":1,\"sampledAtUptimeMs\":\"%llu\",\"resourceVersion\":\"%llu\",\"changing\":%s,\"switches\":%s,\"controller\":{\"state\":\"%s\",\"epoch\":\"%llu\",\"version\":\"%llu\"}}}",
+        idj,(unsigned long long)after.sampled_ms,(unsigned long long)after.resource_version,changing?"true":"false",switches,
+        after.unresolved?"unresolved":after.held?"held":after.epoch?"expired":"available",(unsigned long long)after.epoch,(unsigned long long)after.controller_version);
+    send_line(fd,out);
+}
+
 int adh_command_dispatch(int fd, const char *line) {
     // Safe local file calls own their buffers; other handlers share the nonblocking guard.
     if (adh_fs_local_scope_active()) {

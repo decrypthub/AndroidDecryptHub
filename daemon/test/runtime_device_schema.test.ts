@@ -51,7 +51,7 @@ const examples:[string,Record<string,any>][]=[
 test('public devices contract covers every supported runtime method without M1-only write denial or a global event limit',()=>{
   const methods=[...DEVICE_READ_METHODS,...DEVICE_WRITE_METHODS].filter(m=>m.startsWith('agent.'));
   for(const method of methods){assert.ok(paramsSchema(method),method);const rule=tool.inputSchema.allOf.find((r:any)=>r.if.properties.method.const===method);assert.deepEqual(rule.then.required,['params']);}
-  assert.equal(methods.length,14);
+  assert.equal(methods.length,15);
   assert.doesNotMatch(tool.description,/M1 writeSupported=false|agent\.request\.write is unsupported|Hook, trace and bulk Dump are not exposed/);
   assert.match(tool.description,/controller\.status\/claim\/renew\/release\/recover/);
   assert.match(tool.description,/independent authenticated DATA connection/);

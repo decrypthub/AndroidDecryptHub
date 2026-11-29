@@ -1,6 +1,7 @@
 package com.adh.daemon.device
 
 import com.adh.core.AgentFrame
+import com.adh.core.AgentCaptureSnapshot
 import com.adh.core.AgentEvents
 import com.adh.core.AgentRuntime
 import com.adh.core.AgentControl
@@ -34,7 +35,7 @@ internal class AgentCapabilities(
     private val connector: AgentConnector,
     private val packages: AgentPackageVerifier,
 ) {
-    val methods = setOf("agent.routes", "agent.request.read", "agent.events.read") + AgentControl.METHODS + AgentBulk.READ_METHODS
+    val methods = setOf("agent.routes", "agent.request.read", "agent.events.read", AgentCaptureSnapshot.METHOD) + AgentControl.METHODS + AgentBulk.READ_METHODS
     private val controllers = AgentControllers(::controllerRequest)
     private val bulkSlots = java.util.concurrent.Semaphore(2)
     init { operations.agents = this }
@@ -43,6 +44,7 @@ internal class AgentCapabilities(
         AgentRequests.validate(method, params)
         return when (method) {
             "agent.routes" -> routes(params.getString("package"))
+            AgentCaptureSnapshot.METHOD -> captureSnapshot(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated observation context required"))
             "agent.request.read" -> request(params)
             "agent.events.read" -> request(params, events = true)
             "agent.bulk.authorize" -> controllers.authorizeData(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated base controller context required"))
@@ -201,6 +203,30 @@ internal class AgentCapabilities(
         return metadata().put("routes", routes).put("unavailable", unavailable).put("package", pkg).put("writeSupported", writable).put("readOnly", !writable)
             .put("complete", snapshot.getBoolean("complete") && snapshot.getInt("total") <= AgentRuntime.MAX_ROUTES && unavailable.length() == 0)
             .put("totalProcesses", snapshot.getInt("total"))
+    }
+
+    private fun captureSnapshot(params: JSONObject, principal: DevicePrincipal): JSONObject {
+        val method = AgentCaptureSnapshot.METHOD
+        val target = params.getJSONObject("target"); val actual = verifyProcess(target)
+        principal.authorize(method)
+        try {
+            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+                hello(connection, actual, target.getString("agentInstanceId"))
+                if (connection.hello.optJSONObject("captureSnapshot")?.optString("protocol") != AgentCaptureSnapshot.PROTOCOL)
+                    throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "dedicated capture snapshot is not advertised; no discovery/fallback")
+                verifyProcess(target); principal.authorize(method)
+                val id = UUID.randomUUID().toString()
+                val reply = connection.request(JSONObject().put("t", "cmd").put("id", id).put("op", AgentCaptureSnapshot.OP)
+                    .put("target", JSONObject(target.toString()).apply { remove("deviceId"); remove("bootId") }))
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != AgentCaptureSnapshot.OP || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > 4096)
+                    throw DeviceFault("AGENT_INVALID_REPLY", "capture snapshot reply identity or bound differs")
+                if (reply.getBoolean("ok")) try { AgentCaptureSnapshot.validate(reply.getJSONObject("snapshot")) }
+                catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "capture snapshot schema differs") }
+                verifyProcess(target); principal.authorize(method)
+                return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentCaptureSnapshot.PROTOCOL).put("sampleAgeMs", (System.nanoTime() / 1_000_000L - reply.optJSONObject("snapshot").let { it?.optString("sampledAtUptimeMs")?.toLongOrNull() ?: System.nanoTime() / 1_000_000L }).coerceAtLeast(0)).put("response", reply)
+            }
+        } catch (error: DeviceFault) { throw error }
+        catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "capture observation unavailable; no control, discovery or fallback") }
     }
 
     private fun request(params: JSONObject, events: Boolean = false): JSONObject {

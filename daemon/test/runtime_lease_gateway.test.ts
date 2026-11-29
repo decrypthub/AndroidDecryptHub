@@ -16,7 +16,7 @@ import {executeManaged,getOperations,targetResource} from '../src/operation_host
 
 test('actual controller renewals use one durable metadata slot, skip busy/no-work, and shutdown releases only known exact owners',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'adh-lease-gateway-')),frames:any[]=[],now=Date.now;let offset=0,revision=0;
-  const targets:RuntimeAgentTarget[]=Array.from({length:3},(_,n)=>({deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:String(n+1).repeat(32),package:'com.adh.leasefixture',process:'com.adh.leasefixture:p'+n,pid:101+n,uid:10001,starttimeTicks:String(300+n)}));
+  const targets:RuntimeAgentTarget[]=Array.from({length:3},(_,n)=>({deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:String(n+1).repeat(32),package:'com.adh.leasefixture'+n,process:'com.adh.leasefixture'+n+':p'+n,pid:101+n,uid:10001,starttimeTicks:String(300+n)}));
   const methods={'agent.routes':'read','device.state':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.controller.renew':'write','agent.controller.release':'write','agent.request.write':'write'};
   const versions=new Map<string,number>();let held:(()=>void)|undefined,holdNext=false,unknownEffect=false,unknownRenew=false;
   let stream:Duplex;
@@ -25,7 +25,7 @@ test('actual controller renewals use one durable metadata slot, skip busy/no-wor
     const response=(value:any)=>({target,response:{t:'cmdResult',id:'fixture',ok:true,...value}});
     const emit=(result:any)=>queueMicrotask(()=>stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:f.id,ok:true,result})));
     const fail=()=>queueMicrotask(()=>stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:f.id,ok:false,error:{code:'UNKNOWN_EXECUTION',message:'fixture acknowledgement lost',uncertain:true}})));
-    if(f.method==='agent.routes')emit({routes:targets.map(target=>({target,readOps:['ping'],controller:{protocol:'adh.controller/1',controlledOps:['native_hook']}}))});
+    if(f.method==='agent.routes')emit({routes:targets.filter(target=>target.package===f.params.package).map(target=>({target,readOps:['ping'],controller:{protocol:'adh.controller/1',controlledOps:['native_hook']}}))});
     else if(f.method==='device.state')emit({stateRevision:revision});
     else if(f.method==='agent.controller.status')emit(response({controller:{epoch:'1',controllerVersion:'1',resourceVersion:'0'}}));
     else if(f.method==='agent.controller.claim'){versions.set(target.agentInstanceId,0);emit({state:'succeeded',stateRevision:++revision,result:response({controller:{handle:'a'.repeat(64),epoch:'1',controllerVersion:'1',renewalVersion:'0',expiresInMs:60000}})});}
@@ -47,7 +47,7 @@ test('actual controller renewals use one durable metadata slot, skip busy/no-wor
   let ids:string[]=[];
   Date.now=()=>now()+offset;
   try{
-    const discovered=await refreshRuntimeSessions(targets[0].package,base);ids=discovered.map(s=>s.sessionId);const [first,clean,lostRenew]=ids;
+    const discovered=(await Promise.all(targets.map(t=>refreshRuntimeSessions(t.package,base)))).flat();ids=discovered.map(s=>s.sessionId);const [first,clean,lostRenew]=ids;
     const execute=async(sid:string)=>{const s=getOperations().snapshot(targetResource(sid));return executeManaged({name:'native_hook',mode:'write',session:sid},{session:sid,_operation:{expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch}},{role:'ai',id:'lease-fixture',source:'test'},()=>sendCmd(sid,'native_hook',{action:'add'},15000));};
     assert.equal((await execute(first)).ok,true);const count=getOperations().list().totalOperations,startFrames=frames.length;
     for(let n=0;n<10050;n++)assert.equal(await maintainRuntimeController(first),false);

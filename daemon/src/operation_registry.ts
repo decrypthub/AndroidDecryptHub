@@ -1,8 +1,9 @@
+import {deviceOperationPackage} from './operation_scope.ts';
 import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
 import {sessions} from "./session_store.ts";
 export type Mode = 'read' | 'analysis' | 'write';
-export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; connectionOnly?:boolean; securityOnly?:boolean }
+export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean }
 const readTools = new Set([
   'analysis_guide','process_list','backends','capabilities','dumps_list','runtime_diagnostics','agent_ping',
   'memory_maps','maps_query','memory_read','memory_disasm','memory_search','memory_scan_magic','got_enum',
@@ -24,7 +25,12 @@ const readActions: Record<string, readonly string[]> = {
 };
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
   if(name==='fs_read'&&args.mode==='artifact')return{name,mode:'write',session:args.session};
-  if(name==='capture_controls')return {name,mode:(args.action??'get')==='get'?'read':'write',session:args.session,global:args.action==='save'||!args.session};
+  if(name==='capture_controls'){
+    const mode:Mode=['get','observe'].includes(args.action??'get')?'read':'write';
+    const deviceId=args.deviceId??(args.session?sessions.get(args.session)?.route?.target.deviceId:undefined);
+    if(args.action==='save'&&deviceId)return {name,mode,deviceId,package:args.package};
+    return {name,mode,session:args.session,global:args.action==='save'||!args.session};
+  }
   if(name==='hook_plans'){
     const action=args.action||'list',device=action.startsWith('early-')||action.startsWith('migration-');
     const read=['list','get','validate','preflight','run','observe','early-prepare','early-status','migration-preview'].includes(action);
@@ -33,7 +39,7 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   if(name==='devices'){
     const action=args.action||'list';
     const mode:Mode=['list','discover','info','capabilities'].includes(action)?'read':action==='reconcile'?'analysis':action==='call'?deviceMethodMode(args.method):'write';
-    return {name,mode,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'&&typeof args.params?.id==='string'&&args.params.id.length>0)};
+    return {name,mode,package:action==='call'?deviceOperationPackage(args.method,args.params):undefined,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='pairings.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'&&typeof args.params?.id==='string'&&args.params.id.length>0)};
   }
   if(name!=='operations'&&(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan')){
     const target=args.session?sessions.get(args.session):undefined,r=target?.route;

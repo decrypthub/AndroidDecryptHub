@@ -1,5 +1,6 @@
 #include "java_crypto.h"
 #include "java_crypto_registry.h"
+#include "../capture/capture.h"
 #include "java_lsplant.h"
 #include "../bootstrap/runtime_control.h"
 #include "../runtime/jni.h"
@@ -295,6 +296,20 @@ extern "C" int adh_java_crypto_stop(void) {
     if(retained_hooks&&!adh_javahook_clear_crypto(env))pending++;
     pthread_mutex_unlock(&g_crypto_lock);
     if(attached)adh_jni_detach(attached);return pending;
+}
+
+extern "C" int adh_java_capture_switch_state(struct AdhCaptureSwitchState *out,int *changing) {
+    if(pthread_mutex_trylock(&g_crypto_lock))return 0;
+    auto permit=adh_java_crypto_permit_snapshot();
+    *out={g_registry.running?1:0,adh_java_crypto_permit_valid(&permit),0,0};
+    *changing=g_worker_running?1:0;
+    // These are the registry's last confirmed install/enable receipts. Never query
+    // Java objects, attach a thread or discover a method from this observation.
+    for(const auto&m:g_registry.methods) {
+        if(m.active<0)out->uncertain_families|=m.families;
+        if(out->authorized&&m.active>0)out->active_families|=m.families;
+    }
+    pthread_mutex_unlock(&g_crypto_lock);return 1;
 }
 
 extern "C" void adh_cmd_java_capture(int fd,const char *id,const char *request) {
