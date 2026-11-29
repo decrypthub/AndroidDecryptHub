@@ -46,7 +46,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 ## 正式安装包
 
-在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.0.1.zip` 和 Windows x64 电脑包 `adh-host-v2.0.1-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB、编译后的面板及独立版本的 `adh` CLI；解压运行 `start.cmd`，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。手机首页显示的是在电脑终端执行的 CLI 命令，不再扫描或展示电脑局域网网页地址。
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.1.0.zip` 和 Windows x64 电脑包 `adh-host-v2.1.0-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB、编译后的面板及独立版本的 `adh` CLI；解压运行 `start.cmd`，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。手机首页显示的是在电脑终端执行的 CLI 命令，不再扫描或展示电脑局域网网页地址。
 
 ## 快速开始
 

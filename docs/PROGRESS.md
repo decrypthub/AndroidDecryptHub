@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-29 v2.1.0 正式发布
+
+- 用户明确要求上线已验证的采集观察及设备/APP 控制隔离。版本统一为 2.1.0 / code 35；CLI 独立版本仍为 0.2.1。先推标签、上传并匿名核验版本化资产，再推进 main 更新清单，避免更新入口 404。
+- 交付与升级范围见 `RELEASE_2.1.0.md`；保留原数据、配对身份、人工暂停及 unknown，不恢复旧协议。实际安装、重启与自有沙盒结果在完成验收后补记。
+
 ## 2026-11-29 采集只读观察与设备/APP 控制隔离（main 开发候选）
 
 - 新增专用 `agent.capture.snapshot`，Agent 仅提供有界采集状态，Device 每次核验观察权限及完整进程代际，Host 的 `capture_controls observe` 由 HTTP、CLI、MCP 与面板共用。没有控制租约也可观察；不开放通用 controlledRead，不 discover、不创建采集 worker、不 claim/renew，不扩大 events/bulk 权限。
