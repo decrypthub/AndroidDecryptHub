@@ -379,7 +379,7 @@ agent `.so` 本机已能构建（§1.5），卡住它们的只剩 gradle，
   要点：arm64-only；QBDI/Frida Gadget/eCapture 降级、官方路径只剩 Zygisk；
   全量 syscall 拦截不做；cdex/041 样本驱动不进排期；Web UI 冻结为只读查看器；
   **9 个沙盒耦合命令真删**（2026-10-01 完成，能力改由 `capture_start/capture_stop` + `java_call` + `native_hook` 提供）。
-- **agent TCP 8761 无鉴权的信任模型**：**仍未决**，见 `REQUIREMENTS.md §20.1`。
+- **agent TCP 8761 无鉴权的信任模型**：**已结案**——2026-11-28 current-only 改造中 TCP 8761 命令口整体删除，命令口只存在于本机抽象 UDS，由 Device Daemon 认证拨入，见 `REQUIREMENTS.md §20.1`。
 
 ---
 
