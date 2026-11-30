@@ -195,3 +195,7 @@ M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Run
 - 正常源码启动使用 `daemon/` 的 `npm start`，测试使用 `npm test`；两者先构建同仓 panel。先分别在 `panel/` 与 `daemon/` 执行 `npm ci`。直接 `node src/index.ts` 仅适用于已构建面板或明确的无界面调试，不是 fresh checkout 的完整启动步骤。
 - `daemon/public/` 为忽略的生成目录，不能提交一份旧 HTML 作为启动前提。`panel/build.mjs` 为每次真实构建分配并清理独立的项目内临时目录，避免 Windows 共享 TEMP 的 esbuild 文件锁；发布面板使用临时文件原子替换，失败不覆盖旧成品。
 - 本机原数据根通过私有 `daemon/.env.local` 的 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` 选择，正常启动与 Host watch 共用；外部显式环境变量优先。不在该文件示例或 Git 中加入 operator 凭据。切换运行源码不迁移、清空或改写历史归属。
+
+## 本仓记忆（开工先读）
+
+在本工作区（`X:/Project/github/DecryptHub-all`）开发时，开工前先读仓根 `MEMORY.md`（本机指针，指向工作区记忆仓库 `memory/repos/android/MEMORY.md`）；本仓可复用结论写回该账本，不写进本文件。记忆读写规则见工作区 `.cursor/rules/agent-learning.mdc`。
