@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-30 — LAN 匹配安装物：v2.2.0 本地候选（隔离打包）
+
+- 本次仅交付现有 LAN 实现的匹配包，不重写直连、不改 adh-cli；基线 f64b4c3，真源 main 不变。隔离分支将模块、Manager、Device Daemon、Agent、Host 升为 2.2.0 / code37，保持 Binder24、adh.device/1 lan-open 及现有 Runtime/写保护。正式公开版本仍 v2.1.1，本地 update.json 未上传，不表示远程资源存在。
+- 手机 bundle 已由既有 build_bundle.sh 构建；Manager 原签名与 Daemon signer/collector pin 按原构建链保留。电脑打包器新增 --candidate 标记，修正旧 USB 首连说明，给出 Windows cmd 可直接解析的 LAN run/tasks 命令；CLI 仍复用已核对的 0.2.1 源码构建，不声称 PyPI 0.2.1 已发布。
+- 已观察：Android core/daemon/manager JVM 及夹具 classpath 构建通过；Host LAN/入口/范围/事件/maps/架构 37/37，无 SKIP；Host 类型检查、Panel 构建、打包契约 4/4、Host 打包单测 4/4 通过。CLI 的 8 个嵌入模块与当前源码编译等价，66 个分发文件与旧可信 Host ZIP 清单/原字节一致。先前失败来自缺 SDK 定位与测试 FakeAdb 初始化被 ADH_LAN_ONLY=1 阻止，改环境后通过，原命令和失败输出保留。
+- 包路径/哈希、Host 构建与包内容核验、同输入源码基线/修改/隔离回滚及四角色见 [候选交付说明](RELEASE_2.2.0.md) 的本机交付目录；最终结果以该目录原始证据为准，不以此进度条替代产物。旧正式包保留为成套回退资产，旧协议不满足新首连要求。
+- 本轮不连接手机、不安装/启停/重启设备、不读取用户数据；不自动合并/推主线、不打公开标签、不上传 Release/PyPI 或替换 latest。新候选的实际 LAN → 授权目标非空 maps_query 未验，需另行授权；既有测试机 12 项证据仅作历史复用，不冒称本轮 CLI 调试通过。
+
 ## 2026-11-30 — Manager 连接状态改用用户语言
 
 - 仅替换中英文 connection_listening / connection_not_listening 文案：局域网调试已开启 / 未开启。状态表示手机可供连接，不把端点开放误说成电脑已连接。TLS 保留为实现细节，连接机制、权限与状态判断均不改。

@@ -12,8 +12,8 @@ android {
         applicationId = "com.adh.manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "2.1.1"
+        versionCode = 37
+        versionName = "2.2.0"
     }
 
     buildTypes {
