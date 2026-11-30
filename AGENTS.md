@@ -63,6 +63,15 @@ Loop: **Explore → Plan → Implement → Verify**, then iterate on the result.
 4. Update the affected implementation topic / MAP / machine index and `docs/PROGRESS.md` in the same implementation commit.
 5. ADH uses the main working directory and direct main commits (2026-11-27 user decision); do not create a worktree / PR for routine work. Preserve other uncommitted changes.
 
+## 2026-11-30 最小范围与交付纪律（用户纠正后固定）
+
+- **锁定范围**：先明确本次用户结果、不改的边界和可观察验收；小修改用一句话，不另开长计划。未经明确要求不增加配对、授权平台、兼容层或额外架构。
+- 索引只读命中条目；从最新相关进度接续，复用已完成的结果与脚本，不全文重读历史、不反复重新规划。
+- 先确认用户实际入口、部署版本与原状态；优先只读复现。隔离测试后回到同一路径验收，不能只测空数据或到最后才发现旧暂停位阻挡。保留原数据/暂停/unknown。
+- 验证强度随影响范围，按开发专题的同一张表选择；只为发版、广泛协议/核心执行改动或明确要求跑全量。回滚证据围绕本次差异，复用已有基线，不机械重做无关历史归档。
+- 只修阻断本次结果的问题；其他架构建议记录到现有审查/进度，不夹带实施。验收达成就提交并结束，不把收尾不断扩成新工程。
+- 完成状态分清代码、本机运行、测试机、正式 Release；只报告本次已观察结果与实际阻塞，不说“整个项目彻底收尾”。正常前台入口未尝试前，不因后台启动失败直接要求用户代跑；明确的策略限制仍不得绕过。
+
 ## Scope priority (current)
 
 Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbox `dlopen`). **Module W**: Zygisk (`injector/zygisk`) + device multi-module (`device/` Compose Manager + root Device Daemon). Module X (Android UI automation) is retired and removed: do not restore the Manager AccessibilityService, notification reader, phone_* MCP tools, or device input/power/volume/clipboard bridge. When an AI agent needs to interact with the attached phone, use `adb` directly. Keep the Device surface limited to injection scope, module status, and target app process control. **Frida Gadget is retired from the product surface** (2026-10-20): do not restore the Web/MCP Gadget panel or treat `load_frida_gadget.sh` as an official inject path. Do not block feature verification on real injection — CI stays on 模拟注入.
@@ -78,7 +87,7 @@ Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbo
 `tools/verify_all.sh` 有 **139 个脚本（43 host + 96 device）**（2026-11-29 实测注册表），其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
 
 - **改什么跑什么**：`node tools/verify_pick.mjs`（按 `git status` 的改动反查候选，默认只打印、默认只列 host）。`--device` 才列真机脚本，`--run` 才执行。
-- 纯文档/注释改动：先运行文档索引检查及其负例，再 `cd daemon && npm run typecheck && npm test`；不碰设备验收脚本。
+- 纯文档 / 规则 / 记忆：只运行文档索引检查及其负例；不构建 Panel、不跑 Host 全量、不碰设备。若改动可执行工具或业务代码，再按实际影响追加定向类型/单测；详见 `docs/implementation/DEVELOPMENT.md` 验证范围表。
 - device 只跑命中的那几条；**全量 `verify_all.sh` 只在发版、刷机、或用户明确要求时跑一次**。
 - **已知抖动**（`v72` / `v22_capture` / `v08_xref` / `v01`，picker 会标 ⚠）：同一条最多复跑一次，仍红就记"未定因"，不要耗在它身上。
 - **验收脚本本身也是代码**，断言可能是上一轮 AI 的判断。失败时先读断言在测什么，再判断是产品坏了还是断言过时——两者都要修，但别默认"产品坏了"然后全量重跑。
