@@ -7,7 +7,6 @@ import {Duplex} from 'node:stream';
 import {Devices} from '../src/devices.ts';
 import {AdbDeviceTransport,type AdbConnection} from '../src/transport/adb_device.ts';
 import {LanDeviceTransport} from '../src/transport/lan_device.ts';
-import {DeviceClientIdentity} from '../src/device_client_identity.ts';
 import {DEVICE_PROTOCOL,DeviceRpcClient} from '../src/device_protocol.ts';
 import type {DeviceConnection} from '../src/transport/device_transport.ts';
 const deviceId='00000000-0000-4000-8000-000000000001';
@@ -19,8 +18,7 @@ test('shared connection resolver selects exact authenticated handles and never p
     return{id,transport,serial,port:0,peer:{protocol:DEVICE_PROTOCOL,deviceId,bootId:'00000000-0000-4000-8000-000000000002',daemonInstanceId:'00000000-0000-4000-8000-000000000003',identityFingerprint:'f'.repeat(64),info:{},capabilities:{methods:{}}},rpc,close:async()=>{rpc.close();return{removed:true,confirmed:true};}};
   }
   const usb:AdbConnection={...connection('usb'),transport:'adb',serial:'phoneA'},lan=connection('lan','lan'),data=connection('data','lan'),lanTransport=new LanDeviceTransport();let lanCalls=0;lanTransport.connect=async()=>++lanCalls===1?lan:data;
-  const identity=new DeviceClientIdentity(join(dir,'device-client.json')).ensure();
-  writeFileSync(join(dir,'devices.json'),JSON.stringify({schemaVersion:1,devices:{[deviceId]:{deviceId,identityFingerprint:usb.peer.identityFingerprint,lastPeer:usb.peer,lastSeen:0,pairing:{grantId:'fixture',clientId:identity.clientId,permissions:['read']},lanEndpoint:{address:'127.0.0.1',port:18000}}}}));
+  writeFileSync(join(dir,'devices.json'),JSON.stringify({schemaVersion:1,devices:{[deviceId]:{deviceId,identityFingerprint:usb.peer.identityFingerprint,lastPeer:usb.peer,lastSeen:0,lanEndpoint:{address:'127.0.0.1',port:18000}}}}));
   const devices=new Devices(join(dir,'devices.json'),adapter,()=>{},lanTransport);
   try{
     assert.throws(()=>devices.connectionFor({deviceId}),(e:any)=>e.code==='DEVICE_OFFLINE');

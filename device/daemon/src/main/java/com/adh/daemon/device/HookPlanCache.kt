@@ -31,7 +31,7 @@ internal class HookPlanCache(private val operations:DeviceOperations,private val
             "hooks.migration.rollback"->require(params.getString("migrationId").length==36)
         }
     }
-    @Synchronized fun execute(method:String,params:JSONObject,sourceGrant:String?=null):JSONObject{
+    @Synchronized fun execute(method:String,params:JSONObject):JSONObject{
         val packageName=params.optString("package")
         return when(method){
             "early.prepare"->{val binding=probe.inspect(pkg(packageName));JSONObject().put("binding",binding).put("cacheRevision",revision()).put("phase","post-specialize-before-agent-start").put("supported",binding.optBoolean("earlySupported")).put("maxTtlSeconds",86400)}
@@ -41,7 +41,7 @@ internal class HookPlanCache(private val operations:DeviceOperations,private val
                 val actual=probe.inspect(name);if(!actual.optBoolean("earlySupported"))throw DeviceFault("UNSUPPORTED_AGENT","installed agent lacks early-plan/1 export")
                 if(DeviceRpc.canonical(actual)!=DeviceRpc.canonical(params.getJSONObject("binding")))throw DeviceFault("TARGET_CHANGED","APK/UID/version/signer/agent binding changed")
                 val deployment=UUID.randomUUID().toString();val wire=EarlyPlanWire.encode(plan,actual,deployment,params.getString("digest"),params.getLong("expiresAt"));val candidate=next()
-                candidate.getJSONObject("entries").put(name,JSONObject().put("deploymentId",deployment).put("digest",params.getString("digest")).put("package",name).put("binding",actual).put("expiresAt",params.getLong("expiresAt")).put("offline","keep-until-expiry").put("state","validated-cache").put("sourceGrant",sourceGrant?:JSONObject.NULL).put("wireSha256",DeviceRpc.sha256(wire)).put("wire",Base64.getEncoder().encodeToString(wire)))
+                candidate.getJSONObject("entries").put(name,JSONObject().put("deploymentId",deployment).put("digest",params.getString("digest")).put("package",name).put("binding",actual).put("expiresAt",params.getLong("expiresAt")).put("offline","keep-until-expiry").put("state","validated-cache").put("wireSha256",DeviceRpc.sha256(wire)).put("wire",Base64.getEncoder().encodeToString(wire)))
                 commit(candidate);execute("early.status",JSONObject().put("package",name)).put("ok",true)
             }
             "early.revoke"->{validate(method,params);val old=state.getJSONObject("entries").optJSONObject(packageName)?:throw DeviceFault("EARLY_NOT_FOUND","no cache for package");if(old.getString("deploymentId")!=params.getString("deploymentId"))throw DeviceFault("TARGET_CHANGED","another deployment replaced this cache");val candidate=next();candidate.getJSONObject("entries").getJSONObject(packageName).put("state","revoked").put("revokedAt",System.currentTimeMillis());commit(candidate);JSONObject().put("ok",true).put("cacheRevision",revision()).put("existingProcessesUnaffected",true)}
@@ -67,7 +67,6 @@ internal class HookPlanCache(private val operations:DeviceOperations,private val
     @Synchronized fun forProcess(packageName:String,uid:Int):ByteArray?{
         if(unavailable)return null;val entry=state.getJSONObject("entries").optJSONObject(packageName)?:return null
         if(entry.optString("state")!="validated-cache"||entry.getLong("expiresAt")<=System.currentTimeMillis()/1000)return null
-        val grant=entry.optString("sourceGrant").takeIf{it.isNotEmpty()&&it!="null"};if(grant!=null&&runCatching{operations.network?.pairings?.authorize(grant,"early.stage")?:throw DeviceFault("AUTH_REVOKED","authorization unavailable")}.isFailure)return null
         val scopeDoc=scope.snapshot().getJSONObject("document");if(scopeDoc.optJSONObject("hookPlans")?.optJSONObject(packageName)?.optString("authority")!="host-plans/1"||(0 until scopeDoc.getJSONArray("packages").length()).none{scopeDoc.getJSONArray("packages").getString(it)==packageName})return null
         val actual=probe.inspect(packageName);if(actual.getInt("uid")!=uid||DeviceRpc.canonical(actual)!=DeviceRpc.canonical(entry.getJSONObject("binding")))return null
         val wire=Base64.getDecoder().decode(entry.getString("wire"));if(DeviceRpc.sha256(wire)!=entry.getString("wireSha256"))return null;return wire

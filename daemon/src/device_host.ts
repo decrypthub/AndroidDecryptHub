@@ -14,10 +14,9 @@ export async function deviceAction(a:any){
     case 'discover':return {ok:true,...await service.discover(a.transport)};
     case 'connect':{
       if(a.transport==='lan')return service.connectLan(a.deviceId,a.address,a.port);
-      if(a.transport&&a.transport!=='adb')return deviceFail('UNSUPPORTED_TRANSPORT','only adb and paired LAN are implemented');
+      if(a.transport&&a.transport!=='adb')return deviceFail('UNSUPPORTED_TRANSPORT','only adb and explicit LAN are implemented');
       return service.connect(String(a.serial||''),a.transportId,a.expectedDeviceId,a.usbMode);
     }
-    case 'pair':return service.pair(a);
     case 'reconcile':{
       const engine=getOperations(),ids=a.operationIds;
       if(!Array.isArray(ids)||ids.length<1||ids.length>100||new Set(ids).size!==ids.length)return deviceFail('INVALID_ARGUMENT','select 1..100 distinct Host mutation ids');

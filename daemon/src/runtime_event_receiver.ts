@@ -1,6 +1,7 @@
 import type {RuntimeAgentTarget} from './device_protocol.ts';
 import {DeviceError} from './device_protocol.ts';
 import {RuntimeEventStore,type RuntimeEvent,type RuntimeEventPage} from './runtime_event_store.ts';
+import {detached} from './execution_context.ts';
 
 export interface RuntimeReceiverHealth {state:'idle'|'reading'|'committed'|'backpressure'|'failed'|'closed';cursor:string;inserted:number;queuedBytes:number;gaps:number;error?:string;code?:string}
 export class RuntimeEventReceiver<T extends {id:number}> {
@@ -41,7 +42,10 @@ export class RuntimeEventReceiver<T extends {id:number}> {
   start(){
     if(this.timer||this.closed)return;
     const tick=async()=>{this.timer=undefined;if(this.closed)return;await this.poll().catch(()=>{});if(!this.closed){this.timer=setTimeout(tick,this.idleMs);this.timer.unref();}};
-    this.timer=setTimeout(tick,0);this.timer.unref();
+    // The durable read-only receiver outlives the discovery/apply operation that created it.
+    // Keep its explicit target/connection guards, not that already-settled write deadline.
+    // Foreground poll() still retains the caller's execution fence.
+    this.timer=detached(()=>setTimeout(tick,0));this.timer.unref();
   }
   close(){this.closed=true;if(this.timer)clearTimeout(this.timer);this.timer=undefined;this.health.state='closed';}
 }

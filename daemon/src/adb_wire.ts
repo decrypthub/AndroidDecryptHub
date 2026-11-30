@@ -55,6 +55,7 @@ async function readStatus(sock: net.Socket, what: string): Promise<void> {
 }
 
 function connectServer(timeout: number): Promise<net.Socket> {
+  if(process.env.ADH_LAN_ONLY==='1')return Promise.reject(new AdbWireError('ADB_DISABLED: this Host is explicitly LAN-only'));
   return new Promise((resolve, reject) => {
     const sock = net.connect({ host: ADB_ADDR, port: ADB_PORT });
     sock.setNoDelay(true);
@@ -144,6 +145,7 @@ let devicesInflight: Promise<string> | null = null;
 
 /** 设备花名册推送流 —— host:track-devices，server 主动推变更，零轮询。 */
 export function adbTrackDevices(onRoster: (raw: string) => void, onError?: (e: Error) => void, useLong = true): { close: () => void } {
+  if(process.env.ADH_LAN_ONLY==='1')return {close(){}};
   let sock: net.Socket | null = null; let closed = false; let buf = Buffer.alloc(0);
   let longOk = useLong;
   const open = async () => {

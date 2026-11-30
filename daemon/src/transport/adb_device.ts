@@ -42,8 +42,9 @@ export class AdbDeviceTransport {
   constructor(run:AdbRunner=realAdbRunner,dial:(port:number)=>Promise<net.Socket>=port=>new Promise((resolve,reject)=>{
     const socket=net.connect({host:'127.0.0.1',port});const timer=setTimeout(()=>socket.destroy(new Error('connect timeout')),5000);socket.once('connect',()=>{clearTimeout(timer);resolve(socket);});socket.once('error',error=>{clearTimeout(timer);reject(error);});
   }),stdio:AdbStdio=realAdbStdio){this.run=run;this.dial=dial;this.stdio=stdio;}
-  async discover(){checkpoint();return parseAdbDevices(await this.run(['devices','-l']));}
+  async discover(){checkpoint();if(process.env.ADH_LAN_ONLY==='1')return [];return parseAdbDevices(await this.run(['devices','-l']));}
   async connect(serial:string,transportId?:string,onClose:()=>void=()=>{},usbMode:'forward'|'stdio'='forward'):Promise<AdbConnection>{
+    if(process.env.ADH_LAN_ONLY==='1')deviceFail('ADB_DISABLED','this Host is explicitly LAN-only; select native LAN pairing/connect');
     if(!['forward','stdio'].includes(usbMode))deviceFail('UNSUPPORTED_TRANSPORT','choose an explicit USB mode');
     const devices=await this.discover(),matches=devices.filter(d=>d.serial===serial&&(!transportId||d.transportId===transportId));
     if(matches.length!==1)deviceFail('DEVICE_AMBIGUOUS','select one exact serial/transportId from discovery');const selected=matches[0];

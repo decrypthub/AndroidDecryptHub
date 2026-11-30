@@ -1,70 +1,62 @@
-# 连接：实际链路、地址与纯 LAN 要求
+# 连接：手机开启局域网后，电脑 IP＋端口直连
 
-> 状态：当前实现 + 明确缺口；2026-11-30 对照源码。入口：[文档索引](../INDEX.md)。
+> 当前 main 实现，2026-11-30 用户明确裁定：**不做电脑配对、配对码、电脑审批，也不要求 USB/ADB。** 配套 Host 和 Binder 24 的 Manager/Device Daemon 必须一起更新；公开 v2.1.1 的旧配对协议不保留兼容入口。当前源码/测试机更新不等于已发布新 GitHub Release。
 
-## 1. 两条连接不是同一件事
+## 1. 正常连接只有这些步骤
 
-```text
-AI / adh CLI / 浏览器 ── HTTP / MCP / WS ── 电脑 Host :8088
-                                                │
-                   ADB bootstrap + forward 或已配对 LAN TLS
-                                                │
-                                       手机 Device Daemon :8762（LAN 显式开启）
-                                                │ 本机抽象 UDS
-                                       目标 APP 的 libadh_agent.so
+1. 手机本地安装模块及配套 Manager，在可互通的可信局域网开启 **局域网调试**。第一次开启确认的是网络开放风险，不是批准某台电脑。默认关闭。
+2. 手机显示实际网卡 IPv4、端口和接口；例如 `192.168.1.217:8762`。`0.0.0.0` 只是绑定地址，不是电脑要连接的地址。
+3. 电脑启动配套 Host，再用已发布的 `adh` CLI：
+
+```bash
+adh connect 127.0.0.1:8088
+adh run devices --arguments '{"action":"connect","transport":"lan","address":"192.168.1.217","port":8762}' --json
+adh tasks get OPERATION_ID --include-result --json
 ```
 
-| 地址 | 含义 | 不能当成什么 |
+不传 deviceId、电脑公钥、密码或授权码。CLI queued/running 只是排队，查询原操作至 `state=succeeded` 并返回 LAN connectionId 才代表连接完成。手机可复制同样的电脑连接命令；不把 CLI 的 `--endpoint` 指向手机。
+
+4. 关闭手机开关会停止监听并关闭已有控制/数据连接；再次开启后电脑显式重连。连接恢复不重放旧业务操作、不接管 APP controller。
+
+USB 仍是可选安装/转发适配器，不是 LAN 的前置步骤，也不是失败后的降级路径。纯 LAN Host 可设 `ADH_LAN_ONLY=1`，同时禁止 ADB watcher、ADB server TCP 拨号和 ADB adapter；只卸掉 adb.exe 不是充分证明，因为 Host 的 ADB 实现直接连 server socket。
+
+## 2. 地址和调用链
+
+```text
+浏览器 / AI / adh CLI ── HTTP/MCP/WS ── 电脑 Host :8088
+                                           │ numeric IP＋port / TLS
+                                    手机 Device Daemon :8762（用户开启）
+                                           │ 本机 root 核验的 UDS
+                                    APP 内 libadh_agent.so
+```
+
+首页 [CliConnectionInfo](../../device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt) 显示电脑 CLI 连接地址；手机无线 IP 仅在连接页显示。监听失败、未取得 IPv4、网络不可达各自显示真实错误；不静默改网络或依赖无线 ADB。
+
+## 3. 信任边界：开放调试，不伪装成强鉴权
+
+- **开启后，任何能访问该端口的设备都可以调试手机。** 没有按电脑分权限或撤销某台电脑；关闭开关是网络入口的关闭方式。只在可信网络开启，不直接暴露公网。
+- TLS 保留用于传输加密。首次 IP＋端口接触直接学习安装身份，不是独立证明对端可信，不能宣传防首次中间人攻击。已有明确 deviceId 重连与独立 bulk 连接保留安装身份/boot/daemon/APP 完整代际核对，防止把旧句柄用于另一目标。
+- Host 内随机 `lanOwner` 是公开的连接关联标签，不是密码、公钥身份或电脑授权；Device 的每条流仍有独立 sessionId，供 controller/数据票据隔离使用。新 Host 不生成 `device-client.json`。
+- USB 的本机 token/kernel UID、Manager Binder 的 UID/包名/签名核验和 Agent 的 root 本地 UDS 核验保留：这些是本机进程边界，不是新增电脑审批。
+- 旧 `pairings.json`、旧 Host key 和历史操作保留为原数据，**新代码不加载或使用其授权**，不做迁移/兼容重试。新能力目录没有 `pairings.*`，工具没有 `pair`/`pair_lan`。
+
+## 4. 写入保护仍然存在
+
+[状态和操作专题](STATE_AND_OPERATIONS.md) 的 Host 操作版本、设备/APP 锁范围、Device CAS/目标代际/执行预算/账本预留、Agent 最终资源位置的 controller 围栏不变。
+
+读取采集快照不需要 controller。不同设备/APP 不误锁；同一目标的冲突写仍需协调。监听代际在每次派发及 Device 写入持锁位置检查，防关闭后的排队连接继续获得访问。已开始的效果不能因断连就宣布取消。
+
+断线或 ACK 丢失产生的 `unknown` 保留原 operationId，只查原回执，不自动重发、不凭状态一致判成功。显式恢复仍保留原人工确认与版本条件。正常直连不需要操作员凭据；危险写入走现有 Host 操作层。
+
+## 5. 实现和验证入口
+
+| 职责 | 源码 | 检查 |
 |---|---|---|
-| `adh connect 127.0.0.1:8088` | CLI 与同一台电脑的 Host 连接；远程 CLI 应填其可达 Host 地址 | 不是手机 LAN RPC 地址 |
-| `PHONE_IP:8762` | Host 访问手机的原生 LAN TLS 端点，端口以实际配置为准 | 不是浏览器 / CLI 的 Host 地址 |
-| `0.0.0.0` | 手机监听配置的通配绑定地址 | 不是可复制给电脑使用的手机 IP |
+| 手机开关/监听/关闭所有流 | [DeviceNetwork](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceNetwork.kt) | [DeviceNetworkTest](../../device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt) |
+| 无配对 hello、原写入口 | [DeviceRpcSession](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceRpcSession.kt) · [DevicePrincipal](../../device/daemon/src/main/java/com/adh/daemon/device/DevicePrincipal.kt) | [DevicePrincipalTest](../../device/daemon/src/test/java/com/adh/daemon/device/DevicePrincipalTest.kt) |
+| IP/port 首连、独立数据连接 | [Devices.connectLan](../../daemon/src/devices.ts) · [LanDeviceTransport](../../daemon/src/transport/lan_device.ts) | [device_lan](../../daemon/test/device_lan.test.ts) · [公开入口](../../daemon/test/device_lan_entrypoints.test.ts) |
+| 手机实际端点/复制命令 | [ConnectionScreen](../../device/manager/src/main/java/com/adh/manager/ui/connection/ConnectionScreen.kt) · [LanConnectionCommand](../../device/manager/src/main/java/com/adh/manager/data/LanConnectionCommand.kt) | [命令测试](../../device/manager/src/test/java/com/adh/manager/data/LanConnectionCommandTest.kt) |
 
-Manager 的 CLI 提示由 [CliConnectionInfo](../../device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt) 生成。
-用户需要的“电脑 CLI 连接地址”和“手机无线接入地址”应在不同语境清楚展示，不能互相替换。
+定向测试覆盖全新 Host、无电脑 key/登记文件、关闭后的控制与 DATA 断开、错设备/明文端口、旧 API 不存在、丢 ACK 后 unknown 不重放、CAS 和无效 controller handle 拒绝。后台只读 [RuntimeEventReceiver.start](../../daemon/src/runtime_event_receiver.ts) 保留上一轮修复：不继承已完成父操作期限，前台/写入围栏不放开。
 
-## 2. 当前代码怎么连
-
-| 步骤 / 所有者 | 实现入口 | 关键行为 |
-|---|---|---|
-| Host 设备连接与登记 | [Devices](../../daemon/src/devices.ts)：`connectLan`、`pair` | `connectLan` 先要求本机已有 pairing；`pair` 只接受 `transport === 'adb'` |
-| 手机 LAN 监听 | [DeviceNetwork](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceNetwork.kt) | 默认关闭；显式配置数值绑定地址/端口，持久化 `lan.json`；开启失败保留旧配置 |
-| LAN 信任与 RPC | [lan_device](../../daemon/src/transport/lan_device.ts) · [DeviceRpcSession](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceRpcSession.kt) | 固定 Device 身份 / TLS、公钥挑战、grant 权限和撤销；每次请求继续校验 |
-| 手机连接页 | [ConnectionScreen](../../device/manager/src/main/java/com/adh/manager/ui/connection/ConnectionScreen.kt) | 配置监听、查看状态/授权、撤销；不是完整的首次无线配对向导 |
-| 手机 UI 受信调用 | [RootScopeBinder](../../device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt) | 现有连接状态 / LAN 配置 / 撤销 Binder；没有首次 Host 授权确认入口 |
-
-代码的 `TRUSTED_USB_REQUIRED` 实际检查 **ADB 传输**，不是“是否插着实体 USB 线”。
-已建立的无线 ADB 也不是原生无 ADB 首次配对。不要用这条旁路声称新用户纯 LAN 入门已完成。
-
-Device 和 Agent 当前业务能力走认证 Device/Runtime；Agent 仅监听本地 UDS，**无旧 TCP 回拨 / 自动 reverse 降级**。
-不要根据旧 P4“未迁移”矩阵判断当前能力；以 [能力迁移表](../capability-platform/MIGRATION.md) 和 `DeviceOperations.capabilities()` 为准。
-
-## 3. 用户硬要求与未完成项
-
-**要求：首次、后续、重启后的正常连接都可以纯局域网完成；USB / ADB 只能是可选适配器，不是首次授权前置。**
-
-当前阻塞明确在首次信任建立：新 Host 无 pairing 时 `connectLan` 拒绝，`pair` 又要求 ADB。
-Manager 尚无新 Host 的受控授权申请/批准流程，也没有可直接使用的无线端点发现/展示闭环。
-因此本项标记 **gap**；这轮仅建文档库，未改协议、未更改手机网络设置、未宣称真无线验收通过。
-
-后续实现的边界（要求，不是已实现协议）：
-
-- 手机上显式开启无线接入，展示实际可达地址和监听失败原因；不把通配绑定地址当 IP。
-- 通过手机本地明确确认等方式建立新 Host 信任；若采用短时配对码 / 二维码，需单独设计其过期、尝试预算、绑定与取消语义。
-- 继续固定 Device 身份、加密链路、逐请求权限/完整目标代际、撤销和必要写入围栏；不以“免 USB”为由开放匿名写入。
-- 只读观察不要求控制权；控制锁只影响对应设备 / APP；`unknown` 不自动重放。
-- 不新增旧协议兼容层，不默认扩大监听或自动发现、认领控制权。
-
-## 4. 实现后必须补的验收
-
-| 用例 | 可观察通过条件 |
-|---|---|
-| 新 Host / 新配对身份，禁用所有 ADB 调用 | 手机与电脑同 LAN，从首次授权到查询、观察、自有沙盒 Hook / bulk / 产物读取全链路完成 |
-| 手机 / Host 重启，地址变化 | 同一受信身份可重新连接；失败明确显示原因，不静默走 ADB |
-| 拒绝 / 过期 / 错误配对 / 撤销 | 未批准的 Host 不能读写；撤销立即作用于已有连接 |
-| 两个 Host 访问不同 APP / 同一 APP | 不同目标不误锁；同目标写入仍受保护；观察不抢控制权 |
-| 旧写 ACK 丢失、断线再连 | 读旧 `operationId`；找不到记录或状态吻合均不重放、不伪造结果 |
-
-现有检查：`device_lan.test.ts`、`device_lan_entrypoints.test.ts`、`DeviceNetworkTest.kt`。
-它们验证当前连接/权限行为，**不代表上表尚未实现的首次纯 LAN 流程通过**。
-历史设计：[P4_LAN_AUTH](../P4_LAN_AUTH.md)；原生 TLS 夹具与真机无线验收必须分开记录。
+真机证据与原版/修改版/回滚结果见 [进度](../PROGRESS.md)。范围是专用 PGP110/API35、自有正常沙盒的实际 Wi-Fi；ADB 只用于 QA 安装/手机本地操作，Host 的连接和业务 RPC 均为原生无线，并有拒绝型 ADB socket 计数。Agent.so 未改变；不把普通自带 Agent 沙盒冒充新全局 Zygisk 注入发布验收。IPv6-only 和其他 ROM 未做真机承诺。

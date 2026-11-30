@@ -1,3 +1,4 @@
+import {executionContext,checkpoint,OperationError} from '../src/execution_context.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -104,5 +105,19 @@ test('receiver pause quiesces the current page and preserves unread journal reco
   release();await pending;assert.equal(f.store.cursor(target),'2');assert.equal(reads,1);
   assert.equal(await receiver.poll(),null);assert.equal(reads,1);assert.equal(f.store.cursor(target),'2');
   receiver.resume();await receiver.poll();assert.equal(reads,2);assert.equal(f.store.cursor(target),'4');
+ }finally{receiver.close();f.close();}
+});
+
+
+test('background journal reads outlive a completed operation while foreground polls retain its deadline fence',async()=>{
+ const f=fixture();let ended=false,backgroundReads=0;
+ const context={operationId:'completed-discovery',checkpoint(){if(ended)throw new OperationError('DEADLINE_EXCEEDED','settled discovery');},dispatched(){throw Error('no control effect allowed');},acknowledged(){throw Error('no control acknowledgement allowed');}};
+ const receiver=new RuntimeEventReceiver({target,store:f.store,read:async after=>{checkpoint();assert.equal(executionContext.getStore(),undefined);backgroundReads++;return{target,response:page(after,(BigInt(after)+2n).toString())};},project,publish(){}});
+ try{
+  executionContext.run(context,()=>receiver.start());ended=true;
+  for(let i=0;i<200&&!backgroundReads;i++)await new Promise(r=>setTimeout(r,10));
+  receiver.close();assert.ok(backgroundReads>0,'background receiver inherited a completed request context');assert.ok(BigInt(f.store.cursor(target))>=2n);
+  const foreground=new RuntimeEventReceiver({target,store:f.store,read:async after=>{checkpoint();return{target,response:page(after,(BigInt(after)+2n).toString())};},project,publish(){}});
+  await assert.rejects(executionContext.run(context,()=>foreground.poll()),(e:any)=>e.code==='DEADLINE_EXCEEDED');foreground.close();
  }finally{receiver.close();f.close();}
 });

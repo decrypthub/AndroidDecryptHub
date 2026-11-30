@@ -1,10 +1,12 @@
 # ADH 功能状态（2026-10-24 更新：通用原生分析与证据核验；各轮实测范围见 §2）
 
+> 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
+
 ## 当前正式发布：v2.1.1（2026-11-30 验收记录）
 
 当前发布、升级顺序与边界以 [v2.1.1 说明](RELEASE_2.1.1.md) 及 PROGRESS.md 的发布验收记录为准。采集状态已拆出认证但不要求 controller 的专用快照；控制锁按设备/APP 归属，保留同 APP、整机及 unknown 写入围栏。模块与 Windows x64 Host 已发布，专用 API35/arm64 测试机已走 SukiSU Ultra 在线更新、重启及自有沙盒真实注入；不能将这些范围推广为所有 ROM/Provider/Root 管理器都通过。下方带旧日期的状态是历史验收快照。详见 [只读观察与精确控制域](CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)。
 
-文档入口：[INDEX](INDEX.md)。纯 LAN 首次接入无 USB/ADB 是新增硬要求，当前仍为[明确缺口](implementation/CONNECTIONS.md)，本页旧 LAN 夹具通过不能当作该需求通过。
+文档入口：[INDEX](INDEX.md)。**主仓新增（未进入新正式 Release）**：手机一次性码的纯 LAN 首次配对、Binder23 配套 Manager/Daemon 与后台 bulk 生命周期补修；全新 Host、自有沙盒 12 项 JCA、重连、撤销及物理 APK 回滚已实测，见[连接专题](implementation/CONNECTIONS.md)。不把公开 v2.1.1 或旧 LAN 夹具当成新增功能已发布。
 
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
 

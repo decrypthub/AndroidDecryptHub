@@ -19,5 +19,4 @@ interface IAdhScopeService {
     String patchScopePackagesJson(String packagesJson, String scopeRevision, long stateRevision);
     String getConnectionStateJson();
     String configureLanJson(boolean enabled, String address, int port, long stateRevision);
-    String revokePairingJson(String grantId, long stateRevision);
 }

@@ -11,20 +11,17 @@ import javax.net.ssl.SSLSocket
 
 /** Opt-in TLS transport. All device methods still dispatch through the same DeviceOperations. */
 internal class DeviceNetwork(private val operations: DeviceOperations, private val files: DeviceFiles, private val allowEphemeral: Boolean = false) : AutoCloseable {
-    val pairings = DevicePairings(files)
     private val configFile = File(files.directory, "lan.json")
     private var config = JSONObject().put("schemaVersion", 1).put("enabled", false).put("address", "0.0.0.0").put("port", 8762)
     private val tls by lazy { DeviceTls.context(operations.identity, files) }
-    private class Listener(val socket: SSLServerSocket, val clients: java.util.concurrent.ConcurrentHashMap<SSLSocket, String>)
-    private var listener: Listener? = null
+    private class Listener(val socket: SSLServerSocket, val clients: java.util.concurrent.ConcurrentHashMap<SSLSocket, Boolean>)
+    @Volatile private var listener: Listener? = null
     private var startupError: String? = null
     private val workers = ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4))
-    private val allClients = java.util.concurrent.ConcurrentHashMap<SSLSocket, String>()
-    val methods = setOf("lan.status", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke")
+    val methods = setOf("lan.status", "lan.configure")
     init {
         operations.network = this
         if (configFile.exists()) { check(configFile.length() <= 4096); config = JSONObject(configFile.readText()); check(config.getInt("schemaVersion") == 1); validateConfig(config) }
-        pairings.revoked = { grant -> allClients.entries.filter { it.value == grant }.forEach { runCatching { it.key.close() } } }
         if (config.getBoolean("enabled")) try { listener = open(config); accept(checkNotNull(listener)) } catch (_: Exception) { startupError = "LAN_START_FAILED" }
     }
     private fun validateConfig(value: JSONObject) {
@@ -37,18 +34,13 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
     fun validate(method: String, params: JSONObject) {
         when (method) {
             "lan.configure" -> try { validateConfig(params) } catch (_: Exception) { throw DeviceFault("INVALID_ARGUMENT", "explicit enabled, numeric bind address and port required") }
-            "pairings.grant" -> pairings.validateGrant(params)
-            "pairings.revoke" -> if (!Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}").matches(params.optString("grantId"))) throw DeviceFault("INVALID_ARGUMENT", "explicit grantId required")
         }
     }
     @Synchronized fun execute(method: String, params: JSONObject): JSONObject = when (method) {
         "lan.status" -> JSONObject().put("configured", JSONObject(config.toString())).put("listening", listener != null)
             .put("port", listener?.socket?.localPort ?: JSONObject.NULL).put("startupError", startupError ?: JSONObject.NULL)
-            .put("tls", "TLSv1.2+").put("identityFingerprint", operations.identity.fingerprint).put("pairing", "trusted USB enrollment; client RSA challenge proof")
+            .put("tls", "TLSv1.2+").put("identityFingerprint", operations.identity.fingerprint).put("access", "open-lan; no client authentication").put("endpoints", endpoints())
         "lan.configure" -> configure(params)
-        "pairings.list" -> pairings.list()
-        "pairings.grant" -> pairings.grant(params)
-        "pairings.revoke" -> pairings.revoke(params)
         else -> throw DeviceFault("UNSUPPORTED_METHOD", "network capability unsupported")
     }
     private fun configure(params: JSONObject): JSONObject {
@@ -60,6 +52,16 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
         val previous = listener; listener = prepared; config = candidate; startupError = null
         previous?.let { stop(it) }; prepared?.let { accept(it) }
         return execute("lan.status", JSONObject()).put("ok", true)
+    }
+    private fun endpoints(): org.json.JSONArray {
+        val port = listener?.socket?.localPort ?: return org.json.JSONArray()
+        val bind = config.getString("address")
+        return org.json.JSONArray(runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }.flatMap { nic ->
+                nic.inetAddresses.toList().filter { it is java.net.Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress && (bind == "0.0.0.0" || bind == "::" || bind == it.hostAddress) }
+                    .map { JSONObject().put("address", it.hostAddress).put("port", port).put("interface", nic.name) }
+            }
+        }.getOrDefault(emptyList()))
     }
     private fun open(value: JSONObject): Listener {
         val socket = tls.serverSocketFactory.createServerSocket() as SSLServerSocket
@@ -75,16 +77,16 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
         Thread({
             while (!current.socket.isClosed) {
                 val client = try { current.socket.accept() as SSLSocket } catch (_: Exception) { break }
-                current.clients[client] = ""; allClients[client] = ""
+                current.clients[client] = true
                 try { workers.execute {
                     try {
                         client.soTimeout = 5000; client.startHandshake()
-                        DeviceRpcSession(operations).serve(client.inputStream, client.outputStream, pairings, { grant ->
-                            current.clients[client] = grant; allClients[client] = grant; client.soTimeout = 30_000
-                        })
+                        DeviceRpcSession(operations).serve(client.inputStream, client.outputStream, lan = true, lanGuard = {
+                            if (listener !== current || current.socket.isClosed) throw DeviceFault("LAN_DISABLED", "LAN listener is no longer current")
+                        }) { client.soTimeout = 30_000 }
                     } catch (_: Exception) { /* broken/TLS/auth streams close; no replay */ }
-                    finally { current.clients.remove(client); allClients.remove(client); runCatching { client.close() } }
-                } } catch (_: java.util.concurrent.RejectedExecutionException) { current.clients.remove(client); allClients.remove(client); client.close() }
+                    finally { current.clients.remove(client); runCatching { client.close() } }
+                } } catch (_: java.util.concurrent.RejectedExecutionException) { current.clients.remove(client); client.close() }
             }
         }, "adh-device-tls").apply { isDaemon = true; start() }
     }

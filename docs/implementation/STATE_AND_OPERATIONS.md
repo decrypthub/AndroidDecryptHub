@@ -1,6 +1,6 @@
 # 状态、控制与操作结果：跨层实现导航
 
-> 当前实现；2026-11-30 核对。入口：[文档索引](../INDEX.md)。协议详见 [能力契约](../capability-platform/CONTRACT.md)。
+> 当前实现；2026-11-30 核对。入口：[文档索引](../INDEX.md)。线协议见 [协议现状](../../proto/PROTOCOL.md)，业务契约以当前三方源码与能力目录为准；旧 M1 CONTRACT 是历史冻结。
 
 ## 1. 观察和写入分路
 
@@ -44,6 +44,8 @@ Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混
 - APP 重启即使复用 PID，也必须区分 `uid/starttimeTicks/agentInstanceId/boot`；旧快照不冒充新进程。
 - Device 账本当前预算 **8 MiB / 1024 条 / 每条结果 32 KiB**；派发前预留回执空间，容量不足先拒绝。
   不自动删除历史记录来腾空间。容量边界、序列化和实际效果见 `DeviceLedgerCapacityTest.kt`。
+
+后台 bulk/事件定时器不继承创建它的已完成操作上下文；仅这一只读生命周期使用 `detached`。固定 target/connection 与授权检查继续执行，前台 `poll()` 与 Runtime 写入围栏不放开。测试见 `runtime_event_store.test.ts`。
 
 ## 4. 定向检查
 

@@ -21,7 +21,6 @@ interface DaemonClient {
     fun rebootDevice(): Boolean
     val connectionStateJson: String get() = ""
     fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String = ""
-    fun revokePairing(grantId: String, stateRevision: Long): String = ""
     val scopeSnapshotJson:String get()=""
     fun patchScopePackages(packagesJson:String,scopeRevision:String,stateRevision:Long):String = ""
     fun hookPlanState(packageName:String):String = ""
@@ -59,10 +58,6 @@ class DaemonScopeRepository(
     override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): Result<Unit> = runCatching {
         val client = requireClient()
         check(org.json.JSONObject(client.configureLan(enabled, address, port, stateRevision)).getString("state") == "succeeded") { "connection write unconfirmed; refresh actual state, do not retry old intent" }
-    }
-    override fun revokePairing(grantId: String, stateRevision: Long): Result<Unit> = runCatching {
-        val client = requireClient()
-        check(org.json.JSONObject(client.revokePairing(grantId, stateRevision)).getString("state") == "succeeded") { "revocation unconfirmed; refresh actual state" }
     }
 
     override fun listApplications(): List<InstalledApp> {

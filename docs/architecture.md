@@ -5,7 +5,8 @@
 > 2026-11-28 起为 current-only 架构：Agent TCP/POP、`ADH_LEGACY_DEVICE_COMPAT`、旧独立工作台已删除，
 > 不存在 Host 侧 Agent TCP 监听，也没有 adb reverse 业务通道（ADB 仅作 USB bootstrap/install/forward 适配器）。
 
-> 导航：[文档库](INDEX.md) · [连接与纯 LAN 首次接入缺口](implementation/CONNECTIONS.md) · [状态/控制链](implementation/STATE_AND_OPERATIONS.md)。改动架构后同步本页、对应 MAP 和实现索引。
+> 2026-11-30 用户裁定：手机局域网开关开启后 IP＋端口直连；无配对码/电脑审批/ADB。Binder24 成对更新，TLS 保留加密而非首次信任证明，写入保护与 unknown 不重放保留。
+> 导航：[文档库](INDEX.md) · [连接与纯 LAN 直连](implementation/CONNECTIONS.md) · [状态/控制链](implementation/STATE_AND_OPERATIONS.md)。改动架构后同步本页、对应 MAP 和实现索引。
 
 ## Layers (red line honored)
 
@@ -18,7 +19,7 @@ Device Daemon (phone, root)   device/:daemon      authenticates peer, owns Agent
                               │                   files, runtime diagnostics, rootWatch, hook-plan cache
                               ▼
 Host ADH Daemon (PC)          daemon/ (adhd)      analysis · storage · HTTP · WS · MCP · orchestration
-                              │  Device RPC over USB / paired LAN (TLS, explicit grants)
+                              │  Device RPC over USB / explicit open LAN (TLS, phone opt-in)
 Browser / AI client           panel/ + adh CLI    observe · search · drive
 ```
 
@@ -33,7 +34,7 @@ Browser / AI client           panel/ + adh CLI    observe · search · drive
   runtime diagnostics (read-only `/proc`), fixed SHA-pinned rootWatch collector, early/hook-plan cache.
   Not an analysis service.
 - **Host ADH Daemon** (`daemon/`, npm `adhd`, Node 24 + TypeScript, no build step):
-  runtime gateway/discovery/commands/event pipeline, device bridge (USB + paired LAN TLS),
+  runtime gateway/discovery/commands/event pipeline, device bridge (USB + opt-in direct LAN TLS),
   agent registry, capture store (RAM + SQLite + JSONL), dex parser/indexer, ELF analysis,
   dump storage, REST+WS on `8088` (**binds `0.0.0.0`**; operator writes gated by `x-adh-operator-key`),
   MCP server (POST-only JSON-RPC). Console: `http://<host>:8088/<package>`.

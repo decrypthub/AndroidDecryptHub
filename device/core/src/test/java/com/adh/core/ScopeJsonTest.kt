@@ -137,7 +137,7 @@ class ScopeJsonTest {
         assertFalse(apps[0].system)
         assertEquals("com.android.settings", apps[1].packageName)
         assertTrue(apps[1].system)
-        assertEquals(22, AdhProtocol.VERSION)
+        assertEquals(24, AdhProtocol.VERSION)
     }
 
     @Test

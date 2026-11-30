@@ -1,5 +1,15 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-30 — 删除电脑配对，局域网 IP＋端口直连与架构审查
+
+- 用户明确裁定：手机主动开启局域网调试后，电脑直接 IP＋端口连接；不要求设备 ID、配对码、公钥登记、电脑审批或 USB/ADB。关闭监听结束全部 LAN 控制和 DATA 流。新实现不兼容旧配对协议，Binder24 Manager/Device Daemon 成对部署。TLS 负责加密，首次端点不是独立可信认证；开启提示网络可达客户端均可调试。
+- 删除 Host/Device/Manager 共 6 个专属生产模块（修改前 356 行），移除对应能力、Binder 方法和专属测试；不删除历史 grants/Host key/操作。现有 Host 写协调、Device CAS/回执预留、Agent 最终目标/controller 围栏、只读采集快照与 unknown 不重放保留。
+- 实测：全新 Host 只传 IP＋端口，TLS1.3；专用 PGP110/API35 自有正常 Sandbox 的 SHA/HMAC/AES 12 项输入链及独立 Host oracle 全通过；Host ADB 拒绝型 socket 计数为 0。手机实际开关关闭后控制与 DATA 均断开、新连接被拒绝，再开启可直连。
+- 同一输入的物理 APK 对照：原版 AUTH_FAILED/exit1 → 修改版直连 PASS/exit0 → 恢复原 APK 精确 SHA 后 AUTH_FAILED/exit1 → 重施修改 PASS/exit0。旧版失败是预期需求反例，不是修改版残留失败。源码原生补丁/回滚在同一四角色扩展 --lan-direct；本机证据 lan-direct-20261130/ROLE_RESULT.json。
+- 回归：Host 997/997、定向 LAN/入口/状态 29/29、Android core/daemon/manager 单元测试及 Release APK 构建、文档索引 12 路由/7 文档/117 链接与负例 19/19。QA 中旧授权断言已改为无效 handle/Device revision 不变的真实写保护反例，不放宽生产围栏。
+- 数据：原 550 条 Device 操作及 8 条 grants 逐条哈希不变，安装身份、scope 和 USB token 哈希不变；新增仅自有 QA 操作。早期 QA 使用 operator 身份造成暂停，Host 退出如实报 CONTROL_HELD，未清暂停或 unknown；随后经 LAN 精确重启仅自有沙盒，确认旧 QA 代际消失，配置恢复。
+- [架构审查](ARCHITECTURE_REVIEW_2026-11-30.md) 给出现图、已删过度设计与剩余耦合/连接容量/协议镜像问题；没有把审查建议冒充全部已重构。公开 Release 仍 v2.1.1，本次源码与测试机更新不等于新 GitHub Release。Agent.so/全局 Zygisk 未改；普通内置 Agent 沙盒不夸成新 Agent 的纯 Zygisk 发布验收。
+
 ## 2026-11-30 文档库与索引先行规则
 
 - 新增 `docs/INDEX.md` 唯一导航、四份实现/开发专题与可校验的 `implementation/index.json`；复用当前 `architecture.md` 和五层 MAP，不再另造平行架构。12 条导航连接职责、实际文件/字面符号和定向测试；历史设计、需求、实现与验收分开。

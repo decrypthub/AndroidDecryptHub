@@ -95,17 +95,16 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
       assert.equal(rejected.code,1);assert.equal(decode(rejected.stdout).code,'FUTURE_CURSOR');assert.equal(decode(rejected.stdout).result.response.error,'FUTURE_CURSOR');
       assert.equal(adb.commands.length,adbAfterConnect);cliTest.diagnostic('CLI A/B call/run/tasks get exited 0; future cursor call exited 1 with FUTURE_CURSOR; synthetic JVM event page persisted and reopened');
     });
-    await t.test('each event read rechecks target scope; LAN read-only grants use the same dedicated method',async()=>{
+    await t.test('each event read rechecks target scope; open LAN uses the same dedicated method',async()=>{
       await scopeChange(false);assert.equal((await rpc('devices',eventArgs())).body.code,'TARGET_DENIED');await scopeChange(true);
       const configured=(await rpc('devices',await intent('lan.configure',{enabled:true,address:'127.0.0.1',port:0}))).body;assert.equal(configured._operation.state,'succeeded');
       const state=(await rpc('devices',call('device.state',{}))).body.result;
-      assert.equal((await rpc('devices',{action:'pair',deviceId:peer.deviceId,connectionId:peer.connectionId,bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,permissions:['read'],_operation:meta(resource)})).body._operation.state,'succeeded');
       const lan=(await rpc('devices',{action:'connect',transport:'lan',deviceId:peer.deviceId,address:'127.0.0.1',port:configured.result.result.port,_operation:meta(resource)})).body;assert.equal(lan._operation.state,'succeeded');
       const read=(await rpc('devices',eventArgs('0',1,target,lan.connectionId))).body;assert.equal(read.ok,true);assert.equal(read.result.response.records[0].seq,'1');
       assert.equal((await rpc('devices',call('agent.request.write',{target,op:'events_read',args:{}},lan.connectionId))).body.code,'CONTROL_REQUIRED');
+      const revisionBefore=(await rpc('devices',call('device.state',{},lan.connectionId))).body.result.stateRevision;
       const write=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
-      assert.ok(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.deniedMethods.includes('agent.request.write'),'read-only LAN explicitly denies the Device broker M2 method');
-      assert.equal(write.code,'PERMISSION_DENIED');assert.equal(write._operation.state,'failed');assert.equal(write._operation.mayHaveExecuted,false,'grant denial precedes Agent/handle negotiation');assert.equal(adb.commands.length,adbAfterConnect);
+      assert.equal(write.code,'CONTROLLER_HANDLE_INVALID');assert.equal(write._operation.state,'failed');assert.equal((await rpc('devices',call('device.state',{},lan.connectionId))).body.result.stateRevision,revisionBefore,'invalid handle is rejected before Device reservation or Agent effects');assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;
     const schema=tools.result.tools.find((row:any)=>row.name==='devices').inputSchema;

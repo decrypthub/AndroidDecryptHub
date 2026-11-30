@@ -10,7 +10,7 @@ Guidance for Claude working in this repo. Keep this file short. Only rules that 
 
 - **`docs/INDEX.md` — 唯一接手 / 查实现 / 改代码入口**。先选专题，再按 `docs/implementation/index.json` 定位文件、字面符号和定向测试；不要先全仓扫描或全文加载历史进度。
 - `docs/architecture.md` + 各层 `MAP.md` — 当前分层和源码职责；`docs/implementation/` — 连接、状态/操作、采集/UI 的跨层调用链。
-- `docs/REQUIREMENTS.md` — what we build；需求 / 未实现项不是实现证明。纯 LAN 首次接入不得要求 USB/ADB；当前仍有缺口，见连接专题。
+- `docs/REQUIREMENTS.md` — what we build；需求 / 未实现项不是实现证明。纯 LAN 首次接入不得要求 USB/ADB；实现、发布与验收边界见连接专题，不把候选实现冒充已发版。
 - `docs/implementation/DEVELOPMENT.md` — **文档先行 / 修改后闭环的强制流程**。实现、接口、状态、符号或测试入口变化，在同一提交更新原专题 / MAP / 索引；无语义变化说明原因。
 - `docs/PROGRESS.md` — 仅阅读最新相关条目的结果和未完步骤，不把旧 TODO 自动恢复成任务。
 - `docs/FEATURE_STATUS.md` + 对应 Release 说明 — 发布范围与验证边界，发版 / 对外承诺前先核对。
@@ -164,9 +164,9 @@ Each layer has a `MAP.md` — read it before editing that layer:
 
 The existing Device Daemon now shares device control between authenticated Binder and adh.device/1 USB RPC. Installation identity, module/app/process discovery, scope, certificates and the Host endpoint remain device coordination, never analysis. The phone exposes only an authenticated abstract UDS in this slice, no HTTP/MCP/database/TCP listener. Host device:UUID controls fence writes; legacy target sessions have no inferred device association. See docs/P3_DEVICE_DOMAIN.md for capability limits and explicit unverified Android/SELinux paths. P4 pairing/TLS and agent local routing are not delivered by the P3 JVM tests. Keep current sessions and their transport mappings untouched during host-only validation.
 
-## P4 opt-in LAN boundary (2026-11-16 user direction)
+## Opt-in direct LAN boundary (2026-11-30 user decision)
 
-The P4 user request extends the P3 UDS-only transport boundary with an explicitly enabled TLS listener in the existing Device Daemon. Trusted USB enrolls Host public keys; every LAN capability dispatch checks its durable grant. Never accept the USB token over LAN, weaken the installation-key pin, reconnect/replay writes automatically, or silently route an unmigrated device/LAN request through legacy ADB. Device analysis/HTTP/MCP/database red lines remain unchanged. Connection recovery and authorization reductions are narrowly classified exceptions to unknown quarantine; they cannot dispatch ordinary device modifications. Preserve original unknown history and require observed versions for human resolution. See docs/P4_LAN_AUTH.md for the tested matrix and unverified Android hardware boundary.
+Phone LAN debugging is off by default. Once explicitly enabled, computers connect by numeric IP and port, without pairing codes, computer approvals, client-key enrollment or USB/ADB. Delete superseded enrollment implementations and fixtures; no old protocol compatibility or fallback. TLS encrypts traffic but first contact is not independently authenticated: any network-reachable client can debug the phone; show this risk on enable. Disabling closes the listener and all existing LAN streams. Keep target/boot/daemon identity checks, scoped write coordination, Device CAS/receipt reservation, Agent controller fencing and unknown-no-replay. USB/Manager/Agent local process authentication stays intact. Source: docs/implementation/CONNECTIONS.md.
 
 ## Current-only architecture (2026-11-28 user decision)
 

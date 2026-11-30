@@ -19,7 +19,7 @@ const lost=await engine.execute({name:'devices',mode:'write',deviceId},{},ai,met
 engine.recordDeviceReconciliation(lost.id,deviceId,{operationId:lost.id,found:true,state:'succeeded',result:{synthetic:true,calls:1,note:'<img src=x onerror="window.fixtureInjected=true">'},replayed:false});
 // A second implicit task demonstrates multiple unknown controls without resuming the held task.
 const spec={name:'devices',mode:'write' as const,deviceId,securityOnly:true};const m=meta();delete (m as any).taskId;
-const revoked=await engine.execute(spec,{},ai,m,()=>trackedEffect(async()=>{throw Error('synthetic self-revocation closed stream');},undefined,{kind:'device',action:'pairings.revoke'}));
+const revoked=await engine.execute(spec,{},ai,m,()=>trackedEffect(async()=>{throw Error('synthetic self-revocation closed stream');},undefined,{kind:'device',action:'lan.configure'}));
 const server=http.createServer((req,res)=>handleHttp(req,res).catch(()=>{res.writeHead(500);res.end('{}');}));
 server.listen(0,'127.0.0.1',()=>console.log('P4_WORKBENCH='+JSON.stringify({url:'http://127.0.0.1:'+(server.address() as any).port,taskId:task.id,unknownId:lost.id,revocationId:revoked.id,root:process.env.ADH_DATA_DIR})));
 const stop=()=>{server.closeAllConnections();server.close();engine.close();process.exit(0);};

@@ -1,5 +1,9 @@
 # P4：LAN、配对、TLS、授权撤销与断线对账（2026-11-16）
 
+> 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
+
+> 历史阶段说明：此处的“USB 首配前置”已由主仓手机一次性码配对取代；当前流程/权限/验收见 [连接专题](implementation/CONNECTIONS.md)。早期未迁移能力矩阵也不是当前能力目录。
+
 
 > **2026-11-29 校注：历史切片**。本文的「未迁移/未实施」清单已过时——agent 路由/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache 已迁入 Device 能力域，`host.get/host.set` 已退役。当前能力真源：`device/daemon/.../DeviceOperations.kt` 的 `capabilities()`。正文保留作 2026-11-16 当轮证据。
 

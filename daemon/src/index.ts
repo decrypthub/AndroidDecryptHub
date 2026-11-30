@@ -52,7 +52,7 @@ httpServer.listen(HTTP_PORT, bindAddress, () => {
     log('│  LAN   : (no LAN IPv4 found — console reachable locally only;');
     log(`│          the phone can still open it via \`adb reverse tcp:${HTTP_PORT}\`)`);
   }
-  log('│  phone : select an authenticated Device connection (USB or paired LAN); runtime commands and independent bulk use Device RPC');
+  log('│  phone : select an Device connection (USB or explicitly enabled LAN); runtime commands and independent bulk use Device RPC');
   log('└─────────────────────────────────────────────────────────────');
 });
 

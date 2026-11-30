@@ -13,7 +13,8 @@
     "docs/implementation/CONNECTIONS.md",
     "docs/implementation/STATE_AND_OPERATIONS.md",
     "docs/implementation/CAPTURE_AND_UI.md",
-    "docs/implementation/DEVELOPMENT.md"
+    "docs/implementation/DEVELOPMENT.md",
+    "docs/ARCHITECTURE_REVIEW_2026-11-30.md"
   ],
   "entries": [
     {
@@ -46,16 +47,12 @@
     {
       "id": "connections",
       "status": "current",
-      "summary": "Existing ADB bootstrap and enrolled LAN TLS path.",
+      "summary": "Phone opt-in direct IP/port LAN, optional USB; no enrollment.",
       "doc": "docs/implementation/CONNECTIONS.md",
       "sources": [
         {
           "path": "daemon/src/devices.ts",
           "symbol": "async connectLan"
-        },
-        {
-          "path": "daemon/src/devices.ts",
-          "symbol": "async pair"
         },
         {
           "path": "device/daemon/src/main/java/com/adh/daemon/device/DeviceNetwork.kt",
@@ -78,27 +75,41 @@
         "daemon/test/device_lan_entrypoints.test.ts",
         "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt"
       ],
-      "testMeaning": "Current TLS/enrollment behavior. Does not prove first-time native LAN onboarding."
+      "testMeaning": "Real Kotlin TLS, fresh Host, zero ADB, scoped write and unknown checks."
     },
     {
-      "id": "lan-first-enrollment",
-      "status": "gap",
-      "summary": "First enrollment must work without USB or ADB.",
+      "id": "lan-direct",
+      "status": "current",
+      "summary": "Explicit phone LAN switch; fresh computer connects with IP and port only; no pairing or ADB.",
       "doc": "docs/implementation/CONNECTIONS.md",
       "sources": [
         {
           "path": "daemon/src/devices.ts",
-          "symbol": "TRUSTED_USB_REQUIRED"
+          "symbol": "async connectLan"
         },
         {
-          "path": "device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt"
+          "path": "daemon/src/transport/lan_device.ts",
+          "symbol": "class LanDeviceTransport"
+        },
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/device/DeviceRpcSession.kt",
+          "symbol": "lan-open"
+        },
+        {
+          "path": "device/manager/src/main/java/com/adh/manager/data/LanConnectionCommand.kt",
+          "symbol": "object LanConnectionCommand"
+        },
+        {
+          "path": "daemon/src/adb_wire.ts",
+          "symbol": "ADH_LAN_ONLY"
         }
       ],
       "tests": [
-        "daemon/test/device_lan.test.ts"
+        "daemon/test/device_lan.test.ts",
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt",
+        "device/manager/src/test/java/com/adh/manager/data/LanConnectionCommandTest.kt"
       ],
-      "testMeaning": "Existing restrictions only; future zero-ADB first-enrollment acceptance is pending.",
-      "limitation": "New Host requires pairing, pair requires ADB; Manager has no first-Host approval flow."
+      "testMeaning": "No-key/no-registry fresh Host, switch disable, unknown and negative write cases; actual Wi-Fi Sandbox is separate evidence."
     },
     {
       "id": "capture-observation",
@@ -119,12 +130,17 @@
         },
         {
           "path": "shared/capture_snapshot.ts"
+        },
+        {
+          "path": "daemon/src/runtime_event_receiver.ts",
+          "symbol": "detached(()=>setTimeout(tick,0))"
         }
       ],
       "tests": [
         "daemon/test/capture_observation.test.ts",
         "daemon/test/capture_status_semantics.test.ts",
-        "panel/test/capture-observation.test.mjs"
+        "panel/test/capture-observation.test.mjs",
+        "daemon/test/runtime_event_store.test.ts"
       ],
       "testMeaning": "Snapshot freshness, identity and no control fallback; fixtures plus separate hardware evidence."
     },

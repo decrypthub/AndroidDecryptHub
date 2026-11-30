@@ -14,7 +14,7 @@ import {handleHttp} from '../src/http/router.ts';
 import {DATA_DIR} from "../src/host_environment.ts";
 import {startDeviceFixture,FakeAdb,jvmManifest,pause} from './device_fixture.ts';
 
-test('public CLI pairing, MCP LAN recovery and REST revocation share durable reconciliation and control fences',async t=>{
+test('public CLI direct connection, MCP LAN recovery and REST shutdown share durable reconciliation and control fences',async t=>{
   if(!existsSync(jvmManifest)){t.skip('build the offline Kotlin fixture; no real ADB fallback');return;}
   const phone=await startDeviceFixture(),adb=new FakeAdb();adb.add('p4-fixture','1',phone);let available=true,forbidden=0;
   const engine=getOperations(),key=initializeOperatorAccess(operationsRoot);
@@ -28,13 +28,14 @@ test('public CLI pairing, MCP LAN recovery and REST revocation share durable rec
   try{
     const usb=await rpc('devices',{action:'connect',serial:'p4-fixture',transportId:'1',_operation:meta()}),resource='device:'+usb.deviceId;assert.equal(usb._operation.state,'succeeded');
     const configured=await rest(await intent(usb,'lan.configure',{enabled:true,address:'127.0.0.1',port:0}),resource);assert.equal(configured.status,200);const port=configured.body.result.result.port;
-    const observed=await state(usb);const pairing={action:'pair',deviceId:usb.deviceId,connectionId:usb.connectionId,bootId:usb.bootId,daemonInstanceId:usb.daemonInstanceId,expectedDeviceRevision:observed.stateRevision,permissions:['read','write','manage']};
-    assert.equal((await rpc('devices',pairing)).code,'CONTROL_REQUIRED');
-    const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');
+    const connecting={action:'connect',transport:'lan',address:'127.0.0.1',port};
+    assert.equal((await rpc('devices',connecting)).code,'CONTROL_REQUIRED');
+    const cliSource=resolve('../../adh-cli/src');
     if(existsSync(join(cliSource,'adh','__init__.py'))){
-      const output=await promisify(cp.execFile)('python',['-m','adh','run','devices','--arguments',JSON.stringify(pairing),'--endpoint',base,'--json'],{env:{...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'p4-cli.json'),ADH_OPERATOR_TOKEN:key,PYTHONIOENCODING:'utf-8'},timeout:15000,windowsHide:true});
+      const output=await promisify(cp.execFile)('python',['-m','adh','run','devices','--arguments',JSON.stringify(connecting),'--endpoint',base,'--json'],{env:{...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'direct-cli.json'),PYTHONIOENCODING:'utf-8'},timeout:15000,windowsHide:true});
       const op=JSON.parse(String(output.stdout)).operation;for(let n=0;n<200&&!engine.getOperation(op.id).settled;n++)await pause(5);assert.equal(engine.getOperation(op.id).state,'succeeded');assert.equal(engine.getOperation(op.id).owner,'ai');
-    }else{t.diagnostic('CLI source unavailable; set ADH_CLI_SOURCE for full path');assert.equal((await rpc('devices',{...pairing,_operation:meta(resource)}))._operation.state,'succeeded');}
+      const temporary=devices.list().devices.find(d=>d.deviceId===usb.deviceId)!.connections.find(c=>c.transport==='lan')!;await devices.disconnect(usb.deviceId,temporary.connectionId);
+    }
     const lan=await rpc('devices',{action:'connect',transport:'lan',deviceId:usb.deviceId,address:'127.0.0.1',port,_operation:meta(resource)});assert.equal(lan._operation.state,'succeeded');
     assert.equal((await rest({action:'disconnect',deviceId:usb.deviceId,connectionId:usb.connectionId},resource)).status,200);available=false;
     const work=await rpc('devices',{...await intent(lan,'process.control',{delayMs:500}),budgetMs:50,_operation:meta(resource)});assert.equal(work._operation.state,'unknown');
@@ -51,9 +52,8 @@ test('public CLI pairing, MCP LAN recovery and REST revocation share durable rec
     await rpc('operations',{action:'takeover',resource,_operation:meta(resource)},true);
     const blocked=await rpc('devices',{...await intent(recovered,'certificates.put',{base64:'AA=='}),_operation:meta(resource)});assert.equal(blocked.code,'CONTROL_HELD');
     await rpc('operations',{action:'release',resource,_operation:meta(resource)},true);
-    const grant=devices.list().devices.find(device=>device.deviceId===usb.deviceId)?.pairing;
-    assert.ok(grant,'the explicitly paired fixture must retain its enrollment');
-    const revoked=await rest(await intent(recovered,'pairings.revoke',{grantId:grant.grantId}),resource);assert.equal(revoked.status,504);assert.equal(revoked.body._operation.state,'unknown');
-    const denied=await rpc('devices',{action:'connect',transport:'lan',deviceId:usb.deviceId,address:'127.0.0.1',port,_operation:meta(resource)});assert.equal(denied.code,'AUTH_FAILED');assert.equal(forbidden,0);
+    const disabled=await rest(await intent(recovered,'lan.configure',{enabled:false,address:'127.0.0.1',port:0}),resource);assert.equal(disabled.status,504);assert.equal(disabled.body._operation.state,'unknown');
+    const denied=await rpc('devices',{action:'connect',transport:'lan',deviceId:usb.deviceId,address:'127.0.0.1',port,_operation:meta(resource)});assert.equal(denied._operation.state,'failed');assert.equal(forbidden,0);
+
   }finally{devices.close();await new Promise<void>(r=>server.close(()=>r()));engine.close();await adb.close();await phone.close();}
 });

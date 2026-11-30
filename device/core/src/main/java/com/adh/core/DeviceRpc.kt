@@ -14,8 +14,8 @@ object DeviceRpc {
     const val SOCKET_NAME = "adh_device_rpc_v1"
     const val MAX_FRAME = 1024 * 1024
     const val MAX_BUDGET_MS = 60_000L
-    val READ_METHODS = setOf("device.info", "device.metrics", "device.capabilities", "device.state", "module.status", "scope.get", "applications.list", "applications.icon", "applications.metadata", "processes.list", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.authorize", "rootWatch.read", "certificates.list",  "operations.get", "operations.reconcile", "lan.status", "pairings.list", "early.prepare", "early.status", "hooks.migration.preview",  "agent.routes", "agent.request.read", "agent.events.read") + AgentControl.READ_METHODS + AgentBulk.READ_METHODS + AgentCaptureSnapshot.METHOD
-    val WRITE_METHODS = setOf("scope.patch", "scope.replace", "process.control", "files.writeText", "rootWatch.prepare", "rootWatch.start", "rootWatch.stop", "certificates.put", "certificates.delete",  "operations.resolve", "lan.configure", "pairings.grant", "pairings.revoke", "early.stage", "early.revoke", "hooks.migration.apply", "hooks.migration.rollback") + AgentControl.WRITE_METHODS
+    val READ_METHODS = setOf("device.info", "device.metrics", "device.capabilities", "device.state", "module.status", "scope.get", "applications.list", "applications.icon", "applications.metadata", "processes.list", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.authorize", "rootWatch.read", "certificates.list",  "operations.get", "operations.reconcile", "lan.status", "early.prepare", "early.status", "hooks.migration.preview",  "agent.routes", "agent.request.read", "agent.events.read") + AgentControl.READ_METHODS + AgentBulk.READ_METHODS + AgentCaptureSnapshot.METHOD
+    val WRITE_METHODS = setOf("scope.patch", "scope.replace", "process.control", "files.writeText", "rootWatch.prepare", "rootWatch.start", "rootWatch.stop", "certificates.put", "certificates.delete",  "operations.resolve", "lan.configure", "early.stage", "early.revoke", "hooks.migration.apply", "hooks.migration.rollback") + AgentControl.WRITE_METHODS
     // Reboot and arbitrary shell/helper execution are NOT remote RPC capabilities in P3.
     fun read(input: InputStream): JSONObject? {
         val first = input.read()
@@ -36,7 +36,6 @@ object DeviceRpc {
     fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     // Android's org.json escapes '/', desktop org.json and JSON.stringify do not.
     // Keep the authentication transcript byte-identical without changing persisted op hashes.
-    fun lanProof(values:List<String>):ByteArray = values.joinToString(",","[","]"){wireQuote(it)}.toByteArray(Charsets.UTF_8)
     private fun wireQuote(value:String):String = buildString {
         append('"');for((i,c) in value.withIndex())when(c){
             '"'->append("\\\"");'\\'->append("\\\\");'\b'->append("\\b");'\u000c'->append("\\f");'\n'->append("\\n");'\r'->append("\\r");'\t'->append("\\t")

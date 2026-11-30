@@ -1,6 +1,5 @@
 package com.adh.daemon.device
 
-import com.adh.core.DeviceRpc
 import org.json.JSONObject
 import java.util.UUID
 
@@ -10,29 +9,20 @@ internal data class DeviceLocalPeer(val uid: Int, val pid: Int, val starttimeTic
 }
 
 /**
- * Authenticated server context, not a wire DTO. The authorization closure is evaluated
- * for every dispatch, including repeated operation IDs, so a revoked grant stays revoked.
+ * Server transport context, not a caller-selected operator role. LAN is explicitly open;
+ * per-stream ownership and write fencing still prevent accidental cross-target effects.
  * USB is a shared installation credential; sessionId separates owners, not OS users.
  */
 internal class DevicePrincipal internal constructor(
     val id: String,
     val source: String,
     val sessionId: String,
-    val grantId: String? = null,
     private val guard: (String) -> Unit,
 ) {
     fun authorize(method: String) = guard(method)
     fun audit(): JSONObject = JSONObject().put("principalId", id).put("principalSource", source).put("principalSessionId", sessionId)
-        .also { if (grantId != null) it.put("sourceGrant", grantId) }
 
     companion object {
-        private val management = setOf("early.stage", "early.revoke", "hooks.migration.apply", "hooks.migration.rollback", "lan.configure", "pairings.list", "pairings.grant", "pairings.revoke", "operations.resolve", "agent.controller.recover")
-        fun permission(method: String): String = when {
-            method in management -> "manage"
-            method in DeviceRpc.WRITE_METHODS -> "write"
-            else -> "read"
-        }
-
         fun usb(installationFingerprint: String, peer: DeviceLocalPeer, sessionId: String = UUID.randomUUID().toString()): DevicePrincipal {
             require(Regex("[a-f0-9]{64}").matches(installationFingerprint))
             return DevicePrincipal("usb:$installationFingerprint", if (peer.uid == 0) "root-local-or-relay" else "usb-adbd", sessionId) {
@@ -41,8 +31,11 @@ internal class DevicePrincipal internal constructor(
             }
         }
 
-        fun lan(pairings: DevicePairings, grantId: String, clientId: String, sessionId: String = UUID.randomUUID().toString()): DevicePrincipal =
-            DevicePrincipal("lan:$clientId:$grantId", "lan-client-key", sessionId, grantId) { pairings.authorize(grantId, it) }
+        /** Open LAN trust: clientId is a public correlation label, never an authorization key. */
+        fun lan(clientId: String, sessionId: String = UUID.randomUUID().toString(), guard: () -> Unit = {}): DevicePrincipal {
+            require(UUID.fromString(clientId).toString() == clientId)
+            return DevicePrincipal("lan:$clientId", "open-lan", sessionId) { guard() }
+        }
 
         /** Caller must first verify Binder UID, package attribution and the pinned signer. */
         fun manager(uid: Int, signer: String, sessionId: String): DevicePrincipal {

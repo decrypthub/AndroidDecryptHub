@@ -1,5 +1,7 @@
 # ADH Agent ↔ Host 协议现状（2026-11-29 按代码重写）
 
+> 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](../docs/implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
+
 > **2026-11-29 校注**：本文件此前描述的「TCP `8761` + `adb reverse` + agent 主动连 Host + NDJSON/v2 帧 +
 > `hello`/`ack`/`pong`/`sessionId`」传输体系**已整体不存在**（全仓 `8761` 零匹配）。2026-11-28
 > current-only 决策后：无 Host 侧 Agent TCP 监听、无 POP、无 adb reverse 业务通道。

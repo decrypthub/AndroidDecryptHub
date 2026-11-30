@@ -95,16 +95,11 @@ class DaemonScopeRepositoryTest {
 
     @Test fun connectionAndHookRevocationsKeepObservedVersionsAndNeverReplayUnknown() {
         var configurations = 0
-        var revocations = 0
         val client = object : DaemonClient by FakeClient() {
-            override val connectionStateJson = """{"stateRevision":7,"lan":{},"grants":[]}"""
+            override val connectionStateJson = """{"stateRevision":7,"lan":{}}"""
             override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): String {
                 configurations++; assertEquals(7L, stateRevision)
                 return """{"state":"unknown"}"""
-            }
-            override fun revokePairing(grantId: String, stateRevision: Long): String {
-                revocations++; assertEquals("explicit-grant", grantId); assertEquals(7L, stateRevision)
-                return """{"state":"succeeded"}"""
             }
             override fun hookPlanState(packageName: String) = """{"cacheRevision":2,"stateRevision":7}"""
             override fun revokeHookPlan(packageName: String, deploymentId: String, cacheRevision: Long, stateRevision: Long): String {
@@ -116,8 +111,6 @@ class DaemonScopeRepositoryTest {
         assertTrue(repository.connectionState()!!.contains("stateRevision"))
         assertTrue(repository.configureLan(true, "0.0.0.0", 8762, 7).isFailure)
         assertEquals(1, configurations)
-        assertTrue(repository.revokePairing("explicit-grant", 7).isSuccess)
-        assertEquals(1, revocations)
         assertTrue(repository.hookPlanState("com.example.target")!!.contains("cacheRevision"))
         assertTrue(repository.revokeHookPlan("com.example.target", "fixture", 2, 7).isSuccess)
     }

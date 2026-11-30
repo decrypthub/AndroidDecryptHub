@@ -99,17 +99,16 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       const runtimeReply=replies.find(row=>row.id==='runtime');assert.ok(runtimeReply);assert.equal(JSON.parse(runtimeReply.result.content[0].text).result.response.ok,true);
       assert.equal(adb.commands.length,adbAfterConnect);cliTest.diagnostic('CLI call/run/tasks get/stdio MCP all exited 0; persisted runtime response reopened from resultFile');
     });
-    await t.test('read-only LAN authorization permits runtime reads but rejects device writes without ADB fallback',async()=>{
+    await t.test('open LAN permits runtime reads while preserving Host and Runtime write fences without ADB fallback',async()=>{
       const configured=(await rpc('devices',await intent('lan.configure',{enabled:true,address:'127.0.0.1',port:0}))).body;assert.equal(configured._operation.state,'succeeded');
       const state=(await rpc('devices',call('device.state',{}))).body.result;
-      assert.equal((await rpc('devices',{action:'pair',deviceId:peer.deviceId,connectionId:peer.connectionId,bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.stateRevision,permissions:['read'],_operation:meta(resource)})).body._operation.state,'succeeded');
       const lan=(await rpc('devices',{action:'connect',transport:'lan',deviceId:peer.deviceId,address:'127.0.0.1',port:configured.result.result.port,_operation:meta(resource)})).body;assert.equal(lan._operation.state,'succeeded');
       const ping=(await rpc('devices',call('agent.request.read',read,lan.connectionId))).body;assert.equal(ping.result.response.ok,true);
-      const denied=(await rpc('devices',await intent('certificates.put',{base64:'AA=='},lan.connectionId))).body;assert.equal(denied.code,'PERMISSION_DENIED');assert.equal(denied._operation.state,'failed');
+      const denied=(await rpc('devices',await intent('certificates.put',{base64:'AA=='},lan.connectionId))).body;assert.equal(denied._operation.state,'succeeded');
       assert.equal((await rpc('devices',call('agent.request.write',read,lan.connectionId))).body.code,'CONTROL_REQUIRED');
+      const revisionBefore=(await rpc('devices',call('device.state',{},lan.connectionId))).body.result.stateRevision;
       const runtimeWrite=(await rpc('devices',await intent('agent.request.write',{target,handle:'a'.repeat(64),op:'write',args:{addr:'1000',hex:'41'}},lan.connectionId))).body;
-      assert.ok(devices.connectionFor({deviceId:peer.deviceId,connectionId:lan.connectionId}).peer.capabilities.deniedMethods.includes('agent.request.write'),'the authenticated read-only grant denies the broker M2 method');
-      assert.equal(runtimeWrite.code,'PERMISSION_DENIED');assert.equal(runtimeWrite._operation.state,'failed');assert.equal(runtimeWrite._operation.mayHaveExecuted,false,'grant denial precedes Agent-manifest/handle checks and never dispatches a controller effect');
+      assert.equal(runtimeWrite.code,'CONTROLLER_HANDLE_INVALID');assert.equal(runtimeWrite._operation.state,'failed');assert.equal((await rpc('devices',call('device.state',{},lan.connectionId))).body.result.stateRevision,revisionBefore,'invalid handle is rejected before Device reservation or Agent effects');
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     const tools=await (await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})})).json() as any;

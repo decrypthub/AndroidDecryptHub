@@ -8,8 +8,8 @@ export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
 export const DEVICE_DATA_METHODS=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']);
-export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','pairings.list','early.prepare','early.status','hooks.migration.preview','agent.capture.snapshot','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
-export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','operations.resolve','lan.configure','pairings.grant','pairings.revoke','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
+export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','early.prepare','early.status','hooks.migration.preview','agent.capture.snapshot','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
+export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','operations.resolve','lan.configure','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
 export const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export class DeviceError extends OperationError {}
 export function deviceFail(code:string,message:string,uncertain=false):never{throw new DeviceError(code,message,uncertain);}
@@ -81,7 +81,7 @@ export function verifyHello(reply:any,bootstrap:Bootstrap,id:string,nonce:string
     if(!peer.capabilities?.methods||typeof peer.capabilities.methods!=='object')throw Error();
     for(const [method,mode]of Object.entries(peer.capabilities.methods))if(deviceMethodMode(method)!==mode)throw Error();
     return peer;
-  }catch{deviceFail('IDENTITY_UNVERIFIED','device hello signature, challenge or capability contract did not match the USB bootstrap');}
+  }catch{deviceFail('IDENTITY_UNVERIFIED','device hello signature, challenge or capability contract did not match the selected installation identity');}
 }
 export function deviceFrame(value:unknown):Buffer {const data=Buffer.from(JSON.stringify(value));if(!data.length||data.length>DEVICE_FRAME_MAX)deviceFail('FRAME_LIMIT','device request exceeds frame limit');const header=Buffer.alloc(4);header.writeUInt32BE(data.length);return Buffer.concat([header,data]);}
 

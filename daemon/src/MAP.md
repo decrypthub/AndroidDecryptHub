@@ -11,8 +11,8 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | index.ts、http/router.ts、http/routes_*.ts | 启动与 HTTP/WS 适配，不是第二套业务 |
 | mcp.ts、cli.ts | MCP 目录与 CLI 客户端 |
 | operation_host.ts、operation_registry.ts、execution_context.ts | 操作身份、版本、控制权、未知结果和执行证据 |
-| devices.ts、device_host.ts、device_bridge.ts、transport/ | Device 身份、连接和 USB/LAN 适配 |
-| device_protocol.ts、device_data.ts、device_client_identity.ts、device_actions.ts | Device 认证协议主体、数据投影、客户端身份、设备操作 |
+| devices.ts、device_host.ts、device_bridge.ts、transport/（lan_device.ts 直连） | Device 身份、连接和 USB/LAN 适配 |
+| device_protocol.ts、device_data.ts、device_actions.ts | Device RPC 协议主体、数据投影、设备操作 |
 | runtime_gateway.ts、runtime_event_receiver.ts、runtime_event_store.ts | Runtime 路由、独立 bulk、有界接收与原子事件/缺口/游标持久化 |
 | runtime_commands.ts、runtime_discovery.ts、runtime_diagnostics.ts、runtime_lease_store.ts | 命令通道/进度、只读发现、typed Device 诊断快照、controller 租约持久化 |
 
@@ -32,6 +32,8 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖 |
 
 service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。旧 hello 自动 pre-arm、startup 配置和沙盒专属自动挂钩已删除；自动化使用显式当前 Hook plan。
+
+原生 LAN：`Devices.connectLan` 接受 IP＋端口首次直连，无电脑 key/配对码/审批；`LanDeviceTransport.connect` 首次学习安装身份，已知目标与独立数据流继续核对身份。手机开关是开放入口，TLS 仅加密，不宣传首次鉴权。`ADH_LAN_ONLY=1` 在 adb_wire 与 ADB adapter 入口禁用 watcher/拨号。后台 RuntimeEventReceiver 的只读定时器独立于创建者操作期限，前台围栏不变。
 
 ## 状态所有权
 

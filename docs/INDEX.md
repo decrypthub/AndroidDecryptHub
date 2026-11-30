@@ -1,14 +1,14 @@
 # ADH 文档库：从这里开始
 
 > 当前导航，核对日期：2026-11-30。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
-> 这是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
+> 本页描述 main，可能早于正式 Release；发布范围在专题中另标。本页是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
 
 ## 1. 先选任务，不先全仓搜索
 
 | 要做什么 | 先读 | 再定位代码 / 检查 |
 |---|---|---|
 | 理解架构、决定改哪层 | [实际架构](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
-| USB / LAN、配对、手机连接页、CLI 地址 | [连接实现与纯 LAN 缺口](implementation/CONNECTIONS.md) | `Devices.connectLan/pair`、`DeviceNetwork`、`ConnectionScreen`；`device_lan*.test.ts` |
+| USB / LAN、直连、手机连接页、CLI 地址 | [连接与纯 LAN 直连](implementation/CONNECTIONS.md) | `Devices.connectLan`、`DeviceNetwork`、`ConnectionScreen`；`device_lan*.test.ts` |
 | 看采集状态、控制锁、续租、unknown、账本 | [状态与操作链](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`、`CaptureControls.status`、`executeManaged`、`DeviceOperations` |
 | SHA / HMAC / AES 输入链、Hook 安装、采集详情 | [采集与界面实现](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → Panel |
 | 脱壳 / SO / maps、空白或加载反馈 | [采集与界面实现](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、`PanelLoadState.vue` |
@@ -19,6 +19,8 @@
 精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
 它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
 
+架构审查与过度设计判断：[2026-11-30 审查](ARCHITECTURE_REVIEW_2026-11-30.md)。
+
 ## 2. 哪些文档回答哪种问题
 
 | 文档 | 权威范围 | 怎么用 |
@@ -26,7 +28,7 @@
 | [REQUIREMENTS](REQUIREMENTS.md) | 要做什么，包括未实现需求 | 规格不是实现证明；纯 LAN 首次接入要求见文首 |
 | [architecture](architecture.md) + 五层 MAP | 当前如何分层、入口在哪里 | 对照当前源码；不要把旧 Agent TCP / reverse 业务通道带回来 |
 | [implementation/](implementation/DEVELOPMENT.md) | 跨层实际调用链、边界、定向验证 | 本轮新增；每次涉及这些链路都同步维护 |
-| [能力契约](capability-platform/CONTRACT.md) / [迁移表](capability-platform/MIGRATION.md) | 当前 Device/Runtime 约束与能力归属 | 实际能力由 `DeviceOperations.capabilities()` 与 Agent 分发表核对 |
+| [线协议](../proto/PROTOCOL.md) / [迁移表](capability-platform/MIGRATION.md) | 当前传输与能力归属 | 实际能力由 `DeviceRpc` / `device_protocol.ts`、`DeviceOperations.capabilities()` 与 Agent 分发表核对；M1 `CONTRACT.md` 是历史冻结，不是当前只读限制 |
 | [PROGRESS](PROGRESS.md) | 按日期的已做/未做和证据 | **只读最新相关条目**，不要全文加载这个历史账本 |
 | [FEATURE_STATUS](FEATURE_STATUS.md) | 发布范围和历史验收分类 | 文首是摘要；旧日期的通过数不代表当前运行实例 |
 | [DEVELOPMENT_PLAN](DEVELOPMENT_PLAN.md) | 路线与历史规划 | 不把计划中的步骤当现成实现或自动恢复的 TODO |
@@ -34,9 +36,7 @@
 
 ## 3. 已知缺口：不能用文档掩盖
 
-- **纯局域网首次接入：待实现。** 新电脑、新配对身份也必须能不借助 USB / ADB 完成接入。
-  当前代码只支持经 ADB 登记后的原生 LAN 认证连接；不把“配好后可无线”写成“首次纯 LAN 可用”。
-  阻塞点与验收在 [连接专题](implementation/CONNECTIONS.md)。本次建库不等于该功能已发布。
+- **纯 LAN 首次接入：主仓已实现并真机验证，尚未作为新正式 Release 发布。** 手机开启局域网调试后，新 Host 仅 IP＋端口连接，无配对码/电脑审批/USB/ADB；完整路径与边界见 [连接专题](implementation/CONNECTIONS.md)。
 - 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
 - 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。
 

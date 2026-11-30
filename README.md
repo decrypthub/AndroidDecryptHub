@@ -8,7 +8,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 ## 开发与实现文档
 
-开发者 / Agent 先读[文档库索引](docs/INDEX.md)，再按专题定位架构、实际调用链、文件/符号和定向测试。修改实现后同一提交回写索引与专题，规则见 [AGENTS.md](AGENTS.md)。纯 LAN 首次授权无需 USB/ADB 是明确要求；[当前首次配对缺口](docs/implementation/CONNECTIONS.md)尚未实现，不能把预先 ADB 配对后的无线连接当完成。
+开发者 / Agent 先读[文档库索引](docs/INDEX.md)，再按专题定位架构、实际调用链、文件/符号和定向测试。修改实现后同一提交回写索引与专题，规则见 [AGENTS.md](AGENTS.md)。主仓已实现[无需 USB/ADB 的首次 LAN 配对](docs/implementation/CONNECTIONS.md)，新 Host 与 Binder23 手机组件需配套；公开 v2.1.1 不包含此新增功能，不能把主仓候选冒充已发版。
 
 ## 能做什么
 
@@ -45,7 +45,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 ## 环境
 
 - 一台已 root、并开启 Zygisk 的手机（KernelSU 或 Magisk）。正式支持的 ABI 是 **arm64-v8a**。
-- 一台运行 Host ADH Daemon 的电脑。设备管理支持 USB 和已配对的 LAN。
+- 一台运行 Host ADH Daemon 的电脑。设备管理支持可选 USB 和手机主动开启的 LAN。
 - 从源码构建时还需要 Android SDK、NDK `28.2.13676358`、CMake、JDK 17 和 Node.js 24。脚本在 Git Bash 或 Linux 下运行。
 
 ## 正式安装包
@@ -60,36 +60,23 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 用同一版本的 Host、模块和 ADH Manager，就地更新并保留应用数据。Manager 的签名须与已安装版本一致。切换 Host 工作目录时，将 `ADH_DATA_DIR` 指向原目录。启动后在 ADH Manager 核对应用范围。细粒度 Hook 方案用 `adh run hook_plans` 提交。源码安装见[构建指南](docs/BUILDING.md)，保留目录的细节见 [P0 存储说明](docs/P0_HOST_STATE.md#初始化与存储)。
 
-### 2. 确认设备连接
+### 2. 手机开启局域网，电脑直连
 
-在电脑上运行以下命令启动配套 Host ADH Daemon。
-
-新版默认使用认证 Device RPC；Agent 的本地控制和独立数据通道由 Device 服务路由，不默认监听旧 Agent TCP，也不自动配置 `adb reverse`。首次连接、重新连接和目标选择是明确操作；连接失败不会静默换手机、换旧通道或重放写入。
+先按[文档索引](docs/INDEX.md)查看[连接专题](docs/implementation/CONNECTIONS.md)。手机在“连接”页开启局域网调试后，电脑直接使用显示的 IP 和端口，无配对码、电脑审批或 USB/ADB 前置步骤。
 
 ```bash
-cd panel
-npm ci
-cd ../daemon
-npm ci
+# 电脑：先启动当前 Host（首次在 panel/daemon 各 npm ci）
+cd daemon
 npm start
+# 另一个电脑终端
+adh connect 127.0.0.1:8088
+adh run devices --arguments '{"action":"connect","transport":"lan","address":"PHONE_IP","port":8762}' --json
+adh tasks get OPERATION_ID --include-result --json
 ```
 
-`npm start` 会先构建当前面板，再启动同仓 Host；`npm test` 同样先构建，不依赖 Git 中的预编译 HTML。生成的 `daemon/public/` 不进版本控制。
-已有数据位置可写入不进 Git 的 `daemon/.env.local`：`ADH_DATA_DIR` 指向原数据根，外置捕获目录继续设置 `ADH_CAPTURES_DIR`。正常启动和 Host watch 使用同一文件，外部显式环境变量优先；不要把 operator 凭据放进示例或提交。
+公开 v2.1.1 仍是旧连接协议；此功能需当前 Host 与 Binder24 Manager/Device APK 成对更新，不做旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
 
-用配套 `adh` CLI 发现 USB 设备，将返回的 `serial`、`transportId` 填入连接命令，然后用 `adh tasks get` 查看连接操作状态。示例用电脑上的默认 Host 地址。
-
-```bash
-adh call devices --arguments '{"action":"discover","transport":"adb"}' --endpoint http://127.0.0.1:8088
-adh run devices --arguments '{"action":"connect","transport":"adb","serial":"SERIAL","transportId":"TRANSPORT_ID"}' --endpoint http://127.0.0.1:8088
-adh tasks get OPERATION_ID --endpoint http://127.0.0.1:8088
-```
-
-连接操作显示 `succeeded` 后，列出已验证连接。已有配对的设备也可按 [LAN 说明](docs/P4_LAN_AUTH.md#公共调用顺序)连接。
-
-```bash
-adh call devices --arguments '{"action":"list"}' --endpoint http://127.0.0.1:8088
-```
+USB 是可选适配器，不是 LAN 首连前提；连接失败不降级、不重放写入。详细的 USB 显式连接、三种地址和写入保护见连接专题。
 
 ### 3. 读取首条诊断结果
 
