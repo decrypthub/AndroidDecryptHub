@@ -68,14 +68,19 @@
         {
           "path": "device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt",
           "symbol": "127.0.0.1:8088"
+        },
+        {
+          "path": "daemon/src/operation_registry.ts",
+          "symbol": "connectionOnly"
         }
       ],
       "tests": [
         "daemon/test/device_lan.test.ts",
         "daemon/test/device_lan_entrypoints.test.ts",
-        "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt"
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt",
+        "daemon/test/operation_scope.test.ts"
       ],
-      "testMeaning": "Real Kotlin TLS, fresh Host, zero ADB, scoped write and unknown checks."
+      "testMeaning": "Direct connection is connectionOnly analysis, works under unchanged pause/unknown, cannot dispatch Device writes; real Kotlin TLS and CLI/REST interoperability."
     },
     {
       "id": "lan-direct",

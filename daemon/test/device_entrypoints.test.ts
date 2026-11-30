@@ -27,7 +27,7 @@ test('MCP, REST and published CLI use the same device resource, CAS and operator
   };
   try{
     const list=await (await fetch(base+'/api/devices')).json() as any;assert.equal(list.devices.length,0);assert.equal(adb.commands.length,0);
-    assert.equal((await rpc('devices',{action:'connect',serial:'fixture-usb'})).code,'CONTROL_REQUIRED');assert.equal(adb.commands.length,0);
+    const direct=await rpc('devices',{action:'connect',serial:'fixture-usb',transportId:'11'});assert.equal(direct._operation.state,'succeeded');await devices.disconnect(direct.deviceId,direct.connectionId);
     const connected=await rpc('devices',{action:'connect',serial:'fixture-usb',transportId:'11',_operation:meta()});assert.equal(connected._operation.state,'succeeded');
     const resource='device:'+connected.deviceId;
     const read=await rpc('devices',{action:'call',deviceId:connected.deviceId,method:'scope.get'});

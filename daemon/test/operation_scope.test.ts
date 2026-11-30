@@ -72,3 +72,19 @@ test('raw Device calls and configuration drafts classify by fixed capability tar
  assert.equal(resourcesConflict({},applicationResource(A,'com.adh.a'),applicationResource(B,'com.adh.a')),false);
  assert.equal(resourcesConflict({},'device:'+A,applicationResource(A,'com.adh.a')),true);
 });
+
+
+test('connection lifecycle remains available under paused/unknown targets and never clears their controls',async()=>{
+ const f=fixture();try{
+  const lost=await f.write('a',()=>trackedEffect(async()=>{throw Error('ACK lost');}));assert.equal(lost.state,'unknown');
+  f.engine.control('takeover','host',human,f.meta('host'));
+  const before=f.engine.snapshot('host'),unknown=f.engine.getOperation(lost.id);
+  for(const action of ['connect','disconnect']){
+   const args={action,transport:'lan',address:'127.0.0.1',port:8762};const spec=describeTool('devices',args);
+   assert.equal(spec.mode,'analysis');assert.equal(spec.connectionOnly,true);
+   assert.equal((await f.engine.execute(spec,args,ai,{},async()=>{checkpoint();return {connected:true};})).state,'succeeded');
+  }
+  assert.deepEqual(f.engine.snapshot('host'),before);assert.equal(f.engine.getOperation(lost.id).state,unknown.state);
+  await assert.rejects(()=>f.write('otherDevice'),e=>(e as any).code==='CONTROL_HELD');
+ }finally{f.close();}
+});

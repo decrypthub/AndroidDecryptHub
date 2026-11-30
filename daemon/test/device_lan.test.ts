@@ -125,3 +125,15 @@ test('LAN early cache retains explicit binding, expiry and revocation without co
     assert.equal((await f.one.read(usb,'early.status',{package:pkg})).result.entry.state,'revoked','historical staging state must not claim runtime installation or renewed authorization');
   }finally{await f.close();}
 });
+
+
+test('direct connection ignores business pause but its context cannot dispatch a Device write',{skip},async()=>{
+ const f=await fixture();try{
+  const {port}=await f.setup();f.one.engine.control('takeover','host',human,meta(f.one.engine,'host'));const before=f.one.engine.snapshot('host');
+  f.disableAdb();const args={action:'connect',transport:'lan',address:'127.0.0.1',port};const connected=await f.one.execute(args);assert.equal(connected.state,'succeeded');
+  const peer=connected.result,spec=describeTool('devices',args),state=await f.one.read(peer,'device.state');
+  const attempted=await f.one.engine.execute(spec,args,ai,{},()=>f.one.devices.call({deviceId:peer.deviceId,connectionId:peer.connectionId,method:'process.control',params:{},bootId:peer.bootId,daemonInstanceId:peer.daemonInstanceId,expectedDeviceRevision:state.result.stateRevision}));
+  assert.equal(attempted.state,'failed');assert.equal(attempted.error.code,'OPERATION_REQUIRED');
+  assert.equal((await f.one.read(peer,'device.state')).result.stateRevision,state.result.stateRevision);assert.deepEqual(f.one.engine.snapshot('host'),before);assert.equal(f.forbiddenAdb,0);
+ }finally{await f.close();}
+});

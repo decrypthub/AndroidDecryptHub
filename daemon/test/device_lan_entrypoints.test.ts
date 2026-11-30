@@ -29,7 +29,7 @@ test('public CLI direct connection, MCP LAN recovery and REST shutdown share dur
     const usb=await rpc('devices',{action:'connect',serial:'p4-fixture',transportId:'1',_operation:meta()}),resource='device:'+usb.deviceId;assert.equal(usb._operation.state,'succeeded');
     const configured=await rest(await intent(usb,'lan.configure',{enabled:true,address:'127.0.0.1',port:0}),resource);assert.equal(configured.status,200);const port=configured.body.result.result.port;
     const connecting={action:'connect',transport:'lan',address:'127.0.0.1',port};
-    assert.equal((await rpc('devices',connecting)).code,'CONTROL_REQUIRED');
+    const direct=await rpc('devices',connecting);assert.equal(direct._operation.state,'succeeded');await devices.disconnect(usb.deviceId,direct.connectionId);
     const cliSource=resolve('../../adh-cli/src');
     if(existsSync(join(cliSource,'adh','__init__.py'))){
       const output=await promisify(cp.execFile)('python',['-m','adh','run','devices','--arguments',JSON.stringify(connecting),'--endpoint',base,'--json'],{env:{...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'direct-cli.json'),PYTHONIOENCODING:'utf-8'},timeout:15000,windowsHide:true});

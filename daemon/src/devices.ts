@@ -118,7 +118,7 @@ export class Devices {
       if(live.some(c=>c.peer.bootId!==connection!.peer.bootId||c.peer.daemonInstanceId!==connection!.peer.daemonInstanceId))deviceFail('IDENTITY_COLLISION','same device id claims two live boot/daemon generations');
       checkpoint();
       if(previous&&(previous.lastPeer.bootId!==connection.peer.bootId||previous.lastPeer.daemonInstanceId!==connection.peer.daemonInstanceId))this.generationChanged(id);
-      const candidate={...this.records,[id]:{deviceId:id,identityFingerprint:connection.peer.identityFingerprint,lastPeer:connection.peer,lastSeen:Date.now(),...(connection.transport==='lan'?{lanEndpoint:{address:connection.address!,port:connection.port}}:{})}};
+      const candidate={...this.records,[id]:{...previous,deviceId:id,identityFingerprint:connection.peer.identityFingerprint,lastPeer:connection.peer,lastSeen:Date.now(),...(connection.transport==='lan'?{lanEndpoint:{address:connection.address!,port:connection.port}}:{})}};
       atomicWriteJson(this.file,{schemaVersion:1,devices:candidate});this.records=candidate;this.connections.set(connection.id,connection);this.startHeartbeat(connection);
       return {ok:true,...this.connectionView(connection),identity:connection.peer};
     }catch(error){try{if(!(await connection.close()).confirmed)throw Error();}catch{throw new DeviceError('FORWARD_CLEANUP_UNCONFIRMED','device registration failed and owned forward cleanup is unconfirmed',true);}throw error;}
