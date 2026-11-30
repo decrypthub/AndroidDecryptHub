@@ -1,8 +1,5 @@
 package com.adh.manager.ui.home
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -30,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
@@ -62,7 +58,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.adh.manager.BuildConfig
 import com.adh.manager.R
-import com.adh.manager.data.CliConnectionInfo
 import com.adh.manager.data.ModuleStatus
 import com.adh.manager.data.RemoteUpdate
 import com.adh.manager.data.ScopeRepository
@@ -139,7 +134,6 @@ fun HomeScreen(
                 ),
                 linkLast = changelog,
             )
-            CliConnectionSection()
         }
     }
 }
@@ -177,38 +171,6 @@ private fun FactCard(rows: List<Pair<String, String>>, linkLast: String?) {
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(0.58f),
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CliConnectionSection() {
-    val context = LocalContext.current
-    SectionLabel(text = stringResource(R.string.section_cli_connection))
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(HomeCorner),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(stringResource(R.string.cli_connection_context), style = MaterialTheme.typography.bodyMedium)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(CliConnectionInfo.ADDRESS, style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary)
-                    Text(CliConnectionInfo.COMMAND, style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                }
-                IconButton(onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("ADH CLI", CliConnectionInfo.COMMAND))
-                }) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.copy_cli_command))
                 }
             }
         }

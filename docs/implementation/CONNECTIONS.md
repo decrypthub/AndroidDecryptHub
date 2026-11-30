@@ -30,7 +30,7 @@ USB 仍是可选安装/转发适配器，不是 LAN 的前置步骤，也不是�
                                     APP 内 libadh_agent.so
 ```
 
-首页 [CliConnectionInfo](../../device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt) 显示电脑 CLI 连接地址；手机无线 IP 仅在连接页显示。监听失败、未取得 IPv4、网络不可达各自显示真实错误；不静默改网络或依赖无线 ADB。
+手机首页只显示模块与设备状态，不再放电脑 CLI 命令或电脑回环地址；连接相关信息统一在 [ConnectionScreen](../../device/manager/src/main/java/com/adh/manager/ui/connection/ConnectionScreen.kt)，展示手机真实 IP＋端口及对应直连命令。`adh connect 127.0.0.1:8088` 只属于电脑上 CLI → 同电脑 Host 的文档步骤，不是手机接入地址，不能把 127 简单替换为手机 IP。监听失败、未取得 IPv4、网络不可达各自显示真实错误；不静默改网络或依赖无线 ADB。
 
 ## 3. 信任边界：开放调试，不伪装成强鉴权
 

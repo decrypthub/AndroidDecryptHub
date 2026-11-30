@@ -95,14 +95,11 @@
     <string name="connection_port">Port</string>
     <string name="connection_apply">Apply connection settings</string>
     <string name="connection_refresh">Refresh</string>
-    <string name="connection_unsupported">Connection authorization is unavailable. Connect an updated device service.</string>
+    <string name="connection_unsupported">Connection status is unavailable. Check the device service.</string>
     <string name="connection_confirm_apply">Enable LAN debugging?</string>
     <string name="connection_confirm">Confirm</string>
     <string name="connection_listening">TLS is listening</string>
     <string name="connection_not_listening">TLS is not listening</string>
-    <string name="section_cli_connection">CLI connection</string>
-    <string name="cli_connection_context">Run in a terminal on the computer running Host</string>
-    <string name="copy_cli_command">Copy CLI connection command</string>
     <string name="connection_direct_help">Connect from your computer using the IP and port below. No pairing, approval or USB required.</string>
     <string name="connection_lan_warning">Anyone able to reach this port can debug this phone. Enable only on trusted networks. Turning it off disconnects all LAN clients.</string>
     <string name="connection_copy_command">Copy computer connection command</string>

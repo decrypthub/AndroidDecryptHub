@@ -32,3 +32,5 @@ USB/配对 LAN RPC 也进入同一个 DeviceOperations。
 :daemon:writeDeviceRpcFixtureClasspath 用生产 Kotlin 域生成 Host 互通夹具，不装包、不连真机。
 Gradle 测试会重生成 BuildConfig，真实部署须在测试后用 Manager 实际 signer pin 和固定 collector SHA 重建 Daemon，核 APK 内结果。
 构建成功不等于已更新手机；核实际进程、磁盘/映射字节及 Binder 版本。Zygisk/loader 更新遵守部署边界，不重启其他被分析应用。
+
+手机首页 HomeScreen 仅模块/设备状态；电脑 CLI 回环地址卡和 CliConnectionInfo 已删除。连接信息只在 ConnectionScreen 显示手机实际 IP/端口，由 LanConnectionCommand 生成直连参数。

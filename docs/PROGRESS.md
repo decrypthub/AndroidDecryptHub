@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-30 — Manager 首页去掉误导性的电脑 CLI 卡片
+
+- 原因：`127.0.0.1:8088` 是运行 CLI 的电脑自身 Host，不是手机的 Device 端点。首页硬编码此地址混淆使用场景，也假定了 Host 默认端口。删除 HomeScreen.CliConnectionSection、CliConnectionInfo、专属旧测试与中英文资源；不把 127 机械替换成手机 IP。
+- 首页仅模块/设备状态，连接操作统一在 ConnectionScreen，用真实手机 IP＋端口及对应直连参数。更新连接专题、机器索引与 Device MAP。
+- 只构建/安装 Manager，不重启 Device Daemon 或 Host，不改授权、通信、Binder、scope 或 unknown。Manager 单元测试/Release 构建通过，文档索引及 19 个负例通过。
+- 真机同一 Home 探针：原版出现误导卡片（exit1）→ 修改后无卡片（exit0）→ 精确 APK 回滚恢复旧卡片（exit1）→ 重施新版无卡片（exit0）。另在同一四角色扩展 --manager-home，以 compiled APK 命令存在性探针、完整源码/补丁与精确树哈希验证回滚；不把预期旧状态反例说成当前失败。
+
+
 ## 2026-11-30 — 删除电脑配对，局域网 IP＋端口直连与架构审查
 
 - 用户明确裁定：手机主动开启局域网调试后，电脑直接 IP＋端口连接；不要求设备 ID、配对码、公钥登记、电脑审批或 USB/ADB。关闭监听结束全部 LAN 控制和 DATA 流。新实现不兼容旧配对协议，Binder24 Manager/Device Daemon 成对部署。TLS 负责加密，首次端点不是独立可信认证；开启提示网络可达客户端均可调试。

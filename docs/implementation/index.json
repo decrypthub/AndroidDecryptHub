@@ -66,12 +66,16 @@
           "symbol": "ConnectionScreen"
         },
         {
-          "path": "device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt",
-          "symbol": "127.0.0.1:8088"
+          "path": "device/manager/src/main/java/com/adh/manager/data/LanConnectionCommand.kt",
+          "symbol": "object LanConnectionCommand"
         },
         {
           "path": "daemon/src/operation_registry.ts",
           "symbol": "connectionOnly"
+        },
+        {
+          "path": "device/manager/src/main/java/com/adh/manager/ui/home/HomeScreen.kt",
+          "symbol": "fun HomeScreen"
         }
       ],
       "tests": [

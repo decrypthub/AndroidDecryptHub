@@ -95,14 +95,11 @@
     <string name="connection_port">端口</string>
     <string name="connection_apply">应用连接设置</string>
     <string name="connection_refresh">刷新</string>
-    <string name="connection_unsupported">连接授权不可用，请连接支持此功能的设备服务。</string>
+    <string name="connection_unsupported">连接状态暂不可用，请检查设备服务。</string>
     <string name="connection_confirm_apply">开启局域网调试？</string>
     <string name="connection_confirm">确认</string>
     <string name="connection_listening">TLS 正在监听</string>
     <string name="connection_not_listening">TLS 未监听</string>
-    <string name="section_cli_connection">CLI 连接</string>
-    <string name="cli_connection_context">在运行 Host 的电脑终端执行</string>
-    <string name="copy_cli_command">复制 CLI 连接命令</string>
     <string name="connection_direct_help">开启后，电脑直接使用下方 IP 和端口连接，无需配对码、审批或 USB。</string>
     <string name="connection_lan_warning">开启后，能访问此端口的设备都可以调试这台手机。仅在可信网络开启；关闭会立即断开所有局域网连接。</string>
     <string name="connection_copy_command">复制电脑连接命令</string>
