@@ -1,0 +1,352 @@
+{
+  "schemaVersion": 1,
+  "entrypoint": "docs/INDEX.md",
+  "workflow": "docs/implementation/DEVELOPMENT.md",
+  "entrypoints": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md"
+  ],
+  "documents": [
+    "docs/INDEX.md",
+    "docs/architecture.md",
+    "docs/implementation/CONNECTIONS.md",
+    "docs/implementation/STATE_AND_OPERATIONS.md",
+    "docs/implementation/CAPTURE_AND_UI.md",
+    "docs/implementation/DEVELOPMENT.md"
+  ],
+  "entries": [
+    {
+      "id": "architecture",
+      "status": "current",
+      "summary": "Agent collect/execute; Device auth/routing; Host analysis; shared pure views.",
+      "doc": "docs/architecture.md",
+      "sources": [
+        {
+          "path": "agent/src/bootstrap/agent_cmds.c",
+          "symbol": "ADH_AGENT_OPS"
+        },
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt",
+          "symbol": "class DeviceOperations"
+        },
+        {
+          "path": "daemon/src/operation_host.ts",
+          "symbol": "executeManaged"
+        },
+        {
+          "path": "shared/crypto_view.ts"
+        }
+      ],
+      "tests": [
+        "daemon/test/architecture_boundaries.test.ts"
+      ],
+      "testMeaning": "Static architectural boundaries; not hardware integration."
+    },
+    {
+      "id": "connections",
+      "status": "current",
+      "summary": "Existing ADB bootstrap and enrolled LAN TLS path.",
+      "doc": "docs/implementation/CONNECTIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/devices.ts",
+          "symbol": "async connectLan"
+        },
+        {
+          "path": "daemon/src/devices.ts",
+          "symbol": "async pair"
+        },
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/device/DeviceNetwork.kt",
+          "symbol": "class DeviceNetwork"
+        },
+        {
+          "path": "daemon/src/transport/lan_device.ts"
+        },
+        {
+          "path": "device/manager/src/main/java/com/adh/manager/ui/connection/ConnectionScreen.kt",
+          "symbol": "ConnectionScreen"
+        },
+        {
+          "path": "device/manager/src/main/java/com/adh/manager/data/CliConnectionInfo.kt",
+          "symbol": "127.0.0.1:8088"
+        }
+      ],
+      "tests": [
+        "daemon/test/device_lan.test.ts",
+        "daemon/test/device_lan_entrypoints.test.ts",
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt"
+      ],
+      "testMeaning": "Current TLS/enrollment behavior. Does not prove first-time native LAN onboarding."
+    },
+    {
+      "id": "lan-first-enrollment",
+      "status": "gap",
+      "summary": "First enrollment must work without USB or ADB.",
+      "doc": "docs/implementation/CONNECTIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/devices.ts",
+          "symbol": "TRUSTED_USB_REQUIRED"
+        },
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt"
+        }
+      ],
+      "tests": [
+        "daemon/test/device_lan.test.ts"
+      ],
+      "testMeaning": "Existing restrictions only; future zero-ADB first-enrollment acceptance is pending.",
+      "limitation": "New Host requires pairing, pair requires ADB; Manager has no first-Host approval flow."
+    },
+    {
+      "id": "capture-observation",
+      "status": "current",
+      "summary": "Read actual state without controller; no control effects.",
+      "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/capture_observation.ts",
+          "symbol": "class CaptureObserver"
+        },
+        {
+          "path": "daemon/src/capture_controls.ts",
+          "symbol": "async status"
+        },
+        {
+          "path": "device/core/src/main/java/com/adh/core/AgentCaptureSnapshot.kt"
+        },
+        {
+          "path": "shared/capture_snapshot.ts"
+        }
+      ],
+      "tests": [
+        "daemon/test/capture_observation.test.ts",
+        "daemon/test/capture_status_semantics.test.ts",
+        "panel/test/capture-observation.test.mjs"
+      ],
+      "testMeaning": "Snapshot freshness, identity and no control fallback; fixtures plus separate hardware evidence."
+    },
+    {
+      "id": "scoped-control",
+      "status": "current",
+      "summary": "Device/app conflicts and narrow controller renewal; unknown never replayed.",
+      "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/operation_scope.ts"
+        },
+        {
+          "path": "daemon/src/operation_host.ts",
+          "symbol": "targetResource"
+        },
+        {
+          "path": "daemon/src/runtime_gateway.ts",
+          "symbol": "maintainRuntimeController"
+        },
+        {
+          "path": "device/core/src/main/java/com/adh/core/AgentControl.kt"
+        }
+      ],
+      "tests": [
+        "daemon/test/operation_scope.test.ts",
+        "daemon/test/runtime_lease_gateway.test.ts",
+        "daemon/test/operations.test.ts",
+        "device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt"
+      ],
+      "testMeaning": "Scope conflicts, fencing and renewal semantics; not first-time LAN enrollment."
+    },
+    {
+      "id": "device-ledger",
+      "status": "current",
+      "summary": "8 MiB durable ledger with pre-dispatch receipt budget.",
+      "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
+      "sources": [
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt",
+          "symbol": "maxLedgerBytes = 8 * 1024 * 1024"
+        }
+      ],
+      "tests": [
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceLedgerCapacityTest.kt"
+      ],
+      "testMeaning": "Capacity rejection before effects, durable receipts and no replay on reopen."
+    },
+    {
+      "id": "jca-input",
+      "status": "current",
+      "summary": "MessageDigest/Mac/Cipher lifecycle input association.",
+      "doc": "docs/implementation/CAPTURE_AND_UI.md",
+      "sources": [
+        {
+          "path": "agent/java/com/adh/agent/CryptoInputCapture.java",
+          "symbol": "class CryptoInputCapture"
+        },
+        {
+          "path": "agent/java/com/adh/agent/AdhJavaHookBridge.java",
+          "symbol": "class AdhJavaHookBridge"
+        },
+        {
+          "path": "agent/src/hook/java_crypto.cpp",
+          "symbol": "adh_java_crypto_jca_generation"
+        },
+        {
+          "path": "agent/src/hook/java_crypto_registry.h",
+          "symbol": "AdhCryptoRegistry"
+        },
+        {
+          "path": "agent/src/hook/java_lsplant.cpp",
+          "symbol": "ADH_JAVA_MAX_HOOKS"
+        }
+      ],
+      "tests": [
+        "daemon/test/jca_input.test.ts",
+        "daemon/test/jca_input_build.py",
+        "daemon/test/fixtures/JcaBridgeProbe.java",
+        "daemon/test/java_capture_control.test.ts",
+        "panel/test/digest-input-chain.test.mjs"
+      ],
+      "testMeaning": "Deterministic lifecycle/bridge and UI checks; real Zygisk/provider coverage recorded separately."
+    },
+    {
+      "id": "panel-records",
+      "status": "current",
+      "summary": "Pure shared view and list/detail/loading states.",
+      "doc": "docs/implementation/CAPTURE_AND_UI.md",
+      "sources": [
+        {
+          "path": "shared/crypto_view.ts"
+        },
+        {
+          "path": "panel/src/components/CapDetail.vue"
+        },
+        {
+          "path": "panel/src/components/PanelLoadState.vue"
+        },
+        {
+          "path": "panel/src/store.ts"
+        },
+        {
+          "path": "panel/src/api.ts"
+        }
+      ],
+      "tests": [
+        "daemon/test/crypto_view.test.ts",
+        "daemon/test/capture_display.test.ts",
+        "panel/test/input-preview.test.mjs",
+        "panel/test/loading-feedback.test.mjs",
+        "panel/test/runtime-archive-scope.test.mjs"
+      ],
+      "testMeaning": "View, stale-target and loading-state regressions; not live browser proof."
+    },
+    {
+      "id": "dump-so-maps",
+      "status": "current",
+      "summary": "Host unpack orchestration, SO reconstruction and maps queries.",
+      "doc": "docs/implementation/CAPTURE_AND_UI.md",
+      "sources": [
+        {
+          "path": "daemon/src/unpack_service.ts",
+          "symbol": "runUnpackBundle"
+        },
+        {
+          "path": "daemon/src/dump_service.ts",
+          "symbol": "reconstructSo"
+        },
+        {
+          "path": "daemon/src/maps_query.ts",
+          "symbol": "queryMaps"
+        },
+        {
+          "path": "panel/src/components/DumpPanel.vue"
+        },
+        {
+          "path": "panel/src/components/MemoryMaps.vue"
+        }
+      ],
+      "tests": [
+        "daemon/test/dump_inventory.test.ts",
+        "daemon/test/maps_query.test.ts",
+        "daemon/test/maps_view.test.ts",
+        "panel/test/unpack-feedback.test.mjs",
+        "panel/test/artifact-details.test.mjs"
+      ],
+      "testMeaning": "Inventory, projection and feedback tests; not universal unpack success."
+    },
+    {
+      "id": "manager-and-injection",
+      "status": "current",
+      "summary": "Manager Binder and Zygisk source ownership; follow layer MAPs.",
+      "doc": "docs/architecture.md",
+      "sources": [
+        {
+          "path": "device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt",
+          "symbol": "RootScopeBinder"
+        },
+        {
+          "path": "device/core/src/main/aidl/com/adh/daemon/IAdhScopeService.aidl",
+          "symbol": "IAdhScopeService"
+        },
+        {
+          "path": "injector/zygisk/jni/main.cpp",
+          "symbol": "adh_agent_start"
+        }
+      ],
+      "tests": [
+        "device/daemon/src/test/java/com/adh/daemon/device/ManagerDeviceRequestsTest.kt",
+        "device/daemon/src/test/java/com/adh/daemon/device/AgentCapabilitiesTest.kt"
+      ],
+      "testMeaning": "Production contracts in JVM fixtures; deployment/real injection acceptance separately required."
+    },
+    {
+      "id": "release-and-checks",
+      "status": "current",
+      "summary": "Selective checks, matched phone/Host packaging and update boundaries.",
+      "doc": "docs/implementation/DEVELOPMENT.md",
+      "sources": [
+        {
+          "path": "tools/verify_pick.mjs"
+        },
+        {
+          "path": "tools/check_release_versions.mjs"
+        },
+        {
+          "path": "tools/build_host_release.mjs"
+        },
+        {
+          "path": ".github/workflows/host.yml"
+        }
+      ],
+      "tests": [
+        "tools/test_host_release.mjs",
+        "daemon/test/architecture_boundaries.test.ts"
+      ],
+      "testMeaning": "Packaging/source gates do not prove KernelSU online update or native desktop installer execution."
+    },
+    {
+      "id": "docs-first",
+      "status": "current",
+      "summary": "Read router first; update affected documentation in the implementation commit.",
+      "doc": "docs/implementation/DEVELOPMENT.md",
+      "sources": [
+        {
+          "path": "tools/check_docs_index.mjs",
+          "symbol": "checkDocsIndex"
+        },
+        {
+          "path": "AGENTS.md",
+          "symbol": "docs/INDEX.md"
+        },
+        {
+          "path": "CLAUDE.md",
+          "symbol": "docs/INDEX.md"
+        }
+      ],
+      "tests": [
+        "tools/test_docs_index.mjs"
+      ],
+      "testMeaning": "Local link/symbol/schema checks and negative controls; semantic review remains required."
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 # injector/ — Module W (Zygisk + Manager)
 
+> 任务先从[文档库索引](../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+
 | Path | Role |
 |---|---|
 | `zygisk/` | Magisk Zygisk module source + packager |

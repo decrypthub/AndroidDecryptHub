@@ -1,9 +1,12 @@
 # tools — 当前构建与验收导航
 
+> 任务先从[文档库索引](../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+
 当前是认证 Device/Runtime，无 Agent TCP 回拨端口。脚本不在循环开始时自动改 reverse 或重启共享 Host。
 
 | 工具 | 用途 |
 |---|---|
+| check_docs_index.mjs / test_docs_index.mjs | 无依赖、本地文档索引/文件/符号/链接检查及拒绝反例；不连接 Host/ADB |
 | verify_pick.mjs | 按改动推荐，默认只打印，--run 才执行 |
 | verify_host.sh / verify_all.sh | Host 子集 / 完整注册表；精确名单以 verify_all.sh 为准，不维护漂移计数 |
 | verify_runtime_reads.sh / .mjs | 显式 SERIAL、自有沙盒 maps/真实内存只读验收；不装包、不重启、不改端口 |

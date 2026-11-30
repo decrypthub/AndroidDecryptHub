@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-11-30 文档库与索引先行规则
+
+- 新增 `docs/INDEX.md` 唯一导航、四份实现/开发专题与可校验的 `implementation/index.json`；复用当前 `architecture.md` 和五层 MAP，不再另造平行架构。12 条导航连接职责、实际文件/字面符号和定向测试；历史设计、需求、实现与验收分开。
+- `AGENTS.md`、`CLAUDE.md`、README 和 MAP 回链同一入口；强制查实现/改代码先读索引，改完同一提交维护专题/MAP/索引与进度。修正文档中的旧“无 root”现场及旧 worktree 默认入口；本机附加规则与模块记忆同步，其他产品规则不变。
+- 新增无依赖、本地运行的 `check_docs_index.mjs`，接入 CI；检查路径、符号、站内链接/锚点、历史归类与入口一致性。19 项检查/负例全部通过，Host typecheck 与 999 项单测通过；工具不接触网络、ADB、Host 或用户数据，语义正确性仍需对照代码和真实验收。
+- 使用同一输入 `docs/INDEX.md / local-only` 对照原版与修改副本；沿用原四角色，增加 `--architecture-index` 命名恢复点。逐字节复原/patch 重建的完整命令、输出和哈希保存在本机 `VERIFICATION.txt`，不把预期的旧索引缺失当成当前产品失败。
+- **新需求仍开放：纯 LAN 首次接入不需要 USB/ADB。** 当前 `connectLan` 需要已有 pairing、`pair` 要 ADB，Manager 无首次批准闭环；已写入 REQUIREMENTS 和连接专题并标 gap。本轮仅建库/规则/导航工具，没有改配对协议、重启 Host/手机或发布新模块，不能宣称首次纯 LAN 已交付。
+
 ## 2026-11-30 v2.1.1 发布与真实联调验收
 
 - v2.1.1 / code 36 及配套 Windows x64 Host 已正式发布，两个 ZIP 均完成匿名下载、字节数与 SHA-256 核对；main 更新清单和版本化更新日志可读，GitHub latest 指向 v2.1.1。v2.1.0 的发布说明已标注由本版取代。

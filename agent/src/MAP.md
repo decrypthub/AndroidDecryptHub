@@ -1,5 +1,7 @@
 # Agent source map
 
+> 任务先从[文档库索引](../../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+
 `libadh_agent.so` stays collect/execute-only. HTTP, MCP, storage, indexing, and heavy analysis belong to the Host ADH Daemon.
 
 ## Layout

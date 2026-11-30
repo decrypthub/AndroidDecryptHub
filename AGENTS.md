@@ -8,17 +8,17 @@ Guidance for Codex working in this repo. Keep this file short. Only rules that a
 
 ## Source of truth (read before changing scope)
 
-- `docs/HANDOVER.md` — **接手本项目的 Agent 从这里开始**：环境真相（连着的手机**没有 root 且是用户日常机，不要碰**）、
-  其它文档里没有的坑、以及在"无设备 / 无 root"前提下能交付什么。它不定义 scope，只定义**怎么在这里干活**。
-- `docs/REQUIREMENTS.md` — the single authoritative spec of **what** we build (modules A–W; module X is retired).
-- `docs/DEVELOPMENT_PLAN.md` — **how / architecture / roadmap**.
-- `docs/PROGRESS.md` — **where we are right now**; update it every session. This is how work survives across sessions.
-- `docs/FEATURE_STATUS.md` — **发布范围与功能状态**（测过 / 没测 / 没通过 / 半成品四类）；发版或对外承诺前先看这里。
-- `docs/CASE_STUDIES.md` — **真实目标实战记录**：拿到了什么 + ADH 作为工具暴露了什么（脱敏，不含目标数据）。
-- `docs/archive/` — non-authoritative historical snapshots; never restore stale TODOs from them.
-- `docs/REFERENCE_IOS.md` + `.ref/ios-decrypt-helper/` — the iOS project we inherit ideas from.
+- **`docs/INDEX.md` — 唯一接手 / 查实现 / 改代码入口**。先选专题，再按 `docs/implementation/index.json` 定位文件、字面符号和定向测试；不要先全仓扫描或全文加载历史进度。
+- `docs/architecture.md` + 各层 `MAP.md` — 当前分层和源码职责；`docs/implementation/` — 连接、状态/操作、采集/UI 的跨层调用链。
+- `docs/REQUIREMENTS.md` — what we build；需求 / 未实现项不是实现证明。纯 LAN 首次接入不得要求 USB/ADB；当前仍有缺口，见连接专题。
+- `docs/implementation/DEVELOPMENT.md` — **文档先行 / 修改后闭环的强制流程**。实现、接口、状态、符号或测试入口变化，在同一提交更新原专题 / MAP / 索引；无语义变化说明原因。
+- `docs/PROGRESS.md` — 仅阅读最新相关条目的结果和未完步骤，不把旧 TODO 自动恢复成任务。
+- `docs/FEATURE_STATUS.md` + 对应 Release 说明 — 发布范围与验证边界，发版 / 对外承诺前先核对。
+- `docs/DEVELOPMENT_PLAN.md` — 路线 / 历史规划；`docs/HANDOVER.md`、P0–P5、`docs/archive/` — 历史设计与经验，不是默认入口，现场参数用前核对。
+- `docs/CASE_STUDIES.md` — 脱敏实战经验；`docs/REFERENCE_IOS.md` — 参考来源，不是当前 Android 实现。
 
-There is one plan. If something contradicts these docs, fix the docs in the same change — do not leave a divergent second plan.
+文档用于缩小定位范围，当前源码与执行证据负责核真。冲突在同一改动修正，只有一份维护中的事实，不另建平行计划。
+提交前运行 `node tools/check_docs_index.mjs`、`node --test tools/test_docs_index.mjs`；索引通过不替代命中路径的功能验收。
 
 ## Naming
 
@@ -57,11 +57,11 @@ Never merge these layers.
 
 Loop: **Explore → Plan → Implement → Verify**, then iterate on the result.
 
-1. Explore the relevant code/docs first; state a short plan before writing code.
+1. Read `docs/INDEX.md`, then the relevant topic / MAP and its linked code/tests. State the concrete change before writing code.
 2. Implement one roadmap slice at a time (see the version roadmap in DEVELOPMENT_PLAN).
 3. **Verify against a pass/fail signal** — never call something done on "looks right".
-4. Update `docs/PROGRESS.md` and `git commit` at each meaningful milestone.
-5. For independent parallel work use worktrees / subagents; keep the agent `.so` changes isolated from ADH Daemon / web when possible.
+4. Update the affected implementation topic / MAP / machine index and `docs/PROGRESS.md` in the same implementation commit.
+5. ADH uses the main working directory and direct main commits (2026-11-27 user decision); do not create a worktree / PR for routine work. Preserve other uncommitted changes.
 
 ## Scope priority (current)
 
@@ -78,7 +78,7 @@ Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbo
 `tools/verify_all.sh` 有 **139 个脚本（43 host + 96 device）**（2026-11-29 实测注册表），其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
 
 - **改什么跑什么**：`node tools/verify_pick.mjs`（按 `git status` 的改动反查候选，默认只打印、默认只列 host）。`--device` 才列真机脚本，`--run` 才执行。
-- 纯文档/注释改动：`cd daemon && npm run typecheck && npm test` 就够，不碰验收脚本。
+- 纯文档/注释改动：先运行文档索引检查及其负例，再 `cd daemon && npm run typecheck && npm test`；不碰设备验收脚本。
 - device 只跑命中的那几条；**全量 `verify_all.sh` 只在发版、刷机、或用户明确要求时跑一次**。
 - **已知抖动**（`v72` / `v22_capture` / `v08_xref` / `v01`，picker 会标 ⚠）：同一条最多复跑一次，仍红就记"未定因"，不要耗在它身上。
 - **验收脚本本身也是代码**，断言可能是上一轮 AI 的判断。失败时先读断言在测什么，再判断是产品坏了还是断言过时——两者都要修，但别默认"产品坏了"然后全量重跑。
@@ -89,7 +89,7 @@ Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbo
 
 ## Commands
 
-Bash (Git Bash / WSL) — the `tools/*.sh` scripts assume it. `node 24` runs `.ts` directly (no build/transpile step). Agent build needs `ANDROID_SDK_ROOT` + NDK `28.2.13676358` + SDK `cmake/3.22.1` (scripts default `ANDROID_SDK_ROOT=$HOME/AppData/Local/Android/Sdk`).
+Bash — on this Windows workspace explicitly use Git Bash (`C:\Program Files\Git\bin\bash.exe`), not PATH WSL bash. The `tools/*.sh` scripts assume it. `node 24` runs `.ts` directly (no build/transpile step). Agent build needs `ANDROID_SDK_ROOT` + NDK `28.2.13676358` + SDK `cmake/3.22.1` (scripts default `ANDROID_SDK_ROOT=$HOME/AppData/Local/Android/Sdk`).
 
 ```bash
 # --- agent .so (C/NDK, arm64-v8a) — fails loud on compile error, stages into sandbox jniLibs
@@ -149,15 +149,8 @@ Each layer has a `MAP.md` — read it before editing that layer:
   root method / serial) in `docs/HANDOVER.md` §1.3 — the ART structure resolver is validated on **SDK 35
   (primary) / 36 (secondary)**, so a different API level means "extend the resolver" is your first task,
   not "the tool is broken".
-- **On the original Windows workstation there is NO rooted device.** The unit there (`a22fecdd`, PGP110 /
-  Android 15 / SDK 35 / arm64-v8a) is the user's **daily driver and deliberately unrooted** (verified
-  2026-09-29: `id` → `uid=2000(shell)`, no `su`, `/data/adb` permission denied). Do not flash it, install
-  anything on it, or start/stop apps on it; the retired automatic bootstrap used to run reverse against whatever was
-  attached, so skip it for host-only work. The sandbox app is not installed there, so all 96 device scripts
-  fail or hang waiting for an agent — **do not run the full `verify_all.sh` on that machine**; the host-subset
-  recipe (36/36 on 2026-09-29) is in `docs/HANDOVER.md` §2.2.
-- **`docs/HANDOVER.md` is the onboarding doc** — environment truth by machine profile, the pitfalls not
-  written anywhere else, and the todo list with acceptance signals. Read it before planning work.
+- 本机设备事实按工作区规则和现场探测核对，不再按旧 HANDOVER 的“无 root”快照操作。专用测试机为 `aa165071`，日常机 `a22fecdd` 禁止刷机、安装或启停应用。未明确串号 / 目标归属时不跑设备操作。
+- 先读 `docs/INDEX.md`；`docs/HANDOVER.md` 仅按需查历史坑。Host-only / 文档任务不重启共享 Host、手机或目标，不默认全量验收。
 - Unchanged and still true: primary agent ABI is `arm64-v8a` **only** (ratified product boundary, 2026-10-01); keep **per-API-level ART resolvers**; this
   ColorOS ROM ships a **heavily stripped `libart.so`**; the verified native inline-hook backend is Dobby
   (`tools/fetch_dobby.sh`), with LSPlant v6.4 an optional Java-hook backend linked in only when

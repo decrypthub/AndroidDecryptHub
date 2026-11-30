@@ -1,0 +1,62 @@
+# 状态、控制与操作结果：跨层实现导航
+
+> 当前实现；2026-11-30 核对。入口：[文档索引](../INDEX.md)。协议详见 [能力契约](../capability-platform/CONTRACT.md)。
+
+## 1. 观察和写入分路
+
+```text
+Panel / CLI / MCP
+  ├─ capture_controls observe → CaptureControls.status(observationOnly)
+  │    → CaptureObserver → agent.capture.snapshot → Device 完整身份/权限校验
+  │    → Agent capture_snapshot → 已确认状态 / resourceVersion / changing / sample age
+  └─ 修改意图 → executeManaged / Operations → Runtime gateway
+       → DeviceOperations / Agent controller → 真正改变资源的位置再次围栏
+       → 持久权威回执，或 unknown
+```
+
+- [CaptureControls.status](../../daemon/src/capture_controls.ts) 把观察快照与写入用 `runtime()` 分开。
+  只读没有 controller 也能看已确认实况；不把通用 `controlledRead` 整体放开。
+- [CaptureObserver](../../daemon/src/capture_observation.ts) 使用窄 RPC；不 discover、不创建 worker、不 claim / renew。
+  缓存仅在允许的失败场景下标为历史，权限/身份拒绝不回退旧缓存。
+- [AgentCaptureSnapshot](../../device/core/src/main/java/com/adh/core/AgentCaptureSnapshot.kt) 与
+  [shared DTO](../../shared/capture_snapshot.ts) 定义有界快照；它不提供写入所需 runtimeToken。
+- 观察状态、控制权、上次操作结果是三个维度。`fresh` 是带采样年龄的实况，不是某次写入成功证明。
+
+## 2. 哪层持有什么
+
+| 层 / 入口 | 所有权 | 不能做 |
+|---|---|---|
+| [operation_host](../../daemon/src/operation_host.ts)：`executeManaged` / `targetResource` | Host 意图、设备/APP 归属、协调与结果投影 | 用另一 APP 的控制锁拦住当前 APP |
+| [operation_scope](../../daemon/src/operation_scope.ts) | 明确的设备与包名冲突关系 | 单纯按任意字符串前缀扩大冲突域 |
+| [runtime_gateway](../../daemon/src/runtime_gateway.ts)：`maintainRuntimeController` | 当前租约 / 代际、有界续租与命令编排 | 续租变认领、过期自动接管、unknown 自动重发 |
+| [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision、操作去重/回执、派发前容量检查 | 已执行却把回执丢失当作未执行 |
+| [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | 完整目标代际、控制 epoch、资源变更位置的围栏 | 只检查入口，不检查排队后真正生效的位置 |
+| Panel / shared | 展示、草稿和纯投影 | 自行发控制请求来“确认”只读状态 |
+
+锁范围：同设备、同 APP 多进程仍冲突；整机写入与本机 APP 写入有交叉；其他设备 / APP 不误锁。
+Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混为一谈。
+
+## 3. 失败和重连语义
+
+- 连接恢复只恢复已授权观察/查询，不隐式创建控制权或重放写入。
+- 有效原租约才能走原身份、同目标代际/epoch、匹配版本的窄续租；失效后需显式操作。
+- 派发后断连 / 超时保留 `unknown`；`found=false` 不代表未发送。只有对应权威回执才能确认那笔操作。
+- APP 重启即使复用 PID，也必须区分 `uid/starttimeTicks/agentInstanceId/boot`；旧快照不冒充新进程。
+- Device 账本当前预算 **8 MiB / 1024 条 / 每条结果 32 KiB**；派发前预留回执空间，容量不足先拒绝。
+  不自动删除历史记录来腾空间。容量边界、序列化和实际效果见 `DeviceLedgerCapacityTest.kt`。
+
+## 4. 定向检查
+
+从 `daemon/`：
+
+```bash
+node test/run.mjs test/capture_observation.test.ts test/capture_status_semantics.test.ts test/operation_scope.test.ts test/runtime_lease_gateway.test.ts
+```
+
+Android：`:daemon:testReleaseUnitTest`（重点 `DeviceLedgerCapacityTest`、`AgentControllersTest`）。
+面板：`node --test panel/test/capture-observation.test.mjs`（仓根）。
+夹具应含可控时钟、执行屏障、交接后的迟到旧写、ACK 丢失、代际改变与撤权反例。
+真机验收需两个独立授权调用方和自有沙盒；不能拿夹具替代部署证明。
+
+历史设计及当次范围：[观察与控制域专题](../CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)、[P1](../P1_OPERATIONS.md)、[LAN 操作对账](../P4_LAN_AUTH.md)。
+其发布时态以 [最新进度](../PROGRESS.md) 为准，不能照旧“候选 / 未发布”措辞判断当前版本。

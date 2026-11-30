@@ -5,6 +5,8 @@
 > 2026-11-28 起为 current-only 架构：Agent TCP/POP、`ADH_LEGACY_DEVICE_COMPAT`、旧独立工作台已删除，
 > 不存在 Host 侧 Agent TCP 监听，也没有 adb reverse 业务通道（ADB 仅作 USB bootstrap/install/forward 适配器）。
 
+> 导航：[文档库](INDEX.md) · [连接与纯 LAN 首次接入缺口](implementation/CONNECTIONS.md) · [状态/控制链](implementation/STATE_AND_OPERATIONS.md)。改动架构后同步本页、对应 MAP 和实现索引。
+
 ## Layers (red line honored)
 
 ```

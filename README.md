@@ -6,6 +6,10 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 常用 Hook 在电脑设置中按功能／方法两级控制；自定义方案由 MCP `hook_plans` 与 Python CLI `adh call/run hook_plans` 提交，共用执行层，分别报告保存与实际安装。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md)是历史切片，不代替当前 2.0.0 验收。
 
+## 开发与实现文档
+
+开发者 / Agent 先读[文档库索引](docs/INDEX.md)，再按专题定位架构、实际调用链、文件/符号和定向测试。修改实现后同一提交回写索引与专题，规则见 [AGENTS.md](AGENTS.md)。纯 LAN 首次授权无需 USB/ADB 是明确要求；[当前首次配对缺口](docs/implementation/CONNECTIONS.md)尚未实现，不能把预先 ADB 配对后的无线连接当完成。
+
 ## 能做什么
 
 **只影响勾选的应用。** 在手机上的 ADH Manager 里勾选注入范围并保存，然后重新打开该应用。主进程和 `:core` 这类子进程都会注入。没勾选的应用不会注入。

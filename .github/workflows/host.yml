@@ -26,6 +26,10 @@ jobs:
           cache-dependency-path: |
             daemon/package-lock.json
             panel/package-lock.json
+      - name: Documentation router and negative controls
+        run: |
+          node tools/check_docs_index.mjs
+          node --test tools/test_docs_index.mjs
       - name: Install
         working-directory: daemon
         run: npm ci

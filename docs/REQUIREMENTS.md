@@ -1,5 +1,11 @@
 # ADH (Android DecryptHub) — 功能需求说明
 
+## 2026-11-30 新增硬要求：纯局域网首次接入
+
+新 Host / 新配对身份不插 USB、不借助 ADB，也必须能通过手机明确授权接入 ADH；USB/ADB 仅是可选适配器。已配对后可无线、无线 ADB 都不等于满足首次纯 LAN 要求。保留身份/权限、目标代际、必要写入保护，unknown 不自动重放，不做旧兼容。
+
+**当前状态：未实现首次原生 LAN 配对。** `Devices.connectLan` 要求已有 pairing，`Devices.pair` 仍要求 ADB；手机 UI 尚无首次 Host 授权确认闭环。实现入口与待补验收见 [连接专题](implementation/CONNECTIONS.md)，文档库入口见 [INDEX](INDEX.md)。下方 2026-11-16 的“可信 USB 首配”是当时实现，不再是产品要求；本次建库未更改该实现。
+
 > **2026-11-29 现状校注（代码对齐）**：2026-11-28 current-only 架构后，本规格多处正文与实现脱节，按模块标注如下；标注为「目标」的条目是未实现的规格意图，不代表现状。凡冲突以本校注与代码为准。
 > - **传输**：Agent TCP `8761`/`adb reverse`/NDJSON/POP 体系已删除。agent listen 抽象 UDS（`adh.runtime.<pid>.<ticks>` 控制 + `adh.bulk.<pid>.<ticks>` bulk），Device Daemon 认证拨入，Host 经认证 Device 通道路由；进程代际身份（starttimeTicks+agentInstanceId），无 Host sessionId。§20.1 已随端口删除改写。协议现状见 `proto/PROTOCOL.md` 与 `capability-platform/CONTRACT.md`。
 > - **E/H（native crypto）**：agent 内建 crypto 采集**仅 Java**（`capture.c` 明确 nativeCryptoRetired）。§8.4 的 EVP/Digest/HMAC 内建持续采集与 §11 依赖 native 采集的分类体系**未实现**；native 侧只剩 TLS 明文（SSL_read/write）采集。Java JCA（Cipher/Mac/MessageDigest/Signature 含流式证据链）是实际主力。
