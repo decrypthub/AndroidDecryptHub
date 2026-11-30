@@ -5,7 +5,8 @@
 - 本次仅交付现有 LAN 实现的匹配包，不重写直连、不改 adh-cli；基线 f64b4c3，真源 main 不变。隔离分支将模块、Manager、Device Daemon、Agent、Host 升为 2.2.0 / code37，保持 Binder24、adh.device/1 lan-open 及现有 Runtime/写保护。正式公开版本仍 v2.1.1，本地 update.json 未上传，不表示远程资源存在。
 - 手机 bundle 已由既有 build_bundle.sh 构建；Manager 原签名与 Daemon signer/collector pin 按原构建链保留。电脑打包器新增 --candidate 标记，修正旧 USB 首连说明，给出 Windows cmd 可直接解析的 LAN run/tasks 命令；CLI 仍复用已核对的 0.2.1 源码构建，不声称 PyPI 0.2.1 已发布。
 - 已观察：Android core/daemon/manager JVM 及夹具 classpath 构建通过；Host LAN/入口/范围/事件/maps/架构 37/37，无 SKIP；Host 类型检查、Panel 构建、打包契约 4/4、Host 打包单测 4/4 通过。CLI 的 8 个嵌入模块与当前源码编译等价，66 个分发文件与旧可信 Host ZIP 清单/原字节一致。先前失败来自缺 SDK 定位与测试 FakeAdb 初始化被 ADH_LAN_ONLY=1 阻止，改环境后通过，原命令和失败输出保留。
-- 包路径/哈希、Host 构建与包内容核验、同输入源码基线/修改/隔离回滚及四角色见 [候选交付说明](RELEASE_2.2.0.md) 的本机交付目录；最终结果以该目录原始证据为准，不以此进度条替代产物。旧正式包保留为成套回退资产，旧协议不满足新首连要求。
+- 候选构建源码冻结在本地提交 `0ff13f25740af091890b20897c261cfd8821860a`；手机 bundle、独立同字节 Manager 与 Windows Host ZIP 均已重新打开并核 SHA/CRC，Host 清单 244 文件逐项匹配，APK 均为 2.2.0/code37 非 debuggable，旧 Manager 同 signer 与 Daemon signer/collector pin 核对通过。附带 CLI 真实执行包内 Windows cmd 命令，经纯 LAN Host 的生产路由接生产 Kotlin 夹具，原任务 succeeded / LAN / TLS1.3，随后 device.info 返回同一夹具身份；这不是手机或目标调试验收。
+- Android 首轮 142 项含 2 个 SKIP（原生库尚未构建、符号链接夹具前提）；构建后原生 ABI 定向补测 2/2、无 SKIP。原生库导出检查及签名/pin 核对未改安全校验。包路径/哈希、原始输出及同输入源码基线/修改/隔离回滚与四角色见 [候选交付说明](RELEASE_2.2.0.md)；旧正式包保留为成套回退资产，旧协议不满足新首连要求。
 - 本轮不连接手机、不安装/启停/重启设备、不读取用户数据；不自动合并/推主线、不打公开标签、不上传 Release/PyPI 或替换 latest。新候选的实际 LAN → 授权目标非空 maps_query 未验，需另行授权；既有测试机 12 项证据仅作历史复用，不冒称本轮 CLI 调试通过。
 
 ## 2026-11-30 — Manager 连接状态改用用户语言
