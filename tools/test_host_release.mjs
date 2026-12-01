@@ -3,7 +3,18 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, writeFileSync, mkdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {runtimePackages, ownedChild, inventory} from './build_host_release.mjs';
+import {runtimePackages, ownedChild, inventory, hostReadme} from './build_host_release.mjs';
+
+test('candidate instructions keep CLI on the computer Host and use direct phone LAN run/tasks', () => {
+  const text = hostReadme('2.2.0', true);
+  assert.match(text, /Local candidate.*not publicly released/);
+  assert.match(text, /adh connect 127\.0\.0\.1:8088/);
+  assert.match(text.replaceAll('\\"', '"'), /adh run devices.*"transport":"lan"/);
+  assert.match(text, /adh tasks get OPERATION_ID --include-result/);
+  assert.match(text, /no USB\/ADB, pairing code, computer approval or public-key enrollment/);
+  assert.doesNotMatch(text, /Connect the dedicated phone over USB|phone CLI card/);
+  assert.doesNotMatch(hostReadme('2.2.0'), /Local candidate/);
+});
 
 test('runtime dependency closure is locked, recursive and excludes development packages', () => {
   const lock = {packages: {'node_modules/ws': {version: '1'}, 'node_modules/tool': {dev: true}, 'node_modules/a': {dependencies: {ws: '1'}}}};

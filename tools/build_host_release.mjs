@@ -46,11 +46,43 @@ export function inventory(root) {
   return files;
 }
 
+export function hostReadme(version, candidate = false) {
+  const lanArgs = JSON.stringify({action: 'connect', transport: 'lan', address: 'PHONE_IP', port: 8762}).replaceAll('"', '\\"');
+  return `ADH Host ${version} — Windows x64${candidate ? '\nLocal candidate — not publicly released; no new real-device acceptance.' : ''}
+
+1. Extract the entire directory, then run start.cmd. Open http://127.0.0.1:8088/.
+2. Open cli.cmd and run: adh connect 127.0.0.1:8088
+3. On the matching phone Manager, enable LAN debugging on a trusted network and note its numeric IP and port.
+4. In the COMPUTER cli.cmd / cmd.exe terminal (replace PHONE_IP with that phone address):
+   adh run devices --arguments "${lanArgs}" --json
+   adh tasks get OPERATION_ID --include-result --json
+   Wait for the SAME operation to reach state=succeeded with a LAN connectionId. queued/running is not success.
+
+adh connect points to the COMPUTER Host HTTP endpoint, never the phone Device port.
+Phone LAN first contact requires no USB/ADB, pairing code, computer approval or public-key enrollment.
+Any client that can reach the enabled phone port can debug it; TLS encrypts traffic but does not independently authenticate first contact.
+Disable LAN debugging to close the listener and existing LAN streams. Unknown effects are not replayed.
+
+Node 24, optional USB ADB adapter, the compiled panel and adh CLI are included. No npm/Python install is required.
+The phone module, Manager, Device Daemon and Host must be the matching ${version} candidate/release (Binder24, adh.device/1 lan-open). No old-protocol fallback.
+New installs store data in %LOCALAPPDATA%\\AndroidDecryptHub\\data.
+Existing users: set ADH_DATA_DIR and, if used, ADH_CAPTURES_DIR to your ORIGINAL directories before launch.
+Never run two Hosts against the same data directory. The ZIP contains no credentials, captures or user configuration.
+For LAN-only use, set ADH_LAN_ONLY=1 before start.cmd; this disables the ADB watcher, socket and adapter.
+The included CLI is independently versioned 0.2.1, built from source; this does not claim PyPI has published 0.2.1.
+
+本包先启动电脑 Host，再在电脑 cli.cmd 执行上述 connect / run / tasks；不将 adh connect 指向手机。
+手机模块更新与 Manager 安装见配套候选说明；需要现有支持的 root/Zygisk 环境，不能仅靠 CLI 安装获得手机 Agent。
+升级前私下保留原包和原数据；不清空数据、暂停位或 unknown，不让双 Host 共用数据库。
+`;
+}
+
 function main() {
   assert.equal(process.platform, 'win32', 'this builder produces the Windows x64 distribution');
   assert.equal(process.arch, 'x64');
   assert.equal(Number(process.versions.node.split('.')[0]), 24, 'release Node must be version 24');
   const args = process.argv.slice(2);
+  const candidate = args.includes('--candidate');
   const option = name => { const i = args.indexOf(name); assert(i >= 0 && args[i + 1], `missing ${name}`); return resolve(args[i + 1]); };
   const out = option('--out'), cli = option('--cli'), adbDir = option('--adb-dir');
   const pythonLicense = option('--python-license'), pyinstallerLicense = option('--pyinstaller-license');
@@ -90,10 +122,10 @@ function main() {
   const cmd = text => text.replaceAll('\n', '\r\n');
   writeFileSync(join(stage, 'start.cmd'), cmd('@echo off\nsetlocal\nset "PATH=%~dp0bin;%~dp0;%PATH%"\nif not defined ADH_DATA_DIR set "ADH_DATA_DIR=%LOCALAPPDATA%\\AndroidDecryptHub\\data"\ncd /d "%~dp0daemon"\n"%~dp0runtime\\node.exe" --env-file-if-exists=.env.local src/index.ts\nexit /b %errorlevel%\n'));
   writeFileSync(join(stage, 'cli.cmd'), cmd('@echo off\nsetlocal\nset "PATH=%~dp0bin;%~dp0;%PATH%"\ncd /d "%~dp0"\n%COMSPEC% /K\n'));
-  writeFileSync(join(stage, 'README.txt'), `ADH Host ${version} — Windows x64\n\n1. Extract the entire directory, then run start.cmd. Open http://127.0.0.1:8088/.\n2. Open cli.cmd and run: adh connect 127.0.0.1:8088\n3. Connect the dedicated phone over USB and select its authenticated device in the panel.\n\nNode 24, ADB, the compiled panel and adh CLI are included. No npm/Python install is required.\nThe phone module and Manager must be the matching ${version} release. There is no old-protocol fallback.\nNew installs store data in %LOCALAPPDATA%\\AndroidDecryptHub\\data.\nExisting users: set ADH_DATA_DIR and, if used, ADH_CAPTURES_DIR to your ORIGINAL directories before launch.\nNever run two Hosts against the same data directory. The ZIP contains no credentials, captures or user configuration.\nThe phone CLI card refers to the COMPUTER terminal, not the phone browser. Custom Host ports need a matching CLI endpoint.\nThe CLI is version 0.2.1; it is independently versioned from the Host.\n\n本包解压后运行 start.cmd；另开 cli.cmd 执行 adh connect 127.0.0.1:8088。\n升级用户先设置原 ADH_DATA_DIR / ADH_CAPTURES_DIR，不要清空原数据，也不要启动两个 Host 共用同一数据库。\n手机模块/Manager 与电脑 Host 配套升级，不兼容旧协议。\n`);
+  writeFileSync(join(stage, 'README.txt'), hostReadme(version, candidate));
   const commit = spawnSync('git', ['rev-parse', 'HEAD'], {cwd: repo, encoding: 'utf8'});
   assert.equal(commit.status, 0);
-  const manifest = {version, platform: 'windows-x64', node: process.version, cliVersion: '0.2.1', sourceCommit: commit.stdout.trim(), productionDependencies: dependencies, files: inventory(stage)};
+  const manifest = {version, candidate, platform: 'windows-x64', node: process.version, cliVersion: '0.2.1', sourceCommit: commit.stdout.trim(), productionDependencies: dependencies, files: inventory(stage)};
   writeFileSync(join(stage, 'RELEASE-MANIFEST.json'), JSON.stringify(manifest, null, 2) + '\n');
   const zip = ownedChild(out, name + '.zip');
   assert(!existsSync(zip), 'refuse to overwrite published package');
