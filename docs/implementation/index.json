@@ -14,7 +14,8 @@
     "docs/implementation/STATE_AND_OPERATIONS.md",
     "docs/implementation/CAPTURE_AND_UI.md",
     "docs/implementation/DEVELOPMENT.md",
-    "docs/ARCHITECTURE_REVIEW_2026-11-30.md"
+    "docs/ARCHITECTURE_REVIEW_2026-11-30.md",
+    "docs/RELEASE_2.2.0.md"
   ],
   "entries": [
     {
@@ -327,7 +328,7 @@
     {
       "id": "release-and-checks",
       "status": "current",
-      "summary": "Selective checks, matched phone/Host packaging and update boundaries.",
+      "summary": "Selective checks and matched Binder24 phone/Host local candidate packaging; no publication or device acceptance implied.",
       "doc": "docs/implementation/DEVELOPMENT.md",
       "sources": [
         {
@@ -338,6 +339,9 @@
         },
         {
           "path": "tools/build_host_release.mjs"
+        },
+        {
+          "path": "tools/build_bundle.sh"
         },
         {
           "path": ".github/workflows/host.yml"

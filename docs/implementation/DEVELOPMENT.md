@@ -61,6 +61,7 @@ node tools/verify_pick.mjs
 - 真实能力改动先夹具，再自有 `com.adh.sandbox`；需要更新全局模块时核对实际载荷，模拟注入与 Zygisk 结果分别记录。
 - 保护现有配对身份、范围、原数据、手动暂停与 unknown；不隐式恢复 / 认领 / 重放。
 - 升级 / 发版看 [v2.1.1 范围与验收](../RELEASE_2.1.1.md)、[版本检查](../../tools/check_release_versions.mjs)、[Host 打包](../../tools/build_host_release.mjs)。
+- 新 LAN 配套安装物与本地候选边界见 [v2.2.0 候选](../RELEASE_2.2.0.md)。`build_host_release.mjs --candidate` 在 README 与清单标记本地候选，使用 `adh connect` → 电脑 Host、`run devices` → 手机 IP/port、`tasks get` 追踪原操作；不再生成 USB 首连前提或已删除的手机首页 CLI 卡片说明。候选构建不发布远程 update.json/latest。
   KernelSU / Magisk 更新手机模块，Host 单独交付；不把有清单等同于实际完成在线安装和重启。
 - 需要隔离 Host 时使用独立端口和数据根，并核进程归属；不能重用生产数据当测试夹具。
 - Windows 的 shell 脚本显式用 Git Bash：`C:\Program Files\Git\bin\bash.exe`；不要误用 PATH 上的 WSL bash。
