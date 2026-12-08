@@ -2,9 +2,6 @@ import { captureFile } from '../storage.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, unlinkSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { analyzeSo, cryptoConstScan, disasmSo, OBJDUMP, svcScan } from '../analysis.ts';
 import { scanCryptoVariants } from '../crypto_variants.ts';
@@ -22,16 +19,8 @@ import {dumps, rememberDump} from "../artifact_store.ts";
 import {readBody} from "../http_body.ts";
 import {sessions} from "../session_store.ts";
 import {type DumpMeta} from "../host_types.ts";
-import type { Route, RouteContext, SendResponse } from './types.ts';
+import type { Route, RouteContext } from './types.ts';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-export async function serveDashboard(send: SendResponse) {
-  try {
-    const html = await readFile(join(__dirname, '..', '..', 'public', 'index.html'), 'utf8');
-    return send(200, html, 'text/html; charset=utf-8');
-  } catch { return send(500, { error: 'dashboard missing' }); }
-}
 
 export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
   const routes: Route[] = [
@@ -270,8 +259,6 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${filename}"` });
       return createReadStream(m.path).pipe(res);
     } },
-    { path: '/', handler: () => serveDashboard(send) },
-    { path: '/index.html', handler: () => serveDashboard(send) },
   ];
 
   async function dexParseScanSearch() {

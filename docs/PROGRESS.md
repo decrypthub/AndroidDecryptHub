@@ -1,5 +1,13 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-08 — 浏览器工作台移除（源码与 Host 验收）
+
+- 用户确认范围：删除浏览器工作台 `panel/` 与 daemon 对它的页面服务能力；保留 `/mcp`、`/{package}/mcp`、`adh` CLI 所需 HTTP API、采集/脱壳/分析后端；独立官网 `website/` 不动。`/ws` 本轮保留为机器可读 Host 事件流，不作为额外 API 收紧。
+- 已删除 Vue 面板源码/测试、面板静态图片、`daemon/src/panel_intent.ts` 及“本地面板点击”隐式写捷径。`/`、`/index.html`、`/{package}` 不再返回 HTML；普通 HTTP 调用方来源改为 `http`，写操作仍必须进入共享 Host operation/CAS/fencing 层。scope 的底层 Device CAS 能力保留，删除的只是单包面板便利入口。
+- 启动、CI、Windows Host 打包与 v10/v19/v33/v35 验收去掉 panel 构建和 Vue 断言；发布包 README 改为 CLI/MCP 使用口径。当前架构、构建、连接、状态链、README、AGENTS/CLAUDE、Host MAP 与机器索引已同步；旧 `PANEL_PRODUCT` 移入 archive 并标为历史。
+- 验证：daemon typecheck 0 错误；Host 全量 979 tests / 957 pass / 0 fail / 22 skipped（跳过均为既有外部夹具前提）；调用方归因与 MCP 文案收尾后定向 26 tests / 25 pass / 0 fail / 1 skipped；`node tools/check_docs_index.mjs` 与 19 个文档负例通过；Host 发布契约 4/4、release version PASS；`verify_v87_mcp_operability.sh` PASS；隔离无设备 Host 上 `verify_v10_webui.sh` PASS，确认 `/`/`/index.html`/`/{package}` 为 JSON 404，`/api/captures`、`/api/dumps`、`/api/agents` 与 MCP `tools/list` 可用。
+- 边界：本批不连接手机、不部署/重启现有 8088、不发版；`ui.displayCap` 等既有 Host 设置 schema 未做额外清理。旧文档中的面板验收是历史证据，不再描述当前入口。
+
 ## 2026-11-30 — LAN 匹配安装物：v2.2.0 本地候选（隔离打包）
 
 - 本次仅交付现有 LAN 实现的匹配包，不重写直连、不改 adh-cli；基线 f64b4c3，真源 main 不变。隔离分支将模块、Manager、Device Daemon、Agent、Host 升为 2.2.0 / code37，保持 Binder24、adh.device/1 lan-open 及现有 Runtime/写保护。正式公开版本仍 v2.1.1，本地 update.json 未上传，不表示远程资源存在。
@@ -565,7 +573,7 @@
 
 ## 2026-11-23 定清目录浏览与文件读写事件
 
-- [工作台功能口径](PANEL_PRODUCT.md)区分已上报的活动与设备上现有的文件。「系统」收纳系统调用及文件读写事件，提供类型筛选；「文件」对应选定 APP 的目录，不把上报事件当作目录库存。
+- [工作台功能口径](archive/PANEL_PRODUCT.md)区分已上报的活动与设备上现有的文件。「系统」收纳系统调用及文件读写事件，提供类型筛选；「文件」对应选定 APP 的目录，不把上报事件当作目录库存。
 - 在现有 PGP110 Demo 会话验证两个入口和跳转。此连接未提供目录读取，文件页明确显示目录内容未知；系统页按实际观测显示尚无文件读写记录。切换未请求目录或写入设备配置。30 项针对性测试通过。
 
 ## 2026-11-23 按设备、APP 和会话组织面板

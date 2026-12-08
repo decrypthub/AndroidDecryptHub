@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-
 import {
   MCP_SERVER_NAME, adhClientConfig, adhConnectTarget, baseFromHost, isValidPackage, mcpOnboarding,
 } from '../src/mcp_onboarding.ts';
@@ -49,16 +47,6 @@ test('the connect target drops the scheme and any trailing slash', () => {
   assert.equal(adhConnectTarget(`${BASE}/`), '192.168.200.108:8088');
   assert.equal(adhConnectTarget(`${BASE}//`, PKG), `192.168.200.108:8088/${PKG}`);
   assert.equal(adhConnectTarget('http://[::1]:8088'), '[::1]:8088');
-});
-
-test('analysis chrome has no onboarding; the opt-in advanced settings link is present in the built product', () => {
-  const read=(file:string)=>readFileSync(new URL(file,import.meta.url),'utf8');
-  const html=read('../public/index.html'),app=read('../../panel/src/App.vue'),advanced=read('../../panel/src/components/AdvancedHostSettings.vue');
-  assert.doesNotMatch(html,/\bmcp(?:Btn|Mask|Install|Connect|Config)\b/);
-  assert.doesNotMatch(app,/\/api\/mcp\/config|mcpOnboarding|McpOnboarding/);
-  assert.match(advanced,/href="\/api\/mcp\/config" target="_blank"/);
-  assert.doesNotMatch(advanced.split('</script>')[0],/\/api\/mcp\/config/);
-  assert.ok(html.includes('/api/mcp/config'),'advanced action absent from built artifact');
 });
 
 test('package names are validated before they reach a URL path', () => {

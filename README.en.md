@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-AndroidDecryptHub (**ADH**) is an open-source workbench for **authorized Android runtime reverse analysis**. A small agent inside the target process handles hooks, capture, tracing, and dumps. The Host ADH Daemon (`adhd`) handles storage, DEX indexing, disassembly, the Web viewer, and MCP. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
+AndroidDecryptHub (**ADH**) is an open-source workbench for **authorized Android runtime reverse analysis**. A small agent inside the target process handles hooks, capture, tracing, and dumps. The Host ADH Daemon (`adhd`) handles storage, DEX indexing, disassembly, MCP, and machine-facing APIs. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
 
 A flashable Zygisk bundle is available in the [v0.6.0 Release](https://github.com/decrypthub/AndroidDecryptHub/releases/tag/v0.6.0) as `adh-bundle-v0.6.0.zip`. Zygisk is the official injection path. Frida Gadget and eCapture are development or experimental backends. The shipped architecture is `arm64-v8a` only. ART structure resolution has mainly been validated on Android SDK 35, with secondary validation on SDK 36. Results depend on the target's ROM, protections, and actual call paths.
 
@@ -12,7 +12,7 @@ A flashable Zygisk bundle is available in the [v0.6.0 Release](https://github.co
 - Persistent crypto, TLS plaintext, file, and system-behavior capture, with explicit loss and truncation reporting.
 - Memory search and dump, ART DEX enumeration, SO reconstruction, DEX repair, and method-body recovery.
 - Persistent DEX index, search, xrefs, reflection clues, Capstone disassembly, and algorithm signatures.
-- Read-only Web viewer, REST/MCP, and the `adh doctor`, `adh target`, and `adh unpack` commands.
+- REST/MCP and the `adh doctor`, `adh target`, and `adh unpack` commands.
 
 The current crypto-to-TLS join uses **same-thread and time-window co-occurrence**. It does not prove that two records contain the same data; deterministic content correlation remains to be implemented. QBDI is optional. See [the MCP tool list](docs/mcp-tools.md).
 

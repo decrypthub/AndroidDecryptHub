@@ -16,9 +16,11 @@ function imports(file:string){
   }else if(ts.isExportDeclaration(st)&&st.moduleSpecifier&&ts.isStringLiteral(st.moduleSpecifier))out.push({spec:st.moduleSpecifier.text,typeOnly:!!st.isTypeOnly});
  }return out;
 }
-test('Panel shares browser-safe owned modules, never daemon source',()=>{
- for(const f of files(path.join(root,'panel/src')).filter(f=>/\.(ts|vue)$/.test(f)))for(const i of imports(f))if(i.spec.startsWith('.'))assert.ok(!path.resolve(path.dirname(f),i.spec).startsWith(path.join(root,'daemon')),path.relative(root,f)+' -> '+i.spec);
+test('Shared modules stay platform-neutral and the browser panel is removed',()=>{
+ assert.equal(fs.existsSync(path.join(root,'panel')),false);
+ assert.equal(fs.existsSync(path.join(root,'daemon/src/panel_intent.ts')),false);
  for(const f of files(path.join(root,'shared')).filter(f=>f.endsWith('.ts')))for(const i of imports(f))assert.ok(i.spec.startsWith('.')&&path.resolve(path.dirname(f),i.spec).startsWith(path.join(root,'shared')),f+' must not import a platform or business module');
+ for(const f of files(path.join(root,'daemon/src')).filter(f=>f.endsWith('.ts')))for(const i of imports(f))if(i.spec.startsWith('.'))assert.ok(!path.resolve(path.dirname(f),i.spec).startsWith(path.join(root,'panel')),path.relative(root,f)+' must not import the removed panel');
 });
 test('Host domain modules have no static runtime dependency cycle',()=>{
  const modules=files(path.join(root,'daemon/src')).filter(f=>f.endsWith('.ts')),known=new Set(modules),edges=new Map<string,string[]>();

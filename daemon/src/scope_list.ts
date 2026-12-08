@@ -148,20 +148,6 @@ export async function readScopeFile(): Promise<ScopeFile> {
   return {packages:[],version:2,mode:'allowlist',error:'设备没有返回有效的作用域文档'};
 }
 
-/** One package in, or one package out. A full replacement is not a panel click. */
-export function scopePanelOp(body: unknown): { package: string; add: boolean } | { error: string } {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: '需要指定一个应用' };
-  const rec = body as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  if (keys.some((key) => key !== 'add' && key !== 'remove')) return { error: '只能加入或移出一个应用' };
-  const add = Array.isArray(rec.add) ? rec.add : null;
-  const remove = Array.isArray(rec.remove) ? rec.remove : null;
-  if ((add && remove) || (!add && !remove) || (add ?? remove)!.length !== 1) return { error: '只能加入或移出一个应用' };
-  const pkg = String((add ?? remove)![0] ?? '').trim();
-  if (!PKG_RE.test(pkg) || pkg === MANAGER_PKG) return { error: '包名无效' };
-  return { package: pkg, add: add !== null };
-}
-
 /** Pure merge: `add` wins over `remove`? No — an explicit remove in the same call wins. */
 export function mergeScope(current: string[], op: { add?: unknown[]; remove?: unknown[] }): string[] {
   const clean = (list: unknown[] | undefined) => (list ?? [])

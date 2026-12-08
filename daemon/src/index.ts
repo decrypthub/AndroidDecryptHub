@@ -42,15 +42,15 @@ initializeOperations();
 const bindAddress='0.0.0.0';
 httpServer.listen(HTTP_PORT, bindAddress, () => {
   const w = webUrls();
-  log(`ADH Daemon HTTP + WS listening on 0.0.0.0:${HTTP_PORT}`);
-  log('┌─ ADH Daemon web console ────────────────────────────────────');
-  log(`│  local : ${w.local}   (this PC's browser)`);
+  log(`ADH Daemon HTTP API + WS + MCP listening on 0.0.0.0:${HTTP_PORT}`);
+  log('┌─ ADH Daemon API / MCP ────────────────────────────────────');
+  log(`│  local : ${w.local}   (this PC)`);
   if (w.lan.length) {
-    for (const u of w.lan) log(`│  LAN   : ${u}   (phone / any device on the same network)`);
+    for (const u of w.lan) log(`│  LAN   : ${u}   (API/MCP client on the same network)`);
   } else {
     // fail-loud, like the iOS ref: don't pretend LAN access works when it can't
-    log('│  LAN   : (no LAN IPv4 found — console reachable locally only;');
-    log(`│          the phone can still open it via \`adb reverse tcp:${HTTP_PORT}\`)`);
+    log('│  LAN   : (no LAN IPv4 found — API reachable locally only;');
+    log('│          browser console removed; use the adh CLI or an MCP client');
   }
   log('│  phone : select an Device connection (USB or explicitly enabled LAN); runtime commands and independent bulk use Device RPC');
   log('└─────────────────────────────────────────────────────────────');

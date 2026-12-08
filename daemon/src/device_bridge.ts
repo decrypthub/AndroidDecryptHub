@@ -1,4 +1,4 @@
-import {deviceOperationPackage,deviceOperationResource} from './operation_scope.ts';
+import {deviceOperationResource} from './operation_scope.ts';
 // Authenticated Device capabilities are the one business transport. ADB is used
 // only by the explicit USB connection adapter, never as a rejected-call fallback.
 import type {DeviceConnection} from './transport/device_transport.ts';
@@ -6,7 +6,6 @@ import {deviceRequestScope,assertRequestedTarget,validDeviceSerial,AgentScopeErr
 import {DeviceError,deviceMethodMode} from './device_protocol.ts';
 import {createHash} from 'node:crypto';
 import {checkpoint,executionContext,type ExecutionContext} from './execution_context.ts';
-import {hasTrustedPanelIntent} from './panel_intent.ts';
 
 const bootSerial=process.env.ANDROID_SERIAL||process.env.ADH_SERIAL||'';
 export function deviceSerial():string{return deviceRequestScope()?.serial??bootSerial;}
@@ -83,9 +82,7 @@ function validateCapability(c:DeviceConnection,method:string){
   return mode;
 }
 
-/** Host operation context is mandatory for mutations. The local panel marker
- * can create only its pre-existing, server-whitelisted ordinary intent; it is
- * not operator/manage authentication and never overrides a held P1 control. */
+/** Host operation context is mandatory for mutations. */
 export async function callDeviceCapability(method:string,params:any,serial?:string,options:{expectedRevision?:number;budgetMs?:number;connectionId?:string}={}):Promise<any>{
   if(method.startsWith('files.')||method==='process.control'||method==='runtime.diagnostics'||method==='rootWatch.start')
     assertRequestedTarget(serial,typeof params?.package==='string'?params.package:params?.target?.package);
@@ -99,20 +96,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
     note(c);return result;
   }
   const ctx=executionContext.getStore();
-  if(!ctx?.operationId){
-    if(!hasTrustedPanelIntent(method))throw new DeviceError('OPERATION_REQUIRED','设备写入必须进入共享 Host 操作层');
-    const {getOperations}=await import('./operation_host.ts');const engine=getOperations(),packageName=deviceOperationPackage(method,params),resource=deviceOperationResource(c.peer.deviceId,method,params),snap=engine.snapshot(resource);
-    const previous=keyForRequest(),proof=previous?observed.get(previous)?.get(c.peer.deviceId):undefined;
-    if(!proof)throw new DeviceError('DEVICE_OBSERVATION_REQUIRED','写入前需要在同一请求观察设备版本');
-    const op=await engine.execute({name:'panel_device',mode:'write',deviceId:c.peer.deviceId,package:packageName},{method,params},
-      {role:'ai',id:'panel-device',source:'same-origin-panel'},
-      {expectedRevision:snap.revision,controlEpoch:snap.epoch,hostEpoch:snap.hostEpoch},async()=>{
-        const nested=keyForRequest();if(nested)observed.set(nested,new Map([[proof.deviceId,proof]]));
-        return callDeviceCapability(method,params,serial,options);
-      });
-    if(op.state==='succeeded')return op.result;
-    throw new DeviceError(op.error?.code||'DEVICE_OPERATION_FAILED',op.error?.message||'设备操作未确认，请查看操作记录',op.state==='unknown');
-  }
+  if(!ctx?.operationId)throw new DeviceError('OPERATION_REQUIRED','设备写入必须进入共享 Host 操作层');
   checkpoint();
   if(ctx.connectionOnly||ctx.securityOnly&&method!=='rootWatch.stop')throw new DeviceError('OPERATION_REQUIRED','恢复/撤权上下文不可执行普通设备写入');
   const scope=deviceRequestScope();const pinned=scope?.session;

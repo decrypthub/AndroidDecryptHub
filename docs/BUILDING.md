@@ -37,7 +37,7 @@ The published update manifest must not point at a missing release. Build and tes
 
 ## Host daemon
 
-先在 `panel/` 执行 `npm ci`，再使用下面的 Host 入口。`npm start` 与 `npm test` 都先构建当前面板；`daemon/public/` 是忽略的生成目录，不提交预编译 HTML。已有实例通过私有 `daemon/.env.local` 指向原 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`，不要因切换启动目录而换成空数据库。
+浏览器工作台已移除，Host 不再有 panel 构建前提；只需在 `daemon/` 安装依赖。已有实例通过私有 `daemon/.env.local` 指向原 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`，不要因切换启动目录而换成空数据库。
 
 ```bash
 cd daemon
@@ -45,7 +45,7 @@ npm ci
 npm start
 ```
 
-The Web viewer/CLI uses Host port `8088`, overridden with `ADH_HTTP_PORT`. Agent control/bulk use authenticated Device Runtime channels, not the retired Agent TCP listener. Set `ADH_DATA_DIR` and, where used, `ADH_CAPTURES_DIR` to preserve existing data. Keep `ADH_DATA_DIR` on a local filesystem: concurrent SQLite writers on a shared network drive can corrupt the index.
+The CLI, HTTP API, WebSocket event stream, and MCP endpoint use Host port `8088`, overridden with `ADH_HTTP_PORT`. Agent control/bulk use authenticated Device Runtime channels, not the retired Agent TCP listener. Set `ADH_DATA_DIR` and, where used, `ADH_CAPTURES_DIR` to preserve existing data. Keep `ADH_DATA_DIR` on a local filesystem: concurrent SQLite writers on a shared network drive can corrupt the index.
 
 ## Verification
 

@@ -18,9 +18,9 @@ after(async()=>{await new Promise<void>((resolve,reject)=>server.close(e=>e?reje
 async function call(value:any,operator=false){const response=await fetch(base+'/api/operations',{method:'POST',headers:{'content-type':'application/json',...(operator?{'X-Adh-Operator-Key':key}:{})},body:JSON.stringify(value)});return {status:response.status,body:await response.json() as any};}
 const metadata=()=>{const c=engine.snapshot();return {expectedRevision:c.revision,controlEpoch:c.epoch,hostEpoch:c.hostEpoch};};
 
-test('retired workbench routes and resources are absent, not redirected to a compatibility UI',async()=>{
+test('retired workbench routes and browser landing pages are absent',async()=>{
  for(const path of ['/workbench','/workbench?taskId=fixture','/workbench.css','/operation-client.js','/workbench-model.js','/workbench.js','/operations.js','/algorithm-observations.js'])assert.equal((await fetch(base+path,{redirect:'manual'})).status,404);
- const landing=await(await fetch(base+'/')).text();assert.match(landing,/<html/);assert.doesNotMatch(landing,/<script\s+src="\/(?:workbench|operation-client)/);
+ const landing=await fetch(base+'/');assert.equal(landing.status,404);assert.match(await landing.text(),/not found/);
 });
 
 test('task CAS, pagination and explicit operator resume have the same HTTP contract as MCP',async()=>{

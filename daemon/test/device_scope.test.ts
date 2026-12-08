@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import net from 'node:net';
-import vm from 'node:vm';import {createRequire} from 'node:module';import {pathToFileURL,fileURLToPath} from 'node:url';
+import {pathToFileURL,fileURLToPath} from 'node:url';
 const root=process.env.ADH_DEVICE_SCOPE_ROOT?pathToFileURL(process.env.ADH_DEVICE_SCOPE_ROOT.replace(/\/$/,'')+'/'):new URL('../../',import.meta.url);
 const load=(name:string)=>import(new URL(`daemon/src/${name}.ts`,root).href);
 let scope:any;try{scope=await load('agent_scope');}catch(e){if((e as any).code!=='ERR_MODULE_NOT_FOUND')throw e;}
@@ -44,24 +44,6 @@ for(const scenario of ['paging','detail','export','clear','load-retain','disk-re
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-const productRequire=createRequire(new URL('daemon/package.json',root));
-const ts=productRequire('typescript');
-const panelRequire=createRequire(new URL('panel/package.json',root));
-function panelStore(){
- const a:any={getCaptures:async()=>({captures:[]}),getApps:async()=>({apps:[]}),getScope:async()=>({ok:true,packages:[]}),setApiScopeProvider(fn:any){a.provider=fn;}};
- const source=fs.readFileSync(new URL('panel/src/store.ts',root),'utf8');
- const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
- const cacheSource=fs.readFileSync(new URL('panel/src/log_cache.ts',root),'utf8'),cacheModule={exports:{}};vm.runInNewContext(ts.transpileModule(cacheSource,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{module:cacheModule,exports:cacheModule.exports,console,localStorage:{getItem:()=>null,setItem:()=>{}}});
- const module={exports:{}};vm.runInNewContext(compiled,{module,exports:module.exports,require:(name:string)=>name==='vue'?panelRequire('vue'):name==='./log_cache'?cacheModule.exports:name==='./api'?a:name==='./observations'?{recordVisible:()=>true}:panelRequire(name),console,setTimeout:()=>0,clearTimeout,localStorage:{getItem:()=>null,setItem:()=>{}},window:undefined});
- return {s:module.exports as any,a};
-}
-function select(s:any){s.store.devices=[{key:'a',serial:'phoneA',observed:pkg},{key:'b',serial:'phoneB',observed:pkg}];s.store.selectedDeviceKey='a';s.store.chosenPkg=pkg;}
-test('actual panel store rejects other-phone and provenance-free captures',()=>{const {s}=panelStore();select(s);assert.equal(s.belongsToApp(cap(1,'phoneB')),false);assert.equal(s.belongsToApp(cap(2)),false);assert.equal(s.belongsToApp(cap(3,'phoneA')),true);});
-test('actual panel websocket buffer does not evict selected phone with other-phone traffic',()=>{const {s}=panelStore();select(s);s.capPush(cap(1,'phoneA'));for(let i=2;i<1600;i++)s.capPush(cap(i,'phoneB'));assert.deepEqual(Array.from(s.store.capItems,(c:any)=>c.id),[1]);});
-test('actual panel same-package switch clears prior-device snapshot and session target',async()=>{const {s}=panelStore();select(s);s.store.sessions.set('a',session('phoneA','a'));s.store.sessions.set('b',session('phoneB','b'));s.store.capItems=[cap(1,'phoneA')];await s.syncCapScope();s.store.capItems=[cap(1,'phoneA')];s.selectDevice('b');assert.equal(s.store.capItems.length,0);assert.equal(s.liveSession.value?.sessionId,'b');});
-test('actual panel late capture response cannot paint the next phone',async()=>{const {s,a}=panelStore();select(s);const pending:any[]=[];a.getCaptures=()=>new Promise(r=>pending.push(r));const p=s.capLoad();s.store.selectedDeviceKey='b';s.store.capItems=[cap(8,'phoneB')];for(const resolve of pending)resolve({captures:[cap(1,'phoneA')]});await p;assert.deepEqual(Array.from(s.store.capItems,(c:any)=>c.id),[8]);});
-test('actual panel late app inventory response cannot replace next-phone apps',async()=>{const {s,a}=panelStore();select(s);let resolve:any;a.getApps=()=>new Promise(r=>resolve=r);const p=s.refreshApps();s.store.selectedDeviceKey='b';s.store.apps=[{package:'com.phone.b'}];resolve({apps:[{package:'com.phone.a'}]});await p;assert.equal(s.store.apps[0].package,'com.phone.b');});
-
 test('real ADB wire sends identity queries to host transport namespace, not device adbd',async()=>{
  const requests:string[]=[];const server=net.createServer(sock=>sock.on('data',chunk=>{const name=chunk.subarray(4).toString();requests.push(name);const text='phoneA';if(name.startsWith('host-transport-id:1:')){sock.end(Buffer.concat([Buffer.from('OKAY'),Buffer.from(text.length.toString(16).padStart(4,'0')),Buffer.from(text)]));}else sock.end('FAIL0005wrong');}));
  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const port=(server.address() as net.AddressInfo).port,prior=process.env.ADH_ADB_SERVER_PORT;process.env.ADH_ADB_SERVER_PORT=String(port);
@@ -74,13 +56,6 @@ test('real ADB wire preserves --no-rebind in reverse service',async()=>{
  try{const wire=await import(new URL(`daemon/src/adb_wire.ts?scope-norebind=${port}`,root).href);await wire.adbExec(['-t','1','reverse','--no-rebind','tcp:20761','tcp:30000'],{timeout:300});assert.deepEqual(requests,['host:transport-id:1','reverse:forward:norebind:tcp:20761;tcp:30000']);}
  finally{if(prior===undefined)delete process.env.ADH_ADB_SERVER_PORT;else process.env.ADH_ADB_SERVER_PORT=prior;await new Promise<void>(r=>server.close(()=>r()));}
 });
-const sleep=(n:number)=>new Promise(r=>setTimeout(r,n));
-test('actual API snapshots tab target headers while global inventory stays unscoped',async()=>{
- const source=fs.readFileSync(new URL('panel/src/api.ts',root),'utf8');const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,module={exports:{}};const calls:any[]=[];
- vm.runInNewContext(compiled,{module,exports:module.exports,Headers,AbortSignal,performance,window:undefined,fetch:async(path:string,init:any)=>{calls.push({path,serial:init.headers?.get?.('x-adh-device-serial'),package:init.headers?.get?.('x-adh-package')});return {ok:true,json:async()=>({ok:true,apps:[]})};}});
- const api=module.exports as any;assert.equal(typeof api.setApiScopeProvider,'function');api.setApiScopeProvider(()=>({serial:'phoneA',package:pkg}));await api.getApps();await api.getDevices();await api.observePackage('phoneB','com.other.app');assert.equal(calls[0].serial,'phoneA');assert.equal(calls[0].package,pkg);assert.equal(calls[1].serial,null);assert.equal(calls[2].serial,'phoneB');assert.equal(calls[2].package,'com.other.app');
-});
-
 test('unpack connection enumeration includes only the explicitly pinned Runtime link',()=>{
  clean();const deviceId='00000000-0000-4000-8000-000000000001';
  for(const connectionId of ['link-a','link-b']){

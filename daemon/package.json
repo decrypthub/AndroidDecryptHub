@@ -5,13 +5,11 @@
   "type": "module",
   "description": "ADH Daemon \u2014 HTTP/WebSocket/MCP/agent registry for Android DecryptHub",
   "scripts": {
-    "prestart": "npm --prefix ../panel run build",
     "start": "node --env-file-if-exists=.env.local src/index.ts",
     "dev": "node --env-file-if-exists=.env.local --watch src/index.ts",
     "smoke": "node test/smoke.ts",
     "adh": "node src/cli.ts",
     "test": "node test/run.mjs \"test/*.test.ts\"",
-    "pretest": "npm --prefix ../panel run build",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

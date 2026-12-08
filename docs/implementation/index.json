@@ -149,7 +149,6 @@
       "tests": [
         "daemon/test/capture_observation.test.ts",
         "daemon/test/capture_status_semantics.test.ts",
-        "panel/test/capture-observation.test.mjs",
         "daemon/test/runtime_event_store.test.ts"
       ],
       "testMeaning": "Snapshot freshness, identity and no control fallback; fixtures plus separate hardware evidence."
@@ -230,41 +229,9 @@
         "daemon/test/jca_input.test.ts",
         "daemon/test/jca_input_build.py",
         "daemon/test/fixtures/JcaBridgeProbe.java",
-        "daemon/test/java_capture_control.test.ts",
-        "panel/test/digest-input-chain.test.mjs"
+        "daemon/test/java_capture_control.test.ts"
       ],
       "testMeaning": "Deterministic lifecycle/bridge and UI checks; real Zygisk/provider coverage recorded separately."
-    },
-    {
-      "id": "panel-records",
-      "status": "current",
-      "summary": "Pure shared view and list/detail/loading states.",
-      "doc": "docs/implementation/CAPTURE_AND_UI.md",
-      "sources": [
-        {
-          "path": "shared/crypto_view.ts"
-        },
-        {
-          "path": "panel/src/components/CapDetail.vue"
-        },
-        {
-          "path": "panel/src/components/PanelLoadState.vue"
-        },
-        {
-          "path": "panel/src/store.ts"
-        },
-        {
-          "path": "panel/src/api.ts"
-        }
-      ],
-      "tests": [
-        "daemon/test/crypto_view.test.ts",
-        "daemon/test/capture_display.test.ts",
-        "panel/test/input-preview.test.mjs",
-        "panel/test/loading-feedback.test.mjs",
-        "panel/test/runtime-archive-scope.test.mjs"
-      ],
-      "testMeaning": "View, stale-target and loading-state regressions; not live browser proof."
     },
     {
       "id": "dump-so-maps",
@@ -283,20 +250,12 @@
         {
           "path": "daemon/src/maps_query.ts",
           "symbol": "queryMaps"
-        },
-        {
-          "path": "panel/src/components/DumpPanel.vue"
-        },
-        {
-          "path": "panel/src/components/MemoryMaps.vue"
         }
       ],
       "tests": [
         "daemon/test/dump_inventory.test.ts",
         "daemon/test/maps_query.test.ts",
-        "daemon/test/maps_view.test.ts",
-        "panel/test/unpack-feedback.test.mjs",
-        "panel/test/artifact-details.test.mjs"
+        "daemon/test/maps_view.test.ts"
       ],
       "testMeaning": "Inventory, projection and feedback tests; not universal unpack success."
     },

@@ -5,7 +5,7 @@
 ## 1. 观察和写入分路
 
 ```text
-Panel / CLI / MCP
+MCP / CLI / explicit API callers
   ├─ capture_controls observe → CaptureControls.status(observationOnly)
   │    → CaptureObserver → agent.capture.snapshot → Device 完整身份/权限校验
   │    → Agent capture_snapshot → 已确认状态 / resourceVersion / changing / sample age
@@ -31,7 +31,7 @@ Panel / CLI / MCP
 | [runtime_gateway](../../daemon/src/runtime_gateway.ts)：`maintainRuntimeController` | 当前租约 / 代际、有界续租与命令编排 | 续租变认领、过期自动接管、unknown 自动重发 |
 | [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision、操作去重/回执、派发前容量检查 | 已执行却把回执丢失当作未执行 |
 | [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | 完整目标代际、控制 epoch、资源变更位置的围栏 | 只检查入口，不检查排队后真正生效的位置 |
-| Panel / shared | 展示、草稿和纯投影 | 自行发控制请求来“确认”只读状态 |
+| shared / client projections | 展示数据和纯投影 | 自行发控制请求来“确认”只读状态 |
 
 锁范围：同设备、同 APP 多进程仍冲突；整机写入与本机 APP 写入有交叉；其他设备 / APP 不误锁。
 Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混为一谈。
@@ -56,7 +56,6 @@ node test/run.mjs test/capture_observation.test.ts test/capture_status_semantics
 ```
 
 Android：`:daemon:testReleaseUnitTest`（重点 `DeviceLedgerCapacityTest`、`AgentControllersTest`）。
-面板：`node --test panel/test/capture-observation.test.mjs`（仓根）。
 夹具应含可控时钟、执行屏障、交接后的迟到旧写、ACK 丢失、代际改变与撤权反例。
 真机验收需两个独立授权调用方和自有沙盒；不能拿夹具替代部署证明。
 

@@ -40,7 +40,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 - Hook Java 方法、JNI 和 native 函数（GOT、inline、调用点、函数指针槽）。
 - 搜索和导出内存，枚举已加载的 DEX，修复并重建 DEX，反汇编 so。
 - 在电脑上做 DEX 索引、搜索、引用关系和算法特征识别。
-- 用浏览器查看采集结果，或通过 MCP 让分析程序直接查询。工具清单见 [docs/mcp-tools.md](docs/mcp-tools.md)。
+- 通过 MCP 让分析程序直接查询，或使用 `adh` CLI / HTTP API 读取结果。工具清单见 [docs/mcp-tools.md](docs/mcp-tools.md)。
 
 ## 环境
 
@@ -50,7 +50,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 ## 正式安装包
 
-在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.1.1.zip` 和 Windows x64 电脑包 `adh-host-v2.1.1-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB、编译后的面板及独立版本的 `adh` CLI；解压运行 `start.cmd`，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。当前 main 的连接信息统一在手机“连接”页，首页不放电脑回环地址或 CLI 命令。
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.1.1.zip` 和 Windows x64 电脑包 `adh-host-v2.1.1-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB 及独立版本的 `adh` CLI；解压运行 `start.cmd` 启动 Host，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。当前 main 的连接信息统一在手机“连接”页，首页不放电脑回环地址或 CLI 命令。
 
 ## 快速开始
 
@@ -65,7 +65,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 先按[文档索引](docs/INDEX.md)查看[连接专题](docs/implementation/CONNECTIONS.md)。手机在“连接”页开启局域网调试后，电脑直接使用显示的 IP 和端口，无配对码、电脑审批或 USB/ADB 前置步骤。
 
 ```bash
-# 电脑：先启动当前 Host（首次在 panel/daemon 各 npm ci）
+# 电脑：先启动当前 Host（首次在 daemon 执行 npm ci）
 cd daemon
 npm start
 # 另一个电脑终端

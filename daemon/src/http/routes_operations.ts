@@ -9,7 +9,7 @@ import type { Route, RouteContext } from './types.ts';
 export function operationsRoutes({req,url,send}:RouteContext):Route[] {
   return [{path:'/api/operations',prefix:true,handler:async()=>{
     try {
-      const principal=requestPrincipal(req.headers,'panel',operationsRoot);
+      const principal=requestPrincipal(req.headers,'http',operationsRoot);
       const body=req.method==='POST'?JSON.parse(await readRequestBody(req)||'{}'):Object.fromEntries(url.searchParams);
       if(url.pathname==='/api/operations/prepare') {
         const args={...(body.arguments||{})},spec=resolveSpec(describeHttp(body.path,body.method||'GET',args),args);
