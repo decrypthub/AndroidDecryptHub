@@ -20,7 +20,7 @@ Device Daemon (phone, root)   device/:daemon      authenticates peer, owns Agent
                               ▼
 Host ADH Daemon (PC)          daemon/ (adhd)      analysis · storage · HTTP · WS · MCP · orchestration
                               │  Device RPC over USB / explicit open LAN (TLS, phone opt-in)
-Browser / AI client           panel/ + adh CLI    observe · search · drive
+AI / MCP client / adh CLI      machine clients    observe · search · drive
 ```
 
 - **Agent** (`agent/`, C/C++ NDK): loaded via `System.loadLibrary` (模拟注入) or Zygisk injector.
@@ -37,15 +37,14 @@ Browser / AI client           panel/ + adh CLI    observe · search · drive
   runtime gateway/discovery/commands/event pipeline, device bridge (USB + opt-in direct LAN TLS),
   agent registry, capture store (RAM + SQLite + JSONL), dex parser/indexer, ELF analysis,
   dump storage, REST+WS on `8088` (**binds `0.0.0.0`**; operator writes gated by `x-adh-operator-key`),
-  MCP server (POST-only JSON-RPC). Console: `http://<host>:8088/<package>`.
-- **Panel** (`panel/`, Vue3 SPA): the real console source. Built by `panel/vite.config.ts` into a single
-  HTML atomically copied to `daemon/public/index.html` (generated, gitignored); daemon serves it statically.
-  `daemon` `prestart`/`pretest` build the panel first.
+  MCP server (POST-only JSON-RPC). There is no browser console; package-pinned MCP remains at `http://<host>:8088/<package>/mcp`.
+- **Browser panel**: removed on 2026-12-08. Host no longer serves `/` or `/index.html` as a workbench;
+  clients use MCP, the `adh` CLI, or explicit HTTP APIs. There is no panel-only write shortcut.
 - **Injector** (`injector/zygisk/`): Magisk/KernelSU module zip; starts Device Daemon at boot,
   packages its APK + the SHA-pinned rootWatch collector; companion runs in pre/post-specialize,
   memfd-stealth loads the agent (`memfd:jit-cache`), enforces hard excludes and allowlist scope.
 - **Shared** (`shared/`): pure view contracts (`capture_boards.ts`, `capture_snapshot.ts`,
-  `crypto_view.ts`, package `@adh/shared`) consumed by both Host and panel.
+  `crypto_view.ts`, package `@adh/shared`) consumed by Host and machine-facing projections.
 - **CLI**: `adh`（`daemon/src/cli.ts`，`npm run adh`）是 adhd 的客户端与目标 agent 解析的唯一实现。
   AI/MCP 接入用**已发布的** `adh` CLI（PyPI `android-decrypt-hub`，repo `decrypthub/adh-cli`）：
   `adh connect <host:8088>` 然后 `adh mcp`（stdio）。AI 客户端不直接配置 HTTP `/mcp`。

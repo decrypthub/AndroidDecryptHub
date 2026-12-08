@@ -17,4 +17,4 @@ test('neither an old environment switch nor an old fixture opt-in can dispatch A
 });
 
 import {packageFromPath} from '../src/http/package_path.ts';
-test('removing retired web assets does not ban valid Android packages ending in asset-like words',()=>{for(const pkg of ['com.example.js','com.example.css','com.example.html'])assert.equal(packageFromPath('/'+pkg),pkg);for(const name of ['workbench.js','operations.js','workbench.css','workbench.html'])assert.equal(packageFromPath('/'+name),null);});
+test('package-path reservation is limited to live machine routes',()=>{for(const pkg of ['com.example.js','com.example.css','com.example.html','workbench.js','operations.js','workbench.css','workbench.html'])assert.equal(packageFromPath('/'+pkg),pkg);for(const name of ['api','mcp','health','ws','index.html'])assert.equal(packageFromPath('/'+name),null);});

@@ -5,12 +5,12 @@
 // turns `POST /mcp` into stdio, which is what the clients speak. Its README says plainly not to put
 // the HTTP `/mcp` into a client.
 //
-// The panel is deliberately three blocks long — install / connect / config — matching the iOS
-// counterpart's panel. An earlier version listed five per-client commands and an endpoint section;
-// the operator does not need to be taught how a client is configured, they need the JSON.
+// The guide is deliberately three blocks long — install / connect / config. An earlier version
+// listed five per-client commands and an endpoint section; the operator does not need to be taught
+// how a client is configured, they need the JSON.
 //
 // Values that depend on the live daemon (the address, the pinned form) come from the request's own
-// Host, so a LAN browser and a loopback shell each get an address that works.
+// Host, so a LAN API client and a loopback shell each get an address that works.
 
 export const MCP_SERVER_NAME = 'adh';
 export const CLI_NAME = 'adh';
@@ -21,7 +21,7 @@ export interface McpOnboarding {
   note: string;
   install: string;
   connect: string;
-  /** The `mcpServers` block for the client config, pretty-printed like the iOS panel's. */
+  /** The `mcpServers` block for the client config, pretty-printed for direct client configuration. */
   config: string;
 }
 
@@ -61,7 +61,7 @@ export function isValidPackage(pkg: string): boolean {
 
 /**
  * The base URL a client on THIS network can reach. The request's Host header is the truth for the
- * browser (that is the address that just worked, LAN or loopback); without it we fall back to the
+ * caller (that is the address that just worked, LAN or loopback); without it we fall back to the
  * daemon's own view. Returning null for anything that is not a bare host[:port] keeps a spoofed Host
  * from turning the guide into an arbitrary-URL printer.
  */

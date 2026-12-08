@@ -25,16 +25,12 @@ jobs:
           cache: npm
           cache-dependency-path: |
             daemon/package-lock.json
-            panel/package-lock.json
       - name: Documentation router and negative controls
         run: |
           node tools/check_docs_index.mjs
           node --test tools/test_docs_index.mjs
       - name: Install
         working-directory: daemon
-        run: npm ci
-      - name: Install panel build dependencies
-        working-directory: panel
         run: npm ci
       # Node 24 strips the types at run time and never checks them; this is the only place a
       # missing import or a wrong property name becomes a failure instead of a runtime throw.
@@ -44,9 +40,6 @@ jobs:
       - name: Unit tests
         working-directory: daemon
         run: npm test
-      - name: Panel tests
-        working-directory: panel
-        run: node --test test/*.test.mjs
       - name: Release version and Host packaging contracts
         run: |
           node tools/check_release_versions.mjs

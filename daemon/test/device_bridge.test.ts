@@ -9,7 +9,6 @@ import {DeviceError,type DeviceRpcClient} from '../src/device_protocol.ts';
 import type {AdbConnection} from '../src/transport/adb_device.ts';
 import {AdbDeviceTransport} from '../src/transport/adb_device.ts';
 import {withDeviceScope} from '../src/agent_scope.ts';
-import {withTrustedPanelIntent} from '../src/panel_intent.ts';
 import {callDeviceCapability,deviceScopeGet,deviceScopeReplace} from '../src/device_bridge.ts';
 import {Operations} from '../src/operations.ts';
 import {readFileSync} from 'node:fs';
@@ -36,21 +35,6 @@ function setup(label:string,replies:Record<string,unknown>={}){
  setDevicesForTests(devices);
  return {calls,stream,devices,connection};
 }
-test('panel scope mutation enters shared Host coordinator with stable effect id and no actor claim',async()=>{
- delete process.env.ADH_LEGACY_DEVICE_COMPAT;
- const f=setup('panel');await f.devices.connect(f.connection.serial!);
- await withDeviceScope({serial:f.connection.serial},()=>withTrustedPanelIntent(['scope.replace'],async()=>{
-   const prior=await deviceScopeGet(f.connection.serial!);
-   const result=await deviceScopeReplace(f.connection.serial!,prior.document,prior.scopeRevision,prior.stateRevision);
-   assert.equal(result.state,'succeeded');
- }));
- const write=f.calls.find(c=>c.method==='scope.replace')!;
- assert.match(write.meta.operationId,/^[0-9a-f-]{36}-d1$/);
- assert.equal(write.meta.expectedRevision,7);assert.equal(Object.hasOwn(write.meta,'actor'),false);
- assert.equal(f.calls.filter(c=>c.method==='scope.replace').length,1);
- f.devices.close();
-});
-
 test('default diagnostics reads typed bounded kernel facts and leaves classification on Host',async()=>{
  delete process.env.ADH_LEGACY_DEVICE_COMPAT;
  const archive=JSON.parse(readFileSync(new URL('./fixtures/runtime_diagnostics.json',import.meta.url),'utf8'));
@@ -72,9 +56,6 @@ test('plain caller cannot invent panel privilege or bypass observation/coordinat
    await deviceScopeGet(f.connection.serial!);
    await assert.rejects(deviceScopeReplace(f.connection.serial!,{},'original',7),(error:any)=>error.code==='OPERATION_REQUIRED');
  });
- await withDeviceScope({serial:f.connection.serial},()=>withTrustedPanelIntent(['process.control'],async()=>{
-   await assert.rejects(deviceScopeReplace(f.connection.serial!,{},'original',7),(error:any)=>error.code==='OPERATION_REQUIRED');
- }));
  assert.equal(f.calls.filter(c=>c.method==='scope.replace').length,0);f.devices.close();
 });
 test('unsupported capability and pinned stale connection never dispatch or choose another channel',async()=>{

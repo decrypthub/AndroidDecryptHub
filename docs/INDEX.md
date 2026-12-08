@@ -10,8 +10,8 @@
 | 理解架构、决定改哪层 | [实际架构](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
 | USB / LAN、直连、手机连接页、CLI 地址 | [连接与纯 LAN 直连](implementation/CONNECTIONS.md) | `Devices.connectLan`、`DeviceNetwork`、`ConnectionScreen`；`device_lan*.test.ts` |
 | 看采集状态、控制锁、续租、unknown、账本 | [状态与操作链](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`、`CaptureControls.status`、`executeManaged`、`DeviceOperations` |
-| SHA / HMAC / AES 输入链、Hook 安装、采集详情 | [采集与界面实现](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → Panel |
-| 脱壳 / SO / maps、空白或加载反馈 | [采集与界面实现](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、`PanelLoadState.vue` |
+| SHA / HMAC / AES 输入链、Hook 安装、采集详情 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → MCP/CLI/API |
+| 脱壳 / SO / maps、结果查询 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、MCP/CLI/API |
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
 | 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
 | 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v2.1.1 交付范围](RELEASE_2.1.1.md) |

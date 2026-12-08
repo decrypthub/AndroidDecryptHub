@@ -49,7 +49,7 @@ service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。�
 | live_events.ts / http_body.ts | 有界 WS 发布 / HTTP 请求体单次有界读取 |
 | state.ts | 仅恢复、Session 维护与状态汇总组合；叶模块不得反向依赖 |
 
-根 shared/ 的 capture_boards.ts、capture_snapshot.ts、crypto_view.ts 供浏览器与 Host 共用，保留单份纯实现；面板不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
+根 shared/ 的 capture_boards.ts、capture_snapshot.ts、crypto_view.ts 是 Host 与调用方共用的纯 DTO / 投影，保留单份纯实现；这些文件不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
 
 ## 验证
 

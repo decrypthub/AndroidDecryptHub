@@ -14,6 +14,7 @@ test('candidate instructions keep CLI on the computer Host and use direct phone 
   assert.match(text, /no USB\/ADB, pairing code, computer approval or public-key enrollment/);
   assert.doesNotMatch(text, /Connect the dedicated phone over USB|phone CLI card/);
   assert.doesNotMatch(hostReadme('2.2.0'), /Local candidate/);
+  assert.doesNotMatch(text,/compiled panel|Open http:\/\/127\.0\.0\.1:8088\//);
 });
 
 test('runtime dependency closure is locked, recursive and excludes development packages', () => {

@@ -50,7 +50,7 @@ export function hostReadme(version, candidate = false) {
   const lanArgs = JSON.stringify({action: 'connect', transport: 'lan', address: 'PHONE_IP', port: 8762}).replaceAll('"', '\\"');
   return `ADH Host ${version} — Windows x64${candidate ? '\nLocal candidate — not publicly released; no new real-device acceptance.' : ''}
 
-1. Extract the entire directory, then run start.cmd. Open http://127.0.0.1:8088/.
+1. Extract the entire directory, then run start.cmd. There is no browser console; use the CLI or an MCP client.
 2. Open cli.cmd and run: adh connect 127.0.0.1:8088
 3. On the matching phone Manager, enable LAN debugging on a trusted network and note its numeric IP and port.
 4. In the COMPUTER cli.cmd / cmd.exe terminal (replace PHONE_IP with that phone address):
@@ -63,7 +63,7 @@ Phone LAN first contact requires no USB/ADB, pairing code, computer approval or 
 Any client that can reach the enabled phone port can debug it; TLS encrypts traffic but does not independently authenticate first contact.
 Disable LAN debugging to close the listener and existing LAN streams. Unknown effects are not replayed.
 
-Node 24, optional USB ADB adapter, the compiled panel and adh CLI are included. No npm/Python install is required.
+Node 24, optional USB ADB adapter and adh CLI are included. No npm/Python install is required.
 The phone module, Manager, Device Daemon and Host must be the matching ${version} candidate/release (Binder24, adh.device/1 lan-open). No old-protocol fallback.
 New installs store data in %LOCALAPPDATA%\\AndroidDecryptHub\\data.
 Existing users: set ADH_DATA_DIR and, if used, ADH_CAPTURES_DIR to your ORIGINAL directories before launch.
@@ -92,11 +92,10 @@ function main() {
   const name = `adh-host-v${version}-windows-x64`;
   const stage = ownedChild(out, name);
   assert(!existsSync(stage), `release stage already exists; refuse overwrite: ${stage}`);
-  for (const file of [cli, join(repo, 'daemon/public/index.html'), join(adbDir, 'adb.exe')]) assert(existsSync(file), `missing ${file}`);
+  for (const file of [cli, join(adbDir, 'adb.exe')]) assert(existsSync(file), `missing ${file}`);
   mkdirSync(stage, {recursive: true});
   for (const folder of ['daemon', 'runtime', 'bin', 'licenses']) mkdirSync(join(stage, folder));
   cpSync(join(repo, 'daemon/src'), join(stage, 'daemon/src'), {recursive: true});
-  cpSync(join(repo, 'daemon/public'), join(stage, 'daemon/public'), {recursive: true});
   cpSync(join(repo, 'shared'), join(stage, 'shared'), {recursive: true});
   // npm lifecycle scripts intentionally do not belong in a prebuilt runtime distribution.
   const runtimePkg = {...pkg, scripts: {start: 'node --env-file-if-exists=.env.local src/index.ts'}};

@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
-# v3.5 Web UI session hygiene: bounded session list + readable session picker.
+# v3.5 session hygiene: bounded offline session list.
 #
-# Two defects this locks down:
-#   1) the daemon never pruned `sessions`, so every app restart added a dead entry — an afternoon
-#      of testing left 20 of them in the picker. pruneSessions() keeps at most
-#      OFFLINE_KEEP_PER_PACKAGE offline sessions per package (and nothing older than
-#      OFFLINE_RETENTION_MS), and the picker now lists ONLINE sessions by default.
-#   2) the native <select> was `background:transparent`, so the OS painted its popup white while
-#      the option text stayed --ink (#fff): the session list rendered as a blank white area.
-#
-# Checks: pruner unit behaviour + picker markup/CSS (host, no device needed), then — when a device
-# is attached — the live bound after four sandbox restarts.
-#
+# Checks: pruner unit behaviour + scoped capture history, then the live bound when a Host is reachable.
 # Run: bash tools/verify_v35_sessions.sh   (exit 0 = PASS)
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/verify_common.sh"
@@ -19,7 +9,6 @@ verify_resolve_env_host
 
 set +e
 OUT="$(node - "$ROOT" "$BASE" <<'EOF'
-import { readFile } from 'node:fs/promises';
 import {spawnSync} from 'node:child_process';
 
 const [root, base] = process.argv.slice(2);
@@ -53,10 +42,7 @@ const droppedAged = mod.pruneSessions(now);
 chk('pruner drops offline sessions past retention', droppedAged.includes('stale'));
 sessions.clear();
 
-// The process picker is now a themed Vue select with an explicit non-executing offline config.
 // Capture history is package+device-scoped and outlives pruned sessions, including uninstalled apps.
-const ui=spawnSync(process.execPath,['--test','--test-reporter=tap',root+'/panel/test/offline-history.test.mjs',root+'/panel/test/hook-manager.test.mjs',root+'/panel/test/product-surface.test.mjs'],{encoding:'utf8',env:{...process.env,ADH_PANEL_ROOT:root+'/panel'}});
-chk('Vue online-only process picker, offline config/history and opaque popup theme',ui.status===0&&Number(/# pass (\d+)/.exec(ui.stdout??'')?.[1]??0)>=21&&Number(/# fail (\d+)/.exec(ui.stdout??'')?.[1]??-1)===0);if(ui.status!==0)console.log(ui.stdout,ui.stderr);
 const history=spawnSync(process.execPath,[root+'/daemon/test/run.mjs','--test-reporter=tap',root+'/daemon/test/offline_history.test.ts'],{encoding:'utf8'});
 chk('actual scoped disk stats and HTTP history/list/detail survive session pruning',history.status===0&&Number(/# pass (\d+)/.exec(history.stdout??'')?.[1]??0)>=3&&Number(/# fail (\d+)/.exec(history.stdout??'')?.[1]??-1)===0);if(history.status!==0)console.log(history.stdout,history.stderr);
 // --- live bound (only when a daemon is up) ------------------------------------------------
@@ -83,4 +69,4 @@ echo "$OUT"
 if grep -q 'RESULT:PASS' <<<"$OUT"; then SENTINEL="RESULT:PASS"; else SENTINEL="RESULT:FAIL"; fi
 OUT="$OUT
 $SENTINEL"
-verify_gate "v3.5 session hygiene (bounded list + readable picker)" 0 && exit 0 || exit 1
+verify_gate "v3.5 session hygiene (bounded offline sessions)" 0 && exit 0 || exit 1

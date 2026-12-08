@@ -1,6 +1,3 @@
-import {HTTP_PORT} from '../config.ts';
-const isLocalPanelHost=(host?:string)=>host===`127.0.0.1:${HTTP_PORT}`||host===`localhost:${HTTP_PORT}`;
-import {withTrustedPanelIntent,routinePanelIntent} from '../panel_intent.ts';
 import {assertRequestedTarget} from '../agent_scope.ts';
 import type http from 'node:http';
 
@@ -8,7 +5,7 @@ import { handleMcp } from '../mcp.ts';
 import {sessions} from "../session_store.ts";
 import {readRequestBody} from './request_body.ts';
 import { packageFromPath } from './package_path.ts';
-import { analysisRoutes, serveDashboard } from './routes_analysis.ts';
+import { analysisRoutes } from './routes_analysis.ts';
 import { runtimeRoutes } from './routes_runtime.ts';
 import { systemRoutes } from './routes_system.ts';
 import type { RouteContext } from './types.ts';
@@ -53,8 +50,6 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
       ? url.pathname.startsWith(route.path)
       : url.pathname === route.path;
     if (matches) {
-      const sameOrigin = !req.headers.origin || req.headers.origin === 'http://' + req.headers.host;
-      const panelMethods=req.method==='POST'?routinePanelIntent(route.path,req.headers,isLocalPanelHost(req.headers.host)):undefined;
       if(!url.pathname.startsWith('/api/') || url.pathname.startsWith('/api/operations')) {
         if(url.pathname==='/mcp') {
           try{return await handleMcp(await readRequestBody(req,'mcp'),res,{principal:requestPrincipal(req.headers,'mcp',operationsRoot)});}
@@ -63,7 +58,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
         return await route.handler();
       }
       try {
-        const principal=requestPrincipal(req.headers,'panel',operationsRoot);
+        const principal=requestPrincipal(req.headers,'http',operationsRoot);
         const args:any={...Object.fromEntries(url.searchParams)};
         if(['POST','PUT','PATCH','DELETE'].includes(req.method||'')) {
           const text=await readRequestBody(req);
@@ -73,15 +68,11 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
         const spec=resolveSpec(describeHttp(url.pathname,req.method||'GET',args),args);
         const engine=getOperations(), resource=spec.mode==='read' && spec.session && !sessions.get(spec.session)?.online?'host':engine.resource(spec);
         const snapshot=engine.snapshot(resource);
-        // A real local same-origin UI click gets a fresh server-side ordinary
-        // operation. Supplied CAS headers remain authoritative; no operator or
-        // management privilege is manufactured from page/JSON data.
-        if(panelMethods&&spec.mode==='write'&&!args._operation)args._operation={expectedRevision:snapshot.revision,controlEpoch:snapshot.epoch,hostEpoch:snapshot.hostEpoch};
         res.setHeader('x-adh-control',JSON.stringify(snapshot));
         if(spec.mode==='read' && !args._operation?.taskId)return await executeManaged(spec,args,principal,async()=>route.handler());
         buffered=true;
         const invoke=async()=>{await route.handler();return output||{httpStatus:204,body:null,contentType:'application/json'};};
-        const result:any=await executeManaged(spec,args,principal,()=>panelMethods?withTrustedPanelIntent(panelMethods,invoke):invoke(),'http');
+        const result:any=await executeManaged(spec,args,principal,invoke,'http');
         buffered=false;
         res.setHeader('x-adh-control',JSON.stringify(engine.snapshot(resource)));
         if(result.httpStatus!==undefined) {
@@ -103,9 +94,6 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
     if (req.method === 'POST' && url.pathname === `/${pkg}/mcp`) {
       try{return await handleMcp(await readRequestBody(req,'mcp'), res, { package: pkg,principal:requestPrincipal(req.headers,'mcp',operationsRoot) });}
       catch(error){if((error as any)?.status===413)throw error;return send(403,operationFailure(error));}
-    }
-    if (url.pathname === `/${pkg}` || url.pathname === `/${pkg}/`) {
-      return await serveDashboard(send);
     }
   }
   send(404, { error: 'not found' });

@@ -1,10 +1,8 @@
 // First path segment is an Android package when it looks like one and is not a reserved route.
-// Host stays one HTTP server; `/com.example.app` pins the Web UI / MCP to that app's session.
+// Host stays one HTTP server; `/com.example.app` pins MCP to that app's session.
 
 const RESERVED = new Set([
-  'api', 'mcp', 'health', 'ws', 'index.html', 'wechat-follow.png', 'favicon.ico',
-  'raven.svg', 'raven.png',
-  'workbench.js', 'workbench.css', 'workbench.html', 'operations.js',
+  'api', 'mcp', 'health', 'ws', 'index.html',
 ]);
 
 export function packageFromPath(pathname: string): string | null {

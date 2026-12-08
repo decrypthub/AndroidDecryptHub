@@ -4,7 +4,7 @@ Guidance for Claude working in this repo. Keep this file short. Only rules that 
 
 ## What this is
 
-**ADH (Android DecryptHub)** — a general-purpose **Android runtime reverse-analysis** tool. **IDH** is the iOS counterpart ([ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper)); do not use IDH as this project's product name. Injects a native agent into a target app, observes/dumps/hooks/traces at runtime, controlled from a browser + MCP. Targets are frequently **evasive** (anti-debug, root/signature detection, code obfuscation, encrypted traffic) — the design assumes hostile runtimes.
+**ADH (Android DecryptHub)** — a general-purpose **Android runtime reverse-analysis** tool. **IDH** is the iOS counterpart ([ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper)); do not use IDH as this project's product name. Injects a native agent into a target app, observes/dumps/hooks/traces at runtime, controlled through MCP, the `adh` CLI, and explicit HTTP APIs. Targets are frequently **evasive** (anti-debug, root/signature detection, code obfuscation, encrypted traffic) — the design assumes hostile runtimes.
 
 ## Source of truth (read before changing scope)
 
@@ -49,7 +49,7 @@ Never merge these layers.
 - `libadh_agent.so` (in target process) — **collect / execute only**: hook, trace, dump, maps scan, light RPC. Keep it minimal, low-memory, non-blocking.
 - **Host ADH Daemon** (`daemon/`, npm `adhd`) — HTTP / WebSocket / MCP / DB / index / disasm cache / analysis.
 - **Device** (`device/`: `:core` + `:daemon` + `:manager`) — injection scope + module status + target process stop/restart. No analysis.
-- Web UI (browser) — observe / search / visualize and, per the 2026-11-16 user direction, edit / take control through the shared Host operation layer. P1 versions and operator credentials fence old AI writes; see docs/P1_OPERATIONS.md. The former read-only freeze is superseded for this scope.
+- Calling clients (MCP / `adh` CLI / explicit HTTP API) — observe / search / visualize results and, per the 2026-11-16 user direction, edit / take control through the shared Host operation layer. The browser workbench was removed on 2026-12-08; there is no panel-only write path. P1 versions and operator credentials fence old AI writes; see docs/P1_OPERATIONS.md. The former read-only freeze is superseded for this scope.
 
 **Never** put HTTP, MCP, a database, the dex indexer, or Capstone/QBDI heavy analysis inside the agent `.so` or the Device Daemon/Manager. That causes target OOM/ANR and is easy to detect.
 
@@ -87,7 +87,7 @@ Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbo
 `tools/verify_all.sh` 有 **139 个脚本（43 host + 96 device）**（2026-11-29 实测注册表），其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
 
 - **改什么跑什么**：`node tools/verify_pick.mjs`（按 `git status` 的改动反查候选，默认只打印、默认只列 host）。`--device` 才列真机脚本，`--run` 才执行。
-- 纯文档 / 规则 / 记忆：只运行文档索引检查及其负例；不构建 Panel、不跑 Host 全量、不碰设备。若改动可执行工具或业务代码，再按实际影响追加定向类型/单测；详见 `docs/implementation/DEVELOPMENT.md` 验证范围表。
+- 纯文档 / 规则 / 记忆：只运行文档索引检查及其负例；不跑 Host 全量、不碰设备。若改动可执行工具或业务代码，再按实际影响追加定向类型/单测；详见 `docs/implementation/DEVELOPMENT.md` 验证范围表。
 - device 只跑命中的那几条；**全量 `verify_all.sh` 只在发版、刷机、或用户明确要求时跑一次**。
 - **已知抖动**（`v72` / `v22_capture` / `v08_xref` / `v01`，picker 会标 ⚠）：同一条最多复跑一次，仍红就记"未定因"，不要耗在它身上。
 - **验收脚本本身也是代码**，断言可能是上一轮 AI 的判断。失败时先读断言在测什么，再判断是产品坏了还是断言过时——两者都要修，但别默认"产品坏了"然后全量重跑。
@@ -192,8 +192,7 @@ M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Run
 
 ## 2026-11-29 源码与运行态收敛入口
 
-- 正常源码启动使用 `daemon/` 的 `npm start`，测试使用 `npm test`；两者先构建同仓 panel。先分别在 `panel/` 与 `daemon/` 执行 `npm ci`。直接 `node src/index.ts` 仅适用于已构建面板或明确的无界面调试，不是 fresh checkout 的完整启动步骤。
-- `daemon/public/` 为忽略的生成目录，不能提交一份旧 HTML 作为启动前提。`panel/build.mjs` 为每次真实构建分配并清理独立的项目内临时目录，避免 Windows 共享 TEMP 的 esbuild 文件锁；发布面板使用临时文件原子替换，失败不覆盖旧成品。
+- 正常源码启动使用 `daemon/` 的 `npm start`，测试使用 `npm test`；首次只需在 `daemon/` 执行 `npm ci`。浏览器工作台已移除，不再有 panel 构建前提。
 - 本机原数据根通过私有 `daemon/.env.local` 的 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` 选择，正常启动与 Host watch 共用；外部显式环境变量优先。不在该文件示例或 Git 中加入 operator 凭据。切换运行源码不迁移、清空或改写历史归属。
 
 ## 本仓记忆（开工先读）

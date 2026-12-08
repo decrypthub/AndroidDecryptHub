@@ -25,7 +25,7 @@ USB 仍是可选安装/转发适配器，不是 LAN 的前置步骤，也不是�
 ## 2. 地址和调用链
 
 ```text
-浏览器 / AI / adh CLI ── HTTP/MCP/WS ── 电脑 Host :8088
+AI / MCP 客户端 / adh CLI ── HTTP/MCP/WS ── 电脑 Host :8088
                                            │ numeric IP＋port / TLS
                                     手机 Device Daemon :8762（用户开启）
                                            │ 本机 root 核验的 UDS

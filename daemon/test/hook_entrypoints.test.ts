@@ -11,7 +11,7 @@ import {initializeOperatorAccess} from '../src/access_context.ts';
 import {DATA_DIR} from "../src/host_environment.ts";
 import {FAMILY_KEYS} from '../src/hook_plans.ts';
 
-test('MCP, panel REST and published CLI share immutable plans, CAS and durable write intents',async t=>{
+test('MCP, REST and published CLI share immutable plans, CAS and durable write intents',async t=>{
   const engine=getOperations(),key=initializeOperatorAccess(operationsRoot),server=http.createServer((req,res)=>handleHttp(req,res).catch(error=>{res.writeHead(500);res.end(String(error));}));
   await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+(server.address() as any).port;
   const meta=()=>{const s=engine.snapshot('host');return {expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch};};
@@ -21,7 +21,6 @@ test('MCP, panel REST and published CLI share immutable plans, CAS and durable w
     const intent={...meta(),idempotencyKey:'p5-shared-intent'},args={action:'put',plan,expectedLibraryRevision:0};const saved=await rpc('hook_plans',{...args,_operation:intent});assert.equal(saved.applied,false);assert.equal(saved.revision,1);
     const repeated=await(await fetch(base+'/api/hook-plans',{method:'POST',headers:{'Content-Type':'application/json','X-Adh-Operation':JSON.stringify(intent)},body:JSON.stringify(args)})).json() as any;assert.equal(repeated._operation.id,saved._operation.id);assert.equal(repeated.revision,1);
     for(const path of ['/hook-plans-panel.js','/workbench.js','/workbench'])assert.equal((await fetch(base+path,{redirect:'manual'})).status,404);
-    const viewer=await(await fetch(base+'/')).text();assert.match(viewer,/<html/);
     const stale=await rpc('hook_plans',{...args,expectedLibraryRevision:0,_operation:meta()});assert.equal(stale.code,'STALE_PLAN_LIBRARY');
     const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');if(!existsSync(join(cliSource,'adh','__init__.py'))){t.diagnostic('CLI source absent; set ADH_CLI_SOURCE for public CLI check');return;}
     const execute=promisify(execFile),env={...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'p5-cli.json'),ADH_OPERATOR_TOKEN:key,PYTHONIOENCODING:'utf-8'};

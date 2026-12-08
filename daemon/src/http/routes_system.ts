@@ -6,15 +6,11 @@ import {captureControlAction} from '../capture_controls.ts';
 import {getOperations} from '../operation_host.ts';
 import {describeTool} from '../operation_registry.ts';
 import {captureMatchesScope,deviceRequestScope,assertRequestedTarget,captureScopeKey,scopeSessionRows,withDeviceScope} from '../agent_scope.ts';
-import {hasTrustedPanelIntent} from '../panel_intent.ts';
 ﻿import { patchAppCaptureFamily, patchSettings, settingsHttpStatus } from '../settings_service.ts';
 import { HOST_VERSION } from '../version.ts';
 import { maintainData } from '../maintenance.ts';
 import { localEffect } from '../execution_context.ts';
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { backendMatrix } from '../backends.ts';
 import { detectionReport } from '../detect.ts';
@@ -23,7 +19,7 @@ import { assembleHttpExchanges, type HttpAssembly, type TlsChunk } from '../http
 import { webUrls } from '../config.ts';
 import { baseFromHost, isValidPackage, mcpOnboarding } from '../mcp_onboarding.ts';
 import { handleMcp, MCP_TOOLS } from '../mcp.ts';
-import { scopedApps, mergeScope, packageInstalled, readScopeFile, scopePanelOp, writeScopePackages } from '../scope_list.ts';
+import { scopedApps, mergeScope, packageInstalled, readScopeFile, writeScopePackages } from '../scope_list.ts';
 import { coldStartPackage, runningPid, startPackage, stopPackage } from '../app_launch.ts';
 import { readPackageIcon } from '../package_icon.ts';
 import { analyzePackage } from '../app_analyze.ts';
@@ -44,21 +40,9 @@ import {readBody} from "../http_body.ts";
 import {type Capture} from "../host_types.ts";
 import type { Route, RouteContext } from './types.ts';
 
-const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'public');
 const exchangeCache = new Map<string, { stamp: string; value: HttpAssembly }>();
 
 export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
-  const servePublic = (name: string, contentType: string) => async () => {
-    const file = join(publicDir, name);
-    if (!existsSync(file)) return send(404, { error: 'missing' });
-    const buf = await readFile(file);
-    res.writeHead(200, {
-      'content-type': contentType,
-      'cache-control': 'no-cache',
-      'access-control-allow-origin': '*',
-    });
-    res.end(buf);
-  };
   return [
     {path:'/api/capture/controls',handler:async()=>{
       const args=req.method==='GET'?Object.fromEntries(url.searchParams):JSON.parse(await readBody(req)||'{}');
@@ -126,12 +110,6 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     { method: 'POST', path: '/api/scope', handler: async () => {
       let body: any;
       try { body = JSON.parse((await readBody(req)) || '{}'); } catch { return send(400, { error: 'bad json' }); }
-      if (hasTrustedPanelIntent('scope.replace')) {
-        const op = scopePanelOp(body);
-        if ('error' in op) return send(400, { ok: false, error: op.error });
-        if (!(await packageInstalled(op.package))) return send(404, { ok: false, error: '手机上没有这个应用' });
-        body = op.add ? { add: [op.package] } : { remove: [op.package] };
-      }
       const cur = await readScopeFile();
       if (cur.error) return send(503, { ok: false, error: cur.error });
       const before = cur.packages;
@@ -167,7 +145,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       } catch (e) { return send(500, { ok: false, error: (e as Error).message }); }
     } },
     { path: '/health', handler: () => send(200, {
-      ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION, panelProtocol:1,
+      ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION,
       agents: sessions.size, uptime: process.uptime(), mcpTools: MCP_TOOLS.length, web: webUrls(),
       agent: { port: null,transport:'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
       compatibility:{legacyDevice:false,implicitFallback:false},
@@ -177,10 +155,6 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
     }) },
     // MCP Streamable HTTP endpoint (JSON-RPC)
     { method: 'POST', path: '/mcp', handler: async () => handleMcp(await readBody(req), res) },
-    { path: '/wechat-follow.png', handler: servePublic('wechat-follow.png', 'image/png') },
-    { path: '/raven.svg', handler: servePublic('raven.svg', 'image/svg+xml') },
-    { path: '/raven.png', handler: servePublic('raven.png', 'image/png') },
-    { path: '/favicon.ico', handler: servePublic('raven.png', 'image/png') },
     // HTTP/1.1 exchanges reassembled from SSL_read/SSL_write that share an SSL*.
     { path: '/api/http/exchanges', handler: () => {
       const session = url.searchParams.get('session');
@@ -197,7 +171,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         const chunks=[...context,...page.items].sort((a,b)=>a.id-b.id).map(c=>({id:c.id,sessionId:c.sessionId,func:c.func,hex:c.hex,inl:c.inl,tsNs:c.tsNs,ts:c.ts,conn:c.conn}));
         const assembled=assembleHttpExchanges(chunks),sub=new Map<number,number>();
         const exchanges=assembled.exchanges.filter(ex=>ids.has(Math.min(...ex.captureIds))).map(ex=>{const anchor=Math.min(...ex.captureIds),i=sub.get(anchor)??0;sub.set(anchor,i+1);return {...ex,id:ex.sessionId+':'+ex.conn+':'+anchor+':'+i,order:anchor,displayId:captureHistory.find(anchor)?.displayId??anchor,captureGeneration:page.generation};});
-        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},panelProtocol:1,note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
+        return send(200,{...assembled,exchanges,historyVersion:1,generation:page.generation,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,matched:page.matched,archiveError:captureArchiveError,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},note:'分页边界的未配对片段按实际状态显示，原始TLS仍保存在归档。'});
       }
       // 全量重组一次要几秒（hex 解码 + 解压 + HPACK），面板每 5s 轮询一次。
       // 记录只追加不可变：net 条数 + 最后一条 net id 没变就直接回缓存。
@@ -234,7 +208,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         id: c.id, sessionId: c.sessionId, func: c.func, hex: c.hex, inl: c.inl,
         tsNs: c.tsNs, ts: c.ts, conn: c.conn,
       }));
-      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,deviceId:deviceRequestScope()?.deviceId??null,connectionId:deviceRequestScope()?.connectionId??null,package:pkg??deviceRequestScope()?.package??null},panelProtocol:1};
+      const value = {...assembleHttpExchanges(records),scope:{serial:deviceRequestScope()?.serial??null,deviceId:deviceRequestScope()?.deviceId??null,connectionId:deviceRequestScope()?.connectionId??null,package:pkg??deviceRequestScope()?.package??null}};
       exchangeCache.set(key, { stamp, value });
       if (exchangeCache.size > 8) {
         const oldest = exchangeCache.keys().next().value;
@@ -249,7 +223,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         const scope=deviceRequestScope(),pkg=url.searchParams.get('package');if(!captureScopeKey()||!pkg||(scope.package&&scope.package!==pkg))return send(409,{error:'日志归档需要明确设备与应用'});
         const cat=url.searchParams.get('category')||'crypto',kind=cat==='net'?'net':cat==='crypto'?'crypto':'system';
         const page=captureHistory.page({serial:captureScopeKey()!,package:pkg,kind,maxId:url.searchParams.has('maxId')?Number(url.searchParams.get('maxId')):null,beforeId:url.searchParams.has('beforeId')?Number(url.searchParams.get('beforeId')):null,since:Number(url.searchParams.get('since'))||0,fromTs:url.searchParams.has('fromTs')?Number(url.searchParams.get('fromTs')):null,toTs:url.searchParams.has('toTs')?Number(url.searchParams.get('toTs')):null,q:url.searchParams.get('q')||'',category:cat==='file'||cat==='system'?cat:undefined,limit:Number(url.searchParams.get('limit'))||300});
-        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},panelProtocol:1,matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,aadHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
+        return send(200,{historyVersion:1,generation:page.generation,scope:{serial:scope.serial??null,deviceId:scope.deviceId??null,connectionId:scope.connectionId??null,package:pkg},matched:page.matched,total:page.matched,returned:page.items.length,hasMore:page.hasMore,nextBeforeId:page.nextBeforeId,archiveError:captureArchiveError,captures:page.items.map(c=>{const{hex,outHex,keyHex,ivHex,aadHex,callStack,...metadata}=c;return {...metadata,hasKey:!!keyHex,...captureDisplayFields(c),...(c.category==='crypto'?{view:cryptoView(c)}:{})};})});
       }
       const since = Number(url.searchParams.get('since') ?? 0);
       const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? 200), 10000));
