@@ -2,11 +2,11 @@
 
 > 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
 
-## 当前正式发布：v3.0.0（2026-12-16 Agent-First 发布）
+## 当前正式发布：v3.1.0（2026-12-16 Agent-First + 跨平台交付发布）
 
-当前发布、升级顺序与边界以 [v3.0.0 说明](RELEASE_3.0.0.md) 及 PROGRESS.md 的发布记录为准。ADH v3.0.0 正式确立 **Agent-First 定位**：移除浏览器工作台，全部逆向与取证分析能力通过 MCP（95 工具）、`adh` CLI 与机器 API 交给 AI Agent；合入 Waves 1–4 跨层安全与稳定性加固、独立安全回执与完整结果分离、以及手机 OTA 升级兜底修复（`action.sh` 版本升级校验 + Manager 缓存与 Release 跳转）和 Host/CLI 非阻塞版本更新提示。手机与电脑 Host 需保持同版本配套（Binder24、`adh.device/1` `lan-open`），不保留旧配对协议或面板写捷径兼容。下方带旧日期的状态是历史验收快照。
+当前发布、升级顺序与边界以 [v3.1.0 说明](RELEASE_3.1.0.md) 及 PROGRESS.md 的发布记录为准。ADH v3.1.0 在 v3.0.0 Agent-First 架构基础上新增 `quick_triage` 单次只读全局入口（96 项 MCP 工具）与高频错误自愈提示 `hint`，升级跨平台 Host 打包器（Windows / macOS / Linux）与 `.github/workflows/release.yml` 自动化发布流水线，支持正式签名 Keystore 环境变量配置，并配套 `adh-cli 0.4.0`（`adh host start|stop|status|logs`、`adh doctor`、`adh mcp --auto-start`）。下方带旧日期的状态是历史验收快照。
 
-文档入口：[INDEX](INDEX.md)。历史发布记录见 [v2.1.1 说明](RELEASE_2.1.1.md) 与 [v2.2.0 说明](RELEASE_2.2.0.md)。
+文档入口：[INDEX](INDEX.md)。历史发布记录见 [v3.0.0 说明](RELEASE_3.0.0.md)、[v2.2.0 说明](RELEASE_2.2.0.md) 与 [v2.1.1 说明](RELEASE_2.1.1.md)。
 
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
 

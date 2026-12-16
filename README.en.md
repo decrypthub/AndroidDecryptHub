@@ -2,9 +2,9 @@
 
 [中文](README.md) | English
 
-AndroidDecryptHub (**ADH**) is an **Agent-first Android runtime forensics and reverse-analysis toolkit**. A minimal native agent (`libadh_agent.so`) inside the target process handles hooks, capture, tracing, and memory/DEX dumps. The Host ADH Daemon (`adhd`) handles indexing, disassembly, evidence verification, persistent operations, and **95 MCP tools** — putting every reverse-engineering and analysis capability directly into the hands of AI agents via MCP, the `adh` CLI, and machine-facing APIs. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
+AndroidDecryptHub (**ADH**) is an **Agent-first Android runtime forensics and reverse-analysis toolkit**. A minimal native agent (`libadh_agent.so`) inside the target process handles hooks, capture, tracing, and memory/DEX dumps. The Host ADH Daemon (`adhd`) handles indexing, disassembly, evidence verification, persistent operations, and **96 MCP tools** (starting with read-only `quick_triage`) — putting every reverse-engineering and analysis capability directly into the hands of AI agents via MCP, the `adh` CLI, and machine-facing APIs. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
 
-A flashable Zygisk bundle (`adh-bundle-v3.0.0.zip`) and a portable Windows x64 Host package (`adh-host-v3.0.0-windows-x64.zip`) are published in [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest). Zygisk is the only official injection path. The shipped architecture is `arm64-v8a` only. ART structure resolution is validated on Android SDK 35 (primary) and SDK 36 (secondary).
+A flashable Zygisk bundle (`adh-bundle-v3.1.0.zip`) and portable Host packages (`adh-host-v3.1.0-{windows-x64,darwin-arm64,linux-x64}.zip`) are published in [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest). Zygisk is the only official injection path. The shipped architecture is `arm64-v8a` only. ART structure resolution is validated on Android SDK 35 (primary) and SDK 36 (secondary).
 
 ## Capabilities
 
@@ -55,7 +55,9 @@ Default HTTP/WebSocket/MCP port is `8088` (`ADH_HTTP_PORT`). Agent control and b
 
 ```bash
 pip install android-decrypt-hub
+adh host start
 adh connect 127.0.0.1:8088
+adh doctor
 ```
 
 ```json
@@ -63,7 +65,7 @@ adh connect 127.0.0.1:8088
   "mcpServers": {
     "adh": {
       "command": "adh",
-      "args": ["mcp"]
+      "args": ["mcp", "--auto-start"]
     }
   }
 }

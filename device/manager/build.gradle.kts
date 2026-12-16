@@ -12,16 +12,43 @@ android {
         applicationId = "com.adh.manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "3.0.0"
+        versionCode = 39
+        versionName = "3.1.0"
+    }
+
+    val releaseKeystorePath = providers.gradleProperty("adhKeystoreFile")
+        .orElse(providers.environmentVariable("ADH_KEYSTORE_FILE"))
+        .orNull?.trim().orEmpty()
+    val hasExplicitReleaseKeystore = releaseKeystorePath.isNotEmpty()
+
+    signingConfigs {
+        if (hasExplicitReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = providers.gradleProperty("adhKeystorePassword")
+                    .orElse(providers.environmentVariable("ADH_KEYSTORE_PASSWORD"))
+                    .orNull ?: error("ADH_KEYSTORE_PASSWORD is required when ADH_KEYSTORE_FILE is set")
+                keyAlias = providers.gradleProperty("adhKeyAlias")
+                    .orElse(providers.environmentVariable("ADH_KEY_ALIAS"))
+                    .orNull ?: error("ADH_KEY_ALIAS is required when ADH_KEYSTORE_FILE is set")
+                keyPassword = providers.gradleProperty("adhKeyPassword")
+                    .orElse(providers.environmentVariable("ADH_KEY_PASSWORD"))
+                    .orNull ?: error("ADH_KEY_PASSWORD is required when ADH_KEYSTORE_FILE is set")
+            }
+        }
     }
 
     buildTypes {
         debug { isDebuggable = true }
         release {
             isMinifyEnabled = false
-            // Keep the published Manager identity for in-place upgrades; release is not debuggable.
-            signingConfig = signingConfigs.getByName("debug")
+            // Use explicit release keystore when provided (CI/managed release); otherwise preserve the
+            // local signing identity so published users can upgrade in place without signature mismatch.
+            signingConfig = if (hasExplicitReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

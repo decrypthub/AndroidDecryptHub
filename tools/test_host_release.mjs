@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, writeFileSync, mkdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {runtimePackages, ownedChild, inventory, hostReadme} from './build_host_release.mjs';
+import {runtimePackages, ownedChild, inventory, hostReadme, platformTag} from './build_host_release.mjs';
 
 test('candidate instructions keep CLI on the computer Host and use direct phone LAN run/tasks', () => {
   const text = hostReadme('2.2.0', true);
@@ -15,6 +15,17 @@ test('candidate instructions keep CLI on the computer Host and use direct phone 
   assert.doesNotMatch(text, /Connect the dedicated phone over USB|phone CLI card/);
   assert.doesNotMatch(hostReadme('2.2.0'), /Local candidate/);
   assert.doesNotMatch(text,/compiled panel|Open http:\/\/127\.0\.0\.1:8088\//);
+});
+
+test('cross-platform host release targets cover Windows, macOS, and Linux', () => {
+  assert.equal(platformTag('win32', 'x64'), 'windows-x64');
+  assert.equal(platformTag('darwin', 'arm64'), 'darwin-arm64');
+  assert.equal(platformTag('linux', 'x64'), 'linux-x64');
+  assert.throws(() => platformTag('freebsd', 'x64'));
+  const macText = hostReadme('3.1.0', false, 'darwin-arm64', '0.4.0');
+  assert.match(macText, /\.\/start\.sh/);
+  assert.match(macText, /adh doctor/);
+  assert.match(macText, /0\.4\.0/);
 });
 
 test('runtime dependency closure is locked, recursive and excludes development packages', () => {

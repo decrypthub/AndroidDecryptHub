@@ -1,5 +1,12 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-16 — ADH v3.1.0 与 adh-cli 0.4.0（AI 盲操优化、跨平台交付与自动化发布闭环）
+
+- **AI Agent 盲操体验**：新增只读单次全局入口工具 `quick_triage`（MCP 工具总数 96，零副作用、分类为 `read`），聚合 Host 状态、已连设备、实时会话、捕获统计、最近产物与下一步可执行模板；升级首连 `MCP_INSTRUCTIONS` 与高频错误自愈提示 `errorHint`（覆盖 `CONTROL_REQUIRED` / `STALE_CONTROL` / `UNSUPPORTED_TRANSPORT` / `NO_SESSION` / `DEVICE_OFFLINE` / `AGENT_TIMEOUT` / `CAPTURE_LOSS` / `UNKNOWN_EXECUTION`）；同步生成 `docs/mcp-tools.md`。
+- **一键托管 Host 与体检（`adh-cli 0.4.0`）**：新增 `adh host start|stop|status|logs`、`adh doctor`（含 `--mcp-config` 导出标准 MCP JSON）与 `adh mcp --auto-start`；`adh-cli` 60/60 pytest 通过，已发布至 PyPI `0.4.0` 与 GitHub Releases（`v0.4.0`、`decrypthub-v0.4.0`）。
+- **跨平台交付与正式签名支持**：`tools/build_host_release.mjs` 支持 Windows x64、macOS（arm64/x64）与 Linux（x64/arm64）便携包；`device/manager` 与 `device/daemon` 支持 `ADH_KEYSTORE_FILE` 等环境变量托管正式发布签名；新增 `.github/workflows/release.yml` 在 tag 推送时自动验证并构建上传三平台 Host 便携包。
+- **全量离线验证与零上下文真机盲测**：`daemon` 全量 **1,026 passed / 0 failed / 0 skipped**；`tsc --noEmit` 0 错误；Gradle JVM 全绿；`check_release_versions`（`3.1.0 / code 39`）、`check_docs_index`、`test_docs_index`（19/19）、`test_host_release`（5/5）、`generate_mcp_docs --check` 全部通过。全新解压 `adh-host-v3.1.0-windows-x64.zip`（SHA-256 `e4726893…`），通过 `adh host start` → `adh doctor` → 真实 stdio `adh mcp` 完成 `initialize` / `tools/list`（96 工具，首项 `quick_triage`）/ 错参数自愈 `hint` / `quick_triage` / 连入专用机 `aa165071` 读取 `com.adh.sandbox` 实时会话与 2,647 条内存映射 → `adh host stop` 闭环。
+
 ## 2026-12-16 — ADH v3.0.0（Agent-First）与 adh-cli 0.3.0 正式发布
 
 - **主线合入与定位收口**：将本地 `wip/preserve-local-20261212`（Waves 1–4 跨层加固、独立安全回执与完整结果分离）合入 `origin/main`（保留 PR #27 移除浏览器工作台的 Agent-First 定位），解决 `device_bridge.ts`、`PROGRESS.md`、`index.json` 三处冲突并清理 `main.cpp` 空白；全仓统一升版为 **v3.0.0 / versionCode 38**（6 处版本点 + `package-lock.json` 一致，通过 `check_release_versions.mjs`）。

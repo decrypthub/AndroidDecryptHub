@@ -3,8 +3,10 @@
 export const ANALYSIS_GUIDE_TOPICS = ['start', 'callgraph', 'writer', 'crypto', 'trace', 'stuck'] as const;
 export type AnalysisGuideTopic = typeof ANALYSIS_GUIDE_TOPICS[number];
 
-export const MCP_INSTRUCTIONS = 'ADH is an Android runtime analysis workbench. Start with analysis_guide(topic="start"), ' +
-  'then process_list and capabilities for one explicit session; sessions change after reconnect. ' +
+export const MCP_INSTRUCTIONS = 'ADH is an Agent-first Android runtime forensics and reverse-analysis toolkit (no browser console). ' +
+  'START WITH quick_triage() for a single read-only snapshot of Host, connected devices, live Runtime sessions, retained captures, dumps and exact next tool calls. ' +
+  'To connect a phone, use devices(action="connect", transport="adb", serial=...) or transport="lan" with phone IP + port (never transport="usb"). ' +
+  'For structured reversing workflows, call analysis_guide(topic="start"), then process_list and capabilities for one explicit session; sessions change after reconnect. ' +
   'When context is missing, call analysis_guide(action="assess",topic="stuck",session=theSelectedId,hookId=theActualIdIfKnown). ' +
   'Assessment reads current Host evidence and at most one bounded native-hook status query, then returns facts, missing evidence, one proposed next call and a resumable identifier checkpoint; it installs nothing. ' +
   'Use analysis_guide(topic="callgraph") FIRST when you do not yet know which functions matter: it turns the kernel callchain that root_watch already records into a runtime call graph, so you stop guessing addresses. ' +

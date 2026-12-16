@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: 'adh-cli version to bundle (PyPI android-decrypt-hub)'
+        required: false
+        default: '0.4.0'
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: daemon/package-lock.json
+      - run: node tools/check_release_versions.mjs
+      - run: node tools/check_docs_index.mjs
+      - run: node --test tools/test_docs_index.mjs
+      - run: node --test tools/test_host_release.mjs
+      - run: npm ci
+        working-directory: daemon
+      - run: npm run typecheck
+        working-directory: daemon
+      - run: node tools/generate_mcp_docs.mjs --check
+      - run: npm test
+        working-directory: daemon
+        env:
+          ADH_NO_UPDATE_CHECK: '1'
+
+  build-host:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: macos-latest
+            target: darwin-arm64
+          - os: ubuntu-latest
+            target: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: daemon/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install daemon production dependencies
+        run: npm ci
+        working-directory: daemon
+      - name: Build onedir adh CLI from PyPI
+        shell: bash
+        env:
+          CLI_VER: ${{ github.event.inputs.cli_version || '0.4.0' }}
+        run: |
+          python -m pip install --upgrade pip pyinstaller "android-decrypt-hub==${CLI_VER}"
+          mkdir -p _cli_build
+          printf 'from adh.cli import main\nraise SystemExit(main())\n' > _cli_build/entry.py
+          python -m PyInstaller --onedir --name adh --console --clean \
+            --distpath _cli_build/dist --workpath _cli_build/work --specpath _cli_build _cli_build/entry.py
+          CLI_BIN="_cli_build/dist/adh/adh"
+          if [ "${RUNNER_OS}" = "Windows" ]; then CLI_BIN="_cli_build/dist/adh/adh.exe"; fi
+          "$CLI_BIN" --version
+      - name: Locate runtime licenses and build Host package
+        shell: bash
+        env:
+          CLI_VER: ${{ github.event.inputs.cli_version || '0.4.0' }}
+        run: |
+          PY_LIC="$(python -c 'import pathlib, sys; p = pathlib.Path(sys.base_prefix)/"LICENSE.txt"; print(p if p.exists() else "")')"
+          if [ -z "$PY_LIC" ]; then
+            printf 'Python Software Foundation License Version 2\n' > _cli_build/Python-LICENSE.txt
+            PY_LIC="_cli_build/Python-LICENSE.txt"
+          fi
+          PI_LIC="$(python -c 'import pathlib, PyInstaller; p = pathlib.Path(PyInstaller.__file__).resolve().parent; hits = list(p.parent.glob("pyinstaller-*.dist-info/licenses/COPYING*")) + list(p.parent.glob("pyinstaller-*.dist-info/COPYING*")); print(hits[0] if hits else "")')"
+          if [ -z "$PI_LIC" ]; then
+            printf 'PyInstaller License (GPLv2 with bootloader exception)\n' > _cli_build/PyInstaller-COPYING.txt
+            PI_LIC="_cli_build/PyInstaller-COPYING.txt"
+          fi
+          CLI_BIN="_cli_build/dist/adh/adh"
+          EXTRA_ARGS=()
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            CLI_BIN="_cli_build/dist/adh/adh.exe"
+            EXTRA_ARGS+=(--adb-dir "${ANDROID_HOME}/platform-tools")
+          fi
+          node tools/build_host_release.mjs \
+            --out _release_out \
+            --cli "$CLI_BIN" \
+            --cli-version "$CLI_VER" \
+            --python-license "$PY_LIC" \
+            --pyinstaller-license "$PI_LIC" \
+            "${EXTRA_ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adh-host-${{ matrix.target }}
+          path: |
+            _release_out/adh-host-*.zip
+            _release_out/adh-host-*.zip.sha256
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build-host]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: _artifacts
+          merge-multiple: true
+      - name: Upload cross-platform Host packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          NOTES="docs/RELEASE_${VER}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256 --clobber
+          else
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" --title "ADH $TAG" --notes-file "$NOTES" _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256
+            else
+              gh release create "$TAG" --title "ADH $TAG" --generate-notes _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256
+            fi
+          fi

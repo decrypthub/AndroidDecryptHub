@@ -45,8 +45,40 @@ export function classifyError(input: unknown): ErrorCode {
   return 'UNKNOWN';
 }
 
+/** Actionable one-line hint for common MCP / operation errors so AI clients recover cleanly. */
+export function errorHint(code: string, message = ''): string | undefined {
+  switch (code) {
+    case 'CONTROL_REQUIRED':
+    case 'STALE_CONTROL':
+      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
+    case 'CONTROL_HELD':
+      return 'An operator currently holds or paused control; do not retry writes until the operator releases/resumes.';
+    case 'UNSUPPORTED_TRANSPORT':
+      return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port); "usb" is not a valid transport name.';
+    case 'NO_SESSION':
+    case 'SESSION_OFFLINE':
+      return 'Call quick_triage or process_list to inspect live sessions; ensure the package is enabled in ADH Manager and cold-started.';
+    case 'DEVICE_UNAVAILABLE':
+    case 'DEVICE_OFFLINE':
+      return 'Call devices(action="discover") or devices(action="list"), then connect with transport="adb" (serial) or transport="lan" (phone IP + port).';
+    case 'AGENT_TIMEOUT':
+      return 'Call runtime_diagnostics(session=...) to check whether the target process is frozen or exited; never replay uncertain writes blindly.';
+    case 'CAPTURE_LOSS':
+      return 'Capture ring dropped records; treat observed counts as partial and never conclude absence of traffic/calls.';
+    case 'UNKNOWN_EXECUTION':
+      return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
+    default:
+      if (/only adb and explicit LAN/i.test(message)) {
+        return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port).';
+      }
+      return undefined;
+  }
+}
+
 /** The payload every MCP tool failure is rendered as. Keeps `ok:false` for older clients. */
-export function errorPayload(e: unknown): { ok: false; code: ErrorCode; error: string } {
+export function errorPayload(e: unknown): { ok: false; code: ErrorCode; error: string; hint?: string } {
   const message = (e instanceof Error ? e.message : String(e ?? 'error')) || 'error';
-  return { ok: false, code: classifyError(message), error: message };
+  const code = classifyError(message);
+  const hint = errorHint(code, message);
+  return hint ? { ok: false, code, error: message, hint } : { ok: false, code, error: message };
 }

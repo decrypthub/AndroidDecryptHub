@@ -41,7 +41,8 @@ import { nativeHookAll, nativeUnhookAll } from './native_hook_all.ts';
 import { normalizeThrottleMs, parseMemWindows, nativeTracePayload, ensureNativeObservationSupport } from './native_hook_args.ts';
 import { nativeLookArm, nativeLookRead, nativeLookStop } from './native_look.ts';
 import { dropOracle, listOracles, oracleDiff, oracleRecord, oracleReplay, oracleStability } from './oracle.ts';
-import { errorPayload, classifyError } from './error_codes.ts';
+import { errorPayload, classifyError, errorHint } from './error_codes.ts';
+import { buildQuickTriage } from './quick_triage.ts';
 import { queryMaps } from './maps_query.ts';
 import { prepareRootWatch, startRootWatch, rootWatchStatus, readRootWatch, stopRootWatch } from './root_watch.ts';
 import { diagnoseRuntime } from './runtime_diagnostics.ts';
@@ -128,6 +129,7 @@ const deviceRuntimeConditions=Object.entries(deviceRuntimeParamSchemas).map(([me
  *  encoding. Either way the record carries {bytes, truncated} so a cut is never silent. */
 const TEXT_CAP_ASCII = 4096, TEXT_CAP_B64 = 65536;
 export const MCP_TOOLS: { name: string; description: string; inputSchema: any; handler: (a: any) => Promise<any>; raw?: boolean }[] = [
+  { name: 'quick_triage', description: 'START HERE: one zero-side-effect read-only call that summarizes Host version, connected devices, live Runtime sessions, retained capture counts, recent DEX/SO artifacts, and concrete recommended next tool calls. Pass optional package or session to focus on one target. Never connects, injects, hooks, or restarts anything.', inputSchema: { type: 'object', properties: { package: { ...S, description: 'Optional Android package name to focus the summary on.' }, session: { ...S, description: 'Optional exact sessionId to focus on.' }, deviceId: { ...S, description: 'Optional deviceId filter.' }, connectionId: { ...S, description: 'Optional connectionId filter.' } } }, handler: async a => buildQuickTriage(a ?? {}, MCP_TOOLS.length) },
   { name: 'analysis_guide', description: 'START HERE when context or reversing experience is limited. action=guide (default) returns Host-only workflows without device operations: topic start/writer/crypto/trace/stuck, ordered templates, prerequisites, checks and failure branches. action=assess interprets CURRENT evidence for an explicit session: stage, facts, missingEvidence, doNotConclude, one proposed next call with purpose/effect/expected result, and a checkpoint for another agent. It reads retained Host records and may query native_hook status once with a 3-second budget; no hooks, trigger, replay, restart, capture drain or root upload is performed. No session returns target-selection advice, never an invented target. Optional hookId narrows to that hook; buffer/tid are caller-supplied writer candidates and never automatically trusted. Read-only assessment is not an algorithm proof or complete case history. Template $variables need actual correctly typed values.', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['guide','assess'], description: 'guide reads instructions; assess interprets current evidence and proposes a next step. Defaults to guide.' }, topic: { type: 'string', enum: ANALYSIS_GUIDE_TOPICS, description: 'start, writer, crypto, trace or stuck; defaults to start.' }, session: { ...S, description: 'Exact current sessionId for assessment; omitted means request target-selection advice.' }, hookId: { ...N, description: 'Optional actual hookId from that session; never choose a different hook silently.' }, buffer: { ...S, description: 'Optional observed nonzero hex buffer address for writer assessment; not a guessed address.' }, tid: { ...N, description: 'Optional existing writer TID from actual evidence, not a short-lived native_call worker.' } } }, handler: async a => {
     if (a.action === undefined || a.action === 'guide') return analysisGuide(a.topic);
     if (a.action !== 'assess') throw new Error('analysis_guide action must be guide or assess');
@@ -539,10 +541,19 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
       const coded = (out && typeof out === 'object' && (out as any).ok === false && typeof (out as any).code !== 'string')
         ? { ...(out as object), code: classifyError((out as any).error ?? (out as any).message ?? '') }
         : out;
+      if (coded && typeof coded === 'object' && (coded as any).ok === false && typeof (coded as any).hint !== 'string') {
+        const hint = errorHint(String((coded as any).code ?? ''), String((coded as any).error ?? (coded as any).message ?? ''));
+        if (hint) (coded as any).hint = hint;
+      }
       if (t.raw) return reply(coded);
       return reply({ content: [{ type: 'text', text: JSON.stringify(coded, null, 2) }],
         ...((coded as any)?.ok === false ? { isError: true } : {}) });
-    } catch (e) { return reply({ content: [{ type: 'text', text: JSON.stringify({...errorPayload(e),...operationFailure(e)}) }], isError: true }); } finally { requestOperations.delete(requestKey); }
+    } catch (e) {
+      const merged: Record<string, unknown> = { ...errorPayload(e), ...operationFailure(e) };
+      const hint = errorHint(String(merged.code ?? ''), String(merged.error ?? ''));
+      if (hint) merged.hint = hint;
+      return reply({ content: [{ type: 'text', text: JSON.stringify(merged) }], isError: true });
+    } finally { requestOperations.delete(requestKey); }
   }
   return reply(undefined, { code: -32601, message: `method not found: ${msg.method}` });
 }

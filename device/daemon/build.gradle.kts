@@ -11,8 +11,8 @@ android {
         applicationId = "com.adh.daemon"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "3.0.0"
+        versionCode = 39
+        versionName = "3.1.0"
         buildConfigField(
             "String",
             "MANAGER_CERT_SHA256",
@@ -21,10 +21,36 @@ android {
         buildConfigField("String", "ROOT_WATCH_SHA256", "\"${providers.gradleProperty("adhRootWatchSha256").orElse("").get()}\"")
     }
 
+    val releaseKeystorePath = providers.gradleProperty("adhKeystoreFile")
+        .orElse(providers.environmentVariable("ADH_KEYSTORE_FILE"))
+        .orNull?.trim().orEmpty()
+    val hasExplicitReleaseKeystore = releaseKeystorePath.isNotEmpty()
+
+    signingConfigs {
+        if (hasExplicitReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = providers.gradleProperty("adhKeystorePassword")
+                    .orElse(providers.environmentVariable("ADH_KEYSTORE_PASSWORD"))
+                    .orNull ?: error("ADH_KEYSTORE_PASSWORD is required when ADH_KEYSTORE_FILE is set")
+                keyAlias = providers.gradleProperty("adhKeyAlias")
+                    .orElse(providers.environmentVariable("ADH_KEY_ALIAS"))
+                    .orNull ?: error("ADH_KEY_ALIAS is required when ADH_KEYSTORE_FILE is set")
+                keyPassword = providers.gradleProperty("adhKeyPassword")
+                    .orElse(providers.environmentVariable("ADH_KEY_PASSWORD"))
+                    .orNull ?: error("ADH_KEY_PASSWORD is required when ADH_KEYSTORE_FILE is set")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasExplicitReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

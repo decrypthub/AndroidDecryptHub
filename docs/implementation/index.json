@@ -15,7 +15,7 @@
     "docs/implementation/CAPTURE_AND_UI.md",
     "docs/implementation/DEVELOPMENT.md",
     "docs/ARCHITECTURE_REVIEW_2026-11-30.md",
-    "docs/RELEASE_3.0.0.md"
+    "docs/RELEASE_3.1.0.md"
   ],
   "entries": [
     {
@@ -320,8 +320,15 @@
           "path": ".github/workflows/host.yml"
         },
         {
+          "path": ".github/workflows/release.yml"
+        },
+        {
           "path": "daemon/src/update_check.ts",
           "symbol": "checkHostUpdate"
+        },
+        {
+          "path": "daemon/src/quick_triage.ts",
+          "symbol": "buildQuickTriage"
         },
         {
           "path": "injector/zygisk/module/action.sh"
@@ -331,7 +338,8 @@
         "tools/test_host_release.mjs",
         "daemon/test/architecture_boundaries.test.ts",
         "daemon/test/verify_runner.test.ts",
-        "daemon/test/update_check.test.ts"
+        "daemon/test/update_check.test.ts",
+        "daemon/test/quick_triage.test.ts"
       ],
       "testMeaning": "Packaging/source gates do not prove KernelSU online update or native desktop installer execution."
     },
