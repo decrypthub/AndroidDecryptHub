@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-16 — ADH v3.1.1（补齐模块完整卸载闭环 `uninstall.sh`）
+
+- 新增 `injector/zygisk/module/uninstall.sh` 并接入 `customize.sh`（提取、必填校验、0755 权限）与 `tools/build_zygisk.sh`：卸载重启时按 PID+cmdline 停止残留 `adh-device-daemon`，清零 `/data/adb/adh/` 与 `/data/local/tmp/adh-ca-{apex,system}`，并在 `sys.boot_completed=1` 且核对 `/data/adb/modules{,_update}/adh` 未重新安装后卸载 `com.adh.manager`。
+- 新增 `tools/test_module_scripts.mjs` 并接入 `.github/workflows/host.yml` 与 `release.yml` CI 门禁；统一升版至 `v3.1.1 / versionCode 40`，重新构建匹配 `adh-bundle-v3.1.1.zip` 与 `adh-host-v3.1.1-windows-x64.zip` 并按零 404 顺序发布。
+
 ## 2026-12-16 — ADH v3.1.0 与 adh-cli 0.4.0（AI 盲操优化、跨平台交付与自动化发布闭环）
 
 - **AI Agent 盲操体验**：新增只读单次全局入口工具 `quick_triage`（MCP 工具总数 96，零副作用、分类为 `read`），聚合 Host 状态、已连设备、实时会话、捕获统计、最近产物与下一步可执行模板；升级首连 `MCP_INSTRUCTIONS` 与高频错误自愈提示 `errorHint`（覆盖 `CONTROL_REQUIRED` / `STALE_CONTROL` / `UNSUPPORTED_TRANSPORT` / `NO_SESSION` / `DEVICE_OFFLINE` / `AGENT_TIMEOUT` / `CAPTURE_LOSS` / `UNKNOWN_EXECUTION`）；同步生成 `docs/mcp-tools.md`。

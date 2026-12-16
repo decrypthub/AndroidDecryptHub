@@ -19,9 +19,10 @@ unzip -o "$ZIPFILE" 'action.sh' -d "$MODPATH" >&2 || abort "! Cannot extract act
 unzip -o "$ZIPFILE" 'post-fs-data.sh' -d "$MODPATH" >&2 || abort "! Cannot extract post-fs-data.sh"
 unzip -o "$ZIPFILE" 'sepolicy.rule' -d "$MODPATH" >&2 || abort "! Cannot extract sepolicy.rule"
 unzip -o "$ZIPFILE" 'service.sh' -d "$MODPATH" >&2 || abort "! Cannot extract service.sh"
+unzip -o "$ZIPFILE" 'uninstall.sh' -d "$MODPATH" >&2 || abort "! Cannot extract uninstall.sh"
 unzip -o "$ZIPFILE" 'init-scope.sh' -d "$MODPATH" >&2 || abort "! Missing ADH scope initializer"
 unzip -o "$ZIPFILE" 'customize.sh' -d "$TMPDIR" >&2 || abort "! Cannot extract customize.sh"
-for required in module.prop zygisk/arm64-v8a.so libadh_agent.so daemon.apk bin/adh-root-watch LICENSE NOTICE device-daemon action.sh post-fs-data.sh sepolicy.rule service.sh init-scope.sh; do
+for required in module.prop zygisk/arm64-v8a.so libadh_agent.so daemon.apk bin/adh-root-watch LICENSE NOTICE device-daemon action.sh post-fs-data.sh sepolicy.rule service.sh uninstall.sh init-scope.sh; do
   [ -s "$MODPATH/$required" ] || abort "! Essential payload missing or empty: $required"
 done
 [ -s "$TMPDIR/customize.sh" ] || abort "! Missing installer copy"
@@ -34,6 +35,7 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
+set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/device-daemon" 0 0 0755
 set_perm "$MODPATH/daemon.apk" 0 0 0644
 set_perm "$MODPATH/bin/adh-root-watch" 0 0 0755

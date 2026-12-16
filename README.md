@@ -50,7 +50,7 @@ Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `
 
 ## 正式安装包
 
-在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套手机模块 `adh-bundle-v3.1.0.zip` 和对应系统电脑包 `adh-host-v3.1.0-{windows-x64,darwin-arm64,linux-x64}.zip`，并核对随附 SHA-256。电脑包内置 Node 24 与配套 `adh` CLI（`0.4.0`）；解压后直接执行 `adh host start` → `adh connect 127.0.0.1:8088` → `adh doctor`（一步体检并输出 MCP 配置 JSON），无需手工装 Node 或 Python。手机连接信息统一在 ADH Manager“连接”页查看，首页不放电脑回环地址或 CLI 命令。
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套手机模块 `adh-bundle-v3.1.1.zip` 和对应系统电脑包 `adh-host-v3.1.1-{windows-x64,darwin-arm64,linux-x64}.zip`，并核对随附 SHA-256。电脑包内置 Node 24 与配套 `adh` CLI（`0.4.0`）；解压后直接执行 `adh host start` → `adh connect 127.0.0.1:8088` → `adh doctor`（一步体检并输出 MCP 配置 JSON），无需手工装 Node 或 Python。手机连接信息统一在 ADH Manager“连接”页查看，首页不放电脑回环地址或 CLI 命令。
 
 ## 快速开始
 
@@ -74,7 +74,7 @@ adh run devices --arguments '{"action":"connect","transport":"lan","address":"PH
 adh tasks get OPERATION_ID --include-result --json
 ```
 
-当前正式版为 **v3.1.0**（Binder24、`adh.device/1` `lan-open`），Host 与手机模块/Manager/Device Daemon 须成对更新，不保留旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
+当前正式版为 **v3.1.1**（Binder24、`adh.device/1` `lan-open`），Host 与手机模块/Manager/Device Daemon 须成对更新，不保留旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
 
 USB 是可选适配器，不是 LAN 首连前提；连接失败不降级、不重放写入。详细的 USB 显式连接、三种地址和写入保护见连接专题。
 

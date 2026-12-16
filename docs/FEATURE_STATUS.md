@@ -2,11 +2,11 @@
 
 > 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
 
-## 当前正式发布：v3.1.0（2026-12-16 Agent-First + 跨平台交付发布）
+## 当前正式发布：v3.1.1（2026-12-16 完整卸载闭环补丁发布）
 
-当前发布、升级顺序与边界以 [v3.1.0 说明](RELEASE_3.1.0.md) 及 PROGRESS.md 的发布记录为准。ADH v3.1.0 在 v3.0.0 Agent-First 架构基础上新增 `quick_triage` 单次只读全局入口（96 项 MCP 工具）与高频错误自愈提示 `hint`，升级跨平台 Host 打包器（Windows / macOS / Linux）与 `.github/workflows/release.yml` 自动化发布流水线，支持正式签名 Keystore 环境变量配置，并配套 `adh-cli 0.4.0`（`adh host start|stop|status|logs`、`adh doctor`、`adh mcp --auto-start`）。下方带旧日期的状态是历史验收快照。
+当前发布、升级顺序与边界以 [v3.1.1 说明](RELEASE_3.1.1.md) 及 PROGRESS.md 的发布记录为准。ADH v3.1.1 在 v3.1.0 基础上补齐模块 `uninstall.sh` 完整卸载闭环（精确停掉残留守护进程、清零 `/data/adb/adh/` 与 CA 暂存目录、开机后带重装保护自动卸载 `com.adh.manager`），并加入 `tools/test_module_scripts.mjs` CI 门禁。下方带旧日期的状态是历史验收快照。
 
-文档入口：[INDEX](INDEX.md)。历史发布记录见 [v3.0.0 说明](RELEASE_3.0.0.md)、[v2.2.0 说明](RELEASE_2.2.0.md) 与 [v2.1.1 说明](RELEASE_2.1.1.md)。
+文档入口：[INDEX](INDEX.md)。历史发布记录见 [v3.1.0 说明](RELEASE_3.1.0.md)、[v3.0.0 说明](RELEASE_3.0.0.md)、[v2.2.0 说明](RELEASE_2.2.0.md) 与 [v2.1.1 说明](RELEASE_2.1.1.md)。
 
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
 

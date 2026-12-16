@@ -27,6 +27,7 @@ jobs:
       - run: node tools/check_release_versions.mjs
       - run: node tools/check_docs_index.mjs
       - run: node --test tools/test_docs_index.mjs
+      - run: node --test tools/test_module_scripts.mjs
       - run: node --test tools/test_host_release.mjs
       - run: npm ci
         working-directory: daemon
