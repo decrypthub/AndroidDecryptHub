@@ -12,13 +12,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.3.0**.
+Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.4.0**.
 
 Full connection authentication and TLS are not implemented. P1 operator credentials coordinate human control only. Use the Host on a trusted LAN, and do not point an MCP client at the HTTP `/mcp` endpoint directly.
 
 ## P1 durable operations and control
 
-This branch pairs with AndroidDecryptHub 3.0.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.3.0; it does not upgrade or restart an existing Host. When Host `/health` reports a newer release, `adh connect` and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.1.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.4.0. It adds `adh host start|stop|status|logs` for managed local Host lifecycle, `adh doctor` (full readiness check + ready-to-paste MCP client JSON), and opt-in `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
 
 ```bash
 adh tasks create --title "Request analysis" --endpoint 127.0.0.1:18088 --json
@@ -99,7 +99,9 @@ adh call <tool_name> --arguments '{"limit":3}' --json
 | `adh devices` | List saved Host addresses and their online status |
 | `adh status` | Read-only Host and target inventory (`--json`) |
 | `adh tools` | List live MCP tools and argument schemas from the Host |
-| `adh mcp` | Bridge Host `POST /mcp` to concurrent stdio MCP (with dedicated cancellation workers) |
+| `adh mcp` | Bridge Host `POST /mcp` to concurrent stdio MCP (with dedicated cancellation workers; optional `--auto-start`) |
+| `adh host <action>` | Manage a local Host ADH Daemon (`start/stop/status/logs`) |
+| `adh doctor` | Inspect CLI/Host readiness and emit ready-to-paste MCP client config (`--mcp-config`) |
 | `adh call <tool>` | Call a single Host MCP tool synchronously |
 | `adh run <tool>` | Observe current control version once and submit a durable operation |
 | `adh tasks <action>` | Manage durable tasks/operations (`create/list/get/pause/resume/cancel/complete`) |

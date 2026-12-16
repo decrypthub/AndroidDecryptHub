@@ -9,6 +9,14 @@ from collections.abc import Sequence
 from . import __version__
 from .config import clear_endpoints, config_path, load_saved_endpoints, remove_endpoint, save_endpoint
 from .endpoint import DEFAULT_PORT, HostEndpoint
+from .host_manager import (
+    find_host_layout,
+    host_status,
+    mcp_client_config,
+    read_host_logs,
+    start_host,
+    stop_host,
+)
 from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
 from .stdio import TransparentProxy, configure_stdio_utf8, serve_stdio
 from .status import inventory
@@ -50,6 +58,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp = sub.add_parser("mcp", help="stdio MCP proxy to Host POST /mcp")
     mcp.add_argument("--endpoint", help="override saved address for this run")
+    mcp.add_argument("--auto-start", action="store_true", help="start a local Host ADH Daemon automatically if unreachable")
+    mcp.add_argument("--host-dir", help="explicit Host directory when using --auto-start")
+    mcp.add_argument("--data-dir", help="explicit ADH_DATA_DIR when using --auto-start")
+    mcp.add_argument("--lan-only", action="store_true", help="start local Host with ADH_LAN_ONLY=1 when using --auto-start")
+
+    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs)")
+    host.add_argument("action", choices=["start", "stop", "status", "logs"])
+    host.add_argument("--port", type=int, default=DEFAULT_PORT)
+    host.add_argument("--host-dir", help="path to extracted Host bundle or AndroidDecryptHub repo")
+    host.add_argument("--data-dir", help="override ADH_DATA_DIR")
+    host.add_argument("--lan-only", action="store_true", help="start Host with ADH_LAN_ONLY=1")
+    host.add_argument("--timeout", type=float, default=15.0)
+    host.add_argument("--lines", type=int, default=50, help="log lines for `host logs`")
+    host.add_argument("--json", action="store_true")
+
+    doctor = sub.add_parser("doctor", help="check local Host, CLI, updates, and print ready-to-paste MCP client config")
+    doctor.add_argument("--endpoint", action="append", default=[])
+    doctor.add_argument("--port", type=int, default=DEFAULT_PORT)
+    doctor.add_argument("--host-dir", help="explicit Host directory to inspect")
+    doctor.add_argument("--mcp-config", action="store_true", help="print only the ready-to-paste mcpServers JSON")
+    doctor.add_argument("--auto-start", action="store_true", help="include --auto-start in generated MCP config")
+    doctor.add_argument("--json", action="store_true")
 
     call = sub.add_parser("call", help="call one Host MCP tool")
     call.add_argument("tool_name")
@@ -226,6 +256,22 @@ def _cmd_tools(args: argparse.Namespace) -> int:
 def _cmd_mcp(args: argparse.Namespace) -> int:
     endpoint = _resolve_saved(args.endpoint)
     probed = probe_endpoint(endpoint)
+    if probed.properties.get("status") != "online" and getattr(args, "auto_start", False):
+        if endpoint.host in ("127.0.0.1", "localhost", "::1"):
+            started = start_host(
+                port=endpoint.port,
+                host_dir=getattr(args, "host_dir", None),
+                data_dir=getattr(args, "data_dir", None),
+                lan_only=bool(getattr(args, "lan_only", False)),
+            )
+            if started.get("ok"):
+                print(
+                    f"adh: started local Host on {started.get('endpoint')} (pid={started.get('pid')})",
+                    file=sys.stderr,
+                )
+                probed = probe_endpoint(endpoint)
+            else:
+                print(f"adh: auto-start failed: {started.get('error')}", file=sys.stderr)
     if probed.properties.get("status") != "online":
         print(f"adh: host unreachable {endpoint.health_url}", file=sys.stderr)
         return 1
@@ -233,6 +279,118 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     if notice:
         print(notice, file=sys.stderr)
     serve_stdio(TransparentProxy(endpoint).handle)
+    return 0
+
+
+def _cmd_host(args: argparse.Namespace) -> int:
+    if args.action == "start":
+        result = start_host(
+            port=args.port,
+            host_dir=args.host_dir,
+            data_dir=args.data_dir,
+            lan_only=args.lan_only,
+            timeout=args.timeout,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif result.get("ok"):
+            if result.get("alreadyRunning"):
+                print(f"adh: Host already running on {result['endpoint']} (v{result.get('version') or '?'})")
+            else:
+                print(
+                    f"adh: Host started on {result['endpoint']} (pid={result.get('pid')}, "
+                    f"v{result.get('version') or '?'}, tools={result.get('mcpTools')})"
+                )
+                print(f"  data {result.get('dataDir')}")
+                print(f"  log  {result.get('logFile')}")
+        else:
+            print(f"adh: {result.get('error')}", file=sys.stderr)
+            if result.get("logTail"):
+                print(result["logTail"], file=sys.stderr)
+        return 0 if result.get("ok") else 1
+
+    if args.action == "stop":
+        result = stop_host()
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif result.get("stopped"):
+            print(f"adh: stopped managed Host (pid={result.get('pid')})")
+        else:
+            print(f"adh: {result.get('message') or result.get('error')}")
+        return 0 if result.get("ok") else 1
+
+    if args.action == "logs":
+        result = read_host_logs(lines=args.lines)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            if not result.get("ok"):
+                print(f"adh: no host log at {result.get('logFile')}", file=sys.stderr)
+                return 1
+            print(result.get("content", ""))
+        return 0 if result.get("ok") else 1
+
+    result = host_status(port=args.port)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        state = "online" if result["online"] else "offline"
+        managed = f" managed pid={result['managedPid']}" if result["managed"] else ""
+        ver = f" v{result['version']} ({result['mcpTools']} MCP tools)" if result["online"] else ""
+        print(f"adh: Host {state} at {result['endpoint']}{ver}{managed}")
+        print(f"  log  {result['logFile']}")
+    return 0 if result["online"] else 1
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    saved = load_saved_endpoints()
+    explicit = [HostEndpoint.from_url(v) for v in args.endpoint] if args.endpoint else []
+    target_url = explicit[0].base_url if explicit else (saved[0].base_url if len(saved) == 1 else None)
+    cfg = mcp_client_config(target_url if explicit else None, auto_start=args.auto_start)
+    if args.mcp_config:
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    local_host = host_status(port=args.port)
+    layout = find_host_layout(args.host_dir)
+    inv_targets = explicit if explicit else saved
+    inv_source = "explicit" if explicit else "saved"
+    inv = inventory(inv_targets, timeout=PROBE_TIMEOUT, source=inv_source)
+    report = {
+        "cliVersion": __version__,
+        "configFile": str(config_path()),
+        "savedHosts": [item.mcp_url for item in saved],
+        "localHost": local_host,
+        "detectedHostLayout": (
+            {
+                "nodeBin": str(layout.node_bin),
+                "daemonDir": str(layout.daemon_dir),
+                "source": layout.source,
+            }
+            if layout
+            else None
+        ),
+        "inventory": inv,
+        "mcpConfig": cfg,
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"adh doctor — CLI v{__version__}")
+    print(f"  local Host : {'online' if local_host['online'] else 'offline'} ({local_host['endpoint']})"
+          + (f" v{local_host['version']} · {local_host['mcpTools']} MCP tools" if local_host['online'] else ""))
+    if layout:
+        print(f"  Host files : {layout.daemon_dir} ({layout.source})")
+    else:
+        print("  Host files : not detected (set ADH_HOST_DIR or download adh-host-* from GitHub Releases)")
+    print(f"  saved Host : {', '.join(item.mcp_url for item in saved) or '(none — run `adh connect 127.0.0.1:8088`)'}")
+    print(f"  live apps  : {len(inv.get('targets', []))}")
+    if isinstance(local_host.get("update"), dict) and local_host["update"].get("available"):
+        upd = local_host["update"]
+        print(f"  update     : {upd.get('current')} -> {upd.get('latest')} ({upd.get('releaseUrl')})")
+    print("\nMCP client config (Cursor / Claude Desktop / Codex):")
+    print(json.dumps(cfg, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -361,6 +519,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "status": _cmd_status,
         "tools": _cmd_tools,
         "mcp": _cmd_mcp,
+        "host": _cmd_host,
+        "doctor": _cmd_doctor,
         "call": _cmd_call,
         "run": _cmd_operations,
         "tasks": _cmd_operations,

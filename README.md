@@ -12,13 +12,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-源码在 [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli)，PyPI 包名是 [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/)。产品仓库是 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub)。当前版本 **0.3.0**。
+源码在 [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli)，PyPI 包名是 [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/)。产品仓库是 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub)。当前版本 **0.4.0**。
 
 Host ADH Daemon 的完整连接认证与 TLS 尚未实现，P1 的 operator 凭据只协调人类控制权。只在可信局域网里使用，不要暴露到公网。不要把 HTTP `/mcp` 直接配进 MCP 客户端。
 
 ## P1 持久任务与接管
 
-本分支与 AndroidDecryptHub 3.0.0（Agent-First 架构，已移除浏览器工作台）配套，发布到 PyPI 为 0.3.0；不会自动升级或重启已有 Host。当 Host `/health` 报告新版本时，`adh connect` 与 `adh mcp`（通过 stderr，不污染 JSON-RPC stdout）会提示升级链接。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
+本分支与 AndroidDecryptHub 3.1.0（Agent-First 架构，已移除浏览器工作台）配套，发布到 PyPI 为 0.4.0；新增 `adh host start|stop|status|logs` 一键托管本机 Host、`adh doctor`（一键体检 + 导出 MCP 配置 JSON）与 `adh mcp --auto-start`。当 Host `/health` 报告新版本时，`adh connect`、`adh doctor` 与 `adh mcp`（通过 stderr，不污染 JSON-RPC stdout）会提示升级链接。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
 
 ```bash
 adh tasks create --title "请求分析" --endpoint 127.0.0.1:18088 --json
@@ -127,7 +127,9 @@ adh call <tool_name> --endpoint http://127.0.0.1:8088
 | `adh devices` | 列出已保存 Host 地址，并显示在线状态 |
 | `adh status` | 只读查询服务在线状态与当前目标清单（`--json`） |
 | `adh tools` | 列出 Host 的真实 MCP 工具及参数 schema |
-| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成并发 stdio MCP（带独立取消通道） |
+| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成并发 stdio MCP（带独立取消通道；可选 `--auto-start` 自动拉起本机 Host） |
+| `adh host <动作>` | 一键托管本机 Host ADH Daemon（`start/stop/status/logs`） |
+| `adh doctor` | 一键体检 CLI/Host/在线目标并生成可直接复制的 MCP 配置 JSON（`--mcp-config`） |
 | `adh call <工具名>` | 同步调用一个 Host MCP 工具 |
 | `adh run <工具名>` | 观察当前控制版本并异步提交持久操作 |
 | `adh tasks <动作>` | 管理持久任务与操作（`create/list/get/pause/resume/cancel/complete`） |
