@@ -55,6 +55,12 @@ class HostEndpoint:
         return f"{self.base_url}{_path(self.properties.get('mcp_path'), DEFAULT_MCP_PATH)}"
 
     @property
+    def health_url(self) -> str:
+        mcp_path = _path(self.properties.get("mcp_path"), DEFAULT_MCP_PATH).rstrip("/")
+        prefix = mcp_path.rsplit("/", 1)[0]
+        return f"{self.base_url}{prefix}/health"
+
+    @property
     def panel_url(self) -> str:
         return f"{self.base_url}{_path(self.properties.get('panel_path'), '/')}"
 

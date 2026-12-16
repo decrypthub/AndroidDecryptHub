@@ -109,12 +109,24 @@ def _resolve_saved(override: str | None) -> HostEndpoint:
     )
 
 
+def _format_update_notice(probed: HostEndpoint) -> str | None:
+    update = probed.properties.get("update")
+    if not isinstance(update, dict) or update.get("available") is not True:
+        return None
+    latest = update.get("latest")
+    if not latest:
+        return None
+    current = update.get("current") or probed.properties.get("version") or "unknown"
+    url = update.get("releaseUrl") or "https://github.com/decrypthub/AndroidDecryptHub/releases/latest"
+    return f"adh: Host update available ({current} -> {latest}): {url}"
+
+
 def _cmd_connect(args: argparse.Namespace) -> int:
     endpoint = HostEndpoint.from_url(args.endpoint)
     probed = probe_endpoint(endpoint, timeout=args.timeout)
     status = probed.properties.get("status")
     if status != "online" and not args.force:
-        print(f"adh: unreachable {probed.base_url} (need Host ADH Daemon on :{DEFAULT_PORT})", file=sys.stderr)
+        print(f"adh: unreachable {probed.health_url} (need Host ADH Daemon on :{DEFAULT_PORT})", file=sys.stderr)
         return 1
     added = save_endpoint(endpoint)
     payload = {
@@ -128,6 +140,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         "agents": probed.properties.get("agents"),
         "mcp_tools": probed.properties.get("mcp_tools"),
     }
+    if probed.properties.get("update"):
+        payload["update"] = probed.properties["update"]
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -135,6 +149,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         print(f"adh: {state} {probed.base_url}")
         print(f"  mcp {probed.mcp_url}")
         print(f"  config {config_path()}")
+        notice = _format_update_notice(probed)
+        if notice:
+            print(f"  {notice}")
     return 0
 
 
@@ -210,8 +227,11 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     endpoint = _resolve_saved(args.endpoint)
     probed = probe_endpoint(endpoint)
     if probed.properties.get("status") != "online":
-        print(f"adh: host unreachable {endpoint.base_url}", file=sys.stderr)
+        print(f"adh: host unreachable {endpoint.health_url}", file=sys.stderr)
         return 1
+    notice = _format_update_notice(probed)
+    if notice:
+        print(notice, file=sys.stderr)
     serve_stdio(TransparentProxy(endpoint).handle)
     return 0
 

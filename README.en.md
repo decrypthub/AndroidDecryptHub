@@ -12,13 +12,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.2.1**.
+Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.3.0**.
 
 Full connection authentication and TLS are not implemented. P1 operator credentials coordinate human control only. Use the Host on a trusted LAN, and do not point an MCP client at the HTTP `/mcp` endpoint directly.
 
 ## P1 durable operations and control
 
-This branch pairs with the P1 AndroidDecryptHub Host. It is published to PyPI as 0.2.1 and does not upgrade or restart an existing Host. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.0.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.3.0; it does not upgrade or restart an existing Host. When Host `/health` reports a newer release, `adh connect` and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
 
 ```bash
 adh tasks create --title "Request analysis" --endpoint 127.0.0.1:18088 --json
@@ -54,6 +54,8 @@ adh devices --json
 
 `connect` probes `/health` before saving. Use `--force` to save an address that is offline. Saved addresses live in `~/.config/adh/connections.json` (`ADH_CONFIG_PATH` overrides the path).
 
+For a reverse-proxy mount, `adh connect http://127.0.0.1:8088/adh/mcp` (or `/adh/`) probes `/adh/health` and saves `/adh/mcp`. A failed mounted probe never silently falls back to root `/health`. The `mcp` startup gate uses the same rule, and errors show the actual health URL.
+
 ```bash
 adh disconnect 127.0.0.1:8088
 adh disconnect --all
@@ -76,6 +78,10 @@ When more than one address is saved, pass `--endpoint` for a single command.
 
 Logs go to stderr. stdout is reserved for line-delimited JSON-RPC.
 
+Stdio reading runs separately from HTTP: up to 8 ordinary requests can run concurrently, while `notifications/cancelled` uses 2 dedicated workers so a slow tool does not block cancellation forwarding. Messages over either concurrency limit are not forwarded; requests get a correlated error, while notifications only log to stderr. A single lock serializes all stdout responses, which may arrive in completion order. EOF drains accepted work.
+
+Truncated HTTP bodies, protocol failures and JSON decode failures become transport errors with the original JSON-RPC request `id`. Cancellation only forwards the notification, never confirms that the target stopped; execution may continue after timeout/disconnect, and writes are never automatically replayed.
+
 ## Call one tool
 
 ```bash
@@ -83,6 +89,23 @@ adh call <tool_name> --arguments '{"limit":3}' --json
 ```
 
 `--arguments` must be a JSON object.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `adh connect [address]` | Probe and save a Host ADH Daemon (supports reverse-proxy prefixes). Default `127.0.0.1:8088` |
+| `adh disconnect [address]` | Remove a saved Host address; `--all` clears all |
+| `adh devices` | List saved Host addresses and their online status |
+| `adh status` | Read-only Host and target inventory (`--json`) |
+| `adh tools` | List live MCP tools and argument schemas from the Host |
+| `adh mcp` | Bridge Host `POST /mcp` to concurrent stdio MCP (with dedicated cancellation workers) |
+| `adh call <tool>` | Call a single Host MCP tool synchronously |
+| `adh run <tool>` | Observe current control version once and submit a durable operation |
+| `adh tasks <action>` | Manage durable tasks/operations (`create/list/get/pause/resume/cancel/complete`) |
+| `adh control <action>` | Inspect control versions or transfer operator control (`snapshot/takeover/release/resolve/hold`) |
+
+Global option: `adh --version` prints the CLI version.
 
 ## Release
 

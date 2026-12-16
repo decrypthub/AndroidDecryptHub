@@ -12,13 +12,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-源码在 [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli)，PyPI 包名是 [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/)。产品仓库是 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub)。当前版本 **0.2.1**。
+源码在 [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli)，PyPI 包名是 [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/)。产品仓库是 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub)。当前版本 **0.3.0**。
 
 Host ADH Daemon 的完整连接认证与 TLS 尚未实现，P1 的 operator 凭据只协调人类控制权。只在可信局域网里使用，不要暴露到公网。不要把 HTTP `/mcp` 直接配进 MCP 客户端。
 
 ## P1 持久任务与接管
 
-本分支与 AndroidDecryptHub 的 P1 Host 配套，已随 0.2.1 发布到 PyPI；不会升级或重启已有 Host。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
+本分支与 AndroidDecryptHub 3.0.0（Agent-First 架构，已移除浏览器工作台）配套，发布到 PyPI 为 0.3.0；不会自动升级或重启已有 Host。当 Host `/health` 报告新版本时，`adh connect` 与 `adh mcp`（通过 stderr，不污染 JSON-RPC stdout）会提示升级链接。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
 
 ```bash
 adh tasks create --title "请求分析" --endpoint 127.0.0.1:18088 --json
@@ -66,6 +66,8 @@ adh devices --json
 adh connect 127.0.0.1:8088 --force
 ```
 
+反向代理带路径前缀时，`adh connect http://127.0.0.1:8088/adh/mcp`（或 `/adh/`）会探测同前缀的 `/adh/health`，并保存 `/adh/mcp`；不会在失败后静默改探根 `/health`。`mcp` 启动检查使用相同规则，错误提示包含实际探测 URL。
+
 连接写入 `~/.config/adh/connections.json`。可用 `ADH_CONFIG_PATH` 改这个文件的位置。查看或移除：
 
 ```bash
@@ -102,6 +104,10 @@ adh mcp --endpoint http://127.0.0.1:8088
 
 `adh mcp` 启动时会再探一次 `/health`，目标不在线就直接退出。日志写到 stderr，stdout 只留给逐行 JSON-RPC。
 
+stdio 读取与 HTTP 请求分离：最多并发 8 个普通请求，`notifications/cancelled` 使用独立的 2 个工作线程，长工具调用不再阻塞取消转发。超过对应并发上限的消息不转发；请求返回带原 `id` 的错误，通知只记 stderr。所有 stdout 响应共用一把锁，允许按完成顺序返回；输入 EOF 后等待已接受请求完成。
+
+HTTP 响应截断、协议或 JSON 解码失败会转为传输错误，错误响应保留原 JSON-RPC `id`。取消只转发通知，不宣称目标已停止；超时或断连仍可能继续执行，不自动重放写入。
+
 ## 调用单个工具
 
 ```bash
@@ -116,12 +122,18 @@ adh call <tool_name> --endpoint http://127.0.0.1:8088
 
 | 命令 | 作用 |
 | --- | --- |
-| `adh connect [地址]` | 探测并保存 Host ADH Daemon。默认 `127.0.0.1:8088` |
+| `adh connect [地址]` | 探测并保存 Host ADH Daemon（支持反代前缀）。默认 `127.0.0.1:8088` |
 | `adh disconnect [地址]` | 移除一个已保存地址；`--all` 清空 |
-| `adh devices` | 列出已保存地址，并显示在线状态 |
-| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成 stdio MCP |
-| `adh call <工具名>` | 调用一个 Host MCP 工具 |
-| `adh --version` | 打印版本 |
+| `adh devices` | 列出已保存 Host 地址，并显示在线状态 |
+| `adh status` | 只读查询服务在线状态与当前目标清单（`--json`） |
+| `adh tools` | 列出 Host 的真实 MCP 工具及参数 schema |
+| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成并发 stdio MCP（带独立取消通道） |
+| `adh call <工具名>` | 同步调用一个 Host MCP 工具 |
+| `adh run <工具名>` | 观察当前控制版本并异步提交持久操作 |
+| `adh tasks <动作>` | 管理持久任务与操作（`create/list/get/pause/resume/cancel/complete`） |
+| `adh control <动作>` | 读取控制版本或显式移交操作员控制权（`snapshot/takeover/release/resolve/hold`） |
+
+全局选项：`adh --version` 打印当前版本。
 
 ## 开发
 

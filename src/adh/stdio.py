@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Lock
 from typing import Any, Callable, TextIO
 
 from .endpoint import HostEndpoint
 from .http_mcp import MCPHTTPClient, MCPTransportError
+
+
+def _request_id(message: Any) -> Any:
+    value = message.get("id") if isinstance(message, dict) else None
+    if type(value) in (str, int) or value is None:
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
+
+
+def _error_response(message: Any, code: int, detail: str) -> dict[str, Any] | None:
+    if isinstance(message, dict) and "id" not in message:
+        print(f"adh: {detail}", file=sys.stderr, flush=True)
+        return None
+    return {"jsonrpc": "2.0", "id": _request_id(message),
+            "error": {"code": code, "message": detail}}
 
 
 class TransparentProxy:
@@ -16,19 +36,12 @@ class TransparentProxy:
         self._client = MCPHTTPClient(endpoint)
 
     def handle(self, message: Any) -> Any | None:
-        is_notification = isinstance(message, dict) and "id" not in message
         try:
             return self._client.send(message)
         except MCPTransportError as exc:
-            if is_notification:
-                print(f"adh: {exc}", file=sys.stderr, flush=True)
-                return None
-            request_id = message.get("id") if isinstance(message, dict) else None
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32000, "message": str(exc)},
-            }
+            return _error_response(message, -32000, str(exc))
+        except Exception as exc:  # noqa: BLE001 — preserve correlation on unexpected failures
+            return _error_response(message, -32603, f"Internal error: {exc}")
 
 
 def configure_stdio_utf8() -> None:
@@ -48,28 +61,56 @@ def serve_stdio(
     *,
     input_stream: TextIO = sys.stdin,
     output_stream: TextIO = sys.stdout,
+    max_workers: int = 8,
 ) -> None:
+    """Keep reading while HTTP runs; cancellation has its own bounded lane.
+
+    At capacity, reject locally rather than block stdin or queue unbounded work.
+    EOF drains accepted work. Cancelling only forwards the notification: it does
+    not prove that the Host/target stopped and never replays the original call.
+    """
     if input_stream is sys.stdin or output_stream is sys.stdout:
         configure_stdio_utf8()
-    for raw_line in input_stream:
-        if not raw_line.strip():
-            continue
-        try:
-            message = json.loads(raw_line)
-            response = handler(message)
-        except json.JSONDecodeError:
-            response = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": "Parse error"},
-            }
-        except Exception as exc:  # noqa: BLE001 — one bad message must not kill stdio
-            response = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32603, "message": f"Internal error: {exc}"},
-            }
+    if max_workers < 1:
+        raise ValueError("max_workers must be positive")
+    output_lock = Lock()
+    request_slots = BoundedSemaphore(max_workers)
+    cancellation_slots = BoundedSemaphore(2)
+
+    def write_response(response: Any) -> None:
         if response is not None:
-            output_stream.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
-            output_stream.write("\n")
-            output_stream.flush()
+            line = json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with output_lock:
+                output_stream.write(line)
+                output_stream.flush()
+
+    def dispatch(message: Any, slots: BoundedSemaphore) -> None:
+        try:
+            try:
+                response = handler(message)
+                write_response(response)
+            except MCPTransportError as exc:
+                write_response(_error_response(message, -32000, str(exc)))
+            except Exception as exc:  # noqa: BLE001 — one bad message must not kill stdio
+                write_response(_error_response(message, -32603, f"Internal error: {exc}"))
+        finally:
+            slots.release()
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="adh-request") as requests, \
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="adh-cancel") as cancellations:
+        for raw_line in input_stream:
+            if not raw_line.strip():
+                continue
+            try:
+                message = json.loads(raw_line)
+            except json.JSONDecodeError:
+                write_response({"jsonrpc": "2.0", "id": None,
+                                "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            is_cancellation = (isinstance(message, dict) and "id" not in message
+                               and message.get("method") == "notifications/cancelled")
+            pool, slots = (cancellations, cancellation_slots) if is_cancellation else (requests, request_slots)
+            if not slots.acquire(blocking=False):
+                write_response(_error_response(message, -32000, "Proxy at capacity; message was not forwarded"))
+                continue
+            pool.submit(dispatch, message, slots)
