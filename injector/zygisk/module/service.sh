@@ -72,6 +72,7 @@ launch_daemon() {
   [ -n "$daemon_gen" ] || ! kill -0 "$daemon_pid" 2>/dev/null
 }
 
+last_status=""
 update_status() {
   if daemon_process "$daemon_pid" "$daemon_gen" && [ -s "$DAEMON_READY" ] &&
       [ "$(cat "$DAEMON_PID" 2>/dev/null)" = "$daemon_pid" ]; then
@@ -81,8 +82,48 @@ update_status() {
   else
     status='状态：守护进程未运行，请检查日志'
   fi
-  sed -i "s/^description=.*/description=$status/" "$MODDIR/module.prop"
+  if [ "$status" != "$last_status" ]; then
+    sed -i "s/^description=.*/description=$status/" "$MODDIR/module.prop" 2>/dev/null || true
+    last_status="$status"
+  fi
 }
+
+# One-shot self-heal: if Manager APK could not be installed during flash (e.g. Recovery),
+# install it once sys.boot_completed=1 and clear the pending marker.
+PENDING_MANAGER="$MODDIR/.manager_install_pending"
+if [ -f "$PENDING_MANAGER" ] && [ -s "$MODDIR/manager.apk" ]; then
+  (
+    trap '' HUP
+    GETPROP="/system/bin/getprop"
+    [ -x "$GETPROP" ] || GETPROP="getprop"
+    i=0
+    while [ "$i" -lt 90 ]; do
+      if [ "$("$GETPROP" sys.boot_completed 2>/dev/null)" = "1" ] && [ -x /system/bin/pm ]; then
+        sleep 2
+        if [ -f "$MODDIR/manager.apk.sha256" ]; then
+          if ! (cd "$MODDIR" && sha256sum -c -s manager.apk.sha256) \
+             && ! (cd "$MODDIR" && sed 's/ \*/  /' manager.apk.sha256 | sha256sum -c -s); then
+            echo "Pending Manager APK checksum verification failed" >>"$DAEMON_LOG"
+            rm -f "$PENDING_MANAGER"
+            exit 0
+          fi
+        fi
+        apk_size="$(wc -c < "$MODDIR/manager.apk" 2>/dev/null | tr -cd '0-9')"
+        if /system/bin/pm install --user 0 -r "$MODDIR/manager.apk" >/dev/null 2>&1 ||
+            ( [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ] &&
+              /system/bin/pm install --user 0 -r -S "$apk_size" < "$MODDIR/manager.apk" >/dev/null 2>&1 ); then
+          echo "Pending Manager APK installed on first boot" >>"$DAEMON_LOG"
+        else
+          echo "Pending Manager APK install failed on first boot; retry via Action button" >>"$DAEMON_LOG"
+        fi
+        rm -f "$PENDING_MANAGER"
+        exit 0
+      fi
+      sleep 2
+      i=$((i + 1))
+    done
+  ) </dev/null >/dev/null 2>&1 &
+fi
 
 daemon_pid=$(cat "$DAEMON_PID" 2>/dev/null)
 daemon_gen=$(generation "$daemon_pid")

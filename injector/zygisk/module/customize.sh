@@ -1,7 +1,34 @@
 #!/system/bin/sh
-# Magisk module install script (minimal).
+# Magisk / KernelSU / SukiSU module install script.
 SKIPUNZIP=1
 ui_print "- Installing ADH Zygisk module"
+
+# Verify arm64-v8a device (bundled Zygisk/agent/collector binaries are arm64-v8a only).
+DEVICE_ABI="${ARCH:-}"
+if [ -z "$DEVICE_ABI" ]; then
+  if [ -x /system/bin/getprop ]; then
+    DEVICE_ABI="$(/system/bin/getprop ro.product.cpu.abi 2>/dev/null)"
+  else
+    DEVICE_ABI="$(getprop ro.product.cpu.abi 2>/dev/null)"
+  fi
+fi
+case "$DEVICE_ABI" in
+  arm64|arm64-v8a|aarch64) ;;
+  *) abort "! Unsupported device ABI ($DEVICE_ABI): ADH requires arm64-v8a" ;;
+esac
+
+install_manager_apk() {
+  apk="$1"
+  out="$(/system/bin/pm install --user 0 -r "$apk" 2>&1)" && return 0
+  apk_size="$(wc -c < "$apk" 2>/dev/null | tr -cd '0-9')"
+  if [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ]; then
+    out2="$(/system/bin/pm install --user 0 -r -S "$apk_size" < "$apk" 2>&1)" && return 0
+    [ -n "$out2" ] && out="$out2"
+  fi
+  [ -n "$out" ] && ui_print "! pm install error: $out"
+  return 1
+}
+
 unzip -o "$ZIPFILE" 'module.prop' -d "$MODPATH" >&2 || abort "! Cannot extract module.prop"
 unzip -o "$ZIPFILE" 'zygisk/*' -d "$MODPATH" >&2 || abort "! Cannot extract Zygisk libraries"
 unzip -o "$ZIPFILE" 'libadh_agent.so' -d "$MODPATH" >&2 || abort "! Cannot extract libadh_agent.so"
@@ -57,15 +84,18 @@ if unzip -l "$ZIPFILE" 'manager.apk' >/dev/null 2>&1; then
   fi
   ui_print "- Verified AndroidDecryptHub APK"
   if [ "$BOOTMODE" = true ] && [ -x /system/bin/pm ]; then
-    if /system/bin/pm install --user 0 -r "$MODPATH/manager.apk" >/dev/null 2>&1; then
+    if install_manager_apk "$MODPATH/manager.apk"; then
+      rm -f "$MODPATH/.manager_install_pending"
       ui_print "- AndroidDecryptHub installed"
     else
-      ui_print "! AndroidDecryptHub APK install failed"
-      ui_print "! Use the module Action button to retry or install manager.apk manually"
+      : > "$MODPATH/.manager_install_pending"
+      ui_print "! AndroidDecryptHub APK install failed (will retry on first boot)"
+      ui_print "! If signature conflicts with an older build, uninstall old ADH Manager first or tap module Action"
     fi
   else
-    ui_print "! Manager auto-install requires installation from the running Magisk app"
-    ui_print "! Use the Magisk module Action button after boot"
+    : > "$MODPATH/.manager_install_pending"
+    ui_print "! Manager auto-install deferred to first boot (non-BOOTMODE flash)"
+    ui_print "! You can also tap the module Action button after boot"
   fi
 fi
 

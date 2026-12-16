@@ -38,7 +38,14 @@ if [ "$NEED_INSTALL" = 1 ]; then
     fi
   fi
   echo "Installing bundled AndroidDecryptHub..."
-  /system/bin/pm install --user 0 -r "$MODDIR/manager.apk" || exit 1
+  if ! /system/bin/pm install --user 0 -r "$MODDIR/manager.apk"; then
+    apk_size="$(wc -c < "$MODDIR/manager.apk" 2>/dev/null | tr -cd '0-9')"
+    if [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ]; then
+      /system/bin/pm install --user 0 -r -S "$apk_size" < "$MODDIR/manager.apk" || exit 1
+    else
+      exit 1
+    fi
+  fi
 fi
 
 echo "Opening AndroidDecryptHub..."

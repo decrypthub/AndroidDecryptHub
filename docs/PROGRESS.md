@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-16 — ADH v3.1.2（安装/更新/卸载全链路加固与真机闭环验证）
+
+- **安装/更新/卸载 10 项加固**：`customize.sh` 增加 `arm64-v8a` 校验、流式 `pm install -S` 回退、真实报错透出与 `.manager_install_pending` 首启自愈标记；`service.sh` 增加 `module.prop` 写去重与一次性待装 Manager 自愈；`action.sh` 同步补齐流式 `pm install` 回退；`uninstall.sh` 改为先停 `service.sh` 看门狗再停 `adh-device-daemon`、显式 `/system/bin/getprop`、双子壳脱离 + `trap '' HUP`、全用户 `pm uninstall` + `--user 0` 回退；Manager `HomeScreen.kt` 修复手动刷新后缓存失效 bug 与无浏览器跳转防崩，`UpdateJson.kt` 补充 HTTP 200 校验与 `disconnect()`；扩展 `tools/test_module_scripts.mjs` 契约门禁。
+- **真机全生命周期闭环（`aa165071` / PGP110 / Android 15 / SukiSU Ultra）**：实机依次跑通 ① 覆盖更新（`v3.1.0/39 → v3.1.2/41`，Manager 同步升版、`scope.json` 与自定义 CA 保留、模块运行中）→ ② 模块卸载（重启后 `/data/adb/modules/adh`、`/data/adb/adh`、CA 暂存、`com.adh.manager` 与进程全部归零）→ ③ 用户手动全新刷入 `adh-bundle-v3.1.2.zip`（自动安装 Manager `3.1.2/41`、全新 `scope.json`、`action.sh` 正常拉起、Host `3.1.2` + MCP `quick_triage` / `devices connect` 实连通过）。
+
 ## 2026-12-16 — ADH v3.1.1（补齐模块完整卸载闭环 `uninstall.sh`）
 
 - 新增 `injector/zygisk/module/uninstall.sh` 并接入 `customize.sh`（提取、必填校验、0755 权限）与 `tools/build_zygisk.sh`：卸载重启时按 PID+cmdline 停止残留 `adh-device-daemon`，清零 `/data/adb/adh/` 与 `/data/local/tmp/adh-ca-{apex,system}`，并在 `sys.boot_completed=1` 且核对 `/data/adb/modules{,_update}/adh` 未重新安装后卸载 `com.adh.manager`。

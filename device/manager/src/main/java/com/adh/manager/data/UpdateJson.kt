@@ -73,10 +73,17 @@ object UpdateJson {
         }
         val body = runCatching {
             val conn = java.net.URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
-            conn.instanceFollowRedirects = true
-            conn.inputStream.bufferedReader().use { it.readText() }
+            try {
+                conn.connectTimeout = timeoutMs
+                conn.readTimeout = timeoutMs
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty("Accept", "application/json")
+                conn.setRequestProperty("User-Agent", "ADH-Manager")
+                if (conn.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
         }.getOrNull() ?: return null
         val parsed = parse(body) ?: return null
         cachedUrl = url

@@ -74,6 +74,7 @@ fun HomeScreen(
     var updateChecked by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableIntStateOf(0) }
     var manualRefreshVersion by remember { mutableIntStateOf(0) }
+    var handledManualRefresh by remember { mutableIntStateOf(0) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshVersion++ }
 
@@ -83,7 +84,8 @@ fun HomeScreen(
 
     LaunchedEffect(refreshVersion, manualRefreshVersion) {
         updateChecked = false
-        val force = manualRefreshVersion > 0
+        val force = manualRefreshVersion != handledManualRefresh
+        handledManualRefresh = manualRefreshVersion
         remoteUpdate = withContext(Dispatchers.IO) { UpdateJson.fetch(force = force) }
         updateChecked = true
     }
@@ -157,7 +159,9 @@ private fun FactCard(rows: List<Pair<String, String>>, linkLast: String?) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(if (open != null) Modifier.clickable {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(open)))
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(open)))
+                            }
                         } else Modifier)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
