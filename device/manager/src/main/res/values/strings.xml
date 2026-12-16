@@ -42,7 +42,7 @@
     <string name="hide_system_apps">隐藏系统应用</string>
     <string name="save">保存</string>
     <string name="saving">正在保存</string>
-    <string name="scope_saved">已保存。网页上的应用名单会更新；新勾选的应用要重新打开才会注入。</string>
+    <string name="scope_saved">已保存；新勾选的应用重新打开后会生效。</string>
     <string name="scope_save_failed">无法保存：范围已更改或结果未确认。草稿未重新绑定，请检查后放弃草稿并重新载入。</string>
     <string name="scope_discard_reload">放弃草稿并重新载入</string>
     <string name="apps_load_failed">无法读取注入范围</string>

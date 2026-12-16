@@ -16,6 +16,7 @@ import {captureTimers} from "./capture_store.ts";
 import {log} from "./host_environment.ts";
 import {pruneSessions} from "./state.ts";
 import {sessions} from "./session_store.ts";
+import {scheduleHostUpdateCheck} from "./update_check.ts";
 
 // Top-level error net: no request may crash the daemon. An uncaught JSON.parse throws SyntaxError
 // -> 400; typed errors carry their own status (e.g. readBody's 413, dumpBuf's 404/400); anything
@@ -54,6 +55,7 @@ httpServer.listen(HTTP_PORT, bindAddress, () => {
   }
   log('│  phone : select an Device connection (USB or explicitly enabled LAN); runtime commands and independent bulk use Device RPC');
   log('└─────────────────────────────────────────────────────────────');
+  scheduleHostUpdateCheck(log);
 });
 
 let shuttingDown=false;

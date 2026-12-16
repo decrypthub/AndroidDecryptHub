@@ -8,6 +8,7 @@ import {describeTool} from '../operation_registry.ts';
 import {captureMatchesScope,deviceRequestScope,assertRequestedTarget,captureScopeKey,scopeSessionRows,withDeviceScope} from '../agent_scope.ts';
 ﻿import { patchAppCaptureFamily, patchSettings, settingsHttpStatus } from '../settings_service.ts';
 import { HOST_VERSION } from '../version.ts';
+import { cachedHostUpdate } from '../update_check.ts';
 import { maintainData } from '../maintenance.ts';
 import { localEffect } from '../execution_context.ts';
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -144,15 +145,19 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         return send(out.ok ? 200 : 502, out);
       } catch (e) { return send(500, { ok: false, error: (e as Error).message }); }
     } },
-    { path: '/health', handler: () => send(200, {
-      ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION,
-      agents: sessions.size, uptime: process.uptime(), mcpTools: MCP_TOOLS.length, web: webUrls(),
-      agent: { port: null,transport:'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
-      compatibility:{legacyDevice:false,implicitFallback:false},
-      apps: [...sessions.values()].map(s => ({
-        package: s.package, pid: s.pid, sessionId: s.sessionId, online: s.online,
-      })),
-    }) },
+    { path: '/health', handler: () => {
+      const update = cachedHostUpdate();
+      return send(200, {
+        ok: true, service: 'adhd', name: 'ADH Daemon', version: HOST_VERSION,
+        agents: sessions.size, uptime: process.uptime(), mcpTools: MCP_TOOLS.length, web: webUrls(),
+        agent: { port: null,transport:'authenticated-device-runtime',controllerProtocol:'adh.controller/1',bulkProtocol:'adh.bulk/1' },
+        compatibility:{legacyDevice:false,implicitFallback:false},
+        ...(update?.available ? { update } : {}),
+        apps: [...sessions.values()].map(s => ({
+          package: s.package, pid: s.pid, sessionId: s.sessionId, online: s.online,
+        })),
+      });
+    } },
     // MCP Streamable HTTP endpoint (JSON-RPC)
     { method: 'POST', path: '/mcp', handler: async () => handleMcp(await readBody(req), res) },
     // HTTP/1.1 exchanges reassembled from SSL_read/SSL_write that share an SSL*.

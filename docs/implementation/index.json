@@ -15,7 +15,7 @@
     "docs/implementation/CAPTURE_AND_UI.md",
     "docs/implementation/DEVELOPMENT.md",
     "docs/ARCHITECTURE_REVIEW_2026-11-30.md",
-    "docs/RELEASE_2.2.0.md"
+    "docs/RELEASE_3.0.0.md"
   ],
   "entries": [
     {
@@ -318,12 +318,20 @@
         },
         {
           "path": ".github/workflows/host.yml"
+        },
+        {
+          "path": "daemon/src/update_check.ts",
+          "symbol": "checkHostUpdate"
+        },
+        {
+          "path": "injector/zygisk/module/action.sh"
         }
       ],
       "tests": [
         "tools/test_host_release.mjs",
         "daemon/test/architecture_boundaries.test.ts",
-        "daemon/test/verify_runner.test.ts"
+        "daemon/test/verify_runner.test.ts",
+        "daemon/test/update_check.test.ts"
       ],
       "testMeaning": "Packaging/source gates do not prove KernelSU online update or native desktop installer execution."
     },

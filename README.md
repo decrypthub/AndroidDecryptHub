@@ -1,14 +1,14 @@
 # Android DecryptHub
 
-Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一个轻量程序注入到你勾选的应用里，观察这个应用在运行时做了什么：网络、加密、Java 方法、native 函数、内存和 DEX。重的分析放在电脑上，不放进目标应用。
+Android DecryptHub（ADH）是一套**专为 AI Agent 设计的 Android 运行时取证与逆向分析工具**。它把一个轻量原生 Agent（`libadh_agent.so`）注入到勾选的应用中执行 Hook、采集、追踪与内存/DEX 转储，由电脑上的 Host ADH Daemon（`adhd`）完成索引、反汇编、证据核验与编排，并通过 **MCP / `adh` CLI / 机器 API** 将全部逆向与分析能力直接交给 AI Agent。
 
-**2.0.0 分层**：Agent 提供 Hook／逆向能力，Device 服务负责认证、路由和有界传输；电脑 Host 负责编排、日志持久化和分析。面板与 CLI/MCP 共用 Host，可信手机 SDK 也能独立调用相同 Device 能力。手机不提供 MCP，也不运行日志分析数据库。入口见[当前迁移表](docs/capability-platform/MIGRATION.md)、[调用示例](docs/capability-platform/QUICKSTART.md)和[最终验收范围](docs/capability-platform/FINAL_ACCEPTANCE.md)。
+**3.0.0 Agent-First 架构**：浏览器工作台已全面移除。Agent 专注采集与执行，Device 服务负责本机认证、路由与有界账本，电脑 Host 负责编排、存储、分析与 95 项 MCP 工具；手机 ADH Manager 仅负责注入范围、系统 CA 证书、局域网调试开关与模块维护。入口见[文档库索引](docs/INDEX.md)、[当前迁移表](docs/capability-platform/MIGRATION.md)和[调用示例](docs/capability-platform/QUICKSTART.md)。
 
-常用 Hook 在电脑设置中按功能／方法两级控制；自定义方案由 MCP `hook_plans` 与 Python CLI `adh call/run hook_plans` 提交，共用执行层，分别报告保存与实际安装。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md)是历史切片，不代替当前 2.0.0 验收。
+Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `adh run`）驱动，全部写操作共用共享操作层、代际校验与回执账本。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md) 为历史切片，不代替当前 3.0.0 验收。
 
 ## 开发与实现文档
 
-开发者 / Agent 先读[文档库索引](docs/INDEX.md)，再按专题定位架构、实际调用链、文件/符号和定向测试。修改实现后同一提交回写索引与专题，规则见 [AGENTS.md](AGENTS.md)。主仓已实现[无需 USB/ADB 的首次 LAN 配对](docs/implementation/CONNECTIONS.md)，新 Host 与 Binder23 手机组件需配套；公开 v2.1.1 不包含此新增功能，不能把主仓候选冒充已发版。
+开发者 / Agent 先读[文档库索引](docs/INDEX.md)，再按专题定位架构、实际调用链、文件/符号和定向测试。修改实现后同一提交回写索引与专题，规则见 [AGENTS.md](AGENTS.md)。当前版本已内置[无需 USB/ADB 的局域网 IP+端口直连](docs/implementation/CONNECTIONS.md)，Host 与手机端（Binder24、Agent、Device Daemon、Manager）须保持同版本配套。
 
 ## 能做什么
 
@@ -50,7 +50,7 @@ Android DecryptHub（ADH）是一套 Android 运行时分析工具。它把一�
 
 ## 正式安装包
 
-在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v2.1.1.zip` 和 Windows x64 电脑包 `adh-host-v2.1.1-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、ADB 及独立版本的 `adh` CLI；解压运行 `start.cmd` 启动 Host，另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088`。其他系统使用同标签源码构建。当前 main 的连接信息统一在手机“连接”页，首页不放电脑回环地址或 CLI 命令。
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套模块 `adh-bundle-v3.0.0.zip` 和 Windows x64 电脑包 `adh-host-v3.0.0-windows-x64.zip`，并核对随附 SHA-256。电脑包包含 Node 24、可选 USB ADB 适配器及配套 `adh` CLI；解压运行 `start.cmd` 启动 Host（无网页工作台），另开 `cli.cmd` 执行 `adh connect 127.0.0.1:8088` 与 `adh mcp`。其他系统使用同标签源码构建。手机连接信息统一在 ADH Manager“连接”页查看，首页不放电脑回环地址或 CLI 命令。
 
 ## 快速开始
 
@@ -74,7 +74,7 @@ adh run devices --arguments '{"action":"connect","transport":"lan","address":"PH
 adh tasks get OPERATION_ID --include-result --json
 ```
 
-公开 v2.1.1 仍是旧连接协议；此功能需当前 Host 与 Binder24 Manager/Device APK 成对更新，不做旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
+当前正式版为 **v3.0.0**（Binder24、`adh.device/1` `lan-open`），Host 与手机模块/Manager/Device Daemon 须成对更新，不保留旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
 
 USB 是可选适配器，不是 LAN 首连前提；连接失败不降级、不重放写入。详细的 USB 显式连接、三种地址和写入保护见连接专题。
 
@@ -122,21 +122,22 @@ adh connect 127.0.0.1:8088      # 按包固定：adh connect 127.0.0.1:8088/<包
 }
 ```
 
-网页顶栏的 MCP 面板就是这三段，地址按当前页面生成。
+客户端可通过 `GET http://127.0.0.1:8088/api/mcp/config` 获取当前 Host 的标准接入配置，或在 `adh status` 查看服务与配套更新提示。
 
 ## 各部分怎么分工
 
 | 位置 | 做什么 |
 | --- | --- |
-| 目标应用里的 `libadh_agent.so` | hook、采集、trace、dump。不做网页、数据库和反汇编 |
-| 手机上的 Zygisk 模块和 ADH Manager | 决定注入哪些应用，查看模块状态，停止或重启目标进程 |
-| 电脑上的 Host ADH Daemon（`adhd`） | 保存记录，做 DEX 索引和反汇编，提供网页和 MCP |
+| 目标应用里的 `libadh_agent.so` | hook、采集、trace、dump。不做数据库和重分析 |
+| 手机上的 Zygisk 模块和 ADH Manager | 决定注入哪些应用、管理 CA 证书与局域网开关、查看模块状态及更新 |
+| 电脑上的 Host ADH Daemon（`adhd`） | 保存记录，做 DEX 索引、反汇编与证据核验，提供 MCP 与机器 API |
+| 电脑上的 `adh` CLI | 连接 Host、执行工具/持久任务、把 HTTP MCP 桥接为 AI 客户端 stdio |
 
-默认 Host 网页/CLI 端口为 `8088`，用 `ADH_HTTP_PORT` 修改。Agent 通过认证的 Device/Runtime 本地通道通信；没有旧 Agent TCP 监听或自动 `adb reverse` 回退。Host 修改操作需要本机 operator 授权，不要将分析服务暴露到公网。
+默认 Host HTTP/WS/MCP 端口为 `8088`，用 `ADH_HTTP_PORT` 修改。Agent 通过认证的 Device/Runtime 本地通道通信；没有旧 Agent TCP 监听或自动 `adb reverse` 回退。Host 修改操作需要本机 operator 授权，不要将分析服务暴露到公网。
 
 ## 在 KernelSU 或 Magisk 里更新
 
-模块信息里有一条 `updateJson`。KernelSU、KernelSU Next 和 Magisk 会读取这个地址。远端的 `versionCode` 比手机上已安装的更高时，模块页面会出现更新。点更新会安装新的 zip，并在安装脚本里重新安装附带的 ADH Manager。已经勾选的注入范围留在 `/data/adb/adh/scope.json`，不会被清空。更新后重启手机。**KernelSU 只更新手机模块、Device Daemon 与随包 Manager，不会更新电脑 Host。** 本版不保留旧协议兼容，请同时更新配套 Host；已有 Host 必须继续指向原数据目录。
+模块信息里有一条 `updateJson`。KernelSU、SukiSU、KernelSU Next 和 Magisk 会读取这个地址。远端的 `versionCode` 比手机上已安装的更高时，模块页面会出现更新。点更新会安装新的 zip，并在安装脚本里自动覆盖安装配套的 ADH Manager；若自动安装失败，点击模块 Action 按钮会按版本核对并重新安装随包 `manager.apk`。已经勾选的注入范围留在 `/data/adb/adh/scope.json`，不会被清空。更新后重启手机。**Root 管理器只更新手机模块、Device Daemon 与随包 Manager，不会更新电脑 Host 与 `adh` CLI。** 请同时在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 更新配套 Host，并执行 `pip install -U android-decrypt-hub` 更新 CLI；已有 Host 必须继续指向原数据目录。
 
 没有 `updateJson` 的旧模块使用管理器里的「从本地安装」。按[快速开始](#快速开始)备份并核对旧配置。
 

@@ -73,6 +73,7 @@ fun HomeScreen(
     var remoteUpdate by remember { mutableStateOf<RemoteUpdate?>(null) }
     var updateChecked by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableIntStateOf(0) }
+    var manualRefreshVersion by remember { mutableIntStateOf(0) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshVersion++ }
 
@@ -80,9 +81,10 @@ fun HomeScreen(
         status = withContext(Dispatchers.IO) { repository.moduleStatus() }
     }
 
-    LaunchedEffect(refreshVersion) {
+    LaunchedEffect(refreshVersion, manualRefreshVersion) {
         updateChecked = false
-        remoteUpdate = withContext(Dispatchers.IO) { UpdateJson.fetch() }
+        val force = manualRefreshVersion > 0
+        remoteUpdate = withContext(Dispatchers.IO) { UpdateJson.fetch(force = force) }
         updateChecked = true
     }
 
@@ -95,12 +97,11 @@ fun HomeScreen(
             stringResource(R.string.update_available, published.version)
         else -> stringResource(R.string.update_current)
     }
-    val changelog = if (
+    val updateLink = if (
         updateChecked && published != null &&
-        UpdateJson.isNewer(BuildConfig.VERSION_CODE, published) &&
-        published.changelog.startsWith("http")
+        UpdateJson.isNewer(BuildConfig.VERSION_CODE, published)
     ) {
-        published.changelog
+        published.browseUrl
     } else {
         null
     }
@@ -110,7 +111,10 @@ fun HomeScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        StatusHeader(status = status, onRefresh = { refreshVersion++ })
+        StatusHeader(status = status, onRefresh = {
+            manualRefreshVersion++
+            refreshVersion++
+        })
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -132,7 +136,7 @@ fun HomeScreen(
                     stringResource(R.string.fact_abi) to (Build.SUPPORTED_ABIS.firstOrNull() ?: unknown),
                     stringResource(R.string.fact_update) to updateLabel,
                 ),
-                linkLast = changelog,
+                linkLast = updateLink,
             )
         }
     }

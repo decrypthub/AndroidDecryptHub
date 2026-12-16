@@ -1,6 +1,6 @@
 # ADH 文档库：从这里开始
 
-> 当前导航，核对日期：2026-11-30。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
+> 当前导航，核对日期：2026-12-16。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
 > 本页描述 main，可能早于正式 Release；发布范围在专题中另标。本页是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
 
 ## 1. 先选任务，不先全仓搜索
@@ -14,7 +14,7 @@
 | 脱壳 / SO / maps、结果查询 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、MCP/CLI/API |
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
 | 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
-| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v2.1.1 交付范围](RELEASE_2.1.1.md) |
+| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.0.0 发布说明](RELEASE_3.0.0.md) |
 
 精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
 它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
@@ -36,8 +36,8 @@
 
 ## 3. 已知缺口：不能用文档掩盖
 
-- **纯 LAN 首次接入：主仓已实现并真机验证，尚未作为新正式 Release 发布。** 手机开启局域网调试后，新 Host 仅 IP＋端口连接，无配对码/电脑审批/USB/ADB；完整路径与边界见 [连接专题](implementation/CONNECTIONS.md)。
-- 配套本地包与安装顺序见 [v2.2.0 本地候选](RELEASE_2.2.0.md)：Binder24 手机组件与 Windows Host 成套交付，未公开发布 / 未做本轮真机验收，不能混用公开 v2.1.1。
+- **当前版本为 v3.0.0（Agent-First）**：已移除浏览器工作台，合入 Waves 1–4 跨层加固、独立安全回执与更新推送闭环修复，发布与升级说明见 [v3.0.0 说明](RELEASE_3.0.0.md)。
+- 手机纯 LAN 直连默认关闭；开启后仅 IP＋端口连接，无配对码/电脑审批/USB/ADB，完整路径与风险边界见 [连接专题](implementation/CONNECTIONS.md)。
 - 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
 - 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。
 

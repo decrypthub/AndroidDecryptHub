@@ -69,7 +69,7 @@ New installs store data in %LOCALAPPDATA%\\AndroidDecryptHub\\data.
 Existing users: set ADH_DATA_DIR and, if used, ADH_CAPTURES_DIR to your ORIGINAL directories before launch.
 Never run two Hosts against the same data directory. The ZIP contains no credentials, captures or user configuration.
 For LAN-only use, set ADH_LAN_ONLY=1 before start.cmd; this disables the ADB watcher, socket and adapter.
-The included CLI is independently versioned 0.2.1, built from source; this does not claim PyPI has published 0.2.1.
+The included CLI is independently versioned 0.3.0, built from source.
 
 本包先启动电脑 Host，再在电脑 cli.cmd 执行上述 connect / run / tasks；不将 adh connect 指向手机。
 手机模块更新与 Manager 安装见配套候选说明；需要现有支持的 root/Zygisk 环境，不能仅靠 CLI 安装获得手机 Agent。

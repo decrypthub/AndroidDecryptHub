@@ -1,5 +1,19 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-16 — ADH v3.0.0（Agent-First）与 adh-cli 0.3.0 正式发布
+
+- **主线合入与定位收口**：将本地 `wip/preserve-local-20261212`（Waves 1–4 跨层加固、独立安全回执与完整结果分离）合入 `origin/main`（保留 PR #27 移除浏览器工作台的 Agent-First 定位），解决 `device_bridge.ts`、`PROGRESS.md`、`index.json` 三处冲突并清理 `main.cpp` 空白；全仓统一升版为 **v3.0.0 / versionCode 38**（6 处版本点 + `package-lock.json` 一致，通过 `check_release_versions.mjs`）。
+- **更新推送闭环修复**：
+  - 修复 `injector/zygisk/module/action.sh` 升级兜底逻辑：对比已装 `com.adh.manager` 的 `versionCode` 与 `module.prop`，未安装或版本落后时校验 `manager.apk.sha256` 并覆盖安装。
+  - 优化 Manager `UpdateJson.kt` / `HomeScreen.kt`：增加 5 分钟内存缓存（手动刷新绕过），点击“有更新”优先打开人类可读 GitHub Release 页；清除 `strings.xml` 残留“网页”文案。
+  - 新增 Host 非阻塞只读更新检查（`daemon/src/update_check.ts`，测试/CI 与 `ADH_NO_UPDATE_CHECK=1` 自动跳过，启动日志与 `/health` 报告新版本），配套 `adh-cli 0.3.0` 在 `adh connect` 与 `adh mcp`（仅 stderr）提示更新。
+  - 修复 `README.md`（Binder23→24、v2.1.1→v3.0.0）、`README.en.md`、`FEATURE_STATUS.md`、`BUILDING.md`、`INDEX.md` 口径漂移。
+- **离线验证**：`daemon` 全量 **1,023 passed / 0 failed / 0 skipped**；`tsc --noEmit` 0 错误；Android Gradle `:core:test :daemon:testReleaseUnitTest :manager:testReleaseUnitTest` BUILD SUCCESSFUL；`adh-cli` pytest **58/58 PASS**；`check_docs_index`（13 entries / 8 documents / 111 links）、`test_docs_index`（19/19）、`test_host_release`（4/4）全部通过。
+- **构建与真机验收（专用测试机 `aa165071` / PGP110 / Android 15 / API 35）**：
+  - `adh-bundle-v3.0.0.zip`（16,058,290 B，SHA-256 `cdc79594d7bd5882f2aa53bfa6c00f53eb3137c4e9c8e62a112d4fcc9cf9c457`）：`ksud module install` 成功并自动就地更新 `manager.apk`；重启后 `boot_id` 变更（`7ce55913-...` → `bba5b3a0-...`），`scope.json` 原 SHA-256 逐字节保留，`module.prop` 为 `v3.0.0 / code 38 / 状态：运行中`，Manager 为 `3.0.0 / code 38`。
+  - `adh-host-v3.0.0-windows-x64.zip`（50,921,429 B，SHA-256 `139fc527805be8825f0e823c13ef2c36f94b21c7cea56431a7cbc2b76a97072e`）：全新解压启动内置 Node 24（`/health` 返回 `3.0.0`、`mcpTools: 95`，`/` 返回 404）；内置 `adh.exe` `0.3.0` 经 ADB Device RPC 连接 `aa165071` 成功，`process_list` 发现 `com.adh.sandbox` 实时会话（`agentVer: "3.0.0"`, `entry: "device-runtime"`），`maps_query` 返回 2,595 条真实映射。
+- **公开发布**：`adh-cli 0.3.0` 发布至 PyPI 与 GitHub Releases（`v0.3.0`、`decrypthub-v0.3.0`）；`AndroidDecryptHub v3.0.0` 按「先推 tag → 上传并发布 Release 资产 → 再推 `main` 激活 `update.json`」顺序发布。
+
 ## 2026-12-12 — External safe receipt / sandbox candidate (not deployed)
 
 - An external candidate separates full live Device write results from 32 KiB journal

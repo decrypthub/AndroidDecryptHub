@@ -2,11 +2,11 @@
 
 > 2026-11-30 当前连接策略：手机显式开启后 IP＋端口直连，无电脑配对码/审批/公钥登记，也不依赖 ADB；旧授权内容仅为历史。当前入口见 [连接专题](implementation/CONNECTIONS.md)。目标代际、必要写入保护和 unknown 不重放保留。
 
-## 当前正式发布：v2.1.1（2026-11-30 验收记录）
+## 当前正式发布：v3.0.0（2026-12-16 Agent-First 发布）
 
-当前发布、升级顺序与边界以 [v2.1.1 说明](RELEASE_2.1.1.md) 及 PROGRESS.md 的发布验收记录为准。采集状态已拆出认证但不要求 controller 的专用快照；控制锁按设备/APP 归属，保留同 APP、整机及 unknown 写入围栏。模块与 Windows x64 Host 已发布，专用 API35/arm64 测试机已走 SukiSU Ultra 在线更新、重启及自有沙盒真实注入；不能将这些范围推广为所有 ROM/Provider/Root 管理器都通过。下方带旧日期的状态是历史验收快照。详见 [只读观察与精确控制域](CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)。
+当前发布、升级顺序与边界以 [v3.0.0 说明](RELEASE_3.0.0.md) 及 PROGRESS.md 的发布记录为准。ADH v3.0.0 正式确立 **Agent-First 定位**：移除浏览器工作台，全部逆向与取证分析能力通过 MCP（95 工具）、`adh` CLI 与机器 API 交给 AI Agent；合入 Waves 1–4 跨层安全与稳定性加固、独立安全回执与完整结果分离、以及手机 OTA 升级兜底修复（`action.sh` 版本升级校验 + Manager 缓存与 Release 跳转）和 Host/CLI 非阻塞版本更新提示。手机与电脑 Host 需保持同版本配套（Binder24、`adh.device/1` `lan-open`），不保留旧配对协议或面板写捷径兼容。下方带旧日期的状态是历史验收快照。
 
-文档入口：[INDEX](INDEX.md)。**主仓新增（未进入新正式 Release）**：手机主动开启后的纯 LAN IP＋端口直连、Binder24 配套 Manager/Daemon 与后台 bulk 生命周期补修；无一次性码、电脑审批、公钥登记或 USB 首配。既有专用测试机证据见[连接专题](implementation/CONNECTIONS.md)。配套安装物见 [v2.2.0 本地候选](RELEASE_2.2.0.md)，本轮不连接手机、不公开发布；不把旧 v2.1.1 发布验收或历史沙盒结果冒充新候选真机验收。
+文档入口：[INDEX](INDEX.md)。历史发布记录见 [v2.1.1 说明](RELEASE_2.1.1.md) 与 [v2.2.0 说明](RELEASE_2.2.0.md)。
 
 > 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
 
