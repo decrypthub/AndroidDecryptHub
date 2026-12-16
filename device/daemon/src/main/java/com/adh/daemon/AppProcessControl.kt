@@ -51,9 +51,9 @@ internal object AppProcessControl {
     }
 
     private fun stop(context: Context, pkg: String): Boolean {
-        val viaAm = runCatching { forceStopViaActivityManager(context, pkg) }.getOrDefault(false)
-        if (viaAm) return true
-        val viaCmd = runCmd("/system/bin/cmd", "activity", "force-stop", pkg)
+        // Explicit owner-user addressing matches the process snapshot fence; never
+        // let ActivityManager's implicit current user stop a work-profile process.
+        val viaCmd = runCmd("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg)
         if (!viaCmd) Log.w(TAG, "force-stop failed for $pkg")
         return viaCmd
     }

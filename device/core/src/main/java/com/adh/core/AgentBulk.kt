@@ -4,6 +4,7 @@ package com.adh.core
 object AgentBulk {
     const val PROTOCOL = "adh.bulk/1"
     const val MAX_BYTES = 64 * 1024
+    // Raw Agent wire bytes, NOT a cap on an Android org.json reserialization (which escapes '/').
     const val MAX_WIRE_BYTES = 96 * 1024
     const val MAX_PAGE = 8
     const val CAPACITY = 128

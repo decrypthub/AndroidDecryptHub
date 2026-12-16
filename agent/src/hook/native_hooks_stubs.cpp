@@ -78,62 +78,84 @@ ADH_NATIVE_STUB(15, 120)
 // that asked for `memAfter` needs the opposite shape: call the original, copy the window it wrote,
 // then hand its return value back. Only those hooks pay for this; every other hook keeps the tail
 // jump, which also leaves the float/vector return registers untouched.
+extern "C" void adh_native_hook_stack_copy(void *, uint64_t);
+
 extern "C" uint64_t adh_native_hook_after(uint64_t retval, uint64_t *regs, int hook_id, uint64_t seq, uint64_t expected_id);
 
 #define ADH_NATIVE_STUB_AFTER(N, OFF) \
 extern "C" void adh_native_stub_after_##N(void) __attribute__((naked)); \
 extern "C" void adh_native_stub_after_##N(void) { \
     __asm__ volatile( \
-        "sub sp, sp, #288\n" \
-        "stp x0, x1, [sp, #0]\n" \
-        "stp x2, x3, [sp, #16]\n" \
-        "stp x4, x5, [sp, #32]\n" \
-        "stp x6, x7, [sp, #48]\n" \
-        "stp x8, x9, [sp, #64]\n" \
-        "stp x29, x30, [sp, #80]\n" \
-        "str x18, [sp, #96]\n" \
-        "stp q0, q1, [sp, #128]\n" \
-        "stp q2, q3, [sp, #160]\n" \
-        "stp q4, q5, [sp, #192]\n" \
-        "stp q6, q7, [sp, #224]\n" \
-        "add x2, sp, #256\n" \
-        "mov x0, sp\n" \
+        "sub sp, sp, #512\n" \
+        "stp x0, x1, [sp, #128]\n" \
+        "stp x2, x3, [sp, #144]\n" \
+        "stp x4, x5, [sp, #160]\n" \
+        "stp x6, x7, [sp, #176]\n" \
+        "stp x8, x9, [sp, #192]\n" \
+        "stp x29, x30, [sp, #208]\n" \
+        "stp x18, x31, [sp, #224]\n" \
+        "stp q0, q1, [sp, #256]\n" \
+        "stp q2, q3, [sp, #288]\n" \
+        "stp q4, q5, [sp, #320]\n" \
+        "stp q6, q7, [sp, #352]\n" \
+        "add x9, sp, #512\n" \
+        "str x9, [sp, #384]\n" \
+        "stp x19, x20, [sp, #392]\n" \
+        "stp x21, x22, [sp, #408]\n" \
+        "stp x23, x24, [sp, #424]\n" \
+        "stp x25, x26, [sp, #440]\n" \
+        "stp x27, x28, [sp, #456]\n" \
+        "add x2, sp, #480\n" \
+        "add x0, sp, #128\n" \
         "mov x1, #" #N "\n" \
         "bl adh_native_hook_record\n" \
-        "mov x16, x0\n" \
-        "ldp x0, x1, [sp, #0]\n" \
-        "ldp x2, x3, [sp, #16]\n" \
-        "ldp x4, x5, [sp, #32]\n" \
-        "ldp x6, x7, [sp, #48]\n" \
-        "ldp x8, x9, [sp, #64]\n" \
-        "ldp x29, x30, [sp, #80]\n" \
-        "ldr x18, [sp, #96]\n" \
-        "ldp q0, q1, [sp, #128]\n" \
-        "ldp q2, q3, [sp, #160]\n" \
-        "ldp q4, q5, [sp, #192]\n" \
-        "ldp q6, q7, [sp, #224]\n" \
+        "str x0, [sp, #232]\n" \
+        "mov x0, sp\n" \
+        "ldr x1, [sp, #384]\n" \
+        "bl adh_native_hook_stack_copy\n" \
+        "ldr x16, [sp, #232]\n" \
+        "ldp x0, x1, [sp, #128]\n" \
+        "ldp x2, x3, [sp, #144]\n" \
+        "ldp x4, x5, [sp, #160]\n" \
+        "ldp x6, x7, [sp, #176]\n" \
+        "ldp x8, x9, [sp, #192]\n" \
+        "ldp x29, x30, [sp, #208]\n" \
+        "ldp x18, x31, [sp, #224]\n" \
+        "ldp q0, q1, [sp, #256]\n" \
+        "ldp q2, q3, [sp, #288]\n" \
+        "ldp q4, q5, [sp, #320]\n" \
+        "ldp q6, q7, [sp, #352]\n" \
+        "ldp x19, x20, [sp, #392]\n" \
+        "ldp x21, x22, [sp, #408]\n" \
+        "ldp x23, x24, [sp, #424]\n" \
+        "ldp x25, x26, [sp, #440]\n" \
+        "ldp x27, x28, [sp, #456]\n" \
         "cbnz x16, 2f\n" \
         "adrp x17, g_native_hook_originals+" #OFF "\n" \
         "add x17, x17, :lo12:g_native_hook_originals+" #OFF "\n" \
         "ldr x17, [x17]\n" \
         "blr x17\n" \
-        "stp q0, q1, [sp, #128]\n" \
-        "stp q2, q3, [sp, #160]\n" \
-        "str x1, [sp, #272]\n" \
-        "ldr x3, [sp, #256]\n" \
-        "ldr x4, [sp, #264]\n" \
-        "mov x1, sp\n" \
+        "stp q0, q1, [sp, #256]\n" \
+        "stp q2, q3, [sp, #288]\n" \
+        "stp x0, x1, [sp, #0]\n" \
+        "stp x2, x3, [sp, #16]\n" \
+        "stp x4, x5, [sp, #32]\n" \
+        "stp x6, x7, [sp, #48]\n" \
+        "ldr x3, [sp, #480]\n" \
+        "ldr x4, [sp, #488]\n" \
+        "add x1, sp, #128\n" \
         "mov x2, #" #N "\n" \
         "bl adh_native_hook_after\n" \
-        "ldr x1, [sp, #272]\n" \
-        "ldp q0, q1, [sp, #128]\n" \
-        "ldp q2, q3, [sp, #160]\n" \
-        "ldp x29, x30, [sp, #80]\n" \
-        "ldr x18, [sp, #96]\n" \
-        "add sp, sp, #288\n" \
-        "ret\n" \
+        "ldp x0, x1, [sp, #0]\n" \
+        "ldp x2, x3, [sp, #16]\n" \
+        "ldp x4, x5, [sp, #32]\n" \
+        "ldp x6, x7, [sp, #48]\n" \
+        "ldp q0, q1, [sp, #256]\n" \
+        "ldp q2, q3, [sp, #288]\n" \
+        "ldp x29, x30, [sp, #208]\n" \
+        "ldr x18, [sp, #224]\n" \
         "2:\n" \
-        "add sp, sp, #288\n" \
+        "add sp, sp, #512\n" \
         "ret\n" \
     ); \
 }

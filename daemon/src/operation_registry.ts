@@ -2,6 +2,7 @@ import {deviceOperationPackage} from './operation_scope.ts';
 import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
 import {sessions} from "./session_store.ts";
+import {selectAgentSession} from './agent_scope.ts';
 export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean }
 const readTools = new Set([
@@ -23,7 +24,13 @@ const readActions: Record<string, readonly string[]> = {
   module_watch:['status','list'],root_watch:['status','read'],trace_session:['query','stats','slice','list'],
   oracle:['list'],stealth:['status'],
 };
+export const runtimeEffectTools=new Set(['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','detect_java','mem_backend','dump_all_dex','trace_digest','jni_field_digest']);
+function bindTarget(args:Record<string,any>){
+  if(!args.session){const target=selectAgentSession([...sessions.values()],{package:args.package});if(target)args.session=target.sessionId;}
+}
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
+  // Resolve exactly as the command handler would before assigning its execution class.
+  if(runtimeEffectTools.has(name))bindTarget(args);
   if(name==='fs_read'&&args.mode==='artifact')return{name,mode:'write',session:args.session};
   if(name==='capture_controls'){
     const mode:Mode=['get','observe'].includes(args.action??'get')?'read':'write';
@@ -57,7 +64,7 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   // These old "queries" execute target VM/scan engines. New Runtime conservatively treats
   // them as controller effects; do not let the old read/analysis label bypass Host P1 fencing.
   const runtime=args.session?sessions.get(args.session)?.route?.kind==='device-runtime':false;
-  if(runtime&&['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','detect_java','mem_backend','dump_all_dex','trace_digest','jni_field_digest'].includes(name))mode='write';
+  if(runtime&&runtimeEffectTools.has(name))mode='write';
   return { name, mode, session: args.session,
     global: ['settings','scope_set','analyze_app','unpack_package'].includes(name) || name === 'trace_session' && args.action==='drop' || name === 'root_watch' && ['prepare','stop'].includes(args.action) && !args.session,
     securityOnly:name==='root_watch'&&args.action==='stop'&&typeof args.id==='string'&&args.id.length>0 };
@@ -71,6 +78,7 @@ const routeTools: Record<string, string> = {
   '/api/memory/write':'memory_write','/api/memory/restore':'memory_restore','/api/module/watch':'module_watch',
   '/api/recipes/run':'recipe','/api/agent/load_so':'load_library','/api/unpack/run':'unpack_package',
   '/api/native/syscall_watch':'syscall_watch','/api/syscall/trace':'syscall_trace',
+  '/api/unpack/dump-all':'dump_all_dex',
 };
 const readPaths = new Set(['/api/fs/read','/api/memory/read','/api/memory/disasm','/api/memory/search',
   '/api/native/got_enum','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/syscall/digest',
@@ -81,6 +89,7 @@ const analysisPaths = new Set(['/api/native/syscall_scan','/api/native/crypto_co
   '/api/dex/strip','/api/dex/rebuild','/api/dex/repair','/api/art/dump','/api/memory/dump',
   '/api/unpack/dump-one','/api/unpack/dump-so-one','/api/unpack/pull-so','/api/unpack/dump-all','/api/unpack/dump-so']);
 export function describeHttp(path: string, method: string, args: Record<string, any> = {}): OperationSpec {
+  if(readPaths.has(path)&&['/api/memory/search','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/trace/digest'].includes(path))bindTarget(args);
   if(path==='/api/devices')return describeTool('devices',args);
   if(path==='/api/capture/controls')return describeTool('capture_controls',args);
   if(path==='/api/hook-plans')return describeTool('hook_plans',args);

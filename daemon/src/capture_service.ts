@@ -13,6 +13,7 @@ import {cryptoView, javaHook} from "../../shared/crypto_view.ts";
 import {RuntimeEventStore, type RuntimeEvent, runtimeSourceKey} from "./runtime_event_store.ts";
 import {RuntimeEventReceiver} from "./runtime_event_receiver.ts";
 import {getDevices} from "./device_host.ts";
+import {forgetRuntimeController} from './runtime_gateway.ts';
 import {callDeviceDataCapability} from "./device_data.ts";
 // ---- capture ops ---------------------------------------------------------
 // The one-shot probe endpoints install-and-restore their OWN hooks on the same GOT slot
@@ -509,6 +510,7 @@ export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture
   const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
   runtimeEventStore??=new RuntimeEventStore(captureHistory);
   const receiver=new RuntimeEventReceiver<Capture>({target:route.target,store:runtimeEventStore,
+      onClose:()=>{base.rpc.stream.off('close',onBaseClose);if(receiver.health.code==='TARGET_CHANGED'){session.online=false;forgetRuntimeController(sid);}if(runtimeReceivers.get(sid)===receiver){runtimeReceivers.delete(sid);captureDrainers.delete(sid);}},
     read:afterSeq=>callDeviceDataCapability('agent.bulk.events',{target:route.target,afterSeq,limit:8},base,15000),
     project:(event,nextId)=>runtimeProject(sid,event,nextId),
     publish:(rows,page)=>{
@@ -517,7 +519,8 @@ export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture
       if(page.gaps.length)broadcastLive('capture.gap',{sessionId:sid,package:session.package,deviceBinding:session.deviceBinding,gaps:page.gaps,committedCursor:receiver.health.cursor,complete:false});
     }});
   runtimeReceivers.set(sid,receiver);session.dataHealth=receiver.health;captureDrainers.set(sid,()=>receiver.poll());
-  base.rpc.stream.once('close',()=>{receiver.close();session.online=false;});receiver.start();return receiver;
+    const onBaseClose=()=>{session.online=false;forgetRuntimeController(sid);forgetCaptureSession(sid);};
+    base.rpc.stream.once('close',onBaseClose);receiver.start();return receiver;
 }
 
 

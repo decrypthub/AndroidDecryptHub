@@ -294,6 +294,33 @@
     return -1;
 }
 
+// One readv for page-bounded candidate windows. Linux stops at the first bad remote
+// iovec: retain each completed/short window and probe only the unvisited suffix with
+// the existing fallback, so a bad x0 never hides a readable x1.
+void hook_mem_copy_auto(const uint64_t *addr, unsigned char dst[9][64], int got[9]) {
+    struct iovec local[18], remote[18];
+    int owner[18], count=0;
+    long pagesz=sysconf(_SC_PAGESIZE);
+    if (pagesz<=0) pagesz=4096;
+    for(int r=0;r<9;r++) {
+        got[r]=-1;
+        if(addr[r]<0x1000 || addr[r]>UINT64_MAX-64) continue;
+        for(size_t off=0;off<64;) {
+            size_t len=(size_t)pagesz-(size_t)((addr[r]+off)%(uint64_t)pagesz);
+            if(len>64-off) len=64-off;
+            local[count]={dst[r]+off,len}; remote[count]={(void *)(uintptr_t)(addr[r]+off),len};
+            owner[count++]=r; off+=len;
+        }
+    }
+    ssize_t total=count?process_vm_readv(getpid(),local,count,remote,count,0):-1;
+    if(total>0) for(int i=0;i<count && total>0;i++) {
+        int n=(int)((size_t)total<local[i].iov_len?(size_t)total:local[i].iov_len);
+        if(got[owner[i]]<0) got[owner[i]]=0;
+        got[owner[i]]+=n; total-=n;
+    }
+    for(int r=0;r<9;r++) if(got[r]<0) got[r]=hook_mem_copy(addr[r],dst[r],64);
+}
+
  void hex_encode(const unsigned char *bytes, int n, char *out) {
     static const char *kHex = "0123456789abcdef";
     for (int i = 0; i < n; i++) {

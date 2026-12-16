@@ -8,6 +8,7 @@
 
 #include "got.h"
 #include "native_hooks.h"
+#include "../bootstrap/agent_internal.h"
 
 #include <android/log.h>
 #include <errno.h>
@@ -28,7 +29,8 @@
 #define ADH_SITE_MAX_SLOTS 16
 #define ADH_SITE_MAX_SITES 8
 #define ADH_SITE_THUNK_STRIDE 256
-#define ADH_SITE_PAGE_LEN 4096
+static size_t site_page_len(void) {long n=sysconf(_SC_PAGESIZE);return n>0?(size_t)n:4096u;}
+#define ADH_SITE_PAGE_LEN site_page_len()
 #define ADH_SITE_SCAN_BUDGET (128u * 1024u * 1024u)  // never scan more .text than this per apply
 #define ADH_MAX_RANGES 4096   // dynamic: the sandbox process has ~2600 mappings; a truncated table used to hide the caller module
 #define ADH_BL_RANGE (128u * 1024u * 1024u)
@@ -40,11 +42,14 @@
 #define FR_X29 80
 #define FR_X18 96
 #define FR_Q0 128
-#define FR_FRAME 256
+#define FR_ORIG_SP 256
+#define FR_X19 264
+#define FR_FRAME 352
 
 struct site_entry {
     unsigned int *at;        // B/BL instruction address
     unsigned int orig;       // original instruction word
+    unsigned int patched;    // exact branch word published by this installation
     void *thunk;             // this site's thunk
     void *page;              // this site's thunk page (memfd, r-x)
     int exposed;            // publication attempted: never unmap/reuse this page before process exit
@@ -112,7 +117,7 @@ static int off_ok(int off, int unit, int max) { return off >= 0 && off % unit ==
 // Emit one thunk. Returns the word count, or 0 when the layout check fails.
 static int emit_thunk(unsigned int *c, int cap, void *recorder, void *original, int hook_slot) {
     int n = 0;
-    if (cap < 48) return 0;
+    if (cap < 64) return 0;
     // The encoders mask their immediates, so an out-of-range offset would silently emit a different
     // instruction. Check every offset this thunk actually uses before encoding anything.
     if (hook_slot < 0 || hook_slot > 0xFFFF) return 0;
@@ -133,11 +138,18 @@ static int emit_thunk(unsigned int *c, int cap, void *recorder, void *original, 
     c[n++] = enc_stp_q(2, 3, 31, FR_Q0 + 32);
     c[n++] = enc_stp_q(4, 5, 31, FR_Q0 + 64);
     c[n++] = enc_stp_q(6, 7, 31, FR_Q0 + 96);
+    for(int r=19;r<=27;r+=2) {
+        int off=FR_X19+(r-19)*8;
+        if(!off_ok(off,8,504)) return 0;
+        c[n++]=enc_stp_x(r,r+1,31,off);
+    }
+    c[n++]=0x91000000u | ((unsigned)FR_FRAME<<10) | (31u<<5) | 9u; // add x9,sp,#352
+    c[n++]=enc_str_x(9,31,FR_ORIG_SP);
     c[n++] = enc_mov_sp_to_x0();
     c[n++] = enc_movz_x(1, (unsigned)hook_slot);
     const int lit1 = n; c[n++] = 0;              // ldr x16, =recorder
     c[n++] = kBlrX16;                            // blr x16 -> record (also applies arg rewrites)
-    const int skip_branch = n; c[n++] = 0;       // cbnz x0, -> skip block
+    c[n++]=0xAA0003F1u;                         // mov x17,x0 (skip verdict)
     c[n++] = enc_ldp_x(0, 1, 31, 0);
     c[n++] = enc_ldp_x(2, 3, 31, 16);
     c[n++] = enc_ldp_x(4, 5, 31, 32);
@@ -148,51 +160,39 @@ static int emit_thunk(unsigned int *c, int cap, void *recorder, void *original, 
     c[n++] = enc_ldp_q(2, 3, 31, FR_Q0 + 32);
     c[n++] = enc_ldp_q(4, 5, 31, FR_Q0 + 64);
     c[n++] = enc_ldp_q(6, 7, 31, FR_Q0 + 96);
+    c[n++]=enc_ldp_x(29,30,31,FR_X29);
+    c[n++]=enc_ldr_x(18,31,FR_X18);
+    for(int r=19;r<=27;r+=2) c[n++]=enc_ldp_x(r,r+1,31,FR_X19+(r-19)*8);
+    c[n++]=0x91000000u | ((unsigned)FR_FRAME<<10) | (31u<<5) | 31u; // add sp,sp,#352
+    const int skip_branch=n; c[n++]=0;          // cbnz x17,ret; SP is already caller SP
     const int lit2 = n; c[n++] = 0;              // ldr x16, =original
-    c[n++] = kBlrX16;                            // blr x16 -> the real function (result stays in x0/x1/d0/d1)
-    const int branch_over_skip = n; c[n++] = 0;  // b -> shared epilogue
+    c[n++]=0xD61F0200u;                         // br x16: stack arguments remain in place
     const int skip_block = n;
-    c[n++] = enc_ldr_x(0, 31, FR_X0);            // skip path: the recorder wrote the answer into the frame
-    const int epilogue = n;
-    // Leave the disposable page BEFORE releasing the whole-invocation lease. A C callback that
-    // returned here after decrementing the counter would still have a live PC in this page.
-    c[n++] = enc_movz_x(16, (unsigned)hook_slot);
-    const int lit3 = n; c[n++] = 0;
-    c[n++] = 0xD61F0220u;                       // br x17 -> resident agent epilogue
+    c[n++]=0xD65F03C0u;                         // ret: recorder supplied x0 / q0
     // 64-bit literals, 8-byte aligned. Check the room instead of trusting the current count.
-    if (n + 8 > cap) return 0;
+    if (n + 5 > cap) return 0;
     while (n & 1) c[n++] = 0xD503201Fu;          // nop padding keeps the pool 8-byte aligned
-    if (n + 6 > cap) return 0;
+    if (n + 4 > cap) return 0;
     const int pool = n;
     uint64_t rec = (uint64_t)(uintptr_t)recorder;
     uint64_t org = (uint64_t)(uintptr_t)original;
-    uint64_t leave = (uint64_t)(uintptr_t)&adh_native_site_epilogue;
     c[n++] = (unsigned)(rec & 0xFFFFFFFFu);
     c[n++] = (unsigned)(rec >> 32);
     c[n++] = (unsigned)(org & 0xFFFFFFFFu);
     c[n++] = (unsigned)(org >> 32);
-    c[n++] = (unsigned)(leave & 0xFFFFFFFFu);
-    c[n++] = (unsigned)(leave >> 32);
     c[lit1] = enc_ldr_lit(16, lit1, pool);
     c[lit2] = enc_ldr_lit(16, lit2, pool + 2);
-    c[lit3] = enc_ldr_lit(17, lit3, pool + 4);
-    c[skip_branch] = enc_cbnz_x(0, skip_branch, skip_block);
-    // NOTE: index math on purpose here. enc_branch() takes BYTE addresses (it patches call sites);
-    // passing instruction indices to it emitted a branch to itself and the target spun forever.
-    c[branch_over_skip] = 0x14000000u | ((unsigned)(epilogue - branch_over_skip) & 0x03FFFFFFu);
+    c[skip_branch] = enc_cbnz_x(17, skip_branch, skip_block);
     // Self-check before this thunk can ever be reached: a wrong word here is a hang inside the
     // target's own call path, so verify both pc-relative fields and both literals.
     if ((c[lit1] & 0xFF000000u) != 0x58000000u) return 0;
     if ((int)((c[lit1] >> 5) & 0x7FFFFu) != pool - lit1) return 0;
     if ((c[lit2] & 0xFF000000u) != 0x58000000u) return 0;
     if ((int)((c[lit2] >> 5) & 0x7FFFFu) != (pool + 2) - lit2) return 0;
-    if ((c[lit3] & 0xFF000000u) != 0x58000000u) return 0;
-    if ((int)((c[lit3] >> 5) & 0x7FFFFu) != (pool + 4) - lit3) return 0;
     if ((c[skip_branch] & 0xFF000000u) != 0xB5000000u) return 0;
     if ((int)((c[skip_branch] >> 5) & 0x7FFFFu) != skip_block - skip_branch) return 0;
-    const unsigned int b_word = c[branch_over_skip];
-    if ((b_word & 0xFC000000u) != 0x14000000u) return 0;
-    if ((int)(b_word & 0x03FFFFFFu) != epilogue - branch_over_skip) return 0;
+    if(c[skip_branch-1]!=(0x910003FFu|((unsigned)FR_FRAME<<10)) ||
+       c[lit2+1]!=0xD61F0200u || c[skip_block]!=0xD65F03C0u || (c[skip_branch]&31u)!=17u) return 0;
     const uint64_t lit_rec = (uint64_t)c[pool] | ((uint64_t)c[pool + 1] << 32);
     const uint64_t lit_org = (uint64_t)c[pool + 2] | ((uint64_t)c[pool + 3] << 32);
     if (lit_rec != (uint64_t)(uintptr_t)recorder || lit_org != (uint64_t)(uintptr_t)original) return 0;
@@ -304,7 +304,8 @@ static void *stub_jump_target(const struct mod_range *all, int all_n, void *stub
     module_of_addr(all, all_n, (unsigned long long)(uintptr_t)stub, stub_mod, sizeof(stub_mod));
     module_of_addr(all, all_n, slot, slot_mod, sizeof(slot_mod));
     if (!stub_mod[0] || strcmp(stub_mod, slot_mod) != 0) return NULL;
-    return *(void **)(uintptr_t)slot;
+    void *value=NULL;
+    return adh_mem_read_direct(&value,sizeof(value),slot)==sizeof(value)?value:NULL;
 }
 
 // ---- near page ---------------------------------------------------------------------------
@@ -453,6 +454,23 @@ scan_done:
 }
 
 // ---- apply / revert ----------------------------------------------------------------------
+static int patch_owned_site(struct site_entry *s,unsigned int expected,unsigned int replacement) {
+    unsigned int live=0;
+    if(adh_mem_read_direct(&live,sizeof(live),(uintptr_t)s->at)!=sizeof(live)) return 0;
+    if(live==replacement) return 1; // idempotent retry
+    if(live!=expected) return -1;
+    char perms[8];adh_perms_of_addr(s->at,perms,sizeof(perms));
+    if(perms[0]!='r') return 0;
+    int prot=PROT_READ|(perms[1]=='w'?PROT_WRITE:0)|(perms[2]=='x'?PROT_EXEC:0);
+    size_t len=ADH_SITE_PAGE_LEN;
+    void *page=(void *)((uintptr_t)s->at-((uintptr_t)s->at%len));
+    if(mprotect(page,len,prot|PROT_WRITE)!=0) return 0;
+    int swapped=__atomic_compare_exchange_n(s->at,&expected,replacement,0,__ATOMIC_SEQ_CST,__ATOMIC_ACQUIRE);
+    if(swapped) __builtin___clear_cache((char *)s->at,(char *)s->at+4);
+    if(mprotect(page,len,prot)!=0) return 0;
+    return swapped || expected==replacement ? 1 : -1;
+}
+static int restore_owned_site(struct site_entry *s) {return patch_owned_site(s,s->patched,s->orig);}
 int adh_site_hook_apply(int slot, void *target, int max_sites, const char *scope,
                         char *error, size_t error_size) {
     if (slot < 0 || slot >= ADH_SITE_MAX_SLOTS) {
@@ -603,8 +621,9 @@ int adh_site_hook_apply(int slot, void *target, int max_sites, const char *scope
         }
         const int was_bl = (ctx->sites[i].orig & 0xFC000000u) == 0x94000000u;
         unsigned int patched = enc_branch(site, (int64_t)(uintptr_t)thunk, was_bl);
+        ctx->sites[i].patched=patched;
         ctx->sites[i].exposed = 1;
-        if (!adh_patch_code_bytes(ctx->sites[i].at, &patched, 4)) {
+        if (patch_owned_site(&ctx->sites[i],ctx->sites[i].orig,patched)!=1) {
             snprintf(error, error_size, "could not patch call site %p (errno=%d)", ctx->sites[i].at, errno);
             break;
         }
@@ -620,8 +639,9 @@ int adh_site_hook_apply(int slot, void *target, int max_sites, const char *scope
         for (int i = 0; i < count; i++) {
             int restored = 1;
             if (ctx->sites[i].at && ctx->sites[i].exposed) {
-                restored = adh_patch_code_bytes(ctx->sites[i].at, &ctx->sites[i].orig, 4) &&
-                           *ctx->sites[i].at == ctx->sites[i].orig;
+                int result=restore_owned_site(&ctx->sites[i]);
+                restored=result==1;
+                if(result<0) snprintf(error,error_size,"ownership lost at call site %p during rollback",ctx->sites[i].at);
             }
             if (ctx->sites[i].page && !ctx->sites[i].exposed) {
                 munmap(ctx->sites[i].page, ADH_SITE_PAGE_LEN);
@@ -672,9 +692,10 @@ int adh_site_hook_revert(int slot, char *error, size_t error_size) {
         if (!ctx->sites[i].exposed) continue;
         // Write the original instruction back and prove it landed: a failed restore must never be
         // reported as a clean unhook.
-        if (!adh_patch_code_bytes(ctx->sites[i].at, &ctx->sites[i].orig, 4) || *ctx->sites[i].at != ctx->sites[i].orig) {
+        int result=restore_owned_site(&ctx->sites[i]);
+        if (result!=1) {
             pthread_mutex_unlock(&g_site_lock);
-            snprintf(error, error_size, "could not restore call site %p (%d/%d restored)", ctx->sites[i].at, restored, count);
+            snprintf(error, error_size, "%s call site %p (%d/%d restored)",result<0?"ownership lost at":"could not restore", ctx->sites[i].at, restored, count);
             return 0;
         }
         restored++;
@@ -763,7 +784,8 @@ void adh_site_hook_sites_json(int slot, char *out, size_t out_size, size_t *used
     if (n < 0 || (size_t)n >= out_size - off) return;
     off += (size_t)n;
     for (int i = 0; i < ctx->count; i++) {
-        unsigned int now = ctx->sites[i].at ? *ctx->sites[i].at : 0;
+        unsigned int now=0;
+        if(ctx->sites[i].at) adh_mem_read_direct(&now,sizeof(now),(uintptr_t)ctx->sites[i].at);
         n = snprintf(out + off, out_size - off,
                      "%s{\"at\":\"0x%llx\",\"form\":\"%s\",\"module\":\"%s\",\"orig\":\"0x%08x\","
                      "\"now\":\"0x%08x\",\"thunk\":\"0x%llx\",\"page\":\"0x%llx\"}",

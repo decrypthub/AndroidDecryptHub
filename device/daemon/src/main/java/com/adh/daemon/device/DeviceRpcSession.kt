@@ -50,7 +50,7 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
                     selectedPlane = plane
                 }
                 val arguments = request.optJSONObject("params") ?: JSONObject()
-                val result = when (method) {
+                val result = operations.rpc { when (method) {
                     in DeviceRpc.READ_METHODS -> operations.read(method, arguments, principal = principal).let { if (method == "device.capabilities") capabilities().put("stateRevision", it.getLong("stateRevision")) else it }
                     in DeviceRpc.WRITE_METHODS -> {
                         val meta = request.getJSONObject("meta")
@@ -60,7 +60,7 @@ internal class DeviceRpcSession(private val operations: DeviceOperations, privat
                         operations.write(method, arguments, meta.getString("operationId"), meta.getLong("expectedRevision"), principal, budget, received, actor=meta.optString("actor").takeIf { it.isNotEmpty() })
                     }
                     else -> throw DeviceFault("UNSUPPORTED_METHOD", "method not advertised by this device protocol")
-                }
+                } }
                 DeviceRpc.response(id, result)
             } catch (error: DeviceFault) { DeviceRpc.failure(id, error.code, error.message, error.uncertain) }
             catch (_: IllegalArgumentException) { DeviceRpc.failure(id, "INVALID_ARGUMENT", "invalid device RPC arguments") }

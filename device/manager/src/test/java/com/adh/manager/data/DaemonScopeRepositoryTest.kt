@@ -7,6 +7,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DaemonScopeRepositoryTest {
+    @Test fun omittedScopeReceiptStillAdvancesOnlyTheConfirmedCasMetadata() {
+        val base = FakeClient()
+        val client = object : DaemonClient by base {
+            override fun patchScopePackages(packagesJson: String, scopeRevision: String, stateRevision: Long): String {
+                val reply = JSONObject(base.patchScopePackages(packagesJson, scopeRevision, stateRevision))
+                reply.getJSONObject("result").apply { remove("document"); put("omitted", true); put("bytes", 40000); put("sha256", "a".repeat(64)) }
+                return reply.toString()
+            }
+        }
+        val repository = DaemonScopeRepository { client }; repository.load()
+        assertTrue(repository.savePackages(setOf("com.phone.first")).isSuccess)
+        assertTrue(repository.savePackages(setOf("com.phone.second")).isSuccess)
+        assertEquals("com.phone.second", base.document.getJSONArray("packages").getString(0))
+    }
+    @Test fun dirtyDraftRetainsOriginalCasAfterBackgroundConflictRefreshUntilDiscarded() {
+        val client = FakeClient(); val repository = DaemonScopeRepository { client }
+        repository.load(); repository.beginEdit()
+        client.document.put("packages", JSONArray().put("com.host.edit")); client.revision++
+        assertEquals(setOf("com.host.edit"), repository.load().packages)
+        assertTrue(repository.savePackages(setOf("com.phone.draft")).isFailure)
+        repository.load()
+        assertTrue(repository.savePackages(setOf("com.phone.draft")).isFailure)
+        assertEquals("com.host.edit", client.document.getJSONArray("packages").getString(0))
+        repository.discardDraft(); repository.load()
+        assertTrue(repository.savePackages(setOf("com.phone.draft")).isSuccess)
+    }
+    @Test fun invalidSnapshotOrReceiptNeverOverwritesObservedBaseline() {
+        val base = FakeClient(); var invalid = false
+        val client = object : DaemonClient by base {
+            override val scopeSnapshotJson: String get() = if (invalid) JSONObject(base.scopeSnapshotJson).put("scopeRevision", "invalid").toString() else base.scopeSnapshotJson
+            override fun patchScopePackages(packagesJson: String, scopeRevision: String, stateRevision: Long): String =
+                if (invalid) """{"state":"succeeded","stateRevision":7,"result":{"omitted":true}}""" else base.patchScopePackages(packagesJson, scopeRevision, stateRevision)
+        }
+        val repository = DaemonScopeRepository { client }; repository.load()
+        invalid = true
+        assertTrue(runCatching { repository.load() }.isFailure)
+        assertTrue(repository.savePackages(setOf("com.phone.draft")).isFailure)
+        invalid = false
+        assertTrue(repository.savePackages(setOf("com.phone.draft")).isSuccess)
+    }
     @Test fun unavailableAndMismatchedDaemonsNeverDispatchBusinessCalls() {
         val absent = DaemonScopeRepository { null }
         assertFalse(absent.moduleStatus().daemonAvailable ?: true)
@@ -121,12 +161,12 @@ class DaemonScopeRepositoryTest {
         var revision = 1L
         var unknown = false
         val document = JSONObject("""{"version":2,"mode":"allowlist","packages":["com.example.target"],"policy":{"com.example.target":{"c":{"d":false}}}}""")
-        private fun snapshot() = JSONObject().put("document", JSONObject(document.toString())).put("scopeRevision", "scope-$revision").put("stateRevision", revision)
+        private fun snapshot() = JSONObject().put("document", JSONObject(document.toString())).put("scopeRevision", "%064x".format(revision)).put("stateRevision", revision)
         override val scopeSnapshotJson: String get() { calls++; return snapshot().toString() }
         override fun patchScopePackages(packagesJson: String, scopeRevision: String, stateRevision: Long): String {
             calls++; writes++
             if (unknown) return """{"state":"unknown"}"""
-            if (stateRevision != revision || scopeRevision != "scope-$revision") return """{"state":"failed","code":"STALE_SCOPE"}"""
+            if (stateRevision != revision || scopeRevision != "%064x".format(revision)) return """{"state":"failed","code":"STALE_SCOPE"}"""
             document.put("packages", JSONArray(packagesJson)); revision++
             return JSONObject().put("state", "succeeded").put("stateRevision", revision).put("result", snapshot()).toString()
         }

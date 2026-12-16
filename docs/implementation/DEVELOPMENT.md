@@ -54,6 +54,21 @@ node tools/verify_pick.mjs
 定向 TS 测试用 `node test/run.mjs test/NAME.test.ts`，由 launcher 隔离数据根，**不要直接导入模块并沿用操作者数据目录**。
 没有设备 / 工具等外部前提要明确 SKIP，产品断言失败仍为 FAIL，不伪造绿灯。
 
+### Cross-layer fixture convergence (2026-12-11)
+
+- Before Host interoperability tests, regenerate the **current** Device JVM classpath with
+  `cd device && ./gradlew :daemon:writeDeviceRpcFixtureClasspath` (Windows: `gradlew.bat`).
+  Stale fixture classes are not evidence about the current Device source.
+- Native fixtures compile shipping translation units. Their relocation adapters must model
+  `adh_got_unique_slot` and `adh_capture_got_replace_prepared` with ambiguity rejection and
+  expected-value CAS; Java stop uses a real fixture install mutex, not a no-op lock.
+- The unavailable-JNI adapter exhausts the unchanged worker retry count without loader-backoff
+  sleeps. Real lease-expiry delays and publication barriers remain in the C fixture. These tests
+  do not validate ART/LSPlant installation or retry timing on Android.
+- `verify_runner.test.ts` checks failure-over-skip precedence using the unmodified runner and
+  one available synthetic script. This avoids unrelated shell-process fan-out without dropping
+  the nonzero exit, exact failure count, or no-ADB/no-bootstrap assertions.
+
 ## 4. 真机和发版边界
 
 - 文档、索引、纯 Host 单测不刷模块、不重启手机或共享 8088；不用全量 `verify_all.sh` 代替选测试。

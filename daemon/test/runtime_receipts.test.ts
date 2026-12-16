@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import {DeviceError} from '../src/device_protocol.ts';
+
+// Exercise the shipping receipt decoder without a phone or an injection/controller effect.
+// The public gateway fixture separately exercises the unchanged transport/operation plumbing.
+const source=readFileSync(new URL('../src/runtime_gateway.ts',import.meta.url),'utf8');
+const body=source.match(/function checkedResponse\(result:any,expected:RuntimeAgentTarget\):any\{([\s\S]*?)\n\}\nfunction commandResult/);
+assert.ok(body,'shipping receipt decoder anchor');
+const checked=vm.runInNewContext('(function(result,expected){'+body[1]+'\n})',{DeviceError,targetEqual:(a:any,b:any)=>Object.keys(b).every(k=>a?.[k]===b[k])});
+const target={deviceId:'fixture-device',pid:123,starttimeTicks:'456',package:'com.adh.sandbox'};
+for(const nested of [true,false])for(const error of ['fixture Method.invoke refusal','fixture retired-address refusal','RETIRED_ADDRESS',{code:'FIXTURE_REFUSED',message:'fixture structured business refusal'}]){
+  const message=typeof error==='string'?error:error.message;
+  test(`receipt preserves ${nested?'nested':'direct'} business message: ${message}`,()=>{
+    const business={ok:false,error};
+    const response=nested?{ok:false,operation:{state:'failed',operationId:'runtime-once',response:business}}:business;
+    assert.throws(()=>checked({state:'failed',operationId:'device-once',mayHaveExecuted:true,result:{target,response}},target),(e:any)=>{
+      assert.equal(e.message,message);
+      assert.equal(e.code,typeof error==='object'?error.code:/^[A-Z][A-Z0-9_]{0,63}$/.test(error)?error:'AGENT_REJECTED');
+      assert.equal(e.uncertain,false);assert.equal(e.deviceOperationId,'device-once');assert.equal(e.mayHaveExecuted,true);
+      return true;
+    });
+  });
+}
+test('receipt identity and unknown-state fences still outrank business errors',()=>{
+  const rejected={target:{...target,pid:999},response:{ok:false,error:'fixture refusal'}};
+  assert.throws(()=>checked({state:'failed',result:rejected},target),(e:any)=>e.code==='TARGET_CHANGED');
+  assert.throws(()=>checked({state:'unknown',result:rejected},target),(e:any)=>e.code==='UNKNOWN_EXECUTION');
+});
+test('large successful live receipt retains target and full response',()=>{
+  const response={ok:true,slots:Array.from({length:228},(_,slot)=>({slot,detail:'x'.repeat(200)}))};
+  assert.equal(checked({state:'succeeded',result:{target,response}},target),response);
+});

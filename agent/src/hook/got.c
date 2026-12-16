@@ -83,7 +83,8 @@ int adh_restore_pointer_if_owned(void **slot, void *replacement, void *original)
     char perms[8];
     perms_of_addr((unsigned long long)(uintptr_t)slot, perms, sizeof(perms));
     if (perms[0] != 'r') return 0;
-    void *current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    void *current=NULL;
+    if(adh_mem_read_direct(&current,sizeof(current),(uintptr_t)slot)!=sizeof(current)) return 0;
     if (current == original) return 1;
     if (current != replacement) return -1;
     long pagesz = sysconf(_SC_PAGESIZE);
@@ -187,7 +188,7 @@ static unsigned long long module_base_of(const char *name) {
         mine = mine ? mine + 1 : (self.dli_fname && self.dli_fname[0] ? self.dli_fname : "");
         const char *wanted = strrchr(name, '/');
         wanted = wanted ? wanted + 1 : name;
-        if (mine[0] && strcmp(mine, wanted) == 0) return (unsigned long long)(uintptr_t)self.dli_fbase;
+        if (mine[0] && (strchr(name,'/') ? (self.dli_fname && strcmp(self.dli_fname,name)==0) : strcmp(mine,wanted)==0)) return (unsigned long long)(uintptr_t)self.dli_fbase;
     }
     const char *slash = strrchr(name, '/');
     const char *wanted = slash ? slash + 1 : name;
@@ -201,7 +202,7 @@ static unsigned long long module_base_of(const char *name) {
         if (sscanf(line, "%31[0-9a-f]-%31[0-9a-f] %7s %31s %15s %llu %399[^\n]", sa, ea, perms, off, dev, &inode, path) < 6) continue;
         char *pp = path; while (*pp == ' ') pp++;
         const char *bn = strrchr(pp, '/'); bn = bn ? bn + 1 : pp;
-        if (strcmp(bn, wanted) != 0) continue;
+        if (slash ? strcmp(pp,name)!=0 : strcmp(bn,wanted)!=0) continue;
         if (strcmp(off, "0") && strcmp(off, "00000000")) continue;   // mapping at file offset 0
         unsigned long long s = strtoull(sa, NULL, 16);
         if (base == 0 || s < base) base = s;
@@ -617,7 +618,9 @@ int adh_got_slot_value(const char *module, const char *symbol, void **slot_out, 
     void *slot = find_reloc_slot_by_symbol(base, symbol);
     if (!slot) return 0;
     if (slot_out) *slot_out = slot;
-    if (value_out) *value_out = *(void **)slot;
+    void *value=NULL;
+    if (adh_mem_read_direct(&value,sizeof(value),(uintptr_t)slot)!=sizeof(value)) return 0;
+    if (value_out) *value_out = value;
     return 1;
 }
 // Exact module-name matching: full path compares exactly; a bare basename compares the
@@ -635,6 +638,7 @@ static int module_path_matches(const char *path, const char *wanted) {
 int adh_got_unique_slot(const char *module, const char *symbol, void **slot_out, void **value_out) {
     if (slot_out) *slot_out=NULL;
     if (value_out) *value_out=NULL;
+    if(!module || !symbol || !module[0] || !symbol[0]) return 0;
     FILE *maps=fopen("/proc/self/maps","r"); if (!maps) return -1;
     char line[512], previous[400]=""; int count=0; void *found=NULL;
     while(fgets(line,sizeof(line),maps)) {
@@ -648,8 +652,18 @@ int adh_got_unique_slot(const char *module, const char *symbol, void **slot_out,
         if(slot&&slot!=found){count++;found=slot;}
     }
     fclose(maps);
-    if(count==1){if(slot_out)*slot_out=found;if(value_out)*value_out=*(void **)found;}
+    if(count==1){void *value=NULL;if(adh_mem_read_direct(&value,sizeof(value),(uintptr_t)found)!=sizeof(value))return -1;if(slot_out)*slot_out=found;if(value_out)*value_out=value;}
     return count;
+}
+
+// Capture callers publish their forwarding pointer BEFORE this CAS makes the wrapper reachable.
+// Re-resolve the exact slot and refuse a concurrent relocation/owner change.
+int adh_capture_got_replace_prepared(const char *module, const char *symbol, void *wrapper, void *expected) {
+    void *slot=NULL,*value=NULL;
+    if (!expected || adh_got_unique_slot(module,symbol,&slot,&value)!=1 || value!=expected) return -1;
+    char perms[8]; perms_of_addr((uintptr_t)slot,perms,sizeof(perms));
+    return adh_capture_slot_publish(&g_capture_slots,(void **)slot,expected,wrapper,
+                                   perms_to_prot(perms),capture_slot_read,capture_slot_swap);
 }
 
 // Same module-scan shape as got_replace, but resolves the slot by symbol name instead of by

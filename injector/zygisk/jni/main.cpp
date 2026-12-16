@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <atomic>
 #include <sys/un.h>
 #include "../../../agent/src/bootstrap/early_wire.h"
 
@@ -208,25 +209,30 @@ static int connect_companion(void) {
     return fd;
 }
 
-static bool companion_log_line(const char *line) {
-    if (!g_companion_relay_open) return false;   // post-specialize: relay released, see above
-    if (g_companion_fails >= kCompanionMaxFails) return false;
+static int companion_socket(void) {
+    if (!g_companion_relay_open || g_companion_fails >= kCompanionMaxFails) return -1;
     if (g_companion_socket < 0) {
         g_companion_socket = connect_companion();
-        if (g_companion_socket < 0) {
-            g_companion_fails++;
-            return false;
-        }
+        if (g_companion_socket < 0) ++g_companion_fails;
     }
+    return g_companion_socket;
+}
+
+static void companion_failed(void) {
+    if (g_companion_socket >= 0) close(g_companion_socket);
+    g_companion_socket = -1;
+    ++g_companion_fails;
+}
+
+static bool companion_log_line(const char *line) {
+    if (companion_socket() < 0) return false;
     char req[600];
     int len = snprintf(req, sizeof(req), "log %s\n", line);
     // "ok" is required: a refusal ("err") or a truncated reply must let note() fall back instead of
     // silently dropping the line.
-    if (len <= 0 || !send_all(g_companion_socket, req, (size_t)len) ||
+    if (len <= 0 || size_t(len) >= sizeof(req) || !send_all(g_companion_socket, req, (size_t)len) ||
         !reply_is(g_companion_socket, "ok")) {
-        close(g_companion_socket);
-        g_companion_socket = -1;
-        g_companion_fails++;
+        companion_failed();
         return false;
     }
     return true;
@@ -299,11 +305,16 @@ static void note(const char *fmt, ...) {
 // The marker records "the Zygisk loader ran in this boot"; the request itself arrives once per app
 // instance, so a second call is not an error (O_EXCL keeps the file content at "active").
 static void mark_loader_active(void) {
+    static std::atomic_flag marked = ATOMIC_FLAG_INIT;
+    if (marked.test_and_set(std::memory_order_acq_rel)) return;
     int fd = open(kLoaderMarker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd >= 0) {
         static constexpr char kActive[] = "active\n";
-        (void)write_all(fd, kActive, sizeof(kActive) - 1);
+        bool ok = write_all(fd, kActive, sizeof(kActive) - 1);
         close(fd);
+        if (!ok) { unlink(kLoaderMarker); marked.clear(std::memory_order_release); }
+    } else if (errno != EEXIST) {
+        marked.clear(std::memory_order_release);
     }
 }
 
@@ -332,38 +343,144 @@ static std::string package_of(const std::string &process) {
     return at == std::string::npos ? process : process.substr(0, at);
 }
 
-// Minimal allowlist check: look for "\"pkg\"" inside the packages array region.
-// Fail-loud: missing/unreadable file → no inject (empty allowlist).
+// Small bounded JSON reader. Authorization comes ONLY from exact string elements
+// of the root packages array, after the ENTIRE document has validated. Nested
+// policies, quoted JSON text, duplicate packages keys and partial files cannot
+// accidentally turn into scope. Depth is bounded independently of the file cap.
+class ScopeJson {
+    const char *p, *end;
+    void ws() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; }
+    bool take(char c) { ws(); if (p == end || *p != c) return false; ++p; return true; }
+    bool hex4(unsigned &cp) {
+        cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (p == end) return false;
+            unsigned char c = *p++;
+            unsigned h = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
+            if (h == 16) return false;
+            cp = (cp << 4) | h;
+        }
+        return true;
+    }
+    bool string(std::string &out) {
+        if (!take('"')) return false;
+        out.clear();
+        while (p < end) {
+            unsigned c = static_cast<unsigned char>(*p++);
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') {
+                out += char(c);
+                if (c < 0x80) continue;
+                unsigned cp = c & 0x3f, count = 0, min = 0;
+                if (c >= 0xc2 && c <= 0xdf) { cp = c & 0x1f; count = 1; min = 0x80; }
+                else if (c >= 0xe0 && c <= 0xef) { cp = c & 0x0f; count = 2; min = 0x800; }
+                else if (c >= 0xf0 && c <= 0xf4) { cp = c & 7; count = 3; min = 0x10000; }
+                else return false;
+                while (count--) {
+                    if (p == end) return false;
+                    unsigned b = static_cast<unsigned char>(*p++);
+                    if ((b & 0xc0) != 0x80) return false;
+                    cp = (cp << 6) | (b & 0x3f); out += char(b);
+                }
+                if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+                continue;
+            }
+            if (p == end) return false;
+            switch (*p++) {
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case 'u': {
+                    unsigned cp, low;
+                    if (!hex4(cp)) return false;
+                    if (cp >= 0xd800 && cp <= 0xdbff) {
+                        if (end - p < 2 || p[0] != '\\' || p[1] != 'u') return false;
+                        p += 2;
+                        if (!hex4(low) || low < 0xdc00 || low > 0xdfff) return false;
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                    } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
+                    if (cp >= 0x10000) out += char(0xf0 | (cp >> 18));
+                    if (cp >= 0x800) out += char((cp >= 0x10000 ? 0x80 : 0xe0) | ((cp >> 12) & 0x3f));
+                    if (cp >= 0x80) out += char((cp >= 0x800 ? 0x80 : 0xc0) | ((cp >> 6) & 0x3f));
+                    out += char((cp >= 0x80 ? 0x80 : 0) | (cp & (cp >= 0x80 ? 0x3f : 0x7f)));
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+    bool value(unsigned depth) {
+        ws(); if (p == end || depth > 32) return false;
+        if (*p == '"') { std::string s; return string(s); }
+        if (*p == '{') {
+            ++p; if (take('}')) return true;
+            do { std::string key; if (!string(key) || !take(':') || !value(depth + 1)) return false; } while (take(','));
+            return take('}');
+        }
+        if (*p == '[') {
+            ++p; if (take(']')) return true;
+            do { if (!value(depth + 1)) return false; } while (take(','));
+            return take(']');
+        }
+        for (const char *literal : {"true", "false", "null"}) {
+            size_t n = strlen(literal);
+            if (size_t(end - p) >= n && !memcmp(p, literal, n)) { p += n; return true; }
+        }
+        if (*p == '-') ++p;
+        if (p == end) return false;
+        if (*p == '0') ++p;
+        else { if (*p < '1' || *p > '9') return false; do { ++p; } while (p < end && *p >= '0' && *p <= '9'); }
+        if (p < end && *p == '.') { ++p; const char *begin = p; while (p < end && *p >= '0' && *p <= '9') ++p; if (p == begin) return false; }
+        if (p < end && (*p == 'e' || *p == 'E')) { ++p; if (p < end && (*p == '+' || *p == '-')) ++p; const char *begin = p; while (p < end && *p >= '0' && *p <= '9') ++p; if (p == begin) return false; }
+        return true;
+    }
+public:
+    ScopeJson(const char *data, size_t size) : p(data), end(data + size) {}
+    bool contains(const char *pkg) {
+        if (!pkg || !*pkg || !take('{')) return false;
+        bool found = false, packages_seen = false;
+        if (!take('}')) {
+            do {
+                std::string key;
+                if (!string(key) || !take(':')) return false;
+                if (key == "packages") {
+                    if (packages_seen || !take('[')) return false;
+                    packages_seen = true;
+                    if (!take(']')) {
+                        do { std::string item; if (!string(item)) return false; if (item == pkg) found = true; } while (take(','));
+                        if (!take(']')) return false;
+                    }
+                } else if (!value(1)) return false;
+            } while (take(','));
+            if (!take('}')) return false;
+        }
+        ws(); return p == end && packages_seen && found;
+    }
+};
+
+// Missing, oversized, unreadable or invalid scope always means no injection.
 static bool package_in_scope(const char *pkg) {
     int fd = open(kScopePath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char buf[65536];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    buf[n] = '\0';
-
-    // Prefer the packages array if present; otherwise scan whole file.
-    const char *scan = buf;
-    const char *arr = strstr(buf, "\"packages\"");
-    if (arr) {
-        const char *lb = strchr(arr, '[');
-        const char *rb = lb ? strchr(lb, ']') : nullptr;
-        if (lb && rb && rb > lb) {
-            // Temporarily truncate for the search window (buf is mutable).
-            char save = *rb;
-            *const_cast<char *>(rb) = '\0';
-            scan = lb;
-            char needle[512];
-            snprintf(needle, sizeof(needle), "\"%s\"", pkg);
-            bool hit = strstr(scan, needle) != nullptr;
-            *const_cast<char *>(rb) = save;
-            return hit;
-        }
+    size_t n = 0;
+    while (n < sizeof(buf)) {
+        ssize_t got = read(fd, buf + n, sizeof(buf) - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return false; }
+        if (!got) break;
+        n += size_t(got);
     }
-    char needle[512];
-    snprintf(needle, sizeof(needle), "\"%s\"", pkg);
-    return strstr(buf, needle) != nullptr;
+    close(fd);
+    if (!n || n >= sizeof(buf)) return false;
+    return ScopeJson(buf, n).contains(pkg);
 }
 
 // One family flag out of a policy slice: "d":true / "d": false → 1 / 0; anything else keeps the
@@ -475,7 +592,37 @@ static bool policy_flags_for(const char *pkg, char *out, size_t cap) {
     return true;
 }
 
-static int open_agent_fd(zygisk::Api *api, std::string *where, int *qbdi_out) {
+struct FdIdentity {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool valid = false;
+};
+
+static bool capture_fd_identity(int fd, FdIdentity *out) {
+    if (!out) return false;
+    *out = {};
+    if (fd < 0) return false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+    out->valid = true;
+    return true;
+}
+
+static bool verify_fd_identity(int fd, const FdIdentity &expected) {
+    if (fd < 0 || !expected.valid) return false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    return st.st_dev == expected.dev && st.st_ino == expected.ino;
+}
+
+static int open_agent_fd(zygisk::Api *api, std::string *where, FdIdentity *agent_id_out,
+                         int *qbdi_out, FdIdentity *qbdi_id_out) {
+    if (agent_id_out) *agent_id_out = {};
+    if (qbdi_out) *qbdi_out = -1;
+    if (qbdi_id_out) *qbdi_id_out = {};
+    if (!api) return -1;
     // Open the agent while we are still in the pre-specialize window. Calling
     // getModuleDir() from postAppSpecialize deadlocks on Zygisk Next, so keep
     // the daemon interaction here and pass only the plain fd to the linker.
@@ -486,6 +633,21 @@ static int open_agent_fd(zygisk::Api *api, std::string *where, int *qbdi_out) {
     }
     int fd = openat(dirfd, kAgentName, O_RDONLY | O_CLOEXEC);
     int saved_errno = errno;
+    if (fd < 0) {
+        close(dirfd);
+        LOGE("openat(module dir, %s) failed: %s", kAgentName, strerror(saved_errno));
+        return -1;  // do not open an optional tracer after the required payload failed
+    }
+    if (!capture_fd_identity(fd, agent_id_out)) {
+        LOGE("fstat(agent fd=%d) failed: %s", fd, strerror(errno));
+        close(fd); close(dirfd); return -1;
+    }
+    if (!api->exemptFd(fd)) {
+        // Zygisk Next and Magisk USAP (nativeSpecializeAppProcess) legitimately return false
+        // when no fork-path FD cleanup list is active. Verify (st_dev, st_ino) in postAppSpecialize
+        // instead of failing closed here.
+        note("exemptFd(agent fd=%d) returned false (Zygisk Next / USAP); will verify inode in postAppSpecialize", fd);
+    }
     // The optional tracer is opened in the same window for the same reason: /data/adb is not
     // readable from the app domain, and an inherited fd is the only way to hand a real target a
     // library it can load. Failure is not fatal - the agent just keeps QBDI off for this process.
@@ -493,15 +655,21 @@ static int open_agent_fd(zygisk::Api *api, std::string *where, int *qbdi_out) {
         *qbdi_out = -1;
         int qfd = openat(dirfd, kQbdiName, O_RDONLY | O_CLOEXEC);
         int qerr = errno;
-        if (qfd >= 0) *qbdi_out = qfd;
+        if (qfd >= 0) {
+            if (!capture_fd_identity(qfd, qbdi_id_out)) {
+                LOGE("fstat(QBDI fd=%d) failed; QBDI stays off", qfd);
+                close(qfd);
+            } else {
+                if (!api->exemptFd(qfd)) {
+                    note("exemptFd(QBDI fd=%d) returned false (Zygisk Next / USAP); will verify inode in postAppSpecialize", qfd);
+                }
+                *qbdi_out = qfd;
+            }
+        }
         else note("openat(module dir, %s) failed: %s - QBDI stays off for this process",
                   kQbdiName, strerror(qerr));
     }
     close(dirfd);
-    if (fd < 0) {
-        LOGE("openat(module dir, %s) failed: %s", kAgentName, strerror(saved_errno));
-        return -1;
-    }
     if (where) *where = "module-dir fd";
     return fd;
 }
@@ -600,6 +768,8 @@ public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         this->api = api;
         this->env = env;
+        JavaVM *vm = nullptr;
+        if (env && env->GetJavaVM(&vm) == JNI_OK) java_vm = vm;
         g_api_for_log = api;
         // The companion is not needed after postAppSpecialize; ask Zygisk Next
         // to dlclose it so /data/adb/modules/adh/zygisk/*.so does not linger in
@@ -614,17 +784,6 @@ public:
         should_inject = false;
         agent_path.clear();
         early_packet.clear();
-        if (!marker_requested) {
-            marker_requested = true;
-            int client = connect_companion();
-            if (client >= 0) {
-                if (!send_all(client, "mark\n", 5) || !reply_is(client, "ok"))
-                    LOGE("loader marker request was not acknowledged");
-                close(client);
-            } else {
-                LOGE("companion unavailable; loader marker not written this boot");
-            }
-        }
         if (!g_debug_pkg[0]) {
             g_debug_verbose = (access(ADH_STATE_DIR "/zygisk_debug", F_OK) == 0);
         }
@@ -651,19 +810,18 @@ public:
 
         int scope_answer = -1;   // -1 unknown, 0 no, 1 yes
         for (int i = 0; i < n_keys; i++) {
-            int sock = connect_companion();
+            int sock = companion_socket();
             if (sock < 0) continue;
             char req[320];
             int len = snprintf(req, sizeof(req), "scope %s\n", keys[i].c_str());
             char reply[8] = {0};
-            if (len > 0 && send_all(sock, req, (size_t)len) &&
+            if (len > 0 && size_t(len) < sizeof(req) && send_all(sock, req, (size_t)len) &&
                 read_reply_line(sock, reply, sizeof(reply))) {
-                if (reply[0] == '1') { scope_answer = 1; close(sock); break; }
+                if (strcmp(reply, "1") == 0) { scope_answer = 1; break; }
                 // A "no" for the narrow key is not final: the package may still be listed.
-                if (reply[0] == '0') scope_answer = 0;
+                if (strcmp(reply, "0") == 0) scope_answer = 0;
                 else note("companion refused scope query pkg=%s reply=%s", keys[i].c_str(), reply);
-            }
-            close(sock);
+            } else companion_failed();
         }
         if (scope_answer < 0) {
             // Fallbacks, in order: the direct read (works when the instance is root) and nothing.
@@ -691,19 +849,20 @@ public:
         // only side that can see it. No flag = no fd = no library, no mapping, no cost.
         qbdi_enabled = false;
         {
-            int qsock = connect_companion();
+            int qsock = companion_socket();
             if (qsock >= 0) {
                 char reply[8] = {0};
                 if (send_all(qsock, "qbdi\n", 5) && read_reply_line(qsock, reply, sizeof(reply))) {
-                    qbdi_enabled = (reply[0] == '1');
-                }
-                close(qsock);
+                    qbdi_enabled = (strcmp(reply, "1") == 0);
+                } else companion_failed();
             }
         }
         if (qbdi_enabled) note("qbdi delivery enabled pkg=%s", package.c_str());
 
         should_inject = true;
-        int src_fd = open_agent_fd(api, &agent_path, qbdi_enabled ? &qbdi_fd : nullptr);
+        int src_fd = open_agent_fd(api, &agent_path, &agent_fd_id,
+                                   qbdi_enabled ? &qbdi_fd : nullptr,
+                                   qbdi_enabled ? &qbdi_fd_id : nullptr);
         if (src_fd < 0) {
             should_inject = false;
             return;
@@ -713,7 +872,10 @@ public:
         // (zygote) domain and the app-domain linker cannot even stat /proc/self/fd/N for it
         // ("unable to stat file for the library ... Permission denied", measured on the device).
         agent_fd = src_fd;
-        {int sock=connect_companion();if(sock>=0){timeval timeout{0,350000};setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));char req[512];int n=snprintf(req,sizeof(req),"early %s %d\n",pkg_name.c_str(),int(args->uid));if(n>0&&size_t(n)<sizeof(req)&&send_all(sock,req,size_t(n)))early_packet=read_early_packet(sock);close(sock);}}
+        // Last request on this socket: a failed binary response must not be
+        // mistaken for a later log acknowledgement. The wrapper closes it.
+        {int sock=companion_socket();if(sock>=0){timeval timeout{0,350000};setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));char req[512];int n=snprintf(req,sizeof(req),"early %s %d\n",pkg_name.c_str(),int(args->uid));if(n>0&&size_t(n)<sizeof(req)&&send_all(sock,req,size_t(n)))early_packet=read_early_packet(sock);else companion_failed();}}
+        release_companion_relay();
         agent_path += " (module-dir fd, copied into a memfd after specialization)";
         note("will inject pkg=%s via %s (fd=%d)", package.c_str(), agent_path.c_str(), agent_fd);
     }
@@ -731,6 +893,20 @@ public:
         release_companion_relay();
         (void)args;
         if (!should_inject || agent_path.empty() || agent_fd < 0) return;
+
+        if (!verify_fd_identity(agent_fd, agent_fd_id)) {
+            LOGE("agent fd=%d identity mismatch/closed in postAppSpecialize; refusing injection", agent_fd);
+            agent_fd = -1;
+            if (qbdi_fd >= 0) {
+                if (verify_fd_identity(qbdi_fd, qbdi_fd_id)) close(qbdi_fd);
+                qbdi_fd = -1;
+            }
+            return;
+        }
+        if (qbdi_fd >= 0 && !verify_fd_identity(qbdi_fd, qbdi_fd_id)) {
+            LOGE("QBDI fd=%d identity mismatch/closed in postAppSpecialize; QBDI stays off", qbdi_fd);
+            qbdi_fd = -1;
+        }
 
         // Now that we run with the app's own uid/domain, a memfd created here is loadable by the
         // linker. Copy the already-open source fd (opened pre-specialize, as required) into it.
@@ -752,6 +928,7 @@ public:
         agent_fd = -1;
         if (!handle) {
             note("dlopen failed pkg=%s via %s", package_name.c_str(), agent_path.c_str());
+            if (qbdi_fd >= 0) { close(qbdi_fd); qbdi_fd = -1; }
             return;
         }
         note("agent loaded pkg=%s via %s", package_name.c_str(), agent_path.c_str());
@@ -775,8 +952,15 @@ public:
             else LOGE("early-plan/1 unsupported by loaded agent; cache not applied");
         }
         early_packet.clear();
-        // Hand the tracer over before start() so the very first qbdi_trace already has it. The agent
-        // owns the fd from here on (it re-reads it on every trace), so the companion must not close it.
+        using start_fn = void (*)();
+        auto start = reinterpret_cast<start_fn>(dlsym(handle, "adh_agent_start"));
+        if (!start) {
+            LOGE("dlsym(adh_agent_start) failed: %s", dlerror());
+            if (qbdi_fd >= 0) { close(qbdi_fd); qbdi_fd = -1; }
+            return;
+        }
+        // Hand the tracer over only after start was resolved. The agent owns
+        // the fd from here on, so the companion must not close it.
         if (qbdi_fd >= 0) {
             using set_qbdi_fn = void (*)(int);
             auto set_qbdi = reinterpret_cast<set_qbdi_fn>(dlsym(handle, "adh_agent_set_qbdi_fd"));
@@ -789,12 +973,10 @@ public:
                 LOGE("adh_agent_set_qbdi_fd not found; QBDI stays off for this process");
             }
         }
-        using start_fn = void (*)();
-        auto start = reinterpret_cast<start_fn>(dlsym(handle, "adh_agent_start"));
-        if (!start) {
-            LOGE("dlsym(adh_agent_start) failed: %s", dlerror());
-            return;
-        }
+        using set_vm_fn = void (*)(void *);  // exported agent entry accepts void *
+        auto set_vm = reinterpret_cast<set_vm_fn>(dlsym(handle, "adh_agent_set_vm"));
+        if (set_vm && java_vm) set_vm(java_vm);
+        else LOGE("adh_agent_set_vm handover unavailable (symbol=%d vm=%d)", set_vm != nullptr, java_vm != nullptr);
         start();
         LOGI("ADH agent start called");
     }
@@ -802,10 +984,12 @@ public:
 private:
     zygisk::Api *api = nullptr;
     JNIEnv *env = nullptr;
+    JavaVM *java_vm = nullptr;
     bool should_inject = false;
-    bool marker_requested = false;
     int agent_fd = -1;
+    FdIdentity agent_fd_id{};
     int qbdi_fd = -1;
+    FdIdentity qbdi_fd_id{};
     bool qbdi_enabled = false;
     std::string agent_path;
     std::string package_name;
@@ -854,6 +1038,7 @@ static void companion_serve(int client) {
             continue;
         }
         if (strncmp(req, "scope ", 6) == 0) {
+            mark_loader_active();
             const char *pkg = req + 6;
             char reply[4] = "0\n";
             if (package_in_scope(pkg)) reply[0] = '1';

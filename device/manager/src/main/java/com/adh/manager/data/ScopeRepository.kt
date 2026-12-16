@@ -20,6 +20,10 @@ data class ModuleStatus(
  */
 interface ScopeRepository {
     fun load(): ScopeConfig
+    /** Pin the observed CAS baseline before a UI edit; refreshes must not rebase it. */
+    fun beginEdit() {}
+    fun finishEdit() {}
+    fun discardDraft() {}
     /** Current Manager edits packages only, never a full legacy policy replacement. */
     fun savePackages(packages: Set<String>): Result<Unit>
     fun listApplications(): List<InstalledApp>

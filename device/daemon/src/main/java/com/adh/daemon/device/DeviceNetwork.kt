@@ -17,7 +17,7 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
     private class Listener(val socket: SSLServerSocket, val clients: java.util.concurrent.ConcurrentHashMap<SSLSocket, Boolean>)
     @Volatile private var listener: Listener? = null
     private var startupError: String? = null
-    private val workers = ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4))
+    private val workers = deviceSessionWorkers()
     val methods = setOf("lan.status", "lan.configure")
     init {
         operations.network = this

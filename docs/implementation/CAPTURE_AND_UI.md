@@ -54,3 +54,19 @@ Agent 负责有界执行/读取，Device 负责认证路由与传输；不要把
 Native Hook / Trace / JNI / DEX：先看 [Agent MAP](../../agent/src/MAP.md)，再看 [Host MAP](../../daemon/src/MAP.md)。
 权限、控制与 unknown：先读 [状态链](STATE_AND_OPERATIONS.md)，不要在调用方另写一套执行器。
 验证选择与部署：[开发流程](DEVELOPMENT.md)。
+
+### Native/Java fixture boundaries (2026-12-11)
+
+`capture_methods.test.ts` covers unique-slot preparation, immutable resident TLS forwarding,
+exact-prior restoration, ambiguous-slot rejection and stale-expected-value rejection. Seed an
+exact-prior fixture **before its first publication**; retargeting a warmed TLS wrapper is
+intentionally refused. Multi-prior ownership-ledger tests remain separate from TLS ABI retargeting.
+
+`runtime_capture_authorization_native.test.ts` and `runtime_java_publication_native.test.ts`
+retain expiry, owner/generation change, cached-wrapper and in-flight publication rejection.
+TLS now copies target bytes safely before reaching the publication lock: the publication-race
+fixture uses readable bytes to reach that barrier, while denied-wrapper tests still use poisoned
+inputs and require no sampling. The Java adapter supplies the new install mutex; it does not
+replace production policy or permit checks. `runtime_capture_wire_native.test.ts` retains strict
+parsing, CAS, original-byte intent fingerprints and deduplication checks. These are local native/JVM
+fixtures, not phone deployment or real ART backend acceptance.

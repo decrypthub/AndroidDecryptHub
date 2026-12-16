@@ -130,3 +130,14 @@ test('a record whose payload cannot be rendered is counted as skipped', () => {
   assert.equal(r.skipped, 1);
   assert.equal(r.correlations[0].plaintext, '');
 });
+
+test('indexed join preserves exact counts and input-order capped previews on shuffled windows',()=>{
+ const rows=Array.from({length:500},(_,i)=>rec(i%2?'SSL_write':'EVP_DigestUpdate',i%7,(i*7919)%1000,String(i)));
+ const expected=rows.filter(r=>r.func.startsWith('EVP_')).flatMap(cr=>rows.filter(nw=>nw.func.startsWith('SSL_')&&cr.tid===nw.tid&&Math.abs(cr.tsNs-nw.tsNs)<=51).map(nw=>[cr,nw]));
+ const r=correlateFlow(rows,{windowNs:51,maxPairs:7});assert.equal(r.totalPairs,expected.length);assert.equal(r.correlations.length,7);assert.deepEqual(r.correlations.map(c=>[c.plaintext,c.request]),expected.slice(0,7).map(([a,b])=>[asciiOf(a.hex),asciiOf(b.hex)]));
+});
+
+test('dense 100-million-pair windows count without materializing the cross product or uncapped previews',()=>{
+ const rows=Array.from({length:10000},(_,i)=>rec('EVP_DigestUpdate',1,i,'p')).concat(Array.from({length:10000},(_,i)=>rec('SSL_write',1,i,'r')));
+ const r=correlateFlow(rows,{windowNs:20000,maxPairs:3});assert.equal(r.totalPairs,100000000);assert.equal(r.correlations.length,3);
+});

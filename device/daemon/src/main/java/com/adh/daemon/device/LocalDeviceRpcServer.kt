@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit
 internal class LocalDeviceRpcServer(private val operations: DeviceOperations,socketName:String=DeviceRpc.SOCKET_NAME,private val onError:(Exception)->Unit={}) : AutoCloseable {
     private val socket = LocalServerSocket(socketName)
     private val clients = java.util.concurrent.ConcurrentHashMap.newKeySet<LocalSocket>()
-    private val workers = ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4))
+    private val workers = deviceSessionWorkers()
     private val accept = Thread({
         while (!Thread.currentThread().isInterrupted) {
             val client = try { socket.accept() } catch (_: Exception) { break }
@@ -25,7 +25,7 @@ internal class LocalDeviceRpcServer(private val operations: DeviceOperations,soc
             if (peer == null) { onError(IllegalStateException("local RPC kernel peer identity denied"));client.close(); continue }
             clients.add(client)
             try { workers.execute {
-                try { client.soTimeout = 30_000; client.use { DeviceRpcSession(operations, peer).serve(it.inputStream, it.outputStream) } }
+                try { client.soTimeout = 5000; client.use { DeviceRpcSession(operations, peer).serve(it.inputStream, it.outputStream, connected = { client.soTimeout = 30_000 }) } }
                 catch (error: Exception) { onError(error) /* close incomplete/authenticated streams; never replay */ }
                 finally { clients.remove(client); runCatching { client.close() } }
             } } catch (_: java.util.concurrent.RejectedExecutionException) { clients.remove(client); client.close() }

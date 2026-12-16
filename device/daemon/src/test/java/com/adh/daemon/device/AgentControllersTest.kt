@@ -10,6 +10,31 @@ import java.nio.file.Files
 
 /** Production Device broker tests. The Agent peer is synthetic; C arbitration is a separate gate. */
 class AgentControllersTest {
+    @Test fun fullActiveTableIsBoundedButExpiredHandlesAreReclaimed() {
+        var clock = 0L
+        val broker = AgentControllers(call = { _, _, _, _, _ ->
+            JSONObject().put("ok", true).put("controller", JSONObject().put("controllerId", "fixture").put("epoch", "1").put("controllerVersion", "1").put("leaseToken", "f".repeat(64)))
+        }, now = { clock })
+        fun params(index: Int) = JSONObject().put("target", JSONObject().put("deviceId", "device").put("bootId", "boot").put("package", "com.fixture.app").put("process", "com.fixture.app:$index").put("uid", 10101))
+            .put("leaseMs", 60000).put("expectedControllerVersion", "0")
+        repeat(128) { broker.prepare("agent.controller.claim", params(it), TEST_OPERATOR, "claim-$it").dispatch() }
+        assertEquals("CONTROLLER_LIMIT", (runCatching { broker.prepare("agent.controller.claim", params(128), TEST_OPERATOR, "full") }.exceptionOrNull() as DeviceFault).code)
+        clock = 60_000_000_001L
+        assertTrue(broker.prepare("agent.controller.claim", params(128), TEST_OPERATOR, "after-expiry").dispatch().getBoolean("ok"))
+    }
+    @Test fun moreThan128RecoveryGenerationsRetireOldHandlesWithoutDeletingEvidence() {
+        val f = Fixture(); val (target, first) = f.claim()
+        var last = first
+        repeat(140) { n ->
+            f.controllerEpoch = (n + 2).toString()
+            val receipt = f.write("agent.controller.recover", f.recover(target), "recover-$n", TEST_OPERATOR)
+            assertEquals("succeeded", receipt.getString("state"))
+            last = receipt.getJSONObject("result").getJSONObject("response").getJSONObject("controller").getString("handle")
+        }
+        f.fault("CONTROLLER_HANDLE_INVALID") { f.operations.read("agent.request.controlledRead", f.request(target, first, "capture_policy"), principal = f.principal) }
+        assertEquals(141, f.ledger().getJSONObject("operations").length())
+        f.operations.read("agent.request.controlledRead", f.request(target, last, "capture_policy"), principal = TEST_OPERATOR)
+    }
     private class Fixture {
         val dir = Files.createTempDirectory("adh-controller-broker-").toFile()
         val files = DeviceFiles(dir)
@@ -22,8 +47,10 @@ class AgentControllersTest {
         val scopes = ScopeDocuments(File(dir, "scope.json"), files)
         val calls = mutableListOf<JSONObject>()
         var lostAck = false
+        var controllerEpoch = "1"
         var resourceVersion: Any? = "7"
         var afterStatus: () -> Unit = {}
+        var beforeDispatch: () -> Unit = {}
         val service: AgentCapabilities
         init {
             File(p, "cmdline").writeText("com.adh.fixture\u0000")
@@ -42,7 +69,7 @@ class AgentControllersTest {
                         val reply = JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", op).put("ok", true)
                         when (op) {
                             "controller_acquire", "controller_recover", "controller_renew", "controller_revoke", "controller_status" -> {
-                                val controller = JSONObject().put("controllerId", "controller-one").put("epoch", "1").put("controllerVersion", "1").put("state", "active")
+                                val controller = JSONObject().put("controllerId", "controller-one").put("epoch", controllerEpoch).put("controllerVersion", "1").put("state", "active")
                                 if (resourceVersion != null) controller.put("resourceVersion", resourceVersion)
                                 if (op == "controller_recover" && command.optString("expectedResourceVersion") != resourceVersion) return reply.put("ok", false).put("error", "STALE_RESOURCE_VERSION")
                                 if (op in setOf("controller_acquire", "controller_recover")) controller.put("leaseToken", token)
@@ -50,6 +77,7 @@ class AgentControllersTest {
                                 if (op == "controller_status") afterStatus()
                             }
                             "controller_dispatch" -> {
+                                beforeDispatch()
                                 assertEquals(token, command.getString("leaseToken"))
                                 if (command.has("operationId")) {
                                     if (lostAck) throw java.net.SocketTimeoutException("synthetic ACK loss")
@@ -90,6 +118,21 @@ class AgentControllersTest {
         val sent = f.calls.last(); assertEquals("1", sent.getString("operationSeq"))
         assertEquals(DeviceRpc.sha256(sent.getJSONObject("command").toString().toByteArray(Charsets.UTF_8)), sent.getString("intentFingerprint"))
         assertTrue(f.ledger().getJSONObject("operations").getJSONObject("effect").getJSONObject("runtime").has("epoch"))
+    }
+    @Test fun leaseRenewalDoesNotWaitForASlowEffectOrBlockUnrelatedReads() {
+        val f = Fixture(); val (target, handle) = f.claim()
+        val started = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+        f.beforeDispatch = { started.countDown(); check(release.await(3, java.util.concurrent.TimeUnit.SECONDS)) }
+        var effect: JSONObject? = null
+        val thread = Thread { effect = f.write("agent.request.write", f.request(target, handle, "write"), "slow-effect") }.apply { start() }
+        try {
+            assertTrue(started.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            val start = System.nanoTime()
+            val receipt = f.write("agent.controller.renew", JSONObject().put("target", target).put("handle", handle).put("leaseMs", 60000).put("expectedRenewalVersion", "0"), "renew-during-effect")
+            assertEquals("succeeded", receipt.getString("state")); f.operations.read("scope.get")
+            assertTrue(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start) < 500)
+        } finally { release.countDown(); thread.join(2000) }
+        assertEquals("succeeded", effect!!.getString("state"))
     }
 
     @Test fun controlledPurePollingNeverConsumesEffectLedgerAndDisguisedWriteIsRejectedByRuntime() {

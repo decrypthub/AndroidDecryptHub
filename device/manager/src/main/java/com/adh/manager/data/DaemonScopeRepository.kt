@@ -34,21 +34,39 @@ class DaemonScopeRepository(
     private val clientProvider: (Long) -> DaemonClient? = DaemonBinderProvider::awaitClient,
 ) : ScopeRepository {
     private var observed:org.json.JSONObject?=null
+    private val scopeLock = Any()
+    private var editing = false
+    private var scopeEpoch = 0L
+    override fun beginEdit() { synchronized(scopeLock) { editing = true; scopeEpoch++ } }
+    override fun finishEdit() { synchronized(scopeLock) { editing = false; scopeEpoch++ } }
+    override fun discardDraft() { synchronized(scopeLock) { editing = false; observed = null; scopeEpoch++ } }
+    private fun validated(snapshot: org.json.JSONObject): org.json.JSONObject {
+        check(snapshot.opt("scopeRevision") is String && Regex("[a-f0-9]{64}").matches(snapshot.getString("scopeRevision"))) { "invalid scopeRevision; baseline unchanged" }
+        val state = snapshot.opt("stateRevision")
+        check((state is Long || state is Int) && (state as Number).toLong() >= 0) { "invalid stateRevision; baseline unchanged" }
+        return snapshot
+    }
     override fun load(): ScopeConfig {
-        val snapshot = org.json.JSONObject(requireClient().scopeSnapshotJson)
-        observed = snapshot
-        return ScopeJson.decode(snapshot.getJSONObject("document").toString())
+        val epoch = synchronized(scopeLock) { scopeEpoch }
+        val snapshot = validated(org.json.JSONObject(requireClient().scopeSnapshotJson))
+        val config = ScopeJson.decode(snapshot.getJSONObject("document").toString())
+        synchronized(scopeLock) { if (!editing && epoch == scopeEpoch) observed = snapshot }
+        return config
     }
 
     override fun savePackages(packages: Set<String>): Result<Unit> = runCatching {
         val client = requireClient()
-        val snapshot = checkNotNull(observed) { "load scope before editing" }
+        val snapshot = synchronized(scopeLock) {
+            val baseline = checkNotNull(observed) { "load scope before editing" }
+            editing = true; scopeEpoch++; baseline
+        }
         val reply = org.json.JSONObject(client.patchScopePackages(
             org.json.JSONArray(packages.sorted()).toString(),
             snapshot.getString("scopeRevision"), snapshot.getLong("stateRevision"),
         ))
         check(reply.getString("state") == "succeeded") { "scope changed or write unconfirmed; reload before editing" }
-        observed = reply.getJSONObject("result").put("stateRevision", reply.getLong("stateRevision"))
+        val next = validated(reply.getJSONObject("result").put("stateRevision", reply.getLong("stateRevision")))
+        synchronized(scopeLock) { observed = next; scopeEpoch++ }
     }
 
     override fun connectionState(): String? {

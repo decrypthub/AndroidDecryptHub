@@ -1,11 +1,13 @@
 /* Vendored from Magisk Zygisk module sample (topjohnwu/zygisk-module-sample).
- * Public Zygisk API header — modules are expected to ship a copy. */
+ * Public Zygisk API header — modules are expected to ship a copy.
+ * v4 ABI: zygisk-module-sample commit 7bb941ac8edfcffd1d23761e401c45ca95409dc1. */
 #pragma once
 
 #include <jni.h>
 #include <unistd.h>
 #include <vector>
 #include <cstdint>
+#include <sys/types.h>
 
 #define ZYGISK_API_VERSION 4
 
@@ -22,7 +24,6 @@ public:
     virtual void postAppSpecialize([[maybe_unused]] const AppSpecializeArgs *args) {}
     virtual void preServerSpecialize([[maybe_unused]] ServerSpecializeArgs *args) {}
     virtual void postServerSpecialize([[maybe_unused]] const ServerSpecializeArgs *args) {}
-    virtual ~ModuleBase() = default;
 };
 
 struct AppSpecializeArgs {
@@ -44,7 +45,6 @@ struct AppSpecializeArgs {
     jobjectArray *const whitelisted_data_info_list;
     jboolean *const mount_data_dirs;
     jboolean *const mount_storage_dirs;
-    jboolean *const mount_sysprops;
 
     AppSpecializeArgs() = delete;
 };
@@ -79,8 +79,8 @@ struct Api {
     uint32_t getFlags();
     int connectCompanion();
     int getModuleDir();
-    bool pltHookRegister(const char *regex, const char *symbol, void *newFunc, void **oldFunc);
-    bool pltHookExclude(const char *regex, const char *symbol);
+    void pltHookRegister(dev_t dev, ino_t inode, const char *symbol, void *newFunc, void **oldFunc);
+    bool exemptFd(int fd);
     bool pltHookCommit();
     void hookJniNativeMethods(JNIEnv *env, const char *className, JNINativeMethod *methods, int numMethods);
 
@@ -121,8 +121,8 @@ struct api_table {
     bool (*registerModule)(api_table *, module_abi *);
 
     void (*hookJniNativeMethods)(JNIEnv *, const char *, JNINativeMethod *, int);
-    void (*pltHookRegister)(const char *, const char *, void *, void **);
-    void (*pltHookExclude)(const char *, const char *);
+    void (*pltHookRegister)(dev_t, ino_t, const char *, void *, void **);
+    bool (*exemptFd)(int);
     bool (*pltHookCommit)();
     int (*connectCompanion)(void *);
     void (*setOption)(void *, Api::Option);
@@ -158,15 +158,11 @@ inline int Api::getModuleDir() {
 inline uint32_t Api::getFlags() {
     return (impl && impl->getFlags) ? impl->getFlags(impl->this_) : 0;
 }
-inline bool Api::pltHookRegister(const char *regex, const char *symbol, void *newFunc, void **oldFunc) {
-    if (!impl || !impl->pltHookRegister) return false;
-    impl->pltHookRegister(regex, symbol, newFunc, oldFunc);
-    return true;
+inline void Api::pltHookRegister(dev_t dev, ino_t inode, const char *symbol, void *newFunc, void **oldFunc) {
+    if (impl && impl->pltHookRegister) impl->pltHookRegister(dev, inode, symbol, newFunc, oldFunc);
 }
-inline bool Api::pltHookExclude(const char *regex, const char *symbol) {
-    if (!impl || !impl->pltHookExclude) return false;
-    impl->pltHookExclude(regex, symbol);
-    return true;
+inline bool Api::exemptFd(int fd) {
+    return impl && impl->exemptFd && impl->exemptFd(fd);
 }
 inline bool Api::pltHookCommit() {
     return (impl && impl->pltHookCommit) ? impl->pltHookCommit() : false;

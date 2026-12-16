@@ -1,5 +1,53 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-12 — External safe receipt / sandbox candidate (not deployed)
+
+- An external candidate separates full live Device write results from 32 KiB journal
+  summaries, retaining bounded target identity/CAS metadata in durable history.
+  Complete live envelopes remain capped at 1 MiB; oversize completion is never replayed.
+  Host decoding preserves direct/nested Agent business error messages and identity fences.
+- The synthetic JNI fixture commits only copied critical storage; direct pins get one
+  final release. Android FF storage uses one anonymous 65,536-byte mmap instead of .bss.
+  Deterministic host regression checks are local evidence, not hooked ART/AOSP acceptance.
+- No repository source or phone was changed by this candidate transaction. Loader
+  injection changes, production bundle/deployment/reboot and all live acceptance checks
+  are NOT RUN; do not represent this as final dedicated-device acceptance or a Release.
+- Observed offline results: Host 1,030 passed / 0 failed / 0 skipped; Device JVM
+  165 passed / 0 failed / 2 skipped (missing candidate release-Agent artifact and a
+  platform symlink assumption). Docs 19/19, Host typecheck, HotSpot CheckJNI,
+  synthetic critical-depth/FF checks and both Android fixture compilations passed.
+  An offline public gateway fixture accepts a 228-slot receipt and preserves exact
+  refusal messages without marking its synthetic session offline; this is not live E2E.
+
+## 2026-12-11 — Waves 1–4 cross-layer local integration
+
+- Integration-only changes update native/JVM/shell test fixtures and their navigation; Agent,
+  injector and Device production changes are whitespace-only cleanup of pre-existing mixed-CRLF
+  added lines (`ssl_bypass.h`, `main.cpp`, `DaemonScopeRepository.kt`). No CLI production change. Existing Wave
+  source edits remain intact. No phone deployment, reboot, shared Host restart or publication.
+- Refreshed Device RPC fixture classpath before Host tests. Native adapters now model unique
+  relocation/prepared CAS and the Java install mutex; exact-prior inputs precede first TLS
+  publication. New negative cases retain immutable-forwarder, ambiguous-slot and stale-expected
+  rejection. Safe-read publication races use readable bytes to reach the publication barrier;
+  denied-wrapper poison-input tests remain. Bootstrap acquire remains busy until explicit recovery,
+  which permanently fences epoch zero and never adopts retained wrappers.
+- LAN tests wait for original asynchronous receipts without replaying writes or resolving Host
+  `unknown`; the public test loses its response after effect entry, not during an assumed 50ms
+  fsync window. The verification-runner test executes unchanged production shell code against one
+  available fixture script, preserving FAIL-over-SKIP precedence and exact failure/no-ADB checks.
+  The unavailable-JNI adapter removes only unrelated loader-backoff sleeps, not expiry/publication
+  barriers. These are fixture updates for intentional Wave behavior, not relaxed security assertions.
+- Native and Device rebuild/test gates are rerun after that whitespace cleanup; no runtime
+  permission, CAS, epoch or unknown-no-replay behavior was modified to satisfy a test.
+- Observed local Host results: targeted cross-layer **69 passed / 0 failed / 0 skipped**; complete
+  daemon **1020 passed / 0 failed / 0 skipped**. CLI **56 passed / 0 failed**. Device core/daemon/manager
+  results and final docs/diff/rollback evidence are recorded in the local integration report; an existing
+  Windows symlink-privilege assumption is explicitly reported as SKIP, not PASS.
+- The four requested scratch directories were removed from the repositories by preserving them in
+  the external local evidence folder. Transaction roles, exact command stdout/stderr, hashes and
+  baseline/modified/rollback results: `X:/CodexArtifacts/adh-integration-20261211-230844/`.
+  This is local verification only, not acceptance of test phone `aa165071` or a new Release.
+
 ## 2026-12-08 — 浏览器工作台移除（源码与 Host 验收）
 
 - 用户确认范围：删除浏览器工作台 `panel/` 与 daemon 对它的页面服务能力；保留 `/mcp`、`/{package}/mcp`、`adh` CLI 所需 HTTP API、采集/脱壳/分析后端；独立官网 `website/` 不动。`/ws` 本轮保留为机器可读 Host 事件流，不作为额外 API 收紧。

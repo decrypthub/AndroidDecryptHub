@@ -1,6 +1,8 @@
 package com.adh.manager.data
 
 import com.adh.core.ScopeConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -20,7 +22,7 @@ class ScopeWriter(
         return mutex.withLock {
             val snapshot = latest ?: return@withLock null
             if (snapshot != config) return@withLock null
-            val result = save(snapshot)
+            val result = withContext(Dispatchers.IO) { save(snapshot) }
             if (latest != snapshot) null else result
         }
     }

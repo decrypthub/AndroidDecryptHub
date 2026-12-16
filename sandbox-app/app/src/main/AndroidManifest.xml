@@ -45,6 +45,16 @@
                 <action android:name="com.adh.sandbox.INSTANCE_HOOK_PROBE" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".RegressionProbeReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.adh.sandbox.REGRESSION_PROBE" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".RegressionWorker2Receiver" android:exported="true" android:process=":worker2">
+            <intent-filter>
+                <action android:name="com.adh.sandbox.REGRESSION_PROBE_WORKER" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

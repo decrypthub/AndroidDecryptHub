@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {Duplex} from 'node:stream';
 import {generateKeyPairSync,createHash,sign} from 'node:crypto';
 import {parseAdbDevices} from '../src/transport/adb_device.ts';
-import {DEVICE_PROTOCOL,DeviceRpcClient,deviceFrame,parseBootstrap,verifyHello,deviceMethodMode} from '../src/device_protocol.ts';
+import {DEVICE_PROTOCOL,DEVICE_WRITABLE_MAX,DeviceRpcClient,deviceFrame,parseBootstrap,verifyHello,deviceMethodMode} from '../src/device_protocol.ts';
 import {describeTool} from '../src/operation_registry.ts';
 
 test('discovery retains offline/unauthorized states and transport identity without guessing a device id',()=>{
@@ -45,4 +45,30 @@ test('post-dispatch deadline is uncertain; oversized frames close pending calls 
   assert.equal(w.frames.length,1);
   const pending=rpc.request('device.info',{},undefined,undefined,1000,'read');const header=Buffer.alloc(4);header.writeUInt32BE(1024*1024+1);w.stream.push(header);
   await assert.rejects(()=>pending,(e:any)=>e.code==='FRAME_LIMIT');rpc.close();
+});
+
+test('every non-object JSON envelope closes pending requests through fail rather than throwing uncaught',async()=>{
+  for(const value of [null,[],true,false,0,42,'scalar']){
+    const w=wire(),rpc=new DeviceRpcClient(w.stream),pending=rpc.request('scope.patch',{},undefined,undefined,1000);
+    w.stream.push(deviceFrame(value));await assert.rejects(pending,(e:any)=>e.code==='INVALID_FRAME'&&e.uncertain===true);
+    assert.equal(rpc.closedReason?.code,'INVALID_FRAME');assert.equal(w.stream.destroyed,true);
+  }
+});
+
+test('timed-out writes cannot grow a stalled writable queue past its byte budget',async()=>{
+  const stream=new Duplex({read(){},write(_data,_encoding,_done){/* intentionally stalled */}}),rpc=new DeviceRpcClient(stream);
+  let refused=0,timedOut=0;
+  try{for(let i=0;i<15;i++){
+    await rpc.request('scope.patch',{padding:'x'.repeat(600000)},undefined,undefined,2).catch((e:any)=>{if(e.code==='RPC_BACKPRESSURE'){refused++;assert.equal(e.uncertain,false);}else{assert.equal(e.code,'DEVICE_RPC_TIMEOUT');timedOut++;}});
+    assert.ok(stream.writableLength<=DEVICE_WRITABLE_MAX);
+  }assert.ok(timedOut>0);assert.ok(refused>0);assert.equal(rpc.pendingCount,0);}finally{rpc.close();}
+});
+
+test('large fragmented frames and coalesced frames decode with a single bounded accumulator',async()=>{
+  const w=wire(),rpc=new DeviceRpcClient(w.stream);try{
+    const p=rpc.request('device.info',{},undefined,undefined,5000,'large'),q=rpc.request('device.info',{},undefined,undefined,5000,'small');
+    const frame=deviceFrame({protocol:DEVICE_PROTOCOL,id:'large',ok:true,result:'x'.repeat(900000)});
+    for(let n=0;n<frame.length;n+=127)w.stream.push(frame.subarray(n,n+127));
+    w.stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:'small',ok:true,result:3}));assert.equal((await p).length,900000);assert.equal(await q,3);
+  }finally{rpc.close();}
 });

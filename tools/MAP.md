@@ -20,6 +20,9 @@
 | flash_device.sh | 显式刷包，不替代单个 UI/Host 验收 |
 | test_build_capability_bundle.mjs | 构建/安装契约与退役开关负对照 |
 
+沙盒本机回归入口：`node sandbox-native/tests/test_critical_balance.mjs` 验证合成
+JNI copied/direct critical 深度和对齐 FF 内存，不访问 ADB 或安装/注入进程。
+
 dev_up.sh、verify_v01.sh、verify_v02.sh、verify_v10_events.sh、verify_v37_agent_reconnect.sh、run_native_fixture.mjs 已删除，不保留恢复开关。
 maps/memory 迁到 verify_runtime_reads；事件恢复由 Host 持久化/生命周期测试覆盖；连接/授权由当前 Device/Runtime 测试覆盖，不为跑老脚本恢复 TCP/POP。
 

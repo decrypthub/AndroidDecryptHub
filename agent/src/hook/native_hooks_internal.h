@@ -36,6 +36,7 @@
 // (that header defines its own LOGI/TAG). Opening /proc/self/mem is the second choice: the
 // first choice, process_vm_readv, does not fault and does not install a SIGSEGV handler.
 extern "C" int adh_mem_fd(void);
+extern "C" ssize_t adh_mem_read_direct(void *, size_t, unsigned long long);
 
 #define TAG "rt.hook"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -208,6 +209,10 @@ uint64_t wall_ms();
 int format_window(char *buf, size_t n, const WinSpec *w);
 void hex_encode(const unsigned char *bytes, int n, char *out);
 int hook_mem_copy(uint64_t addr, unsigned char *dst, int n);
+void hook_mem_copy_auto(const uint64_t *addr, unsigned char dst[9][64], int got[9]);
+// Shared 352-byte entry ABI (q0-q7 occupy bytes 128..255).
+enum { ADH_REG_ORIG_SP=32, ADH_REG_X19=33, ADH_REG_COUNT=43, ADH_REG_FRAME_BYTES=352 };
+static_assert(ADH_REG_COUNT*sizeof(uint64_t)<=ADH_REG_FRAME_BYTES);
 int parse_mem_spec(const char *spec, int *regs, int *offsets, int *lens, int *derefs, int *froms, unsigned long long *abs_addrs, int *is_abs, int *nout, char *canon, size_t canon_sz, char *error, size_t error_size);
 int parse_window(const char **pp, int max_len, const char *label, WinSpec *w, char *error, size_t error_size);
 int trace_from_stub_index(const char *spec, char *canon, size_t canon_size);

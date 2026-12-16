@@ -617,6 +617,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const runs = listUnpackRuns(pkg || undefined);
       return send(200, {
         packages: pkg || undefined,
+          provenance: 'device-scoped; legacy manifests without deviceId remain unbound',
         runs,
         // legacy flat list kept for older clients
         records: listUnpackBundles(pkg || undefined),

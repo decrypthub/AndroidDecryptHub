@@ -186,31 +186,23 @@ typedef jfieldID (JNICALL *get_field_id_fn)(JNIEnv *, jclass, const char *, cons
 // inside the critical section and no stale-handle guessing.
 #define ENV_CRIT_SLOTS 8
 struct CritEntry { void *carray; jsize len; };
-static struct CritEntry g_crit[ENV_CRIT_SLOTS];
-static pthread_mutex_t g_crit_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct CritEntry t_crit[ENV_CRIT_SLOTS];
+static __thread unsigned t_critical_depth, t_crit_count;
 
 static void crit_stash(void *carray, jsize len) {
-    if (!carray || len <= 0 || pthread_mutex_trylock(&g_crit_lock) != 0) return;
-    int slot = -1;
-    for (int i = 0; i < ENV_CRIT_SLOTS; i++) {
-        if (__atomic_load_n(&g_crit[i].carray, __ATOMIC_ACQUIRE) == carray) { slot = i; break; }
-        if (!g_crit[i].carray && slot < 0) slot = i;
-    }
-    if (slot >= 0) {
-        g_crit[slot].len = len;
-        __atomic_store_n(&g_crit[slot].carray, carray, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_crit_lock);
+    if(!carray) return;
+    ++t_critical_depth;
+    if(t_crit_count<ENV_CRIT_SLOTS) t_crit[t_crit_count++]=(struct CritEntry){carray,len};
 }
 
 // Consume-on-release: an entry is cleared when its buffer is released, so a recycled pointer
 // finds an empty slot instead of an old length.
-static jsize crit_take(void *carray) {
+static jsize crit_take(void *carray,int consume) {
     if (!carray) return 0;
-    for (int i = 0; i < ENV_CRIT_SLOTS; i++) {
-        if (__atomic_load_n(&g_crit[i].carray, __ATOMIC_ACQUIRE) != carray) continue;
-        jsize len = g_crit[i].len;
-        __atomic_store_n(&g_crit[i].carray, NULL, __ATOMIC_RELEASE);
+    for (int i = (int)t_crit_count-1; i>=0; i--) {
+        if(t_crit[i].carray!=carray) continue;
+        jsize len=t_crit[i].len;
+        if(consume){memmove(&t_crit[i],&t_crit[i+1],(t_crit_count-(unsigned)i-1)*sizeof(t_crit[0]));--t_crit_count;}
         return len;
     }
     return 0;
@@ -263,14 +255,15 @@ static jsize crit_take(void *carray) {
     get_primitive_array_critical_fn original =
         (get_primitive_array_critical_fn)slot_original(ENV_SLOT_GetPrimitiveArrayCritical);
     if (!original) return NULL;
-    if (g_env_hook_in_ours || !slot_active(ENV_SLOT_GetPrimitiveArrayCritical)) {
-        return original(env, array, isCopy);
-    }
+    int observing=!g_env_hook_in_ours && slot_active(ENV_SLOT_GetPrimitiveArrayCritical);
     // Length must be read BEFORE the original call: once it returns we are inside the critical
     // section, where JNI forbids further JNI calls.
-    jsize len = array ? (*env)->GetArrayLength(env, array) : 0;
+    int ours=g_env_hook_in_ours; g_env_hook_in_ours=1;
+    jsize len = observing && !t_critical_depth && array ? (*env)->GetArrayLength(env, array) : 0;
+    g_env_hook_in_ours=ours;
     void *result = original(env, array, isCopy);
-    if (result && len > 0) crit_stash(result, len);
+    if (result) crit_stash(result, len);
+    if(!observing) return result;
     if (env_budget_left(ENV_SLOT_GetPrimitiveArrayCritical)) {
         char detail[96];
         snprintf(detail, sizeof(detail), "len=%d ptr=0x%llx isCopy=%s", (int)len,
@@ -286,20 +279,19 @@ static jsize crit_take(void *carray) {
     release_primitive_array_critical_fn original =
         (release_primitive_array_critical_fn)slot_original(ENV_SLOT_ReleasePrimitiveArrayCritical);
     if (!original) return;
-    if (g_env_hook_in_ours || !slot_active(ENV_SLOT_ReleasePrimitiveArrayCritical)) {
-        original(env, array, carray, mode);
-        return;
-    }
-    jsize len = crit_take(carray);
-    if (env_budget_left(ENV_SLOT_ReleasePrimitiveArrayCritical)) {
+    int observing=!g_env_hook_in_ours && slot_active(ENV_SLOT_ReleasePrimitiveArrayCritical);
+    jsize len = crit_take(carray,mode!=JNI_COMMIT);
+    if (observing && env_budget_left(ENV_SLOT_ReleasePrimitiveArrayCritical)) {
         char hex[2 * ENV_HEX_PREVIEW + 8], detail[160];
         hex_preview((const jbyte *)carray, (mode == JNI_ABORT) ? 0 : len, hex, sizeof(hex));
         snprintf(detail, sizeof(detail), "len=%d mode=%d %s%s", (int)len, (int)mode,
                  (mode == JNI_ABORT) ? "(no copyback)" : "writeback hex=", hex);
         original(env, array, carray, mode);
+        if(carray && mode!=JNI_COMMIT && t_critical_depth) --t_critical_depth;
         env_note(ENV_SLOT_ReleasePrimitiveArrayCritical, detail, 1);
     } else {
         original(env, array, carray, mode);
-        env_note(ENV_SLOT_ReleasePrimitiveArrayCritical, NULL, 1);
+        if(carray && mode!=JNI_COMMIT && t_critical_depth) --t_critical_depth;
+        if(observing) env_note(ENV_SLOT_ReleasePrimitiveArrayCritical, NULL, 1);
     }
 }

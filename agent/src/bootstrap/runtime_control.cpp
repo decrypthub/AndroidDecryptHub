@@ -162,6 +162,16 @@ bool active_resources(uint64_t epoch) {
 unsigned residuals() {
     unsigned n=0;for(const auto&r:resources)if(r.state=="active"||r.state=="residual")n++;return n;
 }
+size_t retained_resources() {
+    return size_t(std::count_if(resources.begin(),resources.end(),[](const Resource&r){return r.state!="revoked";}));
+}
+void reclaim_revoked() {
+    // Only positively restored receipts are reclaimable. In particular an
+    // inert-retained trampoline still occupies process-lifetime capacity.
+    if(resources.size()<MAX_RESOURCES)return;
+    auto end=std::remove_if(resources.begin(),resources.end(),[](const Resource&r){return r.state=="revoked";});
+    if(end!=resources.end()){resources.erase(end,resources.end());++resource_generation;}
+}
 void expire() {
     uint64_t now=mono_ms();
     if(owner.kind==Owner::DEVICE&&!owner.fenced&&!same_peer(owner.peer,owner.peer)) {
@@ -281,12 +291,16 @@ extern "C" void adh_controller_context_leave(uint64_t old) {context_epoch=old;}
 
 extern "C" int adh_controller_install_permitted(uint64_t epoch) {
     std::lock_guard<std::mutex>g(lock);expire();
-    if(resources.size()>=MAX_RESOURCES)return 0;
+    if(retained_resources()>=MAX_RESOURCES)return 0;
     if(epoch==0)return bootstrap_open.load(std::memory_order_acquire)&&!owner.fenced&&(owner.kind==Owner::NONE||owner.kind==Owner::BOOTSTRAP);
     return owner.epoch==epoch&&!owner.fenced&&owner.state=="active";
 }
+extern "C" int adh_controller_bootstrap_active(void) {
+    // Closed permanently at the first claim/recovery, never reopened on revoke.
+    return bootstrap_open.load(std::memory_order_acquire)?1:0;
+}
 extern "C" int adh_controller_epoch_active(uint64_t epoch) {
-    if(!epoch)return bootstrap_open.load(std::memory_order_acquire)?1:0;
+    if(!epoch)return adh_controller_bootstrap_active();
     if(published_epoch.load(std::memory_order_acquire)!=epoch)return 0;
     uint64_t now=mono_ms();
     uint64_t deadline=published_deadline.load(std::memory_order_relaxed);
@@ -347,6 +361,7 @@ extern "C" void adh_controller_async_end(uint64_t epoch) {
 }
 extern "C" void adh_controller_resource(const char*kind,const char*key,uint64_t epoch) {
     std::lock_guard<std::mutex>g(lock);
+    reclaim_revoked();
     for(auto&r:resources)if(r.kind==kind&&r.key==key&&r.epoch==epoch){r.state="active";r.generation=++resource_generation;return;}
     if(resources.size()>=MAX_RESOURCES){unknown_effect=true;owner.state="unknown";return;}
     resources.push_back({epoch,++resource_generation,kind,key,"active"});

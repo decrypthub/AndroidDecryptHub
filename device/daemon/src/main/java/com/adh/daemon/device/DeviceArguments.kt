@@ -20,10 +20,13 @@ internal object DeviceArguments {
                 }
                 "process.control" -> {
                     require(PackageControl.mayControl(params.getString("package")) && PackageControl.isAction(params.getString("action")))
+                    // Current app-control backend explicitly addresses owner user 0 only.
+                    require(!params.has("userId") || params.opt("userId") == 0)
                     if (method == "process.control") {
                         val rows = params.getJSONArray("expectedProcesses"); require(rows.length() <= 128)
                         for (n in 0 until rows.length()) { val row = rows.getJSONObject(n)
                             require(row.getInt("pid") > 0 && row.getInt("uid") >= 0 && Regex("[0-9]{1,24}").matches(row.getString("starttimeTicks")))
+                            require(row.getInt("uid") / 100000 == 0 && (!row.has("userId") || row.opt("userId") == 0))
                         }
                     }
                 }

@@ -5,7 +5,7 @@ import com.adh.core.AgentFrameFault
 import org.json.JSONObject
 import java.io.InputStream
 
-/** Shared by Android hello/reply reads. The connection owner closes its stream on failure. */
+/** Raw wire cap, before org.json can expand '/' into '\/'. Owner discards on failure. */
 internal fun readAgentReply(input: InputStream, maxBytes: Int = AgentFrame.MAX_RESPONSE_BYTES): JSONObject =
     try { AgentFrame.read(input, maxBytes) }
     catch (error: AgentFrameFault) {

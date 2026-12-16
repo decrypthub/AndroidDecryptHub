@@ -394,6 +394,7 @@ export async function dumpAllDex(sid: string, opts?: {
   notePrefix?: string;
   onSaved?: (entry: Record<string, unknown>) => void | Promise<void>;
 }) {
+  // sid is the session already bound/classified by the shared operation layer.
   const r = await sendCmd(sid, 'art_dexfiles', {}, 30_000);
   const list = Array.isArray(r.dexfiles) ? r.dexfiles : [];
   if (!list.length) throw new Error('no loaded DexFile found (target may not have Java dex loaded yet)');

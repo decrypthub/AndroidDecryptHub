@@ -139,7 +139,7 @@ export class Operations {
     if(host.paused||control.paused||expected.role==='ai'&&(host.owner==='operator'||crossHeld(data,resource)))fail('CONTROL_HELD','lease maintenance is paused by current control');
     const related=Object.values(data.operations).filter(op=>op.mode==='write'&&resourcesConflict(data,resource,op.resource));
     if(control.uncertain||related.some(op=>op.state==='unknown'&&!op.resolvedAt||op.uncertainEffect&&!op.resolvedAt))fail('UNKNOWN_EXECUTION','unknown effects block automatic lease maintenance');
-    if(related.some(op=>!terminal.has(op.state)&&(op.inFlight>0||op.cancelRequested||Date.now()>=op.deadline||op.owner!==expected.role)))fail('LEASE_MAINTENANCE_BUSY','conflicting effect is still in flight; skip this renewal attempt');
+    if(related.some(op=>!terminal.has(op.state)&&(op.inFlight>0||op.cancelRequested||Date.now()>=op.deadline||op.owner!==expected.role)))fail('LEASE_MAINTENANCE_BUSY','conflicting effect is still in flight; retry maintenance shortly while the original lease is valid');
     return {resource,revision:control.revision,controlEpoch:control.epoch,hostEpoch:host.epoch,role:control.owner};
   }
   private take(data: Ledger, resource: string) {

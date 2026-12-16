@@ -26,7 +26,7 @@ internal class AndroidDeviceFiles(private val context: Context, private val scop
     private data class Selection(val grant: DeviceFileGrant, val parts: List<String>, val uid: Int)
     private val openFlags = OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
     private fun statVersion(s: StructStat) = "${s.st_dev}:${s.st_ino}:${s.st_size}:${s.st_mtim.tv_sec}:${s.st_mtim.tv_nsec}:${s.st_ctim.tv_sec}:${s.st_ctim.tv_nsec}"
-    private fun revision(s: StructStat) = DeviceRpc.sha256(statVersion(s).toByteArray(Charsets.UTF_8))
+    private fun revision(s: StructStat) = DeviceFileRevision.of(statVersion(s))
     private fun fdPath(fd: ParcelFileDescriptor) = "/proc/self/fd/${fd.fd}"
     private fun open(path: String, directory: Boolean): ParcelFileDescriptor {
         val fd = Os.open(path, openFlags, 0)
@@ -125,7 +125,7 @@ internal class AndroidDeviceFiles(private val context: Context, private val scop
     }
     private fun read(selection: Selection, params: JSONObject): JSONObject = regular(selection) { _, file, _ ->
         val before = Os.fstat(file.fileDescriptor); val rev = revision(before)
-        if (params.has("revision") && params.getString("revision") != rev) throw DeviceFault("SOURCE_CHANGED", "file generation changed")
+        if (params.has("revision")) DeviceFileRevision.check(params.getString("revision"), statVersion(before))
         val offset = params.getLong("offset"); if (offset > before.st_size) throw DeviceFault("INVALID_ARGUMENT", "offset exceeds file length")
         val body = bytes(file, offset, minOf(params.getInt("maxBytes").toLong(), before.st_size - offset).toInt())
         if (statVersion(before) != statVersion(Os.fstat(file.fileDescriptor))) throw DeviceFault("SOURCE_CHANGED", "file changed during bounded read")
@@ -136,10 +136,11 @@ internal class AndroidDeviceFiles(private val context: Context, private val scop
         val before = Os.fstat(file.fileDescriptor)
         if (before.st_uid != selection.uid || before.st_size !in 0..32768 || before.st_mode and 0xC00 != 0) throw DeviceFault("FILE_EDIT_DENIED", "only bounded app-owned non-privileged text files are editable")
         val previous = bytes(file, 0, before.st_size.toInt())
+        DeviceFileRevision.check(params.getString("revision"), statVersion(before))
         try { Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(previous)) }
         catch (_: java.nio.charset.CharacterCodingException) { throw DeviceFault("FILE_EDIT_DENIED", "existing file is not strict UTF-8 text") }
         if (previous.contains(0.toByte()) || previous.contains(13.toByte())) throw DeviceFault("FILE_EDIT_DENIED", "existing file must be UTF-8 LF text")
-        if (previous.size.toLong() != before.st_size || DeviceRpc.sha256(previous) != params.getString("revision") || statVersion(before) != statVersion(Os.fstat(file.fileDescriptor))) throw DeviceFault("SOURCE_CHANGED", "existing text content revision differs")
+        if (previous.size.toLong() != before.st_size || revision(before) != params.getString("revision") || statVersion(before) != statVersion(Os.fstat(file.fileDescriptor))) throw DeviceFault("SOURCE_CHANGED", "existing text generation revision differs")
         val body = params.getString("text").toByteArray(Charsets.UTF_8)
         val tempName = ".adh-edit-${UUID.randomUUID()}.tmp"; val temporary = fdPath(parent) + "/" + tempName; val destination = fdPath(parent) + "/" + name
         val fd = Os.open(temporary, OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, before.st_mode and 511)
@@ -151,13 +152,14 @@ internal class AndroidDeviceFiles(private val context: Context, private val scop
             Os.setxattr(temporary, "security.selinux", label, 0)
             var sent = 0; while (sent < body.size) { val n = Os.write(fd, body, sent, body.size - sent); if (n <= 0) throw java.io.IOException("short staging write"); sent += n }
             Os.fsync(fd)
-            if (statVersion(before) != statVersion(Os.lstat(destination)) || DeviceRpc.sha256(bytes(file, 0, previous.size)) != params.getString("revision")) throw DeviceFault("SOURCE_CHANGED", "file changed before atomic replacement")
+            if (statVersion(before) != statVersion(Os.lstat(destination)) || !bytes(file, 0, previous.size).contentEquals(previous)) throw DeviceFault("SOURCE_CHANGED", "file changed before atomic replacement")
             Os.rename(temporary, destination); committed = true; Os.fsync(parent.fileDescriptor)
-            open(destination, false).use { restored ->
+            val restoredRevision = open(destination, false).use { restored ->
                 val actual = Os.fstat(restored.fileDescriptor)
                 if (actual.st_size != body.size.toLong() || !bytes(restored, 0, body.size).contentEquals(body)) throw DeviceFault("FILE_WRITE_UNCONFIRMED", "replacement readback differs", true)
+                revision(actual)
             }
-            JSONObject().put("ok", true).put("path", params.getString("path")).put("revision", DeviceRpc.sha256(body)).put("bytes", body.size).put("readbackVerified", true)
+            JSONObject().put("ok", true).put("path", params.getString("path")).put("revision", restoredRevision).put("sha256", DeviceRpc.sha256(body)).put("bytes", body.size).put("readbackVerified", true)
         } catch (error: Exception) {
             if (committed && error !is DeviceFault) throw DeviceFault("FILE_WRITE_UNCONFIRMED", "replacement committed but durability/readback is unconfirmed", true)
             throw error

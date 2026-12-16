@@ -85,7 +85,7 @@
         "device/daemon/src/test/java/com/adh/daemon/device/DeviceNetworkTest.kt",
         "daemon/test/operation_scope.test.ts"
       ],
-      "testMeaning": "Direct connection is connectionOnly analysis, works under unchanged pause/unknown, cannot dispatch Device writes; real Kotlin TLS and CLI/REST interoperability."
+      "testMeaning": "Direct connection is connectionOnly analysis, works under unchanged pause/unknown, cannot dispatch Device writes; real Kotlin TLS and CLI/REST interoperability. Independent readers may observe running; await original durable receipts without replay or resolving Host unknown."
     },
     {
       "id": "lan-direct",
@@ -178,14 +178,16 @@
         "daemon/test/operation_scope.test.ts",
         "daemon/test/runtime_lease_gateway.test.ts",
         "daemon/test/operations.test.ts",
-        "device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt"
+        "device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt",
+        "daemon/test/runtime_capture_authorization_native.test.ts",
+        "daemon/test/runtime_java_publication_native.test.ts"
       ],
-      "testMeaning": "Scope conflicts, fencing and renewal semantics; not first-time LAN enrollment."
+      "testMeaning": "Scope conflicts, fencing and renewal semantics; not first-time LAN enrollment. Local bootstrap requires explicit recovery; epoch zero stays fenced afterward. Native publication checks are not real ART installation."
     },
     {
       "id": "device-ledger",
       "status": "current",
-      "summary": "8 MiB durable ledger with pre-dispatch receipt budget.",
+      "summary": "8 MiB durable ledger, 32 KiB persisted summary with target identity, full frame-bounded live receipt.",
       "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
       "sources": [
         {
@@ -194,9 +196,11 @@
         }
       ],
       "tests": [
-        "device/daemon/src/test/java/com/adh/daemon/device/DeviceLedgerCapacityTest.kt"
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceLedgerCapacityTest.kt",
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceLiveReceiptTest.kt",
+        "device/daemon/src/test/java/com/adh/daemon/device/Wave4BoundariesTest.kt"
       ],
-      "testMeaning": "Capacity rejection before effects, durable receipts and no replay on reopen."
+      "testMeaning": "Capacity rejection before effects, full live result vs bounded durable summary, retained identity/SHA/CAS, frame bounds and no replay; JVM only."
     },
     {
       "id": "jca-input",
@@ -223,13 +227,23 @@
         {
           "path": "agent/src/hook/java_lsplant.cpp",
           "symbol": "ADH_JAVA_MAX_HOOKS"
+        },
+        {
+          "path": "agent/src/hook/got.c",
+          "symbol": "adh_got_unique_slot"
+        },
+        {
+          "path": "agent/src/hook/got.c",
+          "symbol": "adh_capture_got_replace_prepared"
         }
       ],
       "tests": [
         "daemon/test/jca_input.test.ts",
         "daemon/test/jca_input_build.py",
         "daemon/test/fixtures/JcaBridgeProbe.java",
-        "daemon/test/java_capture_control.test.ts"
+        "daemon/test/java_capture_control.test.ts",
+        "daemon/test/capture_methods.test.ts",
+        "daemon/test/runtime_capture_wire_native.test.ts"
       ],
       "testMeaning": "Deterministic lifecycle/bridge and UI checks; real Zygisk/provider coverage recorded separately."
     },
@@ -308,7 +322,8 @@
       ],
       "tests": [
         "tools/test_host_release.mjs",
-        "daemon/test/architecture_boundaries.test.ts"
+        "daemon/test/architecture_boundaries.test.ts",
+        "daemon/test/verify_runner.test.ts"
       ],
       "testMeaning": "Packaging/source gates do not prove KernelSU online update or native desktop installer execution."
     },
@@ -335,6 +350,45 @@
         "tools/test_docs_index.mjs"
       ],
       "testMeaning": "Local link/symbol/schema checks and negative controls; semantic review remains required."
+    },
+    {
+      "id": "runtime-business-errors",
+      "status": "current",
+      "summary": "Preserve exact nested/direct Agent business messages without weakening target/unknown fences.",
+      "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/runtime_gateway.ts",
+          "symbol": "checkedResponse"
+        }
+      ],
+      "tests": [
+        "daemon/test/runtime_receipts.test.ts",
+        "daemon/test/runtime_gateway.test.ts"
+      ],
+      "testMeaning": "Shipping decoder counterexamples and offline public gateway fixture; not live Android acceptance."
+    },
+    {
+      "id": "sandbox-critical-and-ff",
+      "status": "current",
+      "summary": "Synthetic critical-depth balance and single-mapping Android FF fixture.",
+      "doc": "docs/implementation/DEVELOPMENT.md",
+      "sources": [
+        {
+          "path": "sandbox-native/regression_jni.c",
+          "symbol": "Java_com_adh_sandbox_Detection_jniNestedCriticalProbe"
+        },
+        {
+          "path": "sandbox-native/regression_targets.c",
+          "symbol": "adh_all_ff_64k_addr"
+        }
+      ],
+      "tests": [
+        "sandbox-native/tests/test_critical_balance.mjs",
+        "sandbox-native/tests/test_critical_balance.c",
+        "sandbox-native/tests/test_host_regressions.mjs"
+      ],
+      "testMeaning": "Deterministic JNI adapter and HotSpot checks; Android mmap compile only; hooked ART and one-request AOSP bulk remain unverified."
     }
   ]
 }

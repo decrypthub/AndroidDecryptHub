@@ -7,18 +7,23 @@ import java.io.File
 import java.util.Base64
 import java.util.UUID
 
-internal fun interface HookBindingProbe { fun inspect(packageName:String):JSONObject }
+internal fun interface HookBindingProbe {
+    fun inspect(packageName:String):JSONObject
+    /** Cheap installed-package and Agent stat key; null disables prepared-delivery caching. */
+    fun deliveryKey(packageName:String):String? = null
+}
 /** Authoritative root cache; staging, authorization and consumption are distinct states. */
 internal class HookPlanCache(private val operations:DeviceOperations,private val files:DeviceFiles,private val scope:ScopeDocuments,private val probe:HookBindingProbe){
     val methods=setOf("early.prepare","early.status","early.stage","early.revoke","hooks.migration.preview","hooks.migration.apply","hooks.migration.rollback")
     private val file=File(files.directory,"hook-cache.json")
     private var state=if(file.exists()){check(file.length()<=2*1024*1024);JSONObject(file.readText()).also{check(it.getInt("schemaVersion")==1&&it.getLong("revision")>=0)}}else JSONObject().put("schemaVersion",1).put("revision",0L).put("entries",JSONObject()).put("migrations",JSONObject())
     private var unavailable=false
+    private val prepared = LinkedHashMap<String, ByteArray>()
     init {val entries=state.getJSONObject("entries");val migrations=state.getJSONObject("migrations")
         for(key in entries.keys()){val entry=entries.getJSONObject(key);require(key==entry.getString("package"));val wire=Base64.getDecoder().decode(entry.getString("wire"));require(wire.size<=EarlyPlanWire.MAX_BYTES&&DeviceRpc.sha256(wire)==entry.getString("wireSha256"));entry.getJSONObject("binding")}
         for(key in migrations.keys()){val migration=migrations.getJSONObject(key);require(key==migration.getString("package")&&DeviceRpc.sha256(migration.getString("beforeRaw").toByteArray())==migration.getString("beforeHash"))}
         operations.hookCache=this}
-    private fun commit(candidate:JSONObject){if(unavailable)throw DeviceFault("CACHE_STORAGE_UNAVAILABLE","cache persistence requires inspection");val text=candidate.toString();if(text.toByteArray().size>2*1024*1024)throw DeviceFault("CACHE_FULL","cache history requires explicit archival");try{files.write(file,text);state=candidate}catch(_:Exception){unavailable=true;throw DeviceFault("CACHE_STORAGE_UNAVAILABLE","cache persistence unconfirmed",true)}}
+    private fun commit(candidate:JSONObject){if(unavailable)throw DeviceFault("CACHE_STORAGE_UNAVAILABLE","cache persistence requires inspection");val text=candidate.toString();if(text.toByteArray().size>2*1024*1024)throw DeviceFault("CACHE_FULL","cache history requires explicit archival");try{files.write(file,text);state=candidate;prepared.clear()}catch(_:Exception){unavailable=true;throw DeviceFault("CACHE_STORAGE_UNAVAILABLE","cache persistence unconfirmed",true)}}
     private fun revision()=state.getLong("revision")
     private fun next()=JSONObject(state.toString()).put("revision",revision()+1)
     private fun pkg(value:String):String{if(!Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+").matches(value)||value in setOf("com.adh.manager","com.adh.daemon"))throw DeviceFault("INVALID_ARGUMENT","explicit third-party package required");return value}
@@ -68,7 +73,12 @@ internal class HookPlanCache(private val operations:DeviceOperations,private val
         if(unavailable)return null;val entry=state.getJSONObject("entries").optJSONObject(packageName)?:return null
         if(entry.optString("state")!="validated-cache"||entry.getLong("expiresAt")<=System.currentTimeMillis()/1000)return null
         val scopeDoc=scope.snapshot().getJSONObject("document");if(scopeDoc.optJSONObject("hookPlans")?.optJSONObject(packageName)?.optString("authority")!="host-plans/1"||(0 until scopeDoc.getJSONArray("packages").length()).none{scopeDoc.getJSONArray("packages").getString(it)==packageName})return null
+        val statKey=probe.deliveryKey(packageName)
+        val key=statKey?.let { "$packageName:$uid:${entry.getString("deploymentId")}:${entry.getString("wireSha256")}:$it" }
+        key?.let { prepared[it]?.let { bytes -> return bytes.copyOf() } }
         val actual=probe.inspect(packageName);if(actual.getInt("uid")!=uid||DeviceRpc.canonical(actual)!=DeviceRpc.canonical(entry.getJSONObject("binding")))return null
-        val wire=Base64.getDecoder().decode(entry.getString("wire"));if(DeviceRpc.sha256(wire)!=entry.getString("wireSha256"))return null;return wire
+        val wire=Base64.getDecoder().decode(entry.getString("wire"));if(DeviceRpc.sha256(wire)!=entry.getString("wireSha256"))return null
+        if(key!=null){if(probe.deliveryKey(packageName)!=statKey)return null;prepared[key]=wire.copyOf();while(prepared.size>128)prepared.remove(prepared.keys.first())}
+        return wire
     }
 }

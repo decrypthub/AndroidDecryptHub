@@ -273,6 +273,7 @@ static pthread_mutex_t g_native_call_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_native_call_outstanding = 0;
 
 struct NativeCallJob {
+    unsigned refs; // independent command and worker ownership
     void *target;
     unsigned long long ints[8];
     unsigned long long fps[8] __attribute__((aligned(16)));
@@ -287,24 +288,22 @@ struct NativeCallJob {
     pthread_cond_t cond;
     int done;
 };
+static void native_call_job_release(struct NativeCallJob *job) {
+    if(__atomic_sub_fetch(&job->refs,1,__ATOMIC_ACQ_REL)!=0) return;
+    pthread_mutex_destroy(&job->lock);pthread_cond_destroy(&job->cond);free(job);
+}
 
 static void *native_call_worker(void *arg) {
     struct NativeCallJob *job = (struct NativeCallJob *)arg;
     long long start = now_ns();
-    if (job->fp_argc > 0) {
-        job->result = adh_fp_call(job->target, job->ints, job->fps, &job->fp_result);
-    } else {
-        typedef unsigned long long (*fn8_t)(unsigned long long, unsigned long long,
-                                            unsigned long long, unsigned long long,
-                                            unsigned long long, unsigned long long,
-                                            unsigned long long, unsigned long long);
-        job->result = ((fn8_t)job->target)(job->ints[0], job->ints[1], job->ints[2], job->ints[3],
-                                           job->ints[4], job->ints[5], job->ints[6], job->ints[7]);
-    }
+    // Return type is independent of argument types: even a zero-argument call
+    // may return double/float in d0. Always use the dual-bank assembly bridge.
+    unsigned long long result=adh_fp_call(job->target,job->ints,job->fps,&job->fp_result);
     long long duration_ns = now_ns() - start;
     // Publish the call result BEFORE the JNI probe: the watchdog window is about the call, and an
     // AttachCurrentThread that blocks must not turn a returned call into "still running".
     pthread_mutex_lock(&job->lock);
+    job->result=result;
     job->duration_ns = duration_ns;
     job->call_done = 1;
     pthread_cond_signal(&job->cond);
@@ -326,6 +325,7 @@ static void *native_call_worker(void *arg) {
     pthread_mutex_lock(&g_native_call_lock);
     if (g_native_call_outstanding > 0) g_native_call_outstanding--;
     pthread_mutex_unlock(&g_native_call_lock);
+    native_call_job_release(job);
     return NULL;
 }
 
@@ -428,6 +428,7 @@ void adh_cmd_native_call(int fd, const char *id, const char *module, const char 
     memcpy(job->ints, ints, sizeof(job->ints));
     memcpy(job->fps, fps, sizeof(job->fps));
     job->fp_argc = fp_argc;
+    job->refs=2;
     pthread_mutex_init(&job->lock, NULL);
     pthread_cond_init(&job->cond, NULL);
     // Count the worker BEFORE it exists: a very fast target can finish (and decrement) before the
@@ -463,20 +464,22 @@ void adh_cmd_native_call(int fd, const char *id, const char *module, const char 
     }
     finished = job->done;
     returned = job->call_done;
-    early_result = job->result;
-    early_fp_result = job->fp_result;
-    early_duration_ns = job->duration_ns;
+    if(returned) {
+        early_result = job->result;
+        early_fp_result = job->fp_result;
+        early_duration_ns = job->duration_ns;
+    }
     pthread_mutex_unlock(&job->lock);
     if (!finished) {
         pthread_detach(worker);          // the call keeps running; the job must stay alive
+        native_call_job_release(job);    // worker owns eventual destruction after timeout
         char out[720];
         if (returned) {
             // The target returned inside the window; only the post-call JNI probe is still busy
             // (it attaches this worker to the VM). Saying "still running in the target" would be
             // wrong, so hand back the result and admit the probe is unavailable.
             char earlyfp[128] = "";
-            if (fp_argc > 0)
-                snprintf(earlyfp, sizeof(earlyfp),
+            snprintf(earlyfp, sizeof(earlyfp),
                          ",\"fpResult\":\"0x%llx\",\"returnBank\":\"d0\",\"x0MayBeStale\":true",
                          early_fp_result);
             snprintf(out, sizeof(out),
@@ -503,9 +506,7 @@ void adh_cmd_native_call(int fd, const char *id, const char *module, const char 
     long long duration_ns = job->duration_ns;
     int pending_exception = job->pending_exception;
     int probe_unavailable = job->probe_unavailable;
-    pthread_mutex_destroy(&job->lock);
-    pthread_cond_destroy(&job->cond);
-    free(job);
+    native_call_job_release(job);
     double fp_double = 0;
     memcpy(&fp_double, &fp_result, sizeof(fp_double));
 
@@ -514,7 +515,7 @@ void adh_cmd_native_call(int fd, const char *id, const char *module, const char 
     json_escape(symbol ? symbol : "", symbolj, sizeof(symbolj));
     json_escape(args_csv ? args_csv : "", argsj, sizeof(argsj));
     char fpjson[320] = "";
-    if (fp_argc > 0) {
+    {
         // x0 is only the return value for integer-returning targets; an FP-returning target leaves
         // it stale, so name the bank the numbers actually came from (d0).
         uint32_t flow = (uint32_t)(fp_result & 0xffffffffu);

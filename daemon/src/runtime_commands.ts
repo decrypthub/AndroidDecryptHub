@@ -34,6 +34,7 @@ export async function sendCmd(sessionId: string, op: string, args: Record<string
 
 
 export const pickSid=(sid?:string)=>{
+  sid??=deviceRequestScope()?.session;
   if(sid){const target=sessions.get(sid);if(target)assertSessionScope(target);else if(deviceRequestScope()?.serial)throw new Error('设备会话不存在');return sid;}
   return selectAgentSession([...sessions.values()])?.sessionId;
 };

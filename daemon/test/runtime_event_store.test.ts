@@ -6,8 +6,9 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {CaptureHistory} from '../src/capture_history.ts';
-import {RuntimeEventStore,validateRuntimeEventPage,type RuntimeEventPage} from '../src/runtime_event_store.ts';
+import {RuntimeEventStore,validateRuntimeEventPage,RUNTIME_EVENT_PAGE_MAX,type RuntimeEventPage} from '../src/runtime_event_store.ts';
 import {RuntimeEventReceiver} from '../src/runtime_event_receiver.ts';
+import {DeviceError} from '../src/device_protocol.ts';
 import type {RuntimeAgentTarget} from '../src/device_protocol.ts';
 const target:RuntimeAgentTarget={deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:'a'.repeat(32),package:'com.adh.eventsfixture',process:'com.adh.eventsfixture',pid:1,uid:10001,starttimeTicks:'123'};
 const page=(afterSeq='0',nextSeq='2'):RuntimeEventPage=>({ok:true,afterSeq,nextSeq,headSeq:nextSeq,oldestSeq:'1',records:[{seq:(BigInt(afterSeq)+1n).toString(),kind:'native',payload:{func:'open',hex:'41'}},{seq:nextSeq,kind:'java',payload:{op:'digest',in:'41'}}],gaps:[],more:false,dropped:{busy:'0',overwritten:'0'}});
@@ -74,7 +75,7 @@ test('two independent consumers do not POP one another, and persisted gap health
 
 test('oversized/backpressured pages and disk failure do not advance a receiver cursor or publish uncommitted data',async()=>{
   const f=fixture();let publish=0,oversized=true;
-  const receiver=new RuntimeEventReceiver({target,store:f.store,read:async()=>{const value=page();if(oversized)value.records[0].payload.large='x'.repeat(65536);return{target,response:value};},project,publish:()=>{publish++;}});
+  const receiver=new RuntimeEventReceiver({target,store:f.store,read:async()=>{const value=page();if(oversized)value.records[0].payload.large='x'.repeat(RUNTIME_EVENT_PAGE_MAX);return{target,response:value};},project,publish:()=>{publish++;}});
   try{
     await assert.rejects(()=>receiver.poll(),(e:any)=>e.code==='BULK_QUEUE_LIMIT');assert.equal(receiver.health.state,'backpressure');assert.equal(receiver.health.queuedBytes,0);assert.equal(f.store.cursor(target),'0');assert.equal(publish,0);
     oversized=false;f.history.db.exec("CREATE TEMP TRIGGER fail_runtime_projection BEFORE INSERT ON runtime_events BEGIN SELECT RAISE(ABORT,'injected disk failure'); END");
@@ -120,4 +121,25 @@ test('background journal reads outlive a completed operation while foreground po
   const foreground=new RuntimeEventReceiver({target,store:f.store,read:async after=>{checkpoint();return{target,response:page(after,(BigInt(after)+2n).toString())};},project,publish(){}});
   await assert.rejects(executionContext.run(context,()=>foreground.poll()),(e:any)=>e.code==='DEADLINE_EXCEEDED');foreground.close();
  }finally{receiver.close();f.close();}
+});
+
+test('a valid full native bulk page larger than 64 KiB advances its durable cursor',async()=>{
+ const f=fixture(),value=page();value.records[0].payload.hex='ab'.repeat(44000);
+ assert.ok(Buffer.byteLength(JSON.stringify(value))>65536);assert.ok(Buffer.byteLength(JSON.stringify(value))<98304);
+ const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish(){},read:async()=>({target,response:value})});
+ try{await receiver.poll();assert.equal(f.store.cursor(target),'2');assert.equal(receiver.health.state,'committed');}finally{receiver.close();f.close();}
+});
+
+test('page.more drains a bounded multi-page burst before yielding instead of sleeping per page',async()=>{
+ const f=fixture();let reads=0,atYield=0;let yielded:()=>void=()=>{};const gate=new Promise<void>(r=>yielded=r);
+ const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish(){},read:async after=>{
+  reads++;if(reads===1)setImmediate(()=>{atYield=reads;yielded();});
+  const value=page(after,(BigInt(after)+2n).toString());value.more=true;value.headSeq='100000';return{target,response:value};
+ }});
+ try{receiver.start();await gate;assert.ok(atYield>=2&&atYield<=8,'burst must drain more than one page and yield after at most eight');assert.ok(BigInt(f.store.cursor(target))>=4n);}finally{receiver.close();f.close();}
+});
+
+test('TARGET_CHANGED closes the receiver once, with no zombie polling or cursor advance',async()=>{
+ const f=fixture();let reads=0,closed=0;const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish(){},onClose(){closed++;},read:async()=>{reads++;throw new DeviceError('TARGET_CHANGED','gone generation');}});
+ try{await assert.rejects(receiver.poll(),(e:any)=>e.code==='TARGET_CHANGED');assert.equal(receiver.health.state,'closed');receiver.start();await assert.rejects(receiver.poll(),(e:any)=>e.code==='RECEIVER_CLOSED');assert.equal(reads,1);assert.equal(closed,1);assert.equal(f.store.cursor(target),'0');}finally{receiver.close();f.close();}
 });

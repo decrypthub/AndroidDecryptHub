@@ -43,7 +43,8 @@
     <string name="save">Save</string>
     <string name="saving">Saving</string>
     <string name="scope_saved">Saved. The web app list updates; a newly checked app is injected the next time it opens.</string>
-    <string name="scope_save_failed">Unable to save. Confirm the ADH device service is running.</string>
+    <string name="scope_save_failed">Scope changed or the write is unconfirmed. The draft baseline is unchanged; inspect before discarding and reloading.</string>
+    <string name="scope_discard_reload">Discard draft and reload</string>
     <string name="apps_load_failed">Unable to read injection scope</string>
     <string name="apps_load_failed_detail">Confirm the ADH device service is running, then retry.</string>
     <string name="apps_catalog_unavailable">Could not enumerate every installed app. Showing packages already in the injection scope.</string>

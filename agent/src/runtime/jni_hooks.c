@@ -7,6 +7,7 @@
 
 #include "../bootstrap/agent_internal.h"
 #include "../capture/capture.h"
+#include "../hook/got.h"
 #include "../runtime/jni.h"
 #ifdef ADH_HAVE_INLINE_HOOK
 #include "../hook/native_inline.h"
@@ -24,6 +25,8 @@ static pthread_mutex_t g_jni_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_jni_hook_installed = 0;
 static void *g_jni_hook_target = NULL;
 static void *g_jni_hook_original_ptr = NULL;
+static unsigned char g_jni_pristine_bytes[24];
+static int g_jni_hook_retired, g_jni_hook_installing;
 static unsigned long long g_jni_hook_hits = 0;
 static int g_jni_hook_last_count = 0;
 static char g_jni_hook_error[256] = "";
@@ -62,12 +65,31 @@ static void set_jni_error(const char *message) {
     snprintf(g_jni_hook_error, sizeof(g_jni_hook_error), "%s", message ? message : "");
 }
 
+static int prepare_register_hook(void *target,void *wrapper) {
+#ifdef ADH_HAVE_INLINE_HOOK
+    pthread_mutex_lock(&g_jni_hook_lock);
+    if(g_jni_hook_installed || g_jni_hook_installing || g_jni_hook_retired) {pthread_mutex_unlock(&g_jni_hook_lock);return 0;}
+    g_jni_hook_installing=1;
+    __atomic_store_n(&g_jni_observing,0,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_jni_hook_lock);
+    int ok=adh_mem_read_direct(g_jni_pristine_bytes,sizeof(g_jni_pristine_bytes),(uintptr_t)target)==sizeof(g_jni_pristine_bytes) &&
+        adh_inline_hook(target,wrapper,&g_jni_hook_original_ptr) && __atomic_load_n(&g_jni_hook_original_ptr,__ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_jni_hook_lock);
+    g_jni_hook_installing=0;
+    // Reserve the installation before the caller fills observation-only diagnostics.
+    if(ok) g_jni_hook_installed=1;
+    pthread_mutex_unlock(&g_jni_hook_lock);return ok;
+#else
+    (void)target;(void)wrapper;return 0;
+#endif
+}
+
 static jint JNICALL register_natives_wrapper(JNIEnv *env, jclass clazz,
                                              const JNINativeMethod *methods, jint nMethods) {
     register_natives_fn original =
         (register_natives_fn)__atomic_load_n(&g_jni_hook_original_ptr, __ATOMIC_ACQUIRE);
     if (!original) return JNI_ERR;
-    if(!__atomic_load_n(&g_jni_observing,__ATOMIC_ACQUIRE)||!adh_controller_epoch_active(g_jni_controller_epoch))return original(env,clazz,methods,nMethods);
+    if(!__atomic_load_n(&g_jni_observing,__ATOMIC_ACQUIRE)||!adh_controller_epoch_active(__atomic_load_n(&g_jni_controller_epoch,__ATOMIC_ACQUIRE)))return original(env,clazz,methods,nMethods);
     if (g_jni_hook_in_wrapper) return original(env, clazz, methods, nMethods);
 
     g_jni_hook_in_wrapper = 1;
@@ -112,16 +134,16 @@ static void install_early_owned(void) {
     void *target = (void *)(*env)->RegisterNatives;
     adh_jni_detach(did_attach);
     if (!target) return;
-    __atomic_store_n(&g_jni_hook_original_ptr, (void *)target, __ATOMIC_RELEASE);
-    void *original = NULL;
-    if (!adh_inline_hook(target, (void *)register_natives_wrapper, &original) || !original) {
-        __atomic_store_n(&g_jni_hook_original_ptr, NULL, __ATOMIC_RELEASE);
+    /* Dobby must publish its trampoline directly, never the patched entry. */
+
+    if (!prepare_register_hook(target,(void *)register_natives_wrapper)) {
+        /* Retain any trampoline already published by a partially completed install. */
         return;
     }
-    __atomic_store_n(&g_jni_hook_original_ptr, original, __ATOMIC_RELEASE);
+
     pthread_mutex_lock(&g_jni_hook_lock);
     g_jni_hook_target = target;
-    g_jni_controller_epoch=adh_controller_current_epoch();g_jni_observing=1;
+    __atomic_store_n(&g_jni_controller_epoch,adh_controller_current_epoch(),__ATOMIC_RELEASE);__atomic_store_n(&g_jni_observing,1,__ATOMIC_RELEASE);
     if(adh_mem_read_direct(g_jni_installed_bytes,sizeof(g_jni_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_jni_installed_bytes))g_jni_installed_size=sizeof(g_jni_installed_bytes);
     g_jni_hook_installed = 1;
     g_jni_hook_hits = 0;
@@ -186,26 +208,26 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
             return;
         }
         pthread_mutex_lock(&g_jni_hook_lock);
-        if (g_jni_hook_installed) {
+        if (g_jni_hook_installed || g_jni_hook_installing || g_jni_hook_retired) {
             pthread_mutex_unlock(&g_jni_hook_lock);
-            send_jni_hook_result(fd, id, action, 0, "RegisterNatives hook already installed");
+            send_jni_hook_result(fd, id, action, 0, "RegisterNatives hook installed, installing or retired; a retired hook needs process restart");
             return;
         }
         pthread_mutex_unlock(&g_jni_hook_lock);
 
-        // Publish the real function entry before patching so a concurrent RegisterNatives
-        // during the install window still reaches the original implementation.
-        __atomic_store_n(&g_jni_hook_original_ptr, (void *)target, __ATOMIC_RELEASE);
-        void *original = NULL;
-        if (!adh_inline_hook(target, (void *)register_natives_wrapper, &original) || !original) {
-            __atomic_store_n(&g_jni_hook_original_ptr, NULL, __ATOMIC_RELEASE);
+        // The pinned DobbyHook stores *origin_call at +0xc4 before Commit at +0xc8.
+        // Passing the shared slot closes the wrapper-publication window.
+        /* Dobby must publish its trampoline directly, never the patched entry. */
+
+        if (!prepare_register_hook(target,(void *)register_natives_wrapper)) {
+            /* Retain any trampoline already published by a partially completed install. */
             send_jni_hook_result(fd, id, action, 0, "inline hook installation failed");
             return;
         }
-        __atomic_store_n(&g_jni_hook_original_ptr, original, __ATOMIC_RELEASE);
+
         pthread_mutex_lock(&g_jni_hook_lock);
         g_jni_hook_target = target;
-        g_jni_controller_epoch=adh_controller_current_epoch();g_jni_observing=1;
+        __atomic_store_n(&g_jni_controller_epoch,adh_controller_current_epoch(),__ATOMIC_RELEASE);__atomic_store_n(&g_jni_observing,1,__ATOMIC_RELEASE);
         if(adh_mem_read_direct(g_jni_installed_bytes,sizeof(g_jni_installed_bytes),(unsigned long long)(uintptr_t)target)==sizeof(g_jni_installed_bytes))g_jni_installed_size=sizeof(g_jni_installed_bytes);
         g_jni_hook_installed = 1;
         g_jni_hook_hits = 0;
@@ -227,10 +249,14 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
         void *target = g_jni_hook_target;
         pthread_mutex_unlock(&g_jni_hook_lock);
         unsigned char live[24];if(g_jni_installed_size!=sizeof(live)||adh_mem_read_direct(live,sizeof(live),(unsigned long long)(uintptr_t)target)!=sizeof(live)||memcmp(live,g_jni_installed_bytes,sizeof(live))){send_jni_hook_result(fd,id,action,0,"ownership-lost: current RegisterNatives patch differs; left untouched");return;}
-        int ok = adh_inline_unhook(target);
+        __atomic_store_n(&g_jni_observing,0,__ATOMIC_RELEASE);
+        // DobbyDestroy may free the trampoline while a pre-entry thread still
+        // holds this wrapper address. Restore bytes but retain its forwarding context.
+        int ok = adh_patch_code_bytes(target,g_jni_pristine_bytes,sizeof(g_jni_pristine_bytes));
         pthread_mutex_lock(&g_jni_hook_lock);
         if (ok) {
             g_jni_hook_installed = 0;
+            g_jni_hook_retired = 1;
             set_jni_error("");
         } else {
             set_jni_error("inline unhook failed");

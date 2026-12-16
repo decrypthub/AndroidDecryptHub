@@ -16,8 +16,13 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 
 static int g_enabled = 1;
-static int g_started = 0;
+static pthread_mutex_t g_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_running = 0;
+static uint64_t g_running_epoch = 0;
+static uint64_t g_installed_epoch = 0;
+static int g_installed_ok = 0;
 static int g_finished = 0;
+static std::string g_last_error;
 
 struct Scan {
     const char *cls;
@@ -197,52 +202,103 @@ static int install_all(JNIEnv *env) {
 static void *worker(void *arg) {
     uint64_t epoch=(uint64_t)(uintptr_t)arg,previous=adh_controller_context_enter(epoch);
     struct RuntimeWork {uint64_t epoch,previous;~RuntimeWork(){adh_controller_context_leave(previous);adh_controller_async_end(epoch);}} work{epoch,previous};
+    struct Completion {
+        uint64_t epoch; int installed = 0; const char *error = "CONTROLLER_REVOKED";
+        ~Completion() {
+            const bool ok = installed > 0 && __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) && adh_controller_install_permitted(epoch);
+            pthread_mutex_lock(&g_lifecycle_lock);
+            g_installed_epoch = epoch; g_installed_ok = ok ? 1 : 0;
+            g_last_error = ok ? "" : error;
+            g_running = 0; g_running_epoch = 0; g_finished = 1;
+            pthread_mutex_unlock(&g_lifecycle_lock);
+            LOGI("ssl bypass epoch=%llu installed=%d ok=%d error=%s", (unsigned long long)epoch, installed, ok, ok ? "" : error);
+        }
+    } completion{epoch};
     // Algorithm hooks, when a session asked for them, run first. Waiting when nobody
     // asked just delays this installer by the full timeout.
     if (adh_java_crypto_started()) {
-        for (int wait = 0; wait < 120 && !adh_java_crypto_finished(); wait++) usleep(100 * 1000);
+        for (int wait = 0; wait < 120 && !adh_java_crypto_finished(); wait++) {
+            if (!adh_controller_install_permitted(epoch)) return nullptr;
+            usleep(100 * 1000);
+        }
     }
-    if (!g_enabled) {
+    if (!__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE)) {
         LOGI("ssl bypass off");
-        __atomic_store_n(&g_finished, 1, __ATOMIC_RELEASE);
+        completion.error = "SSL_BYPASS_DISABLED";
         return nullptr;
     }
     for (int attempt = 0; attempt < 40; attempt++) {
-        if(!adh_controller_install_permitted(epoch)){__atomic_store_n(&g_finished,1,__ATOMIC_RELEASE);return nullptr;}
+        if(!adh_controller_install_permitted(epoch)) return nullptr;
+        if (!__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE)) { completion.error = "SSL_BYPASS_DISABLED"; return nullptr; }
         int attached = 0;
         JNIEnv *env = adh_jni_attach(&attached);
         jobject loader = env ? adh_jni_app_class_loader(env) : nullptr;
         if (env && loader) {
-            install_all(env);
+            completion.installed = install_all(env);
+            completion.error = "SSL_BYPASS_NO_HOOKS_INSTALLED";
             if (attached) adh_jni_detach(attached);
-            __atomic_store_n(&g_finished, 1, __ATOMIC_RELEASE);
             return nullptr;
         }
         if (attached) adh_jni_detach(attached);
         usleep(250 * 1000);
     }
     LOGI("ssl bypass gave up: no app ClassLoader");
-    __atomic_store_n(&g_finished, 1, __ATOMIC_RELEASE);
+    completion.error = "NO_APP_CLASS_LOADER";
     return nullptr;
 }
 
 extern "C" int adh_ssl_bypass_finished(void) {
-    return __atomic_load_n(&g_finished, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_lifecycle_lock);
+    int result = g_finished && !g_running;
+    pthread_mutex_unlock(&g_lifecycle_lock);
+    return result;
 }
 
 extern "C" void adh_ssl_bypass_set_enabled(int on) {
-    g_enabled = on ? 1 : 0;
-}
-
-extern "C" void adh_ssl_bypass_arm(void) {
-    if (__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) return;
-    uint64_t epoch=adh_controller_current_epoch();
-    if(!adh_controller_async_begin(epoch)){__atomic_store_n(&g_started,0,__ATOMIC_RELEASE);return;}
-    pthread_t thread;
-    if (pthread_create(&thread, nullptr, worker, (void*)(uintptr_t)epoch) == 0) pthread_detach(thread);
-    else {
-        adh_controller_async_end(epoch);
-        __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
-        LOGI("ssl bypass thread failed");
+    __atomic_store_n(&g_enabled, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on) {
+        pthread_mutex_lock(&g_lifecycle_lock); g_installed_ok = 0; pthread_mutex_unlock(&g_lifecycle_lock);
     }
 }
+
+// Result-bearing entry points let the command layer distinguish accepted work,
+// completed installation and failure (the legacy void arm ABI cannot do that).
+extern "C" int adh_ssl_bypass_status(void) {
+    pthread_mutex_lock(&g_lifecycle_lock);
+    int result = g_running ? 1 : g_installed_ok ? 2 : g_finished ? -1 : 0;
+    uint64_t epoch = g_installed_epoch;
+    pthread_mutex_unlock(&g_lifecycle_lock);
+    if (result == 2 && !adh_controller_epoch_active(epoch)) return -1;
+    return result;
+}
+
+extern "C" int adh_ssl_bypass_try_arm(void) {
+    uint64_t epoch = adh_controller_current_epoch();
+    if (!__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) || !adh_controller_install_permitted(epoch)) {
+        LOGI("ssl bypass arm rejected: disabled or controller fenced"); return 0;
+    }
+    pthread_mutex_lock(&g_lifecycle_lock);
+    if (g_running) {
+        int same = g_running_epoch == epoch;
+        if (!same) g_last_error = "OLD_EPOCH_WORKER_RUNNING";
+        pthread_mutex_unlock(&g_lifecycle_lock);
+        if (!same) LOGI("ssl bypass arm rejected: old epoch worker still running");
+        return same;
+    }
+    if (g_installed_ok && g_installed_epoch == epoch) { pthread_mutex_unlock(&g_lifecycle_lock); return 1; }
+    if (!adh_controller_async_begin(epoch)) {
+        g_finished = 1; g_installed_ok = 0; g_last_error = "CONTROLLER_FENCED";
+        pthread_mutex_unlock(&g_lifecycle_lock); return 0;
+    }
+    g_running = 1; g_running_epoch = epoch; g_finished = 0; g_installed_ok = 0; g_last_error.clear();
+    pthread_t thread;
+    int status = pthread_create(&thread, nullptr, worker, (void*)(uintptr_t)epoch);
+    if (status != 0) {
+        g_running = 0; g_running_epoch = 0; g_finished = 1; g_last_error = "SSL_WORKER_FAILED";
+    }
+    pthread_mutex_unlock(&g_lifecycle_lock);
+    if (status == 0) { pthread_detach(thread); return 1; }
+    adh_controller_async_end(epoch); LOGI("ssl bypass thread failed: %d", status); return 0;
+}
+
+extern "C" void adh_ssl_bypass_arm(void) { (void)adh_ssl_bypass_try_arm(); }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,rmSync,existsSync,writeFileSync,readFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,copyFileSync,rmSync,existsSync,writeFileSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -19,9 +19,17 @@ test('runner rejects a zero-exit failure even when followed by a skip marker',t=
   const directory=mkdtempSync(join(tmpdir(),'adh-verify-verdict-'));
   const input=wrapper.replace("printf 'RESULT:PASS\\n'", "printf 'RESULT:FAIL\\nRESULT:SKIP unavailable\\n'");
   try{
-    const r=spawnSync(shell,['-s','--',script],{input,encoding:'utf8',timeout:30000,windowsHide:true,env:{...process.env,ADH_VERIFY_MODE:'host',ADH_VERIFY_LOG_DIR:join(directory,'logs').replaceAll('\\','/'),ADH_RUNNER_CALLS:join(directory,'calls').replaceAll('\\','/')}});
+    // Execute the unmodified shipping runner with one available fixture script.
+    // Verdict precedence does not need dozens of Git Bash tail/grep pipelines;
+    // that unrelated work could exhaust the timeout under the full native suite.
+    const tools=join(directory,'tools');mkdirSync(join(tools,'lib'),{recursive:true});
+    const runner=join(tools,'verify_all.sh');copyFileSync(script,runner);
+    for(const name of ['env.sh','verify_common.sh'])copyFileSync(fileURLToPath(new URL('../../tools/lib/'+name,import.meta.url)),join(tools,'lib',name));
+    writeFileSync(join(tools,'verify_v71_mcp_registry.sh'),'# synthetic availability; bash adapter supplies the verdict\n');
+    const r=spawnSync(shell,['-s','--',runner.replaceAll('\\','/')],{input,encoding:'utf8',timeout:30000,windowsHide:true,env:{...process.env,ADH_VERIFY_MODE:'host',ADH_VERIFY_LOG_DIR:join(directory,'logs').replaceAll('\\','/'),ADH_RUNNER_CALLS:join(directory,'calls').replaceAll('\\','/')}});
     if(r.error&&(r.error as NodeJS.ErrnoException).code==='ENOENT'){t.skip('Bash unavailable');return;}
-    assert.equal(r.status,1,r.stdout+r.stderr);assert.match(r.stdout,/FAIL  verify_/);assert.doesNotMatch(r.stdout,/^PASS  /m);
+    assert.equal(r.status,1,r.stdout+r.stderr);assert.match(r.stdout,/^FAIL  verify_v71_mcp_registry\.sh$/m);assert.doesNotMatch(r.stdout,/^PASS  /m);
+    assert.match(r.stdout,/pass=0 fail=1 skip=0/);assert.equal(existsSync(join(directory,'calls')),false,'verdict fixture must not invoke ADB or service bootstrap');
   }finally{rmSync(directory,{recursive:true,force:true});}
 });
 

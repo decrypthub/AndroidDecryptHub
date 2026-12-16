@@ -45,6 +45,27 @@ Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混
 - Device 账本当前预算 **8 MiB / 1024 条 / 每条结果 32 KiB**；派发前预留回执空间，容量不足先拒绝。
   不自动删除历史记录来腾空间。容量边界、序列化和实际效果见 `DeviceLedgerCapacityTest.kt`。
 
+32 KiB 只限制持久账本结果；新执行的同步回执保留完整 `result`，含 `target` / `response`，
+但完整 UTF-8 RPC envelope 仍不得超过 1 MiB。持久摘要保留有界 Runtime `target`、CAS 字段、
+`ok`、原始 UTF-8 字节数及 SHA-256。重查/重复意图返回原持久摘要，不重放效果。
+超帧结果在持久结算后返回 `RESULT_TOO_LARGE` / uncertain，调用者必须查原操作，不能重发。
+Host `checkedResponse` 保留 Agent 字符串或 `{code,message}` 业务错误的原始消息；
+人类消息使用 `AGENT_REJECTED`，不把消息当作错误码，也不覆盖目标/unknown 围栏。
+本机回归见 `DeviceLiveReceiptTest`、`runtime_receipts.test.ts`；不等于手机 AOSP/ART 验收。
+
+Cross-layer fixture clarification (2026-12-11): independent Device receipt readers no longer wait
+behind a delayed effect, so reconciliation may correctly observe `running`. LAN tests poll only
+the original recorded receipt until it settles; the Host operation stays `unknown`, execution count
+stays one, and no write is retried. The public-entrypoint fixture drops its response **after the
+effect-entry marker** instead of assuming a 50ms budget survives reservation fsync. A durable
+pre-dispatch deadline failure is definitely unsent, not the lost-response scenario.
+
+Local early-plan bootstrap may use epoch zero before the first controller claim/recovery.
+An active bootstrap resource blocks ordinary acquire (`CONTROLLER_BUSY`); explicit recovery is
+required. Recovery closes bootstrap permanently, does not adopt retained wrappers, and revoke
+does not reopen epoch zero. The authorization fixture tests this boundary with unchanged production
+controller code; it does not grant remote callers an epoch-zero bypass.
+
 后台 bulk/事件定时器不继承创建它的已完成操作上下文；仅这一只读生命周期使用 `detached`。固定 target/connection 与授权检查继续执行，前台 `poll()` 与 Runtime 写入围栏不放开。测试见 `runtime_event_store.test.ts`。
 
 ## 4. 定向检查

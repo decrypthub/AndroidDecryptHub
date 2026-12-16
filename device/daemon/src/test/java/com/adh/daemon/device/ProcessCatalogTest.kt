@@ -118,11 +118,24 @@ class ProcessCatalogTest {
     @Test
     fun `only a really vanished pid counts as exited, a denied read stays unknown`() {
         // Android throws FileNotFoundException for both cases; the message is what differs.
-        assertTrue(processVanished(FileNotFoundException("/proc/4242/cmdline")))
+        assertFalse(processVanished(FileNotFoundException("/proc/4242/cmdline")))
         assertTrue(processVanished(FileNotFoundException("/proc/4242/cmdline (No such file or directory)")))
         assertFalse(processVanished(FileNotFoundException("/proc/4242/cmdline (Permission denied)")))
         assertFalse(processVanished(FileNotFoundException("/proc/4242/status: EACCES")))
         assertFalse(processVanished(java.io.IOException("I/O error")))
+        assertFalse(processVanished(FileNotFoundException("/proc/4242/status (Too many open files)")))
+        assertFalse(processVanished(FileNotFoundException("/proc/4242/status: EMFILE")))
+        assertTrue(processVanished(FileNotFoundException("/proc/4242/status (No such process)")))
         assertTrue(processVanished(java.nio.file.NoSuchFileException("/proc/4242/stat")))
+    }
+
+    @Test fun userProfilesAreListedAndFencedIndependently() {
+        val root = proc(); liveProcess(root, 100); liveProcess(root, 101, uid = 1010210)
+        val catalog = ProcessCatalog(root)
+        assertEquals(0, catalog.list(pkg).getJSONArray("processes").getJSONObject(0).getInt("userId"))
+        val profile = catalog.list(pkg, userId = 10).getJSONArray("processes")
+        assertEquals(1, profile.length()); assertEquals(10, profile.getJSONObject(0).getInt("userId"))
+        catalog.verify(pkg, profile, 10)
+        assertTrue(runCatching { catalog.verify(pkg, profile) }.isFailure)
     }
 }

@@ -122,6 +122,8 @@ extern "C" void *g_native_hook_originals[ADH_NATIVE_MAX_HOOKS] = {};
 // The stub saves x0-x9 at regs[0..9], x29 at regs[10], x30 at regs[11] and x18 at regs[12]; the real
 // sp at regs[32] and x19-x28 at regs[33..42]. traceFrom names only the argument bank, so a request for
 // another register is refused instead of reading a stale slot.
+static_assert(ADH_REG_ORIG_SP==32 && ADH_REG_X19==33 && ADH_REG_FRAME_BYTES==352,
+              "entry, site/vtable and memAfter recorders must share one register ABI");
 // Returns -1 for "not given", -2 for a bad name.
 static int find_free_slot_locked() {
     for (int i = 0; i < ADH_NATIVE_MAX_HOOKS; i++) {

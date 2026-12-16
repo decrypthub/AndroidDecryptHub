@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import {DATA_DIR} from "./host_environment.ts";
 import {sessions} from "./session_store.ts";
 import { Operations, operationFailure, type OperationMeta, type Principal } from './operations.ts';
-import { describeTool, type OperationSpec } from './operation_registry.ts';
+import { describeTool, runtimeEffectTools, type OperationSpec } from './operation_registry.ts';
 import { initializeOperatorAccess } from './access_context.ts';
 import { OperationError } from './execution_context.ts';
 
@@ -38,6 +38,8 @@ export async function runAutomatic(session: string, name: string, meta: ReturnTy
   } catch(error) { return operationFailure(error); }
 }
 export function resolveSpec(spec: OperationSpec, args: any) {
+  if(runtimeEffectTools.has(spec.name))spec=describeTool(spec.name,{...args,...(spec.session?{session:spec.session}:{})});
+  if(spec.session)args.session=spec.session;
   if(spec.name==='capture_controls'&&spec.mode==='write'&&spec.name&&args.action!=='save'&&!spec.session)throw new OperationError('TARGET_REQUIRED','Hook control requires one explicit online session');
   if(spec.name==='hook_plans'&&spec.mode==='write'&&!spec.global&&!spec.deviceId&&!spec.session)throw new OperationError('TARGET_REQUIRED','hook plan apply/undo needs an explicit session or device');
   if(spec.mode==='write' && !spec.global && !spec.session && !spec.deviceId) {

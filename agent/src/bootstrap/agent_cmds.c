@@ -10,6 +10,8 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <stdint.h>
+#include <limits.h>
+#include <ctype.h>
 #include <sys/system_properties.h>
 #include "../hook/got.h"
 #include "../capture/capture.h"
@@ -161,6 +163,26 @@ static void cmd_javahook_probe(int fd, const char *id) {
 }
 // Generic single Java-method hook command. All target identity comes from the command;
 // the agent has no sandbox/package/class constants.
+// Keep the optional thread ID wide until its syntax and int range are proven.
+static int cmd_hw_watch_tid(const char *line, int *tid) {
+    *tid = 0;
+    const char *p = strstr(line, "\"tid\"");
+    if (!p) return 1;
+    p += 5;
+    while (isspace((unsigned char)*p)) ++p;
+    if (*p++ != ':') return 0;
+    while (isspace((unsigned char)*p)) ++p;
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(p, &end, 10);
+    if (errno == ERANGE || value < 0 || value > INT_MAX) return 0;
+    while (isspace((unsigned char)*end)) ++end;
+    if (*end != ',' && *end != '}') return 0;
+    *tid = (int)value;
+    return 1;
+}
+
 static void cmd_java_hook(int fd, const char *id, const char *action, const char *class_name,
                           const char *method_name, const char *params, int skip_original,
                           const char *override_return, long long arg_index, const char *arg_value,
@@ -175,7 +197,18 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
         if (strcmp(action, "crypto") == 0) adh_java_crypto_arm();
         else {
             adh_ssl_bypass_set_enabled(1);
-            adh_ssl_bypass_arm();
+            int accepted = adh_ssl_bypass_try_arm();
+            int status = adh_ssl_bypass_status();
+            int ok = accepted && status > 0;
+            char out[320];
+            snprintf(out, sizeof(out),
+                     "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"java_hook\",\"ok\":%s,"
+                     "\"action\":\"bypass\",\"status\":%d,\"error\":\"%s\"}\n",
+                     idj, ok ? "true" : "false", status,
+                     ok ? "" : accepted ? "SSL_BYPASS_FAILED" : "SSL_BYPASS_ARM_REJECTED");
+            send_line(fd, out);
+            LOGI("java_hook: bypass accepted=%d status=%d", accepted, status);
+            return;
         }
         char out[240];
         snprintf(out, sizeof(out),
@@ -452,7 +485,10 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
     int ok = 0;
     int new_id = 0;
     if (strcmp(action, "hook") == 0) {
-        ok = adh_native_hook_install(mode, module, symbol, addr, skip_original, return_value[0] ? 1 : 0,
+        if (arg_index < -1 || arg_index > 7) {
+            snprintf(error, sizeof(error), "argIndex must be -1 (off) or 0..7");
+        } else {
+            ok = adh_native_hook_install(mode, module, symbol, addr, skip_original, return_value[0] ? 1 : 0,
                                     (uint64_t)strtoull(return_value, NULL, 0), (int)arg_index,
                                     (uint64_t)strtoull(arg_value, NULL, 0), max_sites, sites_scope,
                                     allow_writable_slots, want_backtrace, throttle_ms, mem_spec,
@@ -460,6 +496,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                                     trace_insns, trace_from, trace_watch,
                                     max_events, sample_every, tid_filter, return_address,
                                     &new_id, error, sizeof(error));
+        }
     } else if (strcmp(action, "unhook") == 0) {
         ok = adh_native_hook_unhook((int)requested_id, hard, error, sizeof(error));
         if(ok){char key[32];snprintf(key,sizeof(key),"%d",(int)requested_id);adh_controller_resource_done_prefix("native-",key,adh_controller_current_epoch(),2);}
@@ -655,10 +692,14 @@ static int dispatch_unlocked(int fd, const char *line) {
             long long hhook = json_get_num(line, "hookId");
             char hidj[64];
             json_escape(id, hidj, sizeof(hidj));
-            if (strcmp(hact, "after") == 0) {
+            int htid = 0;
+            if (!cmd_hw_watch_tid(line, &htid)) {
+                snprintf(hbody, sizeof(hbody),
+                         "{\"ok\":false,\"error\":\"tid must be an integer in [0, INT_MAX]\"}");
+            } else if (strcmp(hact, "after") == 0) {
                 adh_hw_watch_config_after((int)hhook, hspec, hbody, sizeof(hbody));
             } else {
-                adh_hw_watch_cmd(hact, haddr, (int)(hlen > 0 ? hlen : 8), hmode, (int)hslot,
+                adh_hw_watch_cmd_tid(hact, haddr, (int)(hlen > 0 ? hlen : 8), hmode, (int)hslot, htid,
                                  hbody, sizeof(hbody));
             }
             char hresp[4300];
@@ -720,6 +761,23 @@ static int dispatch_unlocked(int fd, const char *line) {
             // In-hook trace (v117): 0/absent = off, so an old daemon's payload installs
             // exactly as before. The install validates the range and the register name.
             long long ntrinsns = json_get_num(line, "traceInsns");
+            // Check in the wire integer width BEFORE narrowing. Only a missing
+            // field gets a default; explicit negative values must not turn off
+            // a requested mutation or wrap into a valid register/offset.
+            const char *range_error = NULL;
+            if (nwreg < -1 || nwreg > 8) range_error = "writeReg must be -1 (off) or 0..8";
+            else if (nwoff < (strstr(line, "\"writeOff\":") ? 0 : -1) || nwoff > ADH_MEM_WIN_OFF_MAX)
+                range_error = "writeOff must be 0..65535";
+            else if (nerrno < (strstr(line, "\"errno\":") ? 0 : -1) || nerrno > 4095)
+                range_error = "errno must be 0 (off) or 1..4095";
+            else if (ntrinsns < (strstr(line, "\"traceInsns\":") ? 0 : -1) || ntrinsns > ADH_QTRACE_INHOOK_MAX)
+                range_error = "traceInsns must be 0 (off) or 1..65536";
+            else if (nargindex < -1 || nargindex > 7) range_error = "argIndex must be -1 (off) or 0..7";
+            if (range_error) {
+                char idj[64], out[256]; json_escape(id, idj, sizeof(idj));
+                snprintf(out, sizeof(out), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"native_hook\",\"ok\":false,\"error\":\"%s\"}\n", idj, range_error);
+                send_line(fd, out); return 0;
+            }
             char ntrfrom[8] = "";
             json_get_str(line, "traceFrom", ntrfrom, sizeof(ntrfrom));
             char ntrwatch[48] = "";

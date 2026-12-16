@@ -48,6 +48,7 @@ import com.adh.core.CaCert
 import com.adh.core.CaCertStore
 import com.adh.manager.R
 import com.adh.manager.data.ScopeRepository
+import com.adh.manager.data.readCertificateInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,7 +107,7 @@ fun CaCertScreen(
             busy = true
             val bytes = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    context.contentResolver.openInputStream(uri)?.let(::readCertificateInput)
                 }.getOrNull()
             }
             val message = when {

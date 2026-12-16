@@ -66,11 +66,12 @@ fun AdhApp(repository: ScopeRepository) {
     fun persist() {
         val config = currentConfig()
         draft.dirty = true
+        repo.beginEdit()
         scope.launch {
             val result = writer.submit(config)
             if (result == null) return@launch
             if (result.isSuccess) {
-                if (currentConfig() == config) draft.dirty = false
+                if (currentConfig() == config) { draft.dirty = false; repo.finishEdit() }
                 draft.persistFailed = false
             } else {
                 draft.persistFailed = true

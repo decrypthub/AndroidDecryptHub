@@ -68,7 +68,12 @@ test('lost TLS response is reconciled on a new channel, remains unknown and neve
     for(let n=0;n<200&&!existsSync(join(f.phone.root,'dispatch-count.txt'));n++)await pause(5);assert.ok(existsSync(join(f.phone.root,'dispatch-count.txt')));
     (f.one.devices as any).connections.get(lan.connectionId).rpc.stream.destroy();const unknown=await running;assert.equal(unknown.state,'unknown');
     const next=await f.one.connect(lan.deviceId,port); // recovery is allowed while this device is quarantined
-    const observed=await f.one.devices.reconcile(next.deviceId,[unknown.id,'not-recorded'],next.connectionId);
+    // Wave 4A lets a new channel read receipts while the original worker is still running.
+    // Poll only read-only evidence; never replay the write or resolve Host unknown.
+    let observed=await f.one.devices.reconcile(next.deviceId,[unknown.id,'not-recorded'],next.connectionId);
+    for(let n=0;n<400&&observed.result.operations[0].state==='running';n++){
+      await pause(10);observed=await f.one.devices.reconcile(next.deviceId,[unknown.id,'not-recorded'],next.connectionId);
+    }
     assert.equal(observed.result.operations[0].state,'succeeded');assert.equal(observed.result.operations[0].result.calls,1);assert.equal(observed.result.operations[1].found,false);assert.equal(observed.result.notFoundDoesNotProveUnsent,true);
     const updated=f.one.engine.recordDeviceReconciliation(unknown.id,next.deviceId,observed.result.operations[0]);assert.equal(updated.state,'unknown');assert.equal(updated.reconciliations.length,1);assert.ok(f.one.engine.snapshot('device:'+next.deviceId).uncertain);
     const blocked=await f.one.write(next,'process.control',{delayMs:0});assert.equal(blocked.error.code,'UNKNOWN_EXECUTION');assert.equal(readFileSync(join(f.phone.root,'dispatch-count.txt'),'utf8'),'1');

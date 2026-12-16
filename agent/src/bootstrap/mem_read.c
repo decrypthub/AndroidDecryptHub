@@ -24,9 +24,15 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdint.h>
 
 static int g_mem_fd = -1;                 // cached /proc/self/mem, -1 = not usable
 static int g_mem_open_errno = 0;          // why the last open failed (reported by compat_probe)
+static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_mem_refs;
+static pthread_once_t g_mem_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_mem_key;
+static int g_mem_key_error;
 
 // Forced direct read. A target that refuses /proc/self/mem cannot be reproduced on demand — on this
 // ROM even prctl(PR_SET_DUMPABLE,0) leaves self-reads working — so the fallback was only ever tested
@@ -42,43 +48,74 @@ static int g_forced_direct = 0;
 // "auto" (default) | "direct" (force) | "proc" (back to auto). Unknown values are rejected by the
 // command layer; returns the effective mode name for the reply.
 const char *adh_mem_set_backend(const char *name) {
-    if (name && strcmp(name, "direct") == 0) g_forced_direct = 1;
-    else if (name && (name[0] == 0 || strcmp(name, "auto") == 0 || strcmp(name, "proc") == 0)) g_forced_direct = 0;
+    if (name && strcmp(name, "direct") == 0) __atomic_store_n(&g_forced_direct, 1, __ATOMIC_RELEASE);
+    else if (name && (name[0] == 0 || strcmp(name, "auto") == 0 || strcmp(name, "proc") == 0)) __atomic_store_n(&g_forced_direct, 0, __ATOMIC_RELEASE);
     return adh_mem_backend_name();
 }
 
-int adh_mem_forced_direct(void) { return g_forced_direct; }
+int adh_mem_forced_direct(void) { return __atomic_load_n(&g_forced_direct, __ATOMIC_ACQUIRE); }
+
+static int adh_mem_fd_acquire(void) {
+    pthread_mutex_lock(&g_mem_lock);
+    int fd = -1;
+    if (!adh_mem_forced_direct()) {
+        if (g_mem_fd < 0) {
+            g_mem_fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+            if (g_mem_fd < 0) __atomic_store_n(&g_mem_open_errno, errno, __ATOMIC_RELEASE);
+        }
+        fd = g_mem_fd;
+        if (fd >= 0) ++g_mem_refs;
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+    return fd;
+}
+
+static void adh_mem_fd_put(int fd) {
+    if (fd < 0) return;
+    pthread_mutex_lock(&g_mem_lock);
+    if (fd == g_mem_fd && g_mem_refs && --g_mem_refs == 0) {
+        close(g_mem_fd);
+        g_mem_fd = -1;
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+}
+
+static void adh_mem_fd_thread_exit(void *value) {
+    if (value) adh_mem_fd_put((int)(uintptr_t)value - 1);
+}
+static void adh_mem_fd_make_key(void) {
+    g_mem_key_error = pthread_key_create(&g_mem_key, adh_mem_fd_thread_exit);
+}
 
 // The cached fd, or -1. A failed open is NOT cached: if the target ever becomes dumpable again
 // (e.g. a prctl round-trip), the cheap fd path comes back on its own.
 int adh_mem_fd(void) {
-    if (g_forced_direct) return -1;       // forced direct: no fd, every caller takes the direct branch
-    int fd = __atomic_load_n(&g_mem_fd, __ATOMIC_ACQUIRE);
-    if (fd >= 0) return fd;
-    int new_fd = open("/proc/self/mem", O_RDONLY);
-    if (new_fd < 0) {
-        __atomic_store_n(&g_mem_open_errno, errno, __ATOMIC_RELEASE);
-        return -1;
+    if (adh_mem_forced_direct()) return -1;
+    pthread_once(&g_mem_key_once, adh_mem_fd_make_key);
+    if (g_mem_key_error) return -1;
+    void *value = pthread_getspecific(g_mem_key);
+    if (value) return (int)(uintptr_t)value - 1;
+    int fd = adh_mem_fd_acquire();
+    if (fd >= 0 && pthread_setspecific(g_mem_key, (void *)((uintptr_t)fd + 1)) != 0) {
+        adh_mem_fd_put(fd); return -1;
     }
-    int expected = -1;
-    if (!__atomic_compare_exchange_n(&g_mem_fd, &expected, new_fd, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        close(new_fd);
-        return expected;                  // another thread won the race
-    }
-    return new_fd;
+    return fd;  // one lease per thread, including callers using raw pread(fd)
 }
 
-int adh_mem_backend(void) { return adh_mem_fd() >= 0 ? ADH_BACKEND_PROC_SELF_MEM : ADH_BACKEND_DIRECT; }
+int adh_mem_backend(void) {
+    int fd = adh_mem_fd_acquire();
+    adh_mem_fd_put(fd);
+    return fd >= 0 ? ADH_BACKEND_PROC_SELF_MEM : ADH_BACKEND_DIRECT;
+}
 const char *adh_mem_backend_name(void) {
-    if (g_forced_direct) return "direct(forced)";
+    if (adh_mem_forced_direct()) return "direct(forced)";
     return adh_mem_backend() == ADH_BACKEND_PROC_SELF_MEM ? "proc-self-mem" : "direct";
 }
 // The errno from the last real open attempt. Deliberately does NOT re-probe when the direct route is
 // forced, so the reported reason still describes why the fd route is unavailable.
 int adh_mem_open_errno(void) {
-    if (!g_forced_direct) adh_mem_fd();
-    return g_mem_open_errno;
+    if (!adh_mem_forced_direct()) { int fd = adh_mem_fd_acquire(); adh_mem_fd_put(fd); }
+    return __atomic_load_n(&g_mem_open_errno, __ATOMIC_ACQUIRE);
 }
 
 // Is `addr` inside a readable mapping? On success *end gets that mapping's end address.
@@ -124,7 +161,9 @@ static void adh_mem_fault_handler(int sig, siginfo_t *info, void *uc) {
 // memcpy that reports a fault as -1 instead of killing the target. `n` is the caller's promise
 // that [src, src+n) is inside one readable mapping; the guard covers a mapping that goes away
 // underneath us (another thread munmaps) and a file-backed page past EOF (SIGBUS).
-static ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n) {
+// Also used by mem.c writes: a SINGLE process-wide handler lock serializes both
+// directions, while only the faulting thread may jump back to its own guard.
+ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n, int executable) {
     struct sigaction act, prev_segv, prev_bus, prev_bus_check;
     memset(&act, 0, sizeof(act));
     act.sa_sigaction = adh_mem_fault_handler;
@@ -149,10 +188,14 @@ static ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n) {
 
     sigjmp_buf jb;
     t_guard = &jb;
-    t_guard_on = 1;
     ssize_t out;
     if (sigsetjmp(jb, 1) == 0) {
+        t_guard_on = 1;
         memcpy(dst, src, n);
+        if (executable) {
+            __builtin___clear_cache((char *)dst, (char *)dst + n);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
         out = (ssize_t)n;
     } else {
         out = -1;                                  // faulted mid-copy: say so, don't report success
@@ -170,11 +213,17 @@ static ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n) {
 // Semantics match pread(): bytes read, short on an unreadable tail, -1 when nothing is readable.
 ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr) {
     if (!dst || n == 0) return 0;
-    int fd = adh_mem_fd();
+    int fd = adh_mem_fd_acquire();
     // The tag (Scudo top byte) is not part of the address and is not a valid file offset: passing
     // it to pread answered EINVAL for EVERY heap pointer, so read/heap traces silently failed on
     // targets whose allocator tags pointers.
-    if (fd >= 0) return pread(fd, dst, n, (off_t)adh_untag(addr));
+    if (fd >= 0) {
+        ssize_t got = pread(fd, dst, n, (off_t)adh_untag(addr));
+        int saved = errno;
+        adh_mem_fd_put(fd);
+        errno = saved;
+        return got;
+    }
     return adh_mem_read_direct(dst, n, addr);
 }
 
@@ -183,12 +232,13 @@ ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr) {
 // that answers /proc/self/mem with plausible garbage (some protectors hook it).
 ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
     if (!dst || n == 0) return 0;
+    addr = adh_untag(addr);
     if (addr < 0x1000) { errno = EFAULT; return -1; }          // page 0 is never mapped
     unsigned long long end = 0;
     if (!adh_mem_region_end(addr, &end)) { errno = EFAULT; return -1; }
     if (end - addr < n) n = (size_t)(end - addr);
     if (n == 0) { errno = EFAULT; return -1; }
-    return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n);
+    return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n, 0);
 }
 
 // Drop the cached fd. Callers that open it for a bounded command release it when they are done, so
@@ -196,8 +246,11 @@ ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
 // fd is itself an observable "someone is reading my memory" signal). The trace preview keeps it,
 // as it did before, because it runs inside a hot hook.
 void adh_mem_fd_release(void) {
-    int fd = __atomic_exchange_n(&g_mem_fd, -1, __ATOMIC_ACQ_REL);
-    if (fd >= 0) close(fd);
+    pthread_once(&g_mem_key_once, adh_mem_fd_make_key);
+    if (g_mem_key_error) return;
+    void *value = pthread_getspecific(g_mem_key);
+    if (value && pthread_setspecific(g_mem_key, NULL) == 0)
+        adh_mem_fd_put((int)(uintptr_t)value - 1);
 }
 
 // Direct read for callers that already iterated /proc/self/maps themselves (the scan loops) and
@@ -206,7 +259,8 @@ void adh_mem_fd_release(void) {
 ssize_t adh_mem_read_in_region(void *dst, size_t n, unsigned long long addr,
                                unsigned long long region_end) {
     if (!dst || n == 0) return 0;
+    addr = adh_untag(addr);
     if (region_end <= addr) return -1;
     if (region_end - addr < n) n = (size_t)(region_end - addr);
-    return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n);
+    return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n, 0);
 }

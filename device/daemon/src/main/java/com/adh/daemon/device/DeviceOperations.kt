@@ -21,11 +21,17 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     private val receiptReserveBytes = maxResultBytes + 4096
     private val stateFile = File(files.directory, "operations.json")
     private val lock = Any()
+    private val writer = Any() // effects remain single-writer; ledger readers never wait for Agent I/O
+    private val rpcSlots = java.util.concurrent.Semaphore(4)
+    fun <T> rpc(block: () -> T): T {
+        if (!rpcSlots.tryAcquire()) throw DeviceFault("DEVICE_BUSY", "bounded in-flight RPC capacity reached; nothing dispatched")
+        try { return block() } finally { rpcSlots.release() }
+    }
     private var state: JSONObject
     // Only publish a revision after the corresponding persistence call succeeds.
     // Neutral liveness and DATA metadata never inspect the mutable ledger JSON.
     @Volatile private var durableRevision = 0L
-    private var storageUnavailable = false
+    @Volatile private var storageUnavailable = false
     var network: DeviceNetwork? = null
     var hookCache: HookPlanCache? = null
     var agents: AgentCapabilities? = null
@@ -58,6 +64,28 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     }
     private fun execute(method: String, params: JSONObject, principal: DevicePrincipal? = null): JSONObject = if (method.startsWith("agent.")) (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent local routing is not configured")).execute(method, params, principal) else if (method.startsWith("rootWatch.")) (rootWatch ?: throw DeviceFault("UNSUPPORTED_METHOD", "fixed collector is not configured")).execute(method, params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated collector context required")) else if(method in(hookCache?.methods?:emptySet()))hookCache!!.execute(method,params)else if (method in (network?.methods ?: emptySet())) network!!.execute(method, params) else backend.execute(method, params, principal)
     fun read(method: String, params: JSONObject = JSONObject(), authorize: () -> Unit = {}, principal: DevicePrincipal? = null): JSONObject {
+        if (method !in setOf("operations.get", "operations.reconcile", "agent.operations.get", "device.info", "device.capabilities", "device.state")) {
+            principal?.authorize(method); authorize(); enabled(method)
+            val result = execute(method, params, principal)
+            principal?.authorize(method); authorize()
+            return result.put("stateRevision", revision())
+        }
+        if (method == "device.info") {
+            principal?.authorize(method); authorize(); enabled(method)
+            val result = identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
+            principal?.authorize(method); authorize()
+            return result
+        }
+        if (method == "agent.operations.get") {
+            principal?.authorize(method); authorize(); enabled(method)
+            val record = synchronized(lock) {
+                val value = records().optJSONObject(params.getString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no original Device operation proof")
+                authorizeRecord(value, principal); JSONObject(value.toString())
+            }
+            val result = (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent routing unavailable")).operation(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated operation context required"), record).put("stateRevision", revision())
+            principal.authorize(method); authorize()
+            return result
+        }
         if (method == "device.state") {
             // A neutral heartbeat must not queue behind another stream's Agent
             // I/O or durable writer. Identity is immutable; revision is a scalar
@@ -67,22 +95,10 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             principal?.authorize(method); authorize()
             return result
         }
-        // Stateless Agent reads and bulk metadata do not inspect the durable ledger.
-        // Never hold its writer lock while connecting to a frozen target process:
-        // Binder module/scope reads must remain usable while Agent I/O is pending.
-        // Controller reads and agent.operations.get retain their serialized authority path.
-        if (method == com.adh.core.AgentCaptureSnapshot.METHOD || method in setOf("agent.routes", "agent.request.read", "agent.events.read", "applications.icon", "applications.list", "applications.metadata", "device.metrics", "runtime.diagnostics", "files.list", "files.read", "rootWatch.status", "rootWatch.read") || method in com.adh.core.AgentBulk.DATA_METHODS) {
-            principal?.authorize(method); authorize()
-            enabled(method)
-            val result = execute(method, params, principal = principal)
-            principal?.authorize(method); authorize()
-            return result.put("stateRevision", revision())
-        }
         return synchronized(lock) {
             principal?.authorize(method); authorize()
             enabled(method)
             when (method) {
-                "device.info" -> identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
                 "device.capabilities" -> capabilities().put("stateRevision", revision())
                 "operations.get" -> {
                     val id = params.getString("operationId")
@@ -98,11 +114,6 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
                     }
                     JSONObject().put("operations", rows).put("notFoundDoesNotProveUnsent", true).put("replayed", false).put("stateRevision", revision())
                 }
-                "agent.operations.get" -> {
-                    val record = records().optJSONObject(params.getString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no original Device operation proof; not-found does not prove unsent")
-                    authorizeRecord(record, principal)
-                    (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent routing unavailable")).operation(params, principal ?: throw DeviceFault("AUTH_FAILED", "authenticated operation context required"), record).put("stateRevision", revision())
-                }
                 else -> execute(method, params, principal = principal).put("stateRevision", revision())
             }
         }
@@ -110,17 +121,24 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     private fun authorizeRecord(record: JSONObject, principal: DevicePrincipal?) {
         if (principal != null && record.optString("principalId") != principal.id) principal.authorize("operations.resolve")
     }
-    fun write(method: String, params: JSONObject, operationId: String, expectedRevision: Long, principal: DevicePrincipal, budgetMs: Long, receivedAt: Long = System.nanoTime(), authorize: () -> Unit = {}, actor: String? = null): JSONObject = synchronized(lock) {
+    fun write(method: String, params: JSONObject, operationId: String, expectedRevision: Long, principal: DevicePrincipal, budgetMs: Long, receivedAt: Long = System.nanoTime(), authorize: () -> Unit = {}, actor: String? = null): JSONObject {
+        require(budgetMs in 1..DeviceRpc.MAX_BUDGET_MS)
+        if (method == "agent.controller.renew") {
+            principal.authorize(method); authorize(); enabled(method)
+            require(Regex("[A-Za-z0-9_-]{1,128}").matches(operationId))
+            if (storageUnavailable) throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "ledger persistence failed; writes disabled until inspected restart")
+            if ((System.nanoTime() - receivedAt) / 1_000_000 >= budgetMs) throw DeviceFault("DEADLINE_EXCEEDED", "expired before lease dispatch")
+            if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device changed before renewal; observe again")
+            return JSONObject().put("operationId", operationId).put("state", "succeeded").put("result", (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent unavailable")).renew(params, principal, operationId)).put("stateRevision", revision()).put("leaseMetadataOnly", true)
+        }
+        return synchronized(writer) { writeReserved(method, params, operationId, expectedRevision, principal, budgetMs, receivedAt, authorize, actor) }
+    }
+    private fun writeReserved(method: String, params: JSONObject, operationId: String, expectedRevision: Long, principal: DevicePrincipal, budgetMs: Long, receivedAt: Long, authorize: () -> Unit, actor: String?): JSONObject {
         principal.authorize(method); authorize()
         enabled(method)
         if (method.startsWith("agent.") && (method !in AgentControl.WRITE_METHODS || agents == null)) throw DeviceFault("UNSUPPORTED_METHOD", "Agent write method is not configured; nothing dispatched")
         require(Regex("[A-Za-z0-9_-]{1,128}").matches(operationId))
         if (storageUnavailable) throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "ledger persistence failed; writes disabled until inspected restart")
-        if (method == "agent.controller.renew") {
-            if ((System.nanoTime() - receivedAt) / 1_000_000 >= budgetMs) throw DeviceFault("DEADLINE_EXCEEDED", "expired before lease dispatch")
-            if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device changed before renewal; observe again")
-            return JSONObject().put("operationId", operationId).put("state", "succeeded").put("result", agents!!.renew(params, principal, operationId)).put("stateRevision", revision()).put("leaseMetadataOnly", true)
-        }
         val fingerprint = DeviceRpc.sha256(DeviceRpc.canonical(JSONObject().put("method", method).put("params", params).put("bootId", identity.bootId).put("expectedRevision", expectedRevision).put("principalId", principal.id).put("principalSessionId", principal.sessionId)).toByteArray())
         val existing = records().optJSONObject(operationId)
         if (existing != null) {
@@ -154,33 +172,67 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         if (reservation.toByteArray(Charsets.UTF_8).size > maxLedgerBytes - receiptReserveBytes) {
             throw DeviceFault("LEDGER_FULL", "device ledger has no receipt capacity; nothing dispatched; explicit archival required")
         }
-        try { files.write(stateFile, reservation) } catch (_: Exception) {
+        synchronized(lock) { try { files.write(stateFile, reservation) } catch (_: Exception) {
             storageUnavailable = true // rename/fsync may have reached disk; never retry a reservation
             throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "reservation persistence failed; no business operation dispatched")
         }
         state = candidate // durable reservation BEFORE side effects
         durableRevision = candidate.getLong("revision")
+        }
+        // This private receipt is not shared with ledger readers until settlement.
+        val settled = JSONObject(record.toString())
+        var liveResult: JSONObject? = null
         try {
+            // Validation, controller preparation and reservation fsync may consume the budget.
+            // Definitely-unsent is durable, not an unknown effect and never dispatches late.
+            if (System.nanoTime() - receivedAt >= budgetMs * 1_000_000L) {
+                settled.put("mayHaveExecuted", false)
+                throw DeviceFault("DEADLINE_EXCEEDED", "expired after reservation; nothing dispatched")
+            }
             val result = if (method == "operations.resolve") {
+                synchronized(lock) {
                 val old = records().optJSONObject(params.getString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no uncertain operation")
                 if (old.optString("state") != "unknown") throw DeviceFault("INVALID_STATE", "operation is not unknown")
                 old.put("resolvedAt", System.currentTimeMillis()); JSONObject().put("ok", true).put("originalState", "unknown")
+                }
             } else agentWrite?.dispatch?.invoke() ?: execute(method, params, principal)
-            val encoded = result.toString().toByteArray()
-            record.put("result", if (encoded.size <= maxResultBytes) result else JSONObject().put("omitted", true).put("bytes", encoded.size).put("sha256", DeviceRpc.sha256(encoded)))
-            record.put("state", if (result.optBoolean("ok", true)) "succeeded" else "failed")
+            val encoded = result.toString().toByteArray(Charsets.UTF_8)
+            liveResult = result
+            settled.put("result", if (encoded.size <= maxResultBytes) result else JSONObject().put("omitted", true).put("bytes", encoded.size).put("sha256", DeviceRpc.sha256(encoded)).also { compact ->
+                for (key in listOf("scopeRevision", "stateRevision", "ok", "revision")) {
+                    val value = result.opt(key)
+                    if (value is Boolean || value is Number || value is String && value.length <= 256) compact.put(key, value)
+                }
+                // Runtime identity survives journal compaction. Validated Runtime targets are
+                // small; never let an arbitrary backend target bypass the per-record bound.
+                result.optJSONObject("target")?.let { target ->
+                    if (target.toString().toByteArray(Charsets.UTF_8).size <= 4096) compact.put("target", JSONObject(target.toString()))
+                }
+            })
+            settled.put("state", if (result.optBoolean("ok", true)) "succeeded" else "failed")
         } catch (error: DeviceFault) {
-            record.put("state", if (error.uncertain) "unknown" else "failed").put("code", error.code).put("uncertain", error.uncertain)
+            settled.put("state", if (error.uncertain) "unknown" else "failed").put("code", error.code).put("uncertain", error.uncertain)
         } catch (_: Exception) {
-            record.put("state", "unknown").put("code", "DEVICE_EFFECT_UNCONFIRMED").put("uncertain", true)
+            settled.put("state", "unknown").put("code", "DEVICE_EFFECT_UNCONFIRMED").put("uncertain", true)
         }
-        record.put("finishedAt", System.currentTimeMillis())
+        settled.put("finishedAt", System.currentTimeMillis())
+        return synchronized(lock) {
+        records().put(operationId, settled)
         try { save() } catch (_: Exception) {
             storageUnavailable = true
-            record.put("state", "unknown").put("code", "DEVICE_LEDGER_UNAVAILABLE").put("uncertain", true)
+            settled.put("state", "unknown").put("code", "DEVICE_LEDGER_UNAVAILABLE").put("uncertain", true)
             throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "effect dispatched but result persistence is unconfirmed", true)
         }
-        JSONObject(record.toString()).put("stateRevision", revision())
+        val reply = JSONObject(settled.toString()).put("stateRevision", revision())
+        // Only disk history is bounded to 32 KiB. The executing caller needs the full
+        // acknowledgement, including target/response, after the durable settlement.
+        liveResult?.let { reply.put("result", JSONObject(it.toString())) }
+        if (DeviceRpc.response("x".repeat(128), reply).toString().toByteArray(Charsets.UTF_8).size > DeviceRpc.MAX_FRAME) {
+            // The effect is already durable, so never imply this is safe to replay.
+            throw DeviceFault("RESULT_TOO_LARGE", "effect completed but live receipt exceeds Device RPC frame; inspect the original operation without replay", true)
+        }
+        reply
+        }
     }
     fun managerRead(method: String, params: JSONObject = JSONObject(), principal: DevicePrincipal) = read(method, params, principal = principal)
     fun managerConnections(principal: DevicePrincipal): JSONObject = synchronized(lock) {
@@ -190,5 +242,5 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             .put("stateRevision", revision())
     }
     fun disconnected(principal: DevicePrincipal) { agents?.disconnected(principal); rootWatch?.disconnected(principal) }
-    fun managerWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String = UUID.randomUUID().toString()): JSONObject = synchronized(lock) { write(method, params, operationId, revision(), principal, DeviceRpc.MAX_BUDGET_MS) }
+    fun managerWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String = UUID.randomUUID().toString()): JSONObject = write(method, params, operationId, revision(), principal, DeviceRpc.MAX_BUDGET_MS)
 }

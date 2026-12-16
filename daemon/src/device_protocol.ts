@@ -7,6 +7,7 @@ import { OperationError } from './execution_context.ts';
 export const DEVICE_PROTOCOL='adh.device/1', DEVICE_SOCKET='adh_device_rpc_v1';
 export const DEVICE_BOOTSTRAP='/data/adb/adh/device-rpc/usb-access.json';
 export const DEVICE_FRAME_MAX=1024*1024;
+export const DEVICE_WRITABLE_MAX=4*1024*1024;
 export const DEVICE_DATA_METHODS=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']);
 export const DEVICE_READ_METHODS=new Set(['device.info','device.capabilities','device.state','device.metrics','module.status','scope.get','applications.list','applications.icon','applications.metadata','processes.list','certificates.list','operations.get','operations.reconcile','runtime.diagnostics','rootWatch.status','rootWatch.read','rootWatch.authorize','files.list','files.read','lan.status','early.prepare','early.status','hooks.migration.preview','agent.capture.snapshot','agent.routes','agent.request.read','agent.events.read','agent.controller.status','agent.operations.get','agent.request.controlledRead','agent.bulk.events','agent.bulk.read','agent.bulk.authorize']);
 export const DEVICE_WRITE_METHODS=new Set(['scope.patch','scope.replace','process.control','files.writeText','rootWatch.prepare','rootWatch.start','rootWatch.stop','certificates.put','certificates.delete','operations.resolve','lan.configure','early.stage','early.revoke','hooks.migration.apply','hooks.migration.rollback','agent.controller.claim','agent.controller.renew','agent.controller.release','agent.controller.recover','agent.request.write']);
@@ -91,24 +92,32 @@ export class DeviceRpcClient {
   private pending=new Map<string,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>;write:boolean}>();
   /** Local transport scheduling only; no wire field or authority. */
   get pendingCount(){return this.pending.size;}
-  private buffer=Buffer.alloc(0);private dead=false;
+  private header=Buffer.allocUnsafe(4);private headerBytes=0;
+  private body?:Buffer;private bodyBytes=0;private dead=false;
   private failure?:Readonly<{code:string;at:number;streamCode?:string}>;
   /** Bounded local diagnostics only: never retain frames, tokens, errors or payloads. */
   get closedReason(){return this.failure;}
   constructor(stream:Duplex,onClose:()=>void=()=>{}) {
     this.stream=stream;
     stream.on('data',(chunk:Buffer)=>{
-      this.buffer=Buffer.concat([this.buffer,chunk]);
-      while(this.buffer.length>=4){const size=this.buffer.readUInt32BE();if(size<1||size>DEVICE_FRAME_MAX){this.fail('FRAME_LIMIT');return;}if(this.buffer.length<size+4)return;
-        let value:any;try{value=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(this.buffer.subarray(4,size+4)));}catch{this.fail('INVALID_FRAME');return;}this.buffer=this.buffer.subarray(4+size);
-        if(value.protocol!==DEVICE_PROTOCOL||typeof value.id!=='string'||typeof value.ok!=='boolean'){this.fail('INVALID_FRAME');return;}
+      // Allocate each bounded frame once, copying each fragment once (no quadratic concat).
+      let offset=0;
+      while(offset<chunk.length&&!this.dead){
+        if(!this.body){const n=Math.min(4-this.headerBytes,chunk.length-offset);chunk.copy(this.header,this.headerBytes,offset,offset+n);this.headerBytes+=n;offset+=n;if(this.headerBytes<4)return;
+          const size=this.header.readUInt32BE();if(size<1||size>DEVICE_FRAME_MAX){this.fail('FRAME_LIMIT');return;}this.body=Buffer.allocUnsafe(size);this.bodyBytes=0;}
+        const n=Math.min(this.body.length-this.bodyBytes,chunk.length-offset);chunk.copy(this.body,this.bodyBytes,offset,offset+n);this.bodyBytes+=n;offset+=n;if(this.bodyBytes<this.body.length)return;
+        let value:any;try{
+          value=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(this.body));
+          if(value===null||typeof value!=='object'||Array.isArray(value)||Object.getPrototypeOf(value)!==Object.prototype||value.protocol!==DEVICE_PROTOCOL||typeof value.id!=='string'||typeof value.ok!=='boolean')throw new Error('invalid envelope');
+        }catch{this.fail('INVALID_FRAME');return;}
+        this.body=undefined;this.bodyBytes=0;this.headerBytes=0;
         const entry=this.pending.get(value.id);if(!entry)continue;this.pending.delete(value.id);clearTimeout(entry.timer);
         if(value.ok)entry.resolve(value.result);else entry.reject(new DeviceError(String(value.error?.code||'DEVICE_ERROR'),String(value.error?.message||'device rejected request'),value.error?.uncertain===true));
       }
     });
     // Read EOF is terminal even when an ADB shell-v2 Duplex keeps stdin writable.
     // Otherwise an idle-closed DATA relay looks live and every future read times out.
-    stream.on('end',()=>this.fail(this.buffer.length?'INVALID_FRAME':'DEVICE_DISCONNECTED'));
+    stream.on('end',()=>this.fail(this.headerBytes||this.body?'INVALID_FRAME':'DEVICE_DISCONNECTED'));
     stream.on('error',(error:NodeJS.ErrnoException)=>this.fail('DEVICE_DISCONNECTED',error.code));stream.on('close',()=>{this.fail('DEVICE_DISCONNECTED');onClose();});
   }
   request(method:string,params:any,target?:any,meta?:any,budgetMs=15000,id:string=randomUUID()):Promise<any>{
@@ -117,10 +126,13 @@ export class DeviceRpcClient {
     if(this.pending.has(id))return Promise.reject(new DeviceError('DUPLICATE_REQUEST','request id is already in flight'));
     if(this.pending.size>=32)return Promise.reject(new DeviceError('RPC_BUSY','too many pending device requests'));
     const write=DEVICE_WRITE_METHODS.has(method),frame=deviceFrame({protocol:DEVICE_PROTOCOL,id,method,params,...(target?{target}:{}),...(meta?{meta}:{})});
+    // Timeouts remove RPC entries, not Node's writable queue. Refuse before dispatch so a
+    // stalled socket cannot accumulate a new frame on each timeout (nor uncertain writes).
+    if(this.stream.writableLength+frame.length>DEVICE_WRITABLE_MAX)return Promise.reject(new DeviceError('RPC_BACKPRESSURE','device writable byte budget exhausted; request was not dispatched'));
     return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.pending.delete(id);reject(new DeviceError('DEVICE_RPC_TIMEOUT','device reply deadline expired; execution was not stopped or replayed',write));},budgetMs);
       this.pending.set(id,{resolve,reject,timer,write});this.stream.write(frame,error=>{if(error)this.fail('DEVICE_DISCONNECTED');});
     });
   }
-  private fail(code:string,streamCode?:string){if(this.dead)return;this.dead=true;this.failure=Object.freeze({code,at:Date.now(),...(typeof streamCode==='string'&&/^[A-Z0-9_]{1,48}$/.test(streamCode)?{streamCode}:{})});for(const entry of this.pending.values()){clearTimeout(entry.timer);entry.reject(new DeviceError(code,'device stream closed; no requests were replayed',entry.write));}this.pending.clear();this.stream.destroy();}
+  private fail(code:string,streamCode?:string){if(this.dead)return;this.dead=true;this.body=undefined;this.failure=Object.freeze({code,at:Date.now(),...(typeof streamCode==='string'&&/^[A-Z0-9_]{1,48}$/.test(streamCode)?{streamCode}:{})});for(const entry of this.pending.values()){clearTimeout(entry.timer);entry.reject(new DeviceError(code,'device stream closed; no requests were replayed',entry.write));}this.pending.clear();this.stream.destroy();}
   close(){this.fail('DEVICE_DISCONNECTED');}
 }
