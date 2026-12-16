@@ -16,6 +16,7 @@ internal class EarlyPlanBroker(private val cache:HookPlanCache,socketName:String
         try{workers.execute{socket.use{try{it.soTimeout=250;val bytes=java.io.ByteArrayOutputStream();val input=it.inputStream
             while(bytes.size()<512){val b=input.read();if(b<0||b==10)break;bytes.write(b)};require(bytes.size()<512)
             val parts=bytes.toString("US-ASCII").split(' ');require(parts.size==2);val uid=parts[1].toInt();require(uid>0)
+            // forProcess reuses immutable prepared bytes only while package/UID/plan/Agent stat match.
             val wire=cache.forProcess(parts[0],uid);val out=DataOutputStream(it.outputStream);out.writeInt(wire?.size?:0);if(wire!=null)out.write(wire);out.flush()
         }catch(_:Exception){runCatching{DataOutputStream(it.outputStream).apply{writeInt(0);flush()}}}}}}catch(_:java.util.concurrent.RejectedExecutionException){socket.close()}
     }},"adh-early-broker").apply{isDaemon=true;start()}

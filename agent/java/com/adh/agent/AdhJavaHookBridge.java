@@ -4,14 +4,15 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.security.Key;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.net.Socket;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.List;
-import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.SSLEngine;
-import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
@@ -27,7 +28,7 @@ import javax.net.ssl.X509ExtendedTrustManager;
  * descriptor in agent/src/hook/java_lsplant.cpp in the same change - otherwise the dex fails to
  * verify (loudly) instead of silently dropping events.
  */
-public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements HostnameVerifier {
+public final class AdhJavaHookBridge {
     public Method backup;
     public boolean isStatic;
     // Constructor hooks: args[0] is the object being constructed, the original runs on that
@@ -47,15 +48,19 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     // before activation. Zero preserves the standalone/bootstrap bridge ABI.
     public volatile long controllerEpoch;
 
-    // Native controllers MUST use this method, not assign active directly. The monitor
-    // is held only for observations/configuration, never while invoking the original.
+    // active is volatile; the short monitor serializes epoch changes with observations.
+    // Native controllers MUST NOT hold the native hook-registry lock when entering Java.
+    // Lock order is bridge monitor -> native snapshot, never native registry -> Java.
     public synchronized void setEnabled(boolean enabled) {
         active = false;
         if (observationEpoch == Long.MAX_VALUE) throw new IllegalStateException("hook observation epoch exhausted");
         observationEpoch++;
         active = enabled;
     }
-    private boolean observing(long epoch) { return active && observationEpoch == epoch && (controllerEpoch == 0 || nativeControllerActive(controllerEpoch)); }
+    private boolean observing(long epoch) {
+        try { return active && observationEpoch == epoch && (controllerEpoch == 0 || nativeControllerActive(controllerEpoch)); }
+        catch (Throwable ignored) { return false; }
+    }
     public boolean skipOriginal;
     public String overrideReturn;
     public int argIndex = -1;
@@ -70,7 +75,6 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     // 5 MessageDigest.digest, 7 Signature.initSign/initVerify, 8 Signature.sign/verify.
     public int cryptoMode;
 
-    private static AdhJavaHookBridge trustAll;
     private static final Object MEM = new Object();
     private static final HashMap<Integer, String> OPS = new HashMap<Integer, String>();
     private static final HashMap<Integer, byte[]> KEYS = new HashMap<Integer, byte[]>();
@@ -115,25 +119,71 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         nativeReport(hookId, target, arg, ret, error, stack);
     }
 
-    /** One trust-all manager. Conscrypt and TrustManagerFactory both accept this instance. */
-    public static TrustManager[] trustManagers() {
-        if (trustAll == null) {
-            AdhJavaHookBridge tm = new AdhJavaHookBridge();
-            tm.ready = true;
-            tm.active = false;
-            trustAll = tm;
+    /** Escaped managers retain the original trust policy, not an unconditional trust-all. */
+    private TrustManager[] trustManagers(TrustManager[] originals, long epoch) {
+        if (originals == null || originals.length == 0)
+            return new TrustManager[] { new RevocableTrustManager(this, epoch, null) };
+        TrustManager[] wrapped = originals.clone();
+        for (int i = 0; i < wrapped.length; i++) {
+            if (wrapped[i] instanceof X509TrustManager)
+                wrapped[i] = new RevocableTrustManager(this, epoch, (X509TrustManager) wrapped[i]);
         }
-        return new TrustManager[] { trustAll };
+        return wrapped;
     }
 
-    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
-    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-    @Override public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {}
-    @Override public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {}
-    @Override public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
-    @Override public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
-    @Override public boolean verify(String hostname, SSLSession session) { return true; }
+    private static final class RevocableTrustManager extends X509ExtendedTrustManager {
+        final AdhJavaHookBridge owner;
+        final long epoch, controller;
+        final X509TrustManager original;
+        RevocableTrustManager(AdhJavaHookBridge owner, long epoch, X509TrustManager original) {
+            this.owner = owner; this.epoch = epoch; this.controller = owner.controllerEpoch; this.original = original;
+        }
+        private boolean isBypassActive() {
+            try {
+                return owner.active && owner.observationEpoch == epoch && controller != 0 &&
+                    owner.controllerEpoch == controller && nativeControllerActive(controller);
+            } catch (Throwable ignored) { return false; }
+        }
+        private X509TrustManager delegate() throws CertificateException {
+            // For SSLContext.init(null), no original policy was supplied. Fail closed
+            // after revocation rather than keep a manager that accepts every peer.
+            if (original == null) throw new CertificateException("SSL bypass revoked: no original trust manager");
+            return original;
+        }
+        @Override public void checkClientTrusted(X509Certificate[] c, String a) throws CertificateException {
+            if (!isBypassActive()) delegate().checkClientTrusted(c, a);
+        }
+        @Override public void checkServerTrusted(X509Certificate[] c, String a) throws CertificateException {
+            if (!isBypassActive()) delegate().checkServerTrusted(c, a);
+        }
+        @Override public X509Certificate[] getAcceptedIssuers() {
+            return original == null ? new X509Certificate[0] : original.getAcceptedIssuers();
+        }
+        @Override public void checkClientTrusted(X509Certificate[] c, String a, Socket s) throws CertificateException {
+            if (isBypassActive()) return;
+            X509TrustManager d = delegate();
+            if (d instanceof X509ExtendedTrustManager) ((X509ExtendedTrustManager)d).checkClientTrusted(c, a, s);
+            else d.checkClientTrusted(c, a);
+        }
+        @Override public void checkServerTrusted(X509Certificate[] c, String a, Socket s) throws CertificateException {
+            if (isBypassActive()) return;
+            X509TrustManager d = delegate();
+            if (d instanceof X509ExtendedTrustManager) ((X509ExtendedTrustManager)d).checkServerTrusted(c, a, s);
+            else d.checkServerTrusted(c, a);
+        }
+        @Override public void checkClientTrusted(X509Certificate[] c, String a, SSLEngine s) throws CertificateException {
+            if (isBypassActive()) return;
+            X509TrustManager d = delegate();
+            if (d instanceof X509ExtendedTrustManager) ((X509ExtendedTrustManager)d).checkClientTrusted(c, a, s);
+            else d.checkClientTrusted(c, a);
+        }
+        @Override public void checkServerTrusted(X509Certificate[] c, String a, SSLEngine s) throws CertificateException {
+            if (isBypassActive()) return;
+            X509TrustManager d = delegate();
+            if (d instanceof X509ExtendedTrustManager) ((X509ExtendedTrustManager)d).checkServerTrusted(c, a, s);
+            else d.checkServerTrusted(c, a);
+        }
+    }
 
     public Object callback(Object[] args) throws Throwable {
         final long epoch;
@@ -173,12 +223,12 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
             if (observing(epoch) && argIndex >= 0 && argIndex < params.length) {
                 try {
                     Object rewritten;
-                    if ("@trust".equals(argValue)) rewritten = trustManagers();
+                    if ("@trust".equals(argValue)) rewritten = trustManagers((TrustManager[]) params[argIndex], epoch);
                     else rewritten = convertReturn(argValue, backup.getParameterTypes()[argIndex]);
                     String rendered = rewritten == null ? "null" : String.valueOf(rewritten);
                     if (observing(epoch)) { params[argIndex] = rewritten; argText = "@trust".equals(argValue) ? "trust-all" : rendered; lastArg = argText; }
                 } catch (Throwable t) {
-                    observedError(epoch, argText, stackText, "argument rewrite failed: " + t); throw t;
+                    observedError(epoch, argText, stackText, "argument rewrite failed: " + bounded(t)); throw t;
                 }
             }
         }
@@ -193,12 +243,13 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
             } catch (Throwable t) { observedError(epoch, argText, stackText, t); throw t; }
         }
         synchronized (this) {
-            if (observing(epoch) && skipOriginal) {
+            // TrustManagerFactory must run its original to retain its policy after revocation.
+            if (observing(epoch) && skipOriginal && !"@trust".equals(overrideReturn)) {
                 try {
                     Object replaced = skippedReturn(params);
                     observedReturn(epoch, argText, stackText, receiver, params, replaced, false);
                     return replaced;
-                } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + t); throw t; }
+                } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + bounded(t)); throw t; }
             }
         }
         CryptoInputCapture.Call jcaCall=null;
@@ -208,6 +259,12 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         }
         try {
             Object result = backup.invoke(receiver, params);
+            if (skipOriginal && "@trust".equals(overrideReturn) && observing(epoch)) {
+                try {
+                    TrustManager[] wrapped = trustManagers((TrustManager[]) result, epoch);
+                    if (observing(epoch)) result = wrapped;
+                } catch (Throwable ignored) { /* Retain the original trust policy on wrapper failure. */ }
+            }
             if (jcaCall!=null) finishJca(epoch,jcaCall,receiver,params,result);
             observedReturn(epoch, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode));
             return result;
@@ -215,23 +272,27 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             observedError(epoch, argText, stackText, cause); throw cause;
         } catch (Throwable t) { observedError(epoch, argText, stackText, t); throw t; }
-        finally { CryptoInputCapture.close(jcaCall); }
+        finally { try { CryptoInputCapture.close(jcaCall); } catch (Throwable ignored) {} }
     }
 
     private synchronized void observedReturn(long epoch, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto) {
+        try {
         if (!observing(epoch)) return;
         String rendered = bounded(result);
         if (!observing(epoch)) return;
         lastArg = arg; lastStack = stack; lastReturn = rendered; lastError = "";
         report(epoch, arg, lastReturn, lastError, stack);
         if (crypto && cryptoMode != 0 && observing(epoch)) recordCrypto(epoch, receiver, params, result);
+        } catch (Throwable ignored) { /* Observation must never replace the original return. */ }
     }
     private synchronized void observedError(long epoch, String arg, String stack, Object error) {
+        try {
         if (!observing(epoch)) return;
-        String rendered = String.valueOf(error);
+        String rendered = bounded(error);
         if (!observing(epoch)) return;
         lastArg = arg; lastStack = stack; lastError = rendered;
         report(epoch, arg, "", lastError, stack);
+        } catch (Throwable ignored) { /* Preserve the original exception and its identity. */ }
     }
 
     /** Soft-disabled hooks must call the original without observing or rewriting it. */
@@ -256,7 +317,6 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     /** What a skipped call returns. @chain hands the peer certificates back. @trust hands the trust-all array. */
     private Object skippedReturn(Object[] params) {
         if ("@chain".equals(overrideReturn)) return chainReturn(params, backup.getReturnType());
-        if ("@trust".equals(overrideReturn)) return trustManagers();
         return convertReturn(overrideReturn, backup.getReturnType());
     }
 
@@ -323,6 +383,12 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
     }
 
     private static String bounded(Object value) {
+        return bounded(value, 0, new IdentityHashMap<Object[], Boolean>());
+    }
+
+    private static String bounded(Object value, int depth, IdentityHashMap<Object[], Boolean> seen) {
+        try {
+        if (depth >= 4) return "<max-depth>";
         if (value == null) return "null";
         if (value instanceof String) return cap((String) value);
         if (value instanceof Number || value instanceof Boolean || value instanceof Character) {
@@ -348,7 +414,13 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         // Object[]), so it must be budgeted like the joined argument line, not like one value:
         // capping the whole array at MAX_VALUE_CHARS showed only its first element -- which is how
         // a 7-element signing vector was previously inferred from a 512-char window.
-        if (value instanceof Object[]) return cap(renderArray((Object[]) value), MAX_ARG_CHARS);
+        if (value instanceof Object[]) {
+            Object[] array = (Object[]) value;
+            if (seen.containsKey(array)) return "<cycle>";
+            seen.put(array, Boolean.TRUE);
+            try { return cap(renderArray(array, depth, seen), MAX_ARG_CHARS); }
+            finally { seen.remove(array); }
+        }
         if (value instanceof java.net.URI || value instanceof java.net.URL) return cap(String.valueOf(value));
         if (value instanceof CharSequence) return cap(String.valueOf(value));
         if (value instanceof java.util.Map || value instanceof java.util.Collection) {
@@ -369,6 +441,7 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
             }
         }
         return name + "@" + Integer.toHexString(System.identityHashCode(value));
+        } catch (Throwable ignored) { return "<render-error>"; }
     }
 
     /** All call arguments, receiver excluded. One argument keeps the historical bare-value form. */
@@ -385,12 +458,14 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
         return cap(sb.toString(), MAX_ARG_CHARS);
     }
 
-    private static String renderArray(Object[] values) {
+    private static String renderArray(Object[] values, int depth, IdentityHashMap<Object[], Boolean> seen) {
         StringBuilder sb = new StringBuilder("[");
         int n = Math.min(values.length, 8);
         for (int i = 0; i < n; i++) {
             if (i > 0) sb.append(", ");
-            sb.append(bounded(values[i]));
+            try { sb.append(bounded(values[i], depth + 1, seen)); }
+            catch (Throwable ignored) { sb.append("<render-error>"); }
+            if (sb.length() >= MAX_ARG_CHARS) break;
         }
         if (values.length > n) sb.append(", ...(").append(values.length).append(')');
         return sb.append(']').toString();
@@ -532,8 +607,8 @@ public final class AdhJavaHookBridge extends X509ExtendedTrustManager implements
                 IVS.clear();
             }
             if (op != null) OPS.put(id, op);
-            if (key != null) KEYS.put(id, key);
-            if (iv != null) IVS.put(id, iv);
+            if (key != null) KEYS.put(id, key); else KEYS.remove(id);
+            if (iv != null) IVS.put(id, iv); else IVS.remove(id);
         }
     }
 

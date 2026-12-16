@@ -39,9 +39,10 @@ static void pool_error(char *error, size_t error_size, const char *msg) {
 
 // Interposer installed into libadh_agent.so's RELRO GOT slot for mmap.
 static void *adh_pool_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    adh_mmap_fn original=__atomic_load_n(&g_real_mmap,__ATOMIC_ACQUIRE);
     if (t_window <= 0 || fd != -1 || len == 0 || len > ADH_POOL_MAX_BYTES ||
         (flags & MAP_ANONYMOUS) == 0) {
-        return g_real_mmap(addr, len, prot, flags, fd, off);
+        return original(addr, len, prot, flags, fd, off);
     }
     const int saved_errno = errno;
     int mfd = (int)syscall(__NR_memfd_create, ADH_POOL_MEMFD_NAME, 0);
@@ -49,20 +50,20 @@ static void *adh_pool_mmap(void *addr, size_t len, int prot, int flags, int fd, 
         g_memfd_errno = errno;
         g_failed++;
         errno = saved_errno;
-        return g_real_mmap(addr, len, prot, flags, fd, off);
+        return original(addr, len, prot, flags, fd, off);
     }
     if (ftruncate(mfd, (off_t)len) != 0) {
         g_memfd_errno = errno;
         close(mfd);
         g_failed++;
         errno = saved_errno;
-        return g_real_mmap(addr, len, prot, flags, fd, off);
+        return original(addr, len, prot, flags, fd, off);
     }
     // Keep the caller's request unchanged apart from "anonymous" -> "this memfd": same address
     // hint, same protection. MAP_PRIVATE must be cleared as well: MAP_PRIVATE|MAP_SHARED is
     // MAP_SHARED_VALIDATE on Linux, i.e. an undefined combination that only works by accident.
     // An anonymous mapping has an offset of 0, so passing 0 keeps the request equivalent.
-    void *out = g_real_mmap(addr, len, prot,
+    void *out = original(addr, len, prot,
                             (flags & ~(MAP_ANONYMOUS | MAP_PRIVATE)) | MAP_SHARED, mfd, 0);
     const int map_errno = errno;
     close(mfd);
@@ -70,7 +71,7 @@ static void *adh_pool_mmap(void *addr, size_t len, int prot, int flags, int fd, 
         g_memfd_errno = map_errno;
         g_failed++;
         errno = saved_errno;
-        return g_real_mmap(addr, len, prot, flags, fd, off);
+        return original(addr, len, prot, flags, fd, off);
     }
     g_redirected++;
     errno = saved_errno;
@@ -105,7 +106,7 @@ int adh_stealth_pool_set(int enable, char *error, size_t error_size) {
         // Drop the cached slot/symbol: a re-enable resolves them again instead of writing to a
         // possibly re-mapped GOT page.
         g_mmap_slot = NULL;
-        g_real_mmap = NULL;
+        // Forwarding remains valid for threads paused before wrapper entry.
         g_enabled = 0;
         t_window = 0;
         return 1;
@@ -121,12 +122,15 @@ int adh_stealth_pool_set(int enable, char *error, size_t error_size) {
             return 0;
         }
         g_mmap_slot = (void **)slot;
-        g_real_mmap = (adh_mmap_fn)value;
+        if (g_real_mmap && (void *)g_real_mmap != value) {
+            pool_error(error,error_size,"mmap original changed; retained forwarding context cannot be reused");
+            return 0;
+        }
+        if (!g_real_mmap) __atomic_store_n(&g_real_mmap,(adh_mmap_fn)value,__ATOMIC_RELEASE);
         g_last_original = value;
         if (!adh_swap_pointer_in_ro_page(g_mmap_slot, (void *)adh_pool_mmap)) {
             pool_error(error, error_size, "could not swap the mmap GOT slot (RELRO page not writable)");
             g_mmap_slot = NULL;
-            g_real_mmap = NULL;
             return 0;
         }
         g_installed = 1;

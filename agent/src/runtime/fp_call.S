@@ -1,4 +1,5 @@
-// adh_fp_call — active-call trampoline with FP arguments (AAPCS64).
+// adh_fp_call — active-call trampoline with independent argument/return banks (AAPCS64).
+// Used for EVERY call, including zero FP arguments: d0 may still hold the return.
 //
 // Called from C as:  uint64_t adh_fp_call(void *target, const uint64_t ints[8], const uint64_t fps[8],
 //                                         uint64_t *fp_result_out)

@@ -9,11 +9,14 @@ import {suppressCaptureArmForUnpack, resumeCaptureArmAfterUnpack, protectCapture
 import {log, DATA_DIR} from "./host_environment.ts";
 import {coldStartPackage, waitForFreshSessions} from "./app_launch.ts";
 import {join, basename} from "node:path";
-import {mkdirSync, existsSync, copyFileSync, readFileSync, writeFileSync, readdirSync} from "node:fs";
+import {mkdirSync, existsSync, copyFileSync, readFileSync, readdirSync,createReadStream} from "node:fs";
+import {randomUUID} from 'node:crypto';
+import {atomicWriteJson} from './storage.ts';
+import {DeviceError,uuid,type RuntimeAgentTarget} from './device_protocol.ts';
 import {broadcast} from "./live_events.ts";
 import {dumps} from "./artifact_store.ts";
-import {buildStoredZip} from "./zip_store.ts";
-import {persistArtifact} from "./artifact_service.ts";
+import {writeStoredZip} from "./zip_store.ts";
+import {persistArtifactStream} from "./artifact_service.ts";
 /** Online agent sessions for one package (main process first). */
 export function onlineSessionsForPackage(pkg: string): AgentSession[] {
   const connectionId = deviceRequestScope()?.connectionId;
@@ -96,7 +99,10 @@ export async function runUnpackBundle(opts: {
     };
   }
 
-  const runId = `u_${Date.now().toString(36)}`;
+  const deviceId=targets[0].route?.target.deviceId,serial=targets[0].deviceBinding?.serial;
+  if(!uuid(deviceId)||targets.some(s=>s.route?.kind!=='device-runtime'||s.route.target.deviceId!==deviceId))throw new DeviceError('DEVICE_REQUIRED','unpack needs one authenticated device; unbound history is never adopted');
+  const targetGenerations=targets.map(s=>({...s.route!.target}));
+  const runId = `u_${deviceId.replaceAll('-','')}_${Date.now().toString(36)}_${randomUUID().slice(0,8)}`;
   const runDir = join(DATA_DIR, 'packages', pkg, 'unpack', runId);
   mkdirSync(join(runDir, 'dex'), { recursive: true });
   const sideEffects = {
@@ -107,7 +113,7 @@ export async function runUnpackBundle(opts: {
   };
   broadcast('unpack.start', { runId, package: pkg, dir: runDir, launch: launchInfo, sideEffects });
 
-  const files: { name: string; data: Buffer }[] = [];
+  const files: { name: string; path: string }[] = [];
   const included: {
     name: string; sha256: string; size: number; carrier?: boolean;
     process: string; pid: number; runId: string;
@@ -143,8 +149,7 @@ export async function runUnpackBundle(opts: {
           try { copyFileSync(srcPath, dest); } catch { /* still keep captures/ copy */ }
           const size = Number(entry.bytes) || meta?.size || 0;
           const note = `${folder} · ${label}${entry.classes != null ? ` · ${entry.classes} classes` : ''}`;
-          const data = readFileSync(existsSync(dest) ? dest : srcPath);
-          files.push({ name: rel, data });
+          files.push({ name: rel, path: existsSync(dest) ? dest : srcPath });
           included.push({
             name: rel, sha256: sha, size, carrier: entry.carrier === true,
             process: sess.process, pid: sess.pid, runId,
@@ -196,6 +201,7 @@ export async function runUnpackBundle(opts: {
 
   const primary = targets[0];
   const manifest = {
+    deviceId,serial,targetGenerations,
     package: pkg,
     runId,
     dir: runDir,
@@ -206,16 +212,15 @@ export async function runUnpackBundle(opts: {
     files: included,
   };
   const manifestPath = join(runDir, 'manifest.json');
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-  files.push({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
-  const zip = buildStoredZip(files);
+  atomicWriteJson(manifestPath, manifest);
+  files.push({ name: 'manifest.json', path:manifestPath });
   const zipPath = join(runDir, 'bundle.zip');
-  writeFileSync(zipPath, zip);
-  const { meta, dedup } = await persistArtifact(zip, {
+  const zip=await writeStoredZip(files,zipPath);
+  const { meta, dedup } = await persistArtifactStream(createReadStream(zipPath,{highWaterMark:65536}), {
     source: 'unpack', addr: '', tag: 'unpack-bundle', sessionId: primary.sessionId, package: pkg,
-  }, {
-    note: `${included.length} dex · ${processes.length} 进程 · real ${realDexCount} · carrier ${carrierCount} · ${runId}`,
-  });
+  },zip.size,`${included.length} dex · ${processes.length} 进程 · real ${realDexCount} · carrier ${carrierCount} · ${runId}`);
+  if(meta.sha256!==zip.sha256||meta.size!==zip.size)throw new Error('ZIP artifact hash/size changed');
+  atomicWriteJson(manifestPath,{...manifest,bundle:{sha256:meta.sha256,size:meta.size}});
   const done = {
     runId, package: pkg, ok: true as const,
     dexCount: included.length, processes: processes.length,
@@ -247,7 +252,7 @@ export async function runUnpackBundle(opts: {
 }
 
 
-const UNPACK_RUN_RE = /\b(u_[a-z0-9]+)\b/i;
+const UNPACK_RUN_RE = /\b(u_[a-z0-9]+(?:_[a-z0-9]+)*)\b/i;
 
 
 function unpackRunIdOf(note?: string, path?: string): string | null {
@@ -260,6 +265,7 @@ function unpackRunIdOf(note?: string, path?: string): string | null {
 
 /** Flat dump rows (legacy). Prefer listUnpackRuns for product UI. */
 export function listUnpackBundles(pkg?: string) {
+  const runs=listUnpackRuns(pkg);
   const rows = [...dumps.values()].filter((d) => {
     if (pkg && d.package !== pkg) return false;
     if (d.kind === 'zip' && d.tag === 'unpack-bundle') return true;
@@ -267,12 +273,14 @@ export function listUnpackBundles(pkg?: string) {
     return false;
   });
   rows.sort((a, b) => (b.capturedAt || 0) - (a.capturedAt || 0));
-  return rows.map((d) => ({
+  return rows.flatMap((d) => {const run=runs.find(r=>r.package===d.package&&(r.runId===unpackRunIdOf(d.note,d.path)||r.bundleSha256===d.sha256||r.files.some(f=>f.sha256===d.sha256)));
+    if(!run)return [];return [{
+    deviceId:run.deviceId,provenance:run.provenance,
     sha256: d.sha256, package: d.package, size: d.size, capturedAt: d.capturedAt,
     note: d.note || (d.tag === 'unpack-bundle' ? '脱壳包 zip' : 'DEX'),
     path: d.path, kind: d.kind, tag: d.tag,
     runId: unpackRunIdOf(d.note, d.path) || undefined,
-  }));
+  }];});
 }
 
 
@@ -282,6 +290,7 @@ export interface UnpackRunFile {
 
 export interface UnpackRun {
   runId: string; package: string; capturedAt: number;
+  deviceId?:string;serial?:string;provenance:'authenticated-device'|'unbound';targetGenerations?:RuntimeAgentTarget[];
   dexCount: number; size: number; processes?: number;
   bundleSha256?: string; note?: string;
   files: UnpackRunFile[];
@@ -291,15 +300,17 @@ export interface UnpackRun {
 /** One row per one-click unpack run; files[] are the DEX inside. */
 export function listUnpackRuns(pkg?: string): UnpackRun[] {
   const byRun = new Map<string, UnpackRun>();
+  const manifestRuns=new Map<string,UnpackRun>(),scope=deviceRequestScope();
+  const matches=(p:string,deviceId?:string,serial?:string)=>!((scope?.package&&scope.package!==p)||(scope?.deviceId&&scope.deviceId!==deviceId)||(scope?.serial&&scope.serial!==serial));
 
-  const ensure = (runId: string, packageName: string, capturedAt: number): UnpackRun => {
-    let run = byRun.get(runId);
+  const ensure = (runId: string, packageName: string, capturedAt: number,identity:{deviceId?:string;serial?:string;targetGenerations?:RuntimeAgentTarget[]}={}): UnpackRun => {
+    const key=JSON.stringify([identity.deviceId??'',packageName,runId]);let run = byRun.get(key);
     if (!run) {
       run = {
-        runId, package: packageName, capturedAt,
+        runId, package: packageName, capturedAt,...identity,provenance:identity.deviceId?'authenticated-device':'unbound',
         dexCount: 0, size: 0, files: [],
       };
-      byRun.set(runId, run);
+      byRun.set(key, run);
     } else if (capturedAt > run.capturedAt) {
       run.capturedAt = capturedAt;
     }
@@ -309,8 +320,9 @@ export function listUnpackRuns(pkg?: string): UnpackRun[] {
   // Authoritative: on-disk manifest from each unpack/<runId>/
   const pkgs = pkg
     ? [pkg]
-    : [...new Set([...dumps.values()].map((d) => d.package).filter((p) => p && p !== '?'))];
+    : [...new Set([...(existsSync(join(DATA_DIR,'packages'))?readdirSync(join(DATA_DIR,'packages')):[]),...[...dumps.values()].map((d) => d.package)].filter((p) => p && p !== '?'&&/^[A-Za-z0-9._-]+$/.test(p)))];
   for (const p of pkgs) {
+    if(!/^[A-Za-z0-9._-]+$/.test(p))continue;
     const root = join(DATA_DIR, 'packages', p, 'unpack');
     if (!existsSync(root)) continue;
     let dirs: string[] = [];
@@ -321,8 +333,12 @@ export function listUnpackRuns(pkg?: string): UnpackRun[] {
       if (!existsSync(manifestPath)) continue;
       try {
         const m = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        const deviceId=uuid(m.deviceId)?m.deviceId:undefined,serial=deviceId&&typeof m.serial==='string'?m.serial:undefined;
+        if(!matches(p,deviceId,serial))continue;
         const runId = String(m.runId || name);
-        const run = ensure(runId, p, Number(m.capturedAt) || 0);
+        const run = ensure(runId, p, Number(m.capturedAt) || 0,{deviceId,serial,targetGenerations:deviceId&&Array.isArray(m.targetGenerations)?m.targetGenerations:undefined});
+        manifestRuns.set(JSON.stringify([p,runId]),run);
+        if(/^[a-f0-9]{64}$/.test(m.bundle?.sha256)){run.bundleSha256=m.bundle.sha256;run.size=Number(m.bundle.size)||0;}
         run.processes = Array.isArray(m.processes) ? m.processes.length : run.processes;
         const files = Array.isArray(m.files) ? m.files : [];
         for (const f of files) {
@@ -345,6 +361,8 @@ export function listUnpackRuns(pkg?: string): UnpackRun[] {
   for (const d of dumps.values()) {
     if (pkg && d.package !== pkg) continue;
     const runId = unpackRunIdOf(d.note, d.path);
+    const manifestRun=runId?manifestRuns.get(JSON.stringify([d.package,runId])):undefined;
+    if(!manifestRun&&!matches(d.package))continue;
     if (!runId) {
       // Orphan single-dex / zip without run id — each becomes its own pseudo-run.
       if (d.tag === 'unpack-bundle' || d.tag === 'unpack-dex') {
@@ -365,7 +383,7 @@ export function listUnpackRuns(pkg?: string): UnpackRun[] {
       }
       continue;
     }
-    const run = ensure(runId, d.package, d.capturedAt || 0);
+    const run = manifestRun??ensure(runId, d.package, d.capturedAt || 0);
     if (d.tag === 'unpack-bundle' || d.kind === 'zip') {
       run.bundleSha256 = d.sha256;
       run.size = d.size || run.size;

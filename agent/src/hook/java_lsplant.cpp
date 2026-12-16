@@ -21,6 +21,8 @@
 #include <android/api-level.h>
 #include <android/log.h>
 #include <cstdarg>
+#include <cerrno>
+#include <sys/syscall.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -496,6 +498,7 @@ static std::string pending_exception_text(JNIEnv *env) {
     jclass throwable_class = env->FindClass("java/lang/Throwable");
     jmethodID to_string = throwable_class ? env->GetMethodID(throwable_class, "toString", "()Ljava/lang/String;") : nullptr;
     jstring text = to_string ? (jstring)env->CallObjectMethod(throwable, to_string) : nullptr;
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); text = nullptr; }
     std::string result = text ? jstring_to_utf(env, text) : std::string();
     if (text) env->DeleteLocalRef(text);
     env->DeleteLocalRef(throwable);
@@ -530,27 +533,40 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         error = "cannot resolve app code cache directory" + (detail.empty() ? std::string() : ": " + detail);
         return nullptr;
     }
-    std::string bridge_dex_path = code_cache_dir_path + "/adh_bridge.dex";
-    int dex_fd = open(bridge_dex_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
-    if (dex_fd < 0) {
-        // A previous run deliberately made this file read-only for Android 14+ dex loading.
-        chmod(bridge_dex_path.c_str(), 0600);
-        dex_fd = open(bridge_dex_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    // DEX header signature is the content SHA-1. Keep every version on its own inode;
+    // another app process may still have the previous DEX mapped read-only.
+    static const char hex[] = "0123456789abcdef";
+    std::string digest;
+    for (size_t i = 12; i < 32; ++i) {
+        unsigned char b = ADH_JAVA_HOOK_BRIDGE_DEX[i];
+        digest += hex[b >> 4]; digest += hex[b & 15];
     }
-    if (dex_fd < 0 ||
-        write(dex_fd, ADH_JAVA_HOOK_BRIDGE_DEX, ADH_JAVA_HOOK_BRIDGE_DEX_SIZE) != (ssize_t)ADH_JAVA_HOOK_BRIDGE_DEX_SIZE) {
-        if (dex_fd >= 0) close(dex_fd);
-        error = "failed to write embedded bridge dex to app code cache";
-        return nullptr;
+    std::string bridge_dex_path = code_cache_dir_path + "/adh_bridge_" + digest + ".dex";
+    struct stat existing{};
+    if (lstat(bridge_dex_path.c_str(), &existing) != 0 || !S_ISREG(existing.st_mode) ||
+        existing.st_size != (off_t)ADH_JAVA_HOOK_BRIDGE_DEX_SIZE || (existing.st_mode & 0222)) {
+        static unsigned long sequence = 0;
+        std::string temporary = code_cache_dir_path + "/adh_bridge." + std::to_string(getpid()) +
+            "." + std::to_string((long)syscall(SYS_gettid)) + "." +
+            std::to_string(__atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED)) + ".tmp";
+        int dex_fd = open(temporary.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (dex_fd < 0) { error = "failed to create unique bridge dex temporary file"; return nullptr; }
+        size_t done = 0;
+        while (done < ADH_JAVA_HOOK_BRIDGE_DEX_SIZE) {
+            ssize_t n = write(dex_fd, ADH_JAVA_HOOK_BRIDGE_DEX + done, ADH_JAVA_HOOK_BRIDGE_DEX_SIZE - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+        // Android 14+ requires read-only mode BEFORE the path becomes loadable.
+        bool ok = done == ADH_JAVA_HOOK_BRIDGE_DEX_SIZE && fsync(dex_fd) == 0 && fchmod(dex_fd, 0444) == 0;
+        if (close(dex_fd) != 0) ok = false;
+        if (!ok || rename(temporary.c_str(), bridge_dex_path.c_str()) != 0) {
+            unlink(temporary.c_str());
+            error = "failed to atomically publish read-only embedded bridge dex";
+            return nullptr;
+        }
     }
-    // Since Android 14, DexClassLoader rejects writable dex paths. Materialize read-only,
-    // then flip back to writable first if this code path runs again in a later process.
-    if (fchmod(dex_fd, 0400) != 0) {
-        close(dex_fd);
-        error = "failed to mark bridge dex read-only";
-        return nullptr;
-    }
-    close(dex_fd);
 
     jclass dex_loader_class = env->FindClass("dalvik/system/DexClassLoader");
     if (!dex_loader_class) {
@@ -976,14 +992,6 @@ static void reset_hook_slot(JavaHookContext &hook) {
     hook.target_name.clear();
 }
 
-static void release_hook_slot(JNIEnv *env, JavaHookContext &hook) {
-    if (hook.bridge && g_bridge_backup) env->SetObjectField(hook.bridge, g_bridge_backup, nullptr);
-    if (hook.backup_method) env->DeleteGlobalRef(hook.backup_method);
-    if (hook.target_method) env->DeleteGlobalRef(hook.target_method);
-    if (hook.bridge) env->DeleteGlobalRef(hook.bridge);
-    reset_hook_slot(hook);
-}
-
 extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char *class_name, const char *method_name,
                                          const char *params, int skip_original, const char *override_return,
                                          int arg_index, const char *arg_value, int capture_stack, int quiet,
@@ -1001,6 +1009,16 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         set_error(error, error_size, "missing class/method");
         return 0;
     }
+    std::string dispatch_class = class_name;
+    for (char &c : dispatch_class) if (c == '/') c = '.';
+    if ((dispatch_class == "java.lang.reflect.Method" && strcmp(method_name, "invoke") == 0) ||
+        (dispatch_class == "java.lang.reflect.Constructor" && strcmp(method_name, "newInstance") == 0) ||
+        dispatch_class == "com.adh.agent.AdhJavaHookBridge" ||
+        dispatch_class.compare(0, 32, "com.adh.agent.AdhJavaHookBridge$") == 0 ||
+        dispatch_class == "com.adh.agent.CryptoInputCapture" ||
+        dispatch_class.compare(0, 33, "com.adh.agent.CryptoInputCapture$") == 0) {
+        set_error(error, error_size, "cannot hook bridge dispatch primitive"); return 0;
+    }
     adh_javahook_install_lock();
     struct Unlock {
         ~Unlock() { adh_javahook_install_unlock(); }
@@ -1013,24 +1031,9 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     std::string problem;
     int slot = -1;
     int hook_id = 0;
-    pthread_mutex_lock(&g_java_hooks_lock);
-    slot = find_free_hook_slot_locked();
-    if (slot >= 0) {
-        hook_id = g_next_java_hook_id++;
-        if (g_next_java_hook_id <= 0) g_next_java_hook_id = 1;
-        g_java_hooks[slot].active = 2;      // reserve while resolving/installing
-        g_java_hooks[slot].id = hook_id;
-        g_java_hooks[slot].owner = owner;
-    }
-    pthread_mutex_unlock(&g_java_hooks_lock);
-    if (slot < 0) {
-        set_error(error, error_size, "too many active Java hooks (max %d)", ADH_JAVA_MAX_HOOKS);
-        return 0;
-    }
-
     auto fail_hook = [&](const char *message) -> int {
         pthread_mutex_lock(&g_java_hooks_lock);
-        if (g_java_hooks[slot].active == 2) reset_hook_slot(g_java_hooks[slot]);
+        if (slot >= 0 && !g_java_hooks[slot].used && g_java_hooks[slot].active == 2) reset_hook_slot(g_java_hooks[slot]);
         pthread_mutex_unlock(&g_java_hooks_lock);
         set_error(error, error_size, "%s", message);
         return 0;
@@ -1057,35 +1060,40 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         return fail_hook(problem.c_str());
     }
 
-    // Reactivate an already soft-unhooked LSPlant hook on the same signature instead of
-    // calling lsplant::Hook again (which cannot safely re-hook a patched method).
+    // Published bridge/backup global refs are process-lifetime retained. A snapshot
+    // therefore stays alive after releasing the registry mutex, without any JNI in it.
+    JavaHookContext retained{};
     pthread_mutex_lock(&g_java_hooks_lock);
     for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
         const JavaHookContext &old = g_java_hooks[i];
-        if (i != slot && old.patched && old.target_name == signature &&
-                (old.active != 0 || old.owner != owner)) {
-            pthread_mutex_unlock(&g_java_hooks_lock);
+        if (old.used && old.patched && old.target_name == signature) { slot = i; retained = old; break; }
+    }
+    if (slot < 0) slot = find_free_hook_slot_locked();
+    if (slot >= 0 && !retained.used) g_java_hooks[slot].active = 2;
+    hook_id = slot >= 0 ? g_next_java_hook_id++ : 0;
+    if (g_next_java_hook_id <= 0) g_next_java_hook_id = 1;
+    pthread_mutex_unlock(&g_java_hooks_lock);
+    if (slot < 0) { env->DeleteLocalRef(target); return fail_hook("too many retained Java hooks (max 64)"); }
+    if (retained.used) {
+        const JavaHookContext &old = retained;
+        if (old.active != 0 || old.owner != owner || !old.bridge) {
             env->DeleteLocalRef(target);
             return fail_hook("Java method already owned; stop it through its owning controller");
         }
-    }
-
-    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
-        JavaHookContext &old = g_java_hooks[i];
-        if (i == slot || !old.patched || old.active != 0 || !old.bridge ||
-            old.target_name != signature || old.owner != owner) continue;
-        char prior_id[32];snprintf(prior_id,sizeof(prior_id),"%d",old.id);
-        if(!adh_controller_resource_allowed("java-",prior_id,runtime_epoch)) {
-            pthread_mutex_unlock(&g_java_hooks_lock);env->DeleteLocalRef(target);return fail_hook("Java bridge belongs to unrevoked old controller resource");
+        char prior_id[32]; snprintf(prior_id, sizeof(prior_id), "%d", retained.id);
+        if (!adh_controller_resource_allowed("java-", prior_id, runtime_epoch)) {
+            env->DeleteLocalRef(target); return fail_hook("Java bridge belongs to unrevoked old controller resource");
         }
-        jobject old_bridge = old.bridge;
-        env->SetLongField(old_bridge,g_bridge_controller_epoch,(jlong)runtime_epoch);
+        jobject old_bridge = retained.bridge;
+        // g_install_lock serializes mutations; g_java_hooks_lock is NOT held across JNI.
+        env->SetLongField(old_bridge, g_bridge_controller_epoch, (jlong)runtime_epoch);
         jstring empty = env->NewStringUTF("");
         env->SetIntField(old_bridge, g_bridge_hook_id, hook_id);
         env->SetIntField(old_bridge, g_bridge_hits, 0);
         env->SetObjectField(old_bridge, g_bridge_last_arg, empty);
         env->SetObjectField(old_bridge, g_bridge_last_return, empty);
         env->SetObjectField(old_bridge, g_bridge_last_error, empty);
+        env->SetObjectField(old_bridge, g_bridge_last_stack, empty);
         jstring target_string = env->NewStringUTF(signature.c_str());
         env->SetObjectField(old_bridge, g_bridge_target, target_string);
         env->SetBooleanField(old_bridge, g_bridge_is_static, is_static ? JNI_TRUE : JNI_FALSE);
@@ -1100,30 +1108,26 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         env->SetBooleanField(old_bridge, g_bridge_silent, quiet ? JNI_TRUE : JNI_FALSE);
         env->SetIntField(old_bridge, g_bridge_crypto, 0);
         env->SetBooleanField(old_bridge, g_bridge_ready, JNI_TRUE);
-        if (!set_bridge_enabled(env, old_bridge, owner == ADH_JAVA_OWNER_MANUAL)) {
-            pthread_mutex_unlock(&g_java_hooks_lock); env->DeleteLocalRef(target);
-            return fail_hook("failed to reactivate Java bridge epoch");
-        }
+        bool configured = !adh_jni_exception_check(env);
+        if (!configured) adh_jni_exception_clear(env);
+        bool activated = configured && set_bridge_enabled(env, old_bridge, owner == ADH_JAVA_OWNER_MANUAL);
         if (empty) env->DeleteLocalRef(empty);
         if (target_string) env->DeleteLocalRef(target_string);
         if (override_string) env->DeleteLocalRef(override_string);
         if (arg_value_string) env->DeleteLocalRef(arg_value_string);
-
-        old.id = hook_id;
-        old.controller_epoch=runtime_epoch;
-        old.generation = ++g_next_java_hook_generation;
-        old.active = owner == ADH_JAVA_OWNER_MANUAL ? 1 : 0;
-        old.used = 1;
-        old.patched = 1;
-        old.is_static = is_static;
-        reset_hook_slot(g_java_hooks[slot]);   // release the newly reserved spare slot
+        if (!activated) { env->DeleteLocalRef(target); return fail_hook("failed to reactivate Java bridge epoch"); }
+        pthread_mutex_lock(&g_java_hooks_lock);
+        JavaHookContext &ctx = g_java_hooks[slot];
+        ctx.id = hook_id; ctx.controller_epoch = runtime_epoch;
+        ctx.generation = ++g_next_java_hook_generation;
+        ctx.active = owner == ADH_JAVA_OWNER_MANUAL ? 1 : 0;
+        ctx.is_static = is_static; ctx.is_ctor = is_ctor;
         pthread_mutex_unlock(&g_java_hooks_lock);
         if (hook_id_out) *hook_id_out = hook_id;
         env->DeleteLocalRef(target);
         LLOGI("java_hook reactivated id=%d target=%s", hook_id, signature.c_str());
         return 1;
     }
-    pthread_mutex_unlock(&g_java_hooks_lock);
     jobject bridge = create_bridge_object(env, hook_id, problem);
     if (!bridge) {
         env->DeleteLocalRef(target);
@@ -1230,44 +1234,59 @@ extern "C" int adh_javahook_hook_method(JNIEnv *env, const char *cls, const char
         skip, ret, arg, value, stack, quiet, id, error, cap);
 }
 extern "C" int adh_javahook_set_enabled(JNIEnv *env, int id, int owner, int enabled) {
-    char runtime_key[32];snprintf(runtime_key,sizeof(runtime_key),"%d",id);
-    if(!adh_controller_resource_allowed("java-",runtime_key,adh_controller_current_epoch()))return 0;
-    if(enabled&&!adh_controller_install_permitted(adh_controller_current_epoch()))return 0;
     if (!env || id <= 0) return 0;
-    int ok = 0;
+    adh_javahook_install_lock();
+    struct Unlock { ~Unlock() { adh_javahook_install_unlock(); } } unlock;
+    const uint64_t epoch = adh_controller_current_epoch();
+    char key[32]; snprintf(key, sizeof(key), "%d", id);
+    if (!adh_controller_resource_allowed("java-", key, epoch) ||
+        (enabled && !adh_controller_install_permitted(epoch))) return 0;
+    int slot = -1;
+    JavaHookContext snapshot{};
     pthread_mutex_lock(&g_java_hooks_lock);
-    for (JavaHookContext &hook : g_java_hooks) {
-        if (hook.id != id || hook.owner != owner || !hook.patched || !hook.bridge || hook.active == 2) continue;
-        int observed = env->GetBooleanField(hook.bridge,g_bridge_active) == JNI_TRUE;
-        if(adh_jni_exception_check(env)){adh_jni_exception_clear(env);break;}
-        if(hook.controller_epoch!=adh_controller_current_epoch()) {
-            if(observed)break;
-            if(!enabled){ok=1;break;} // already inert: no cross-owner mutation
-            env->SetLongField(hook.bridge,g_bridge_controller_epoch,(jlong)adh_controller_current_epoch());
-            if(set_bridge_enabled(env,hook.bridge,1)){hook.controller_epoch=adh_controller_current_epoch();hook.generation=++g_next_java_hook_generation;hook.active=1;ok=1;}
-            break;
+    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; ++i) {
+        const JavaHookContext &hook = g_java_hooks[i];
+        if (hook.id == id && hook.owner == owner && hook.patched && hook.bridge && hook.active != 2) {
+            slot = i; snapshot = hook; break;
         }
-        if (observed == !!enabled) { hook.active = observed ? 1 : 0; ok = 1; break; }
-        if (set_bridge_enabled(env, hook.bridge, enabled)) { hook.generation = ++g_next_java_hook_generation; hook.active = enabled ? 1 : 0; ok = 1; }
-        break;
     }
     pthread_mutex_unlock(&g_java_hooks_lock);
-    if(ok&&enabled)adh_controller_resource(owner==ADH_JAVA_OWNER_CAPTURE?"java-capture":"java-manual",runtime_key,adh_controller_current_epoch());
-    if(ok&&!enabled)adh_controller_resource_done(owner==ADH_JAVA_OWNER_CAPTURE?"java-capture":"java-manual",runtime_key,adh_controller_current_epoch(),2);
-    return ok;
+    if (slot < 0) return 0;
+    int observed = env->GetBooleanField(snapshot.bridge, g_bridge_active) == JNI_TRUE;
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return 0; }
+    if (snapshot.controller_epoch != epoch) {
+        if (observed) return 0;
+        if (!enabled) return 1; // Already inert: no cross-owner mutation.
+        env->SetLongField(snapshot.bridge, g_bridge_controller_epoch, (jlong)epoch);
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return 0; }
+    }
+    if ((observed != !!enabled || snapshot.controller_epoch != epoch) &&
+        !set_bridge_enabled(env, snapshot.bridge, enabled)) return 0;
+    pthread_mutex_lock(&g_java_hooks_lock);
+    JavaHookContext &hook = g_java_hooks[slot];
+    bool unchanged = hook.id == id && hook.generation == snapshot.generation;
+    if (unchanged) {
+        hook.controller_epoch = epoch; hook.generation = ++g_next_java_hook_generation;
+        hook.active = enabled ? 1 : 0;
+    }
+    pthread_mutex_unlock(&g_java_hooks_lock);
+    if (!unchanged) return 0;
+    const char *kind = owner == ADH_JAVA_OWNER_CAPTURE ? "java-capture" : "java-manual";
+    if (enabled) adh_controller_resource(kind, key, epoch);
+    else adh_controller_resource_done(kind, key, epoch, 2);
+    return 1;
 }
 extern "C" int adh_javahook_get_enabled(JNIEnv *env, int id, int owner) {
     if (!env || id <= 0) return -1;
-    int result = -1;
+    jobject bridge = nullptr;
     pthread_mutex_lock(&g_java_hooks_lock);
-    for (JavaHookContext &hook : g_java_hooks) {
-        if (hook.id != id || hook.owner != owner || !hook.patched || !hook.bridge || hook.active == 2) continue;
-        if (!g_bridge_active) break;
-        result = env->GetBooleanField(hook.bridge, g_bridge_active) == JNI_TRUE ? 1 : 0;
-        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); result = -1; }
-        break;
+    for (const JavaHookContext &hook : g_java_hooks) {
+        if (hook.id == id && hook.owner == owner && hook.patched && hook.active != 2) { bridge = hook.bridge; break; }
     }
     pthread_mutex_unlock(&g_java_hooks_lock);
+    if (!bridge || !g_bridge_active) return -1;
+    int result = env->GetBooleanField(bridge, g_bridge_active) == JNI_TRUE ? 1 : 0;
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return -1; }
     return result;
 }
 extern "C" int adh_javahook_clear_crypto(JNIEnv *env) {
@@ -1394,58 +1413,37 @@ extern "C" int adh_javahook_hook_all(JNIEnv *env, const char *class_name, const 
 
 extern "C" int adh_javahook_set_crypto_mode(JNIEnv *env, int hook_id, int mode) {
     if (!env || hook_id <= 0) return 0;
-    int ok = 0;
+    adh_javahook_install_lock();
+    struct Unlock { ~Unlock() { adh_javahook_install_unlock(); } } unlock;
+    jobject bridge = nullptr;
     pthread_mutex_lock(&g_java_hooks_lock);
-    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
-        JavaHookContext &hook = g_java_hooks[i];
-        if (hook.active != 2 && hook.patched && hook.id == hook_id && hook.bridge) {
-            if (!g_bridge_crypto) break;
-            env->SetIntField(hook.bridge, g_bridge_crypto, mode);
-            ok = 1;
-            break;
-        }
+    for (const JavaHookContext &hook : g_java_hooks) {
+        if (hook.active != 2 && hook.patched && hook.id == hook_id) { bridge = hook.bridge; break; }
     }
     pthread_mutex_unlock(&g_java_hooks_lock);
-    return ok;
+    if (!bridge || !g_bridge_crypto) return 0;
+    env->SetIntField(bridge, g_bridge_crypto, mode);
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return 0; }
+    return 1;
 }
 
 extern "C" int adh_javahook_unhook_id(JNIEnv *env, int hook_id, char *error, size_t error_size) {
-    char runtime_key[32];snprintf(runtime_key,sizeof(runtime_key),"%d",hook_id);
-    if(hook_id==0||!adh_controller_resource_allowed("java-",runtime_key,adh_controller_current_epoch())) {
-        set_error(error,error_size,"exact owned Java hookId required");return 0;
-    }
-    if (!env) {
-        set_error(error, error_size, "no JavaVM/JNIEnv available");
-        return 0;
-    }
-    int removed = 0, failed = 0, protected_hooks = 0;
+    if (!env || hook_id <= 0) { set_error(error, error_size, "exact owned Java hookId and JNIEnv required"); return 0; }
+    adh_javahook_install_lock();
+    struct Unlock { ~Unlock() { adh_javahook_install_unlock(); } } unlock;
+    int slot;
+    JavaHookContext snapshot{};
     pthread_mutex_lock(&g_java_hooks_lock);
-    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
-        JavaHookContext &hook = g_java_hooks[i];
-        if (hook.active != 1 || (hook_id != 0 && hook.id != hook_id)) continue;
-        if (hook.owner != ADH_JAVA_OWNER_MANUAL) { protected_hooks++; continue; }
-        if (hook.bridge && g_bridge_active) {
-            // Soft-unhook: keep the LSPlant hook and all refs installed, but make the bridge
-            // forward straight to the backup. This avoids LSPlant UnHook races and lets a
-            // later install reactivate the same target without consuming a new slot.
-            if (!set_bridge_enabled(env, hook.bridge, 0)) { failed++; continue; }
-            hook.generation = ++g_next_java_hook_generation;
-            hook.active = 0;
-            hook.id = 0;
-            hook.patched = 1;
-            removed++;
-        } else {
-            failed++;
-        }
-    }
+    slot = find_hook_slot_locked(hook_id);
+    if (slot >= 0) snapshot = g_java_hooks[slot];
     pthread_mutex_unlock(&g_java_hooks_lock);
-    if (removed == 0 && failed == 0) {
-        set_error(error, error_size, protected_hooks ? "capture-owned Java hooks require capture settings" : (hook_id ? "no matching active Java hook" : "no active Java hooks"));
-        return 0;
+    if (slot < 0) { set_error(error, error_size, "no matching active Java hook"); return 0; }
+    if (snapshot.owner != ADH_JAVA_OWNER_MANUAL) {
+        set_error(error, error_size, "capture-owned Java hooks require capture settings"); return 0;
     }
-    if (failed) {
-        set_error(error, error_size, "%d Java hook(s) failed to unhook", failed);
-        return 0;
+    // Retain the id and process-lifetime global refs for safe reuse and ownership receipts.
+    if (!adh_javahook_set_enabled(env, hook_id, snapshot.owner, 0)) {
+        set_error(error, error_size, "Java hook failed to soft-unhook"); return 0;
     }
     return 1;
 }
@@ -1463,9 +1461,12 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
     std::string hooks = "[";
     int active_count = 0;
     int patched_count = 0;
+    JavaHookContext snapshots[ADH_JAVA_MAX_HOOKS];
     pthread_mutex_lock(&g_java_hooks_lock);
+    for (int i = 0; i < ADH_JAVA_MAX_HOOKS; ++i) snapshots[i] = g_java_hooks[i];
+    pthread_mutex_unlock(&g_java_hooks_lock);
     for (int i = 0; i < ADH_JAVA_MAX_HOOKS; i++) {
-        JavaHookContext &hook = g_java_hooks[i];
+        const JavaHookContext &hook = snapshots[i];
         if (hook.active != 1) { if (hook.patched) patched_count++; continue; }
         int hits = 0;
         std::string last_arg, last_return, last_error, last_stack;
@@ -1490,7 +1491,6 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                  ",\"lastStack\":\"" + json_escape(last_stack) + "\"}";
         active_count++;
     }
-    pthread_mutex_unlock(&g_java_hooks_lock);
     hooks += "]";
     std::string json = "{\"available\":true,\"returnOverride\":true,\"argRewrite\":true,\"stackCapture\":true,"
                        "\"maxHooks\":" + std::to_string(ADH_JAVA_MAX_HOOKS) + ",\"initOk\":" + std::string(g_init_ok ? "true" : "false") +

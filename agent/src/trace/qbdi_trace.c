@@ -77,7 +77,7 @@ struct QbdiApi {
 static int g_qbdi_source_fd = -1;
 
 void adh_qbdi_set_source_fd(int fd) {
-    g_qbdi_source_fd = fd;
+    __atomic_store_n(&g_qbdi_source_fd,fd,__ATOMIC_RELEASE);
 }
 
 // Copy the delivered fd into a memfd created HERE (after specialization, so the app-domain linker can
@@ -85,20 +85,17 @@ void adh_qbdi_set_source_fd(int fd) {
 // matters, and the source fd stays open so a second trace does not need a new delivery.
 static void *qbdi_dlopen_from_source(char *err, size_t errsz) {
     if (errsz) err[0] = 0;
-    if (g_qbdi_source_fd < 0) return NULL;
+    int source_fd=__atomic_load_n(&g_qbdi_source_fd,__ATOMIC_ACQUIRE);
+    if (source_fd < 0) return NULL;
     int mfd = (int)syscall(__NR_memfd_create, "jit-cache", 1 /* MFD_CLOEXEC */);
     if (mfd < 0) {
         snprintf(err, errsz, "memfd_create failed: %s", strerror(errno));
         return NULL;
     }
-    if (lseek(g_qbdi_source_fd, 0, SEEK_SET) != 0) {
-        snprintf(err, errsz, "lseek(qbdi fd) failed: %s", strerror(errno));
-        close(mfd);
-        return NULL;
-    }
     char buf[65536];
+    off_t source_offset=0;
     for (;;) {
-        ssize_t n = read(g_qbdi_source_fd, buf, sizeof(buf));
+        ssize_t n = pread(source_fd, buf, sizeof(buf),source_offset);
         if (n < 0) {
             if (errno == EINTR) continue;
             snprintf(err, errsz, "read(qbdi fd) failed: %s", strerror(errno));
@@ -106,6 +103,7 @@ static void *qbdi_dlopen_from_source(char *err, size_t errsz) {
             return NULL;
         }
         if (n == 0) break;
+        source_offset+=n;
         ssize_t off = 0;
         while (off < n) {
             ssize_t w = write(mfd, buf + off, (size_t)(n - off));
@@ -191,10 +189,10 @@ static int api_load(struct QbdiApi *api, const char *libname, char *err, size_t 
 // The snapshot is now IMMUTABLE once published (a single pointer swap) because in-hook runs read it
 // concurrently on target threads: the old free-and-rebuild in place would have pulled the array out
 // from under a run on another thread. A rebuild happens only when the requested address is not
-// covered (a module loaded after the snapshot); old snapshots are never freed, so the cost is bounded
-// by "how often new code appears".
+// covered (a module loaded after the snapshot). A publication reference plus one
+// reference per run retires old maps after their last reader, including error exits.
 struct ExecRange { unsigned long long lo, hi; };
-struct ExecMap { int n; struct ExecRange r[1]; };
+struct ExecMap { unsigned refs; int n; struct ExecRange r[1]; };
 
 static struct ExecMap *g_exec_map = NULL;      // published with release/acquire
 static pthread_mutex_t g_exec_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -225,6 +223,7 @@ static struct ExecMap *build_exec_map(void) {
     }
     (void)fclose(m);
     map->n = n;   // /proc/self/maps is ascending by address, so this array is already sorted
+    map->refs=1;  // publication owns one reference
     return map;
 }
 
@@ -243,25 +242,29 @@ static int exec_contains(const struct ExecMap *map, unsigned long long pc) {
 static struct ExecMap *exec_map_current(void) {
     return __atomic_load_n(&g_exec_map, __ATOMIC_ACQUIRE);
 }
+static void exec_map_put(struct ExecMap *map) {
+    if(map && __atomic_sub_fetch(&map->refs,1,__ATOMIC_ACQ_REL)==0) free(map);
+}
+static void exec_map_release(struct ExecMap **map) {exec_map_put(*map);}
 
 // The snapshot covering `pc`, rebuilt only when it does not cover it.
 static struct ExecMap *exec_map_for(unsigned long long pc) {
-    struct ExecMap *map = exec_map_current();
-    if (map && map->n > 0 && exec_contains(map, pc)) return map;
     pthread_mutex_lock(&g_exec_lock);
-    map = exec_map_current();
+    struct ExecMap *map = exec_map_current();
     if (!map || map->n == 0 || !exec_contains(map, pc)) {
         struct ExecMap *built = build_exec_map();
         if (built && built->n > 0) {
             __atomic_store_n(&g_exec_map, built, __ATOMIC_RELEASE);
+            exec_map_put(map); // retired: reclaimed only after its last run finishes
             map = built;
         } else if (built) {
             free(built);
-            g_exec_error = 1;
+            __atomic_store_n(&g_exec_error,1,__ATOMIC_RELEASE);
         } else {
-            g_exec_error = 1;
+            __atomic_store_n(&g_exec_error,1,__ATOMIC_RELEASE);
         }
     }
+    if(map) __atomic_add_fetch(&map->refs,1,__ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_exec_lock);
     return map;
 }
@@ -691,9 +694,9 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
         out->stop_reason = "reentrant";
         return -1;
     }
-    struct ExecMap *map = exec_map_for(pc);
+    struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for(pc);
     if (!map || map->n == 0) {
-        snprintf(out->error, sizeof(out->error), "no executable mapping snapshot (%s)", g_exec_error ? "/proc/self/maps unreadable" : "empty");
+        snprintf(out->error, sizeof(out->error), "no executable mapping snapshot (%s)", __atomic_load_n(&g_exec_error,__ATOMIC_ACQUIRE) ? "/proc/self/maps unreadable" : "empty");
         out->stop_reason = "did-not-run";
         return -1;
     }
@@ -975,7 +978,7 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         snprintf(out, outsz, "\"ok\":false,\"error\":\"a trace is already running on this thread\"");
         return -1;
     }
-    struct ExecMap *map = exec_map_for((unsigned long long)(uintptr_t)func);
+    struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for((unsigned long long)(uintptr_t)func);
     if (paged && (!map || map->n == 0 || !exec_contains(map, (unsigned long long)(uintptr_t)func))) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"paged trace needs an executable mapping snapshot covering the entry\"");
         return -1;

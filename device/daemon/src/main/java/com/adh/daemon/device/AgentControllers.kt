@@ -9,11 +9,23 @@ import java.security.SecureRandom
 internal class PreparedAgentWrite(val evidence: JSONObject, val dispatch: () -> JSONObject)
 
 /** Server-owned opaque handles. Raw Runtime tokens never leave this in-memory broker. */
-internal class AgentControllers(private val call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject) {
-    private data class Lease(val handle: String, val owner: String, val target: String, val id: String, val epoch: String, val token: String, val principal: DevicePrincipal,
+internal class AgentControllers(private val call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject, private val now: () -> Long) {
+    constructor(call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject) : this(call, System::nanoTime)
+    private data class Lease(val handle: String, val owner: String, val target: String, val id: String, val epoch: String, val token: String, val principal: DevicePrincipal, @Volatile var expiresAt: Long,
         var operationSeq: BigInteger = BigInteger.ZERO, var renewalSeq: BigInteger = BigInteger.ZERO, var renewal: Renewal? = null)
     private data class Renewal(val id: String, val fingerprint: String, var result: JSONObject? = null)
-    private val leases = LinkedHashMap<String, Lease>()
+    private val leases = java.util.concurrent.ConcurrentHashMap<String, Lease>()
+    private fun expired() { leases.entries.removeAll { it.value.expiresAt <= now() } }
+    private fun sameProcess(left: String, right: JSONObject): Boolean {
+        val old = JSONObject(left)
+        return listOf("deviceId", "bootId", "package", "process", "uid").all { old.opt(it) == right.opt(it) }
+    }
+    private fun capacity(t: JSONObject) {
+        expired()
+        // A successful transition replaces this process's old authority; a failed
+        // transition must not retire any still-valid handle.
+        if (leases.size >= 128 && leases.values.none { sameProcess(it.target, t) }) throw DeviceFault("CONTROLLER_LIMIT", "bounded active controller handle table is full")
+    }
     private val random = SecureRandom()
     private data class Delegation(val lease: Lease, val target: JSONObject, val source: String)
     private val dataTickets = DeviceDataTickets<Delegation>()
@@ -21,6 +33,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
     private fun owner(principal: DevicePrincipal) = DeviceRpc.sha256((principal.id + "\u0000" + principal.sessionId).toByteArray(Charsets.UTF_8))
     private fun target(params: JSONObject) = params.getJSONObject("target")
     private fun lease(params: JSONObject, principal: DevicePrincipal): Lease {
+        expired()
         val value = leases[AgentControl.handle(params.get("handle"))] ?: throw DeviceFault("CONTROLLER_HANDLE_INVALID", "controller handle is unavailable; inspect and recover explicitly")
         if (value.owner != owner(principal) || value.target != DeviceRpc.canonical(target(params))) throw DeviceFault("PERMISSION_DENIED", "controller handle belongs to another authenticated session or target")
         return value
@@ -40,7 +53,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         remove("leaseToken")
     }
 
-    @Synchronized fun read(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject {
+    fun read(method: String, params: JSONObject, principal: DevicePrincipal): JSONObject {
         principal.authorize(method)
         val t = target(params)
         if (method == "agent.controller.status") {
@@ -61,7 +74,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         return JSONObject().put("target", JSONObject(t.toString())).put("response", safe(reply)).put("readOnly", true)
     }
 
-    @Synchronized fun prepare(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
+    fun prepare(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
         principal.authorize(method)
         val t = target(params)
         val command: JSONObject
@@ -69,13 +82,13 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         var selected: Lease? = null
         when (method) {
             "agent.controller.claim" -> {
-                if (leases.size >= 128) throw DeviceFault("CONTROLLER_LIMIT", "bounded active controller handle table is full")
+                capacity(t)
                 runtimeOp = "controller_acquire"
                 command = fields(principal).put("leaseMs", params.getInt("leaseMs")).put("expectedControllerVersion", params.getString("expectedControllerVersion")).put("operationId", operationId)
             }
             "agent.controller.recover" -> {
                 principal.authorize("operations.resolve")
-                if (leases.size >= 128) throw DeviceFault("CONTROLLER_LIMIT", "bounded active controller handle table is full")
+                capacity(t)
                 val observed = checked(call(t, "controller_status", fields(principal), principal, false)).getJSONObject("controller")
                 val resourceVersion = observed.opt("resourceVersion")
                 try { AgentControl.sequence(resourceVersion) } catch (_: Exception) {
@@ -113,7 +126,12 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
                 val epoch = AgentControl.sequence(controller.get("epoch"))
                 AgentControl.sequence(controller.get("controllerVersion"))
                 val handle = ByteArray(32).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) }
-                synchronized(this) { leases[handle] = Lease(handle, owner(principal), DeviceRpc.canonical(t), id, epoch, token, principal) }
+                synchronized(this) {
+                    expired()
+                    leases.entries.removeAll { sameProcess(it.value.target, t) }
+                    leases[handle] = Lease(handle, owner(principal), DeviceRpc.canonical(t), id, epoch, token, principal,
+                        now() + minOf(params.getLong("leaseMs"), controller.optLong("expiresInMs", params.getLong("leaseMs"))).coerceAtLeast(0) * 1_000_000L)
+                }
                 clean.getJSONObject("controller").put("handle", handle).put("renewalVersion", "0")
             } else if (method == "agent.controller.release") {
                 synchronized(this) { leases.remove(active!!.handle) }
@@ -130,9 +148,10 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
     }
 
     /** Independent per-controller CAS. Duplicates do not extend a lease a second time. */
-    @Synchronized fun renew(params: JSONObject, principal: DevicePrincipal, operationId: String): JSONObject {
+    fun renew(params: JSONObject, principal: DevicePrincipal, operationId: String): JSONObject {
         principal.authorize("agent.controller.renew")
         val value = lease(params, principal)
+        return synchronized(value) {
         val fingerprint = DeviceRpc.sha256(DeviceRpc.canonical(params).toByteArray(Charsets.UTF_8))
         value.renewal?.takeIf { it.id == operationId }?.let {
             if (it.fingerprint != fingerprint) throw DeviceFault("IDEMPOTENCY_CONFLICT", "renewal id identifies another intent")
@@ -144,8 +163,10 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         val command = proof(value, principal).put("leaseMs", params.getInt("leaseMs")).put("operationId", operationId).put("operationSeq", value.renewalSeq.toString())
         val raw = checked(call(target(params), "controller_renew", command, principal, true))
         val clean = safe(raw)
+        value.expiresAt = now() + minOf(params.getLong("leaseMs"), raw.getJSONObject("controller").optLong("expiresInMs", params.getLong("leaseMs"))).coerceAtLeast(0) * 1_000_000L
         clean.getJSONObject("controller").put("renewalVersion", value.renewalSeq.toString())
         return JSONObject().put("target", JSONObject(target(params).toString())).put("response", clean).put("ok", true).also { pending.result = JSONObject(it.toString()) }
+        }
     }
 
     fun operation(params: JSONObject, principal: DevicePrincipal, record: JSONObject): JSONObject {
@@ -166,7 +187,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         dataTickets.disconnected(principal)
     }
 
-    @Synchronized fun requireOwner(params: JSONObject, principal: DevicePrincipal): String {
+    fun requireOwner(params: JSONObject, principal: DevicePrincipal): String {
         val value = lease(params, principal)
         val controller = checked(call(target(params), "controller_status", fields(principal), principal, false)).getJSONObject("controller")
         if (controller.optString("controllerId") != value.id || controller.optString("epoch") != value.epoch || controller.optLong("expiresInMs", 0) <= 0)
@@ -178,14 +199,14 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         val source = params.getString("source")
         return DeviceRpc.canonical(JSONObject().put("target", target(params)).put("source", source).put("id", params.getString(if (source == "file") "transferId" else "traceId")))
     }
-    @Synchronized fun authorizeData(params: JSONObject, principal: DevicePrincipal): JSONObject {
+    fun authorizeData(params: JSONObject, principal: DevicePrincipal): JSONObject {
         principal.authorize("agent.bulk.authorize"); principal.authorize("agent.request.write")
         requireOwner(params, principal)
         val value = lease(params, principal)
         return dataTickets.issue(principal, dataSource(params), Delegation(value, JSONObject(target(params).toString()), dataSource(params)))
             .put("target", JSONObject(target(params).toString()))
     }
-    @Synchronized fun bulkProof(params: JSONObject, principal: DevicePrincipal): BulkProof {
+    fun bulkProof(params: JSONObject, principal: DevicePrincipal): BulkProof {
         principal.authorize("agent.bulk.read")
         val source = dataSource(params)
         val access = dataTickets.acquire(params.getString("dataTicket"), principal, source)
@@ -196,6 +217,6 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
             requireOwner(JSONObject().put("target", delegation.target).put("handle", value.handle), value.principal)
         }
         check()
-        return BulkProof(proof(value, value.principal)) { bytes -> synchronized(this) { check(); dataTickets.consume(access, principal, source, bytes) } }
+        return BulkProof(proof(value, value.principal)) { bytes -> check(); dataTickets.consume(access, principal, source, bytes) }
     }
 }

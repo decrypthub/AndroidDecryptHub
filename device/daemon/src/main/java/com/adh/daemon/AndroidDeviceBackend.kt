@@ -65,7 +65,11 @@ internal class AndroidDeviceBackend(
             }
             JSONObject().put("applications", JSONArray((offset until minOf(offset + limit, all.length())).map { all.getJSONObject(it).apply { put("running", states[optString("p")] ?: "unknown") } })).put("total", all.length()).put("revision", snapshot.revision).put("nextOffset", if (offset + limit < all.length()) offset + limit else JSONObject.NULL)
         }
-        "processes.list" -> processes.list(params.optString("package"), params.optInt("offset").coerceIn(0, 100000), params.optInt("limit", 200).coerceIn(1, 500))
+        "processes.list" -> {
+            val user = if (params.has("userId")) params.get("userId") else 0
+            require((user is Int || user is Long) && (user as Number).toLong() in 0..21474)
+            processes.list(params.optString("package"), params.optInt("offset").coerceIn(0, 100000), params.optInt("limit", 200).coerceIn(1, 500), (user as Number).toInt())
+        }
         "process.control" -> {
             val pkg = params.getString("package"); val action = params.getString("action")
             if (!PackageControl.mayControl(pkg) || !PackageControl.isAction(action)) throw DeviceFault("TARGET_DENIED", "third-party package and known action required")

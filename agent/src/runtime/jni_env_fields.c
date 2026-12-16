@@ -1,5 +1,6 @@
 // ---- JNIEnv hook implementation (split from jni_env_hooks.c) ------------
 #include "jni_env_hooks_internal.h"
+extern int env_override_snapshot(int,long long *,double *);
 
 // ---- field accessors ------------------------------------------------------
 // Each wrapper forwards to the saved table entry and records one bounded event. The _Static_assert
@@ -35,9 +36,7 @@
     }                                                                                       \
     CTYPE requested = value;                                                                \
     long long ov_i = 0; double ov_d = 0; int override_on = 0;                               \
-    if (__atomic_load_n(&g_env_hooks[ENV_SLOT_##JNI_NAME].override_active, __ATOMIC_ACQUIRE)) { \
-        ov_i = g_env_hooks[ENV_SLOT_##JNI_NAME].override_i;                                 \
-        ov_d = g_env_hooks[ENV_SLOT_##JNI_NAME].override_d;                                 \
+    if (env_override_snapshot(ENV_SLOT_##JNI_NAME,&ov_i,&ov_d)) {                         \
         (void)ov_i; (void)ov_d;   /* only one of them feeds OV, per field type */            \
         value = (OV);                                                                       \
         override_on = 1;                                                                    \

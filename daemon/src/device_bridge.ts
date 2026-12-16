@@ -3,7 +3,7 @@ import {deviceOperationPackage,deviceOperationResource} from './operation_scope.
 // only by the explicit USB connection adapter, never as a rejected-call fallback.
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {deviceRequestScope,assertRequestedTarget,validDeviceSerial,AgentScopeError} from './agent_scope.ts';
-import {DeviceError,deviceMethodMode} from './device_protocol.ts';
+import {DeviceError,deviceMethodMode,DEVICE_DATA_METHODS} from './device_protocol.ts';
 import {createHash} from 'node:crypto';
 import {checkpoint,executionContext,type ExecutionContext} from './execution_context.ts';
 import {hasTrustedPanelIntent} from './panel_intent.ts';
@@ -94,7 +94,7 @@ export async function callDeviceCapability(method:string,params:any,serial?:stri
   const target=peerTarget(c);const budget=Math.min(options.budgetMs??15000,60000,executionContext.getStore()?.remainingMs?.()??60000);
   if(mode==='read'){
     checkpoint();
-    const dataMethod=new Set(['applications.list','applications.icon','applications.metadata','files.list','files.read','rootWatch.read','agent.bulk.events','agent.bulk.read']).has(method);
+    const dataMethod=DEVICE_DATA_METHODS.has(method);
     const result=dataMethod?await (await import('./device_data.ts')).callDeviceDataCapability(method,params,c,budget):await c.rpc.request(method,params,target,undefined,budget);
     note(c);return result;
   }

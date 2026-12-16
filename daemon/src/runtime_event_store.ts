@@ -5,13 +5,14 @@ import {canonicalUint64,DeviceError,type RuntimeAgentTarget} from './device_prot
 export interface RuntimeEvent {seq:string;kind:'native'|'java';payload:Record<string,unknown>}
 export interface RuntimeEventGap {fromSeq:string;toSeq:string;reason:string}
 export interface RuntimeEventPage {afterSeq:string;nextSeq:string;headSeq:string;oldestSeq:string;records:RuntimeEvent[];gaps:RuntimeEventGap[];more:boolean;dropped:{busy:string;overwritten:string};[key:string]:unknown}
+export const RUNTIME_EVENT_PAGE_MAX=96*1024*2;
 export const runtimeSourceKey=(t:RuntimeAgentTarget)=>JSON.stringify([t.deviceId,t.bootId,t.agentInstanceId]);
 const canonical=(v:unknown):string=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':v!==null&&typeof v==='object'?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}':JSON.stringify(v);
 const fingerprint=(v:unknown)=>createHash('sha256').update(canonical(v)).digest('hex');
 function invalid(message:string):never{throw new DeviceError('INVALID_EVENT_PAGE',message);}
 export function validateRuntimeEventPage(p:RuntimeEventPage,afterSeq:string):void{
   if(!p||p.ok!==true||p.afterSeq!==afterSeq||!['afterSeq','nextSeq','headSeq','oldestSeq'].every(k=>canonicalUint64(p[k]))||!Array.isArray(p.records)||p.records.length>8||!Array.isArray(p.gaps)||p.gaps.length>9||typeof p.more!=='boolean'||!canonicalUint64(p.dropped?.busy)||!canonicalUint64(p.dropped?.overwritten))invalid('invalid bounded cursor page envelope');
-  if(Buffer.byteLength(JSON.stringify(p))>64*1024)invalid('event page exceeds negotiated bytes');
+  if(Buffer.byteLength(JSON.stringify(p))>RUNTIME_EVENT_PAGE_MAX)invalid('event page exceeds negotiated bytes');
   const after=BigInt(p.afterSeq),next=BigInt(p.nextSeq),head=BigInt(p.headSeq),oldest=BigInt(p.oldestSeq);
   if(next<after||next>head||oldest>head||p.more&&next>=head||!p.more&&next!==head)invalid('cursor order/head coverage mismatch');
   const segments:{from:bigint;to:bigint}[]=[];let prior=after;

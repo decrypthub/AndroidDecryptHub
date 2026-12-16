@@ -100,24 +100,29 @@ export function correlateFlow(records: FlowRecord[], opts: { windowNs?: number; 
   let skipped = 0;
   let totalPairs = 0;
 
-  for (const cr of crypto) {
-    const plaintext = asciiOf(cr.hex);
-    if (!plaintext) skipped++;
-    for (const nw of net) {
-      if (cr.tid !== nw.tid) continue;                       // cross-thread is never a pair
-      const delta = Math.abs(Number(cr.tsNs) - Number(nw.tsNs));
-      if (!(delta <= windowNs)) continue;                     // boundary is inclusive; NaN never matches
-      totalPairs++;
-      if (correlations.length >= maxPairs) continue;          // keep counting, stop growing the reply
-      const request = asciiOf(nw.hex);
-      correlations.push({
-        tid: cr.tid,
-        deltaMs: delta / 1e6,
-        cryptoFunc: String(cr.func),
-        netFunc: String(nw.func),
-        plaintext,
-        request: request.slice(0, 120),
-      });
+  const groups=new Map<number,{crypto:{row:FlowRecord;index:number}[];net:{row:FlowRecord;index:number}[]}>();
+  const group=(tid:number)=>{let g=groups.get(tid);if(!g){g={crypto:[],net:[]};groups.set(tid,g);}return g;};
+  crypto.forEach((row,index)=>{if(!Number.isNaN(row.tid)&&Number.isFinite(Number(row.tsNs)))group(row.tid).crypto.push({row,index});});
+  net.forEach((row,index)=>{if(!Number.isNaN(row.tid)&&Number.isFinite(Number(row.tsNs)))group(row.tid).net.push({row,index});});
+  const windows=new Map<number,{net:{row:FlowRecord;index:number}[];lo:number;hi:number}>();
+  if(windowNs>=0)for(const g of groups.values()){
+    g.crypto.sort((a,b)=>Number(a.row.tsNs)-Number(b.row.tsNs));g.net.sort((a,b)=>Number(a.row.tsNs)-Number(b.row.tsNs));let lo=0,hi=0;
+    for(const cr of g.crypto){const ts=Number(cr.row.tsNs);
+      while(lo<g.net.length&&ts-Number(g.net[lo].row.tsNs)>windowNs)lo++;
+      hi=Math.max(hi,lo);while(hi<g.net.length&&Number(g.net[hi].row.tsNs)-ts<=windowNs)hi++;
+      totalPairs+=hi-lo;windows.set(cr.index,{net:g.net,lo,hi});
+    }
+  }
+  // Count all windows in O(n log n), but materialize only the capped reply. Preserve
+  // the historical input ordering for previews, without constructing every pair.
+  for(let i=0;i<crypto.length;i++){
+    const cr=crypto[i];if(!asciiOf(cr.hex.slice(0,2)))skipped++;
+    if(correlations.length>=maxPairs)continue;
+    const window=windows.get(i);if(!window)continue;
+    const matches=window.net.slice(window.lo,window.hi).sort((a,b)=>a.index-b.index);
+    const plaintext=asciiOf(cr.hex);
+    for(const {row:nw}of matches){if(correlations.length>=maxPairs)break;
+      correlations.push({tid:cr.tid,deltaMs:Math.abs(Number(cr.tsNs)-Number(nw.tsNs))/1e6,cryptoFunc:String(cr.func),netFunc:String(nw.func),plaintext,request:asciiOf(nw.hex.slice(0,240))});
     }
   }
 

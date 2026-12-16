@@ -8,14 +8,15 @@ import java.nio.file.NoSuchFileException
 
 /**
  * True only when the pid entry really left /proc. Android's FileInputStream throws the same
- * FileNotFoundException for EACCES, so the message decides: a denied read is an unknown
- * process, not an exited one.
+ * FileNotFoundException for EACCES/EMFILE too. Only positive missing-file/process
+ * evidence means exit; every other I/O failure is inaccessible, never an empty view.
  */
 internal fun processVanished(error: Exception): Boolean {
     if (error is NoSuchFileException) return true
     if (error !is FileNotFoundException) return false
     val message = error.message?.lowercase().orEmpty()
-    return !(message.contains("permission denied") || message.contains("eacces") || message.contains("denied"))
+    return message.contains("no such file or directory") || message.contains("no such process") ||
+        Regex("\\b(enoent|esrch)\\b").containsMatchIn(message)
 }
 
 internal class ProcessCatalog(private val proc: File = File("/proc")) {
@@ -24,23 +25,23 @@ internal class ProcessCatalog(private val proc: File = File("/proc")) {
         require(pid > 0)
         val dir = File(proc, pid.toString())
         return try {
-            val command = File(dir, "cmdline").inputStream().use { input ->
+            val command = java.nio.file.Files.newInputStream(File(dir, "cmdline").toPath()).use { input ->
                 val bytes = ByteArray(4096)
                 val count = input.read(bytes)
                 require(count in 1 until bytes.size) { "process command is missing or truncated" }
                 String(bytes, 0, count, Charsets.UTF_8).substringBefore('\u0000')
             }
             require(command.isNotBlank())
-            val stat = File(dir, "stat").readText()
+            val stat = String(java.nio.file.Files.readAllBytes(File(dir, "stat").toPath()), Charsets.UTF_8)
             require(stat.length <= 64 * 1024 && stat.startsWith("$pid ("))
             val fields = stat.substring(stat.lastIndexOf(')') + 2).trim().split(Regex("\\s+"))
             val start = fields[19]
             require(Regex("[0-9]{1,24}").matches(start))
-            val status = File(dir, "status").readText()
+            val status = String(java.nio.file.Files.readAllBytes(File(dir, "status").toPath()), Charsets.UTF_8)
             require(status.length <= 64 * 1024)
             val uid = status.lineSequence().first { it.startsWith("Uid:") }.substringAfter(':').trim().split(Regex("\\s+"))[0].toInt()
             require(uid >= 0)
-            JSONObject().put("pid", pid).put("uid", uid).put("starttimeTicks", start)
+            JSONObject().put("pid", pid).put("uid", uid).put("userId", uid / 100000).put("starttimeTicks", start)
                 .put("process", command).put("package", command.substringBefore(':'))
         } catch (error: Exception) {
             if (processVanished(error)) throw DeviceFault("TARGET_NOT_FOUND", "Agent process exited before dispatch")
@@ -48,22 +49,24 @@ internal class ProcessCatalog(private val proc: File = File("/proc")) {
         }
     }
 
-    fun list(packageName: String, offset: Int = 0, limit: Int = 200): JSONObject {
+    fun list(packageName: String, offset: Int = 0, limit: Int = 200, userId: Int = 0): JSONObject {
+        require(userId >= 0)
         val rows = mutableListOf<JSONObject>()
         var inaccessible = 0
         val directories = proc.listFiles() ?: throw DeviceFault("PROC_UNAVAILABLE", "process directory unavailable")
         for (dir in directories.filter { it.name.toIntOrNull() != null }.take(8192)) {
-            val command = try { File(dir, "cmdline").inputStream().use { val bytes = ByteArray(4096); val count = it.read(bytes); if (count < 0) "" else String(bytes, 0, count).substringBefore('\u0000') } }
+            val command = try { java.nio.file.Files.newInputStream(File(dir, "cmdline").toPath()).use { val bytes = ByteArray(4096); val count = it.read(bytes); if (count < 0) "" else String(bytes, 0, count).substringBefore('\u0000') } }
                 catch (error: Exception) { if (vanished(error)) continue; inaccessible++; continue }
             if (command.isBlank() || packageName.isNotEmpty() && command != packageName && !command.startsWith("$packageName:")) continue
             val row = try {
-                val stat = File(dir, "stat").readText()
+                val stat = String(java.nio.file.Files.readAllBytes(File(dir, "stat").toPath()), Charsets.UTF_8)
                 val fields = stat.substring(stat.lastIndexOf(')') + 2).trim().split(Regex("\\s+"))
                 val start = fields[19]; require(Regex("[0-9]+").matches(start))
-                val uid = File(dir, "status").useLines { lines -> lines.first { it.startsWith("Uid:") }.substringAfter(':').trim().split(Regex("\\s+"))[0].toInt() }
-                JSONObject().put("pid", dir.name.toInt()).put("uid", uid).put("starttimeTicks", start).put("process", command).put("package", command.substringBefore(':'))
+                val uid = java.nio.file.Files.newBufferedReader(File(dir, "status").toPath()).useLines { lines -> lines.first { it.startsWith("Uid:") }.substringAfter(':').trim().split(Regex("\\s+"))[0].toInt() }
+                require(uid >= 0)
+                JSONObject().put("pid", dir.name.toInt()).put("uid", uid).put("userId", uid / 100000).put("starttimeTicks", start).put("process", command).put("package", command.substringBefore(':'))
             } catch (error: Exception) { if (vanished(error)) continue; inaccessible++; continue }
-            rows.add(row)
+            if (row.getInt("userId") == userId) rows.add(row)
         }
         rows.sortBy { it.getInt("pid") }
         return JSONObject().put("processes", JSONArray(rows.drop(offset).take(limit))).put("total", rows.size).put("nextOffset", if (offset + limit < rows.size) offset + limit else JSONObject.NULL)
@@ -80,12 +83,16 @@ internal class ProcessCatalog(private val proc: File = File("/proc")) {
      */
     private fun vanished(error: Exception): Boolean = processVanished(error)
 
-    fun verify(packageName: String, expected: JSONArray) {
+    fun verify(packageName: String, expected: JSONArray, userId: Int = 0) {
         require(expected.length() <= 128)
+        for (n in 0 until expected.length()) {
+            val row = expected.getJSONObject(n)
+            require(row.getInt("uid") / 100000 == userId && (!row.has("userId") || row.getInt("userId") == userId))
+        }
         // One rescan: an incomplete first pass is usually a process that just exited. A second
         // incomplete pass is reported as such instead of being retried forever.
-        var actual = list(packageName, 0, 128)
-        if (!actual.getBoolean("complete") || actual.getInt("total") > 128) actual = list(packageName, 0, 128)
+        var actual = list(packageName, 0, 128, userId)
+        if (!actual.getBoolean("complete") || actual.getInt("total") > 128) actual = list(packageName, 0, 128, userId)
         if (!actual.getBoolean("complete") || actual.getInt("total") > 128) throw DeviceFault("IDENTITY_UNVERIFIED", "cannot verify all current package processes")
         fun identities(array: JSONArray): String = (0 until array.length()).map { array.getJSONObject(it) }.map {
             "${it.getInt("pid")}:${it.getInt("uid")}:${it.getString("starttimeTicks")}" }.sorted().joinToString(",")

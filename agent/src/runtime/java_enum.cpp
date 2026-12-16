@@ -12,11 +12,23 @@
 
 
 
+// A failed reflective invocation must be cleared BEFORE the very next JNI call.
+// Keep the first failure and return an honest error rather than a partial success.
+static thread_local std::string reflection_error;
+template <typename T> static T reflection_result(JNIEnv *env, T result, const char *stage) {
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (reflection_error.empty()) reflection_error = stage;
+        return T{};
+    }
+    return result;
+}
+
 static std::string throwable_text(JNIEnv *env, jthrowable throwable) {
     if (!env || !throwable) return "";
     jclass throwable_class = env->FindClass("java/lang/Throwable");
     jmethodID to_string = throwable_class ? env->GetMethodID(throwable_class, "toString", "()Ljava/lang/String;") : nullptr;
-    jstring text = to_string ? (jstring)env->CallObjectMethod(throwable, to_string) : nullptr;
+    jstring text = to_string ? (jstring)reflection_result(env, env->CallObjectMethod(throwable, to_string), "env->CallObjectMethod(throwable, to_string)") : nullptr;
     std::string result = jstring_to_utf(env, text);
     if (text) env->DeleteLocalRef(text);
     return result;
@@ -35,7 +47,7 @@ static std::string throwable_text(JNIEnv *env, jthrowable throwable) {
     jclass ite = env->FindClass("java/lang/reflect/InvocationTargetException");
     if (ite && env->IsInstanceOf(throwable, ite)) {
         jmethodID get_cause = env->GetMethodID(ite, "getCause", "()Ljava/lang/Throwable;");
-        jthrowable cause = get_cause ? (jthrowable)env->CallObjectMethod(throwable, get_cause) : nullptr;
+        jthrowable cause = get_cause ? (jthrowable)reflection_result(env, env->CallObjectMethod(throwable, get_cause), "env->CallObjectMethod(throwable, get_cause)") : nullptr;
         if (env->ExceptionCheck()) adh_jni_exception_clear(env);
         if (cause) {
             std::string inner = throwable_text(env, cause);
@@ -86,7 +98,7 @@ std::string jstring_to_utf(JNIEnv *env, jstring value) {
 
  std::string class_name_of(JNIEnv *env, jclass cls, jmethodID get_name) {
     if (!env || !cls || !get_name) return "";
-    jstring name = (jstring)env->CallObjectMethod(cls, get_name);
+    jstring name = (jstring)reflection_result(env, env->CallObjectMethod(cls, get_name), "env->CallObjectMethod(cls, get_name)");
     std::string out = jstring_to_utf(env, name);
     if (name) env->DeleteLocalRef(name);
     return out;
@@ -94,7 +106,7 @@ std::string jstring_to_utf(JNIEnv *env, jstring value) {
 
 static std::string modifiers_of(JNIEnv *env, jint modifiers, jclass modifier_class, jmethodID to_string) {
     if (!modifier_class || !to_string) return "";
-    jstring value = (jstring)env->CallStaticObjectMethod(modifier_class, to_string, modifiers);
+    jstring value = (jstring)reflection_result(env, env->CallStaticObjectMethod(modifier_class, to_string, modifiers), "env->CallStaticObjectMethod(modifier_class, to_string, modifiers)");
     std::string out = jstring_to_utf(env, value);
     if (value) env->DeleteLocalRef(value);
     return out;
@@ -126,6 +138,7 @@ static void append_params(JNIEnv *env, std::string &out, jobjectArray params, jm
 
 extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **out_json,
                                    char *error, size_t error_size) {
+    reflection_error.clear();
     LocalFrameGuard local_frame(env, 256);
     if (out_json) *out_json = nullptr;
     if (!env || !class_name || !class_name[0] || !out_json) {
@@ -144,7 +157,7 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     std::string dot_name = class_name;
     for (char &c : dot_name) if (c == '/') c = '.';
     jstring requested = env->NewStringUTF(dot_name.c_str());
-    jclass target = load_class ? (jclass)env->CallObjectMethod(loader, load_class, requested) : nullptr;
+    jclass target = load_class ? (jclass)reflection_result(env, env->CallObjectMethod(loader, load_class, requested), "env->CallObjectMethod(loader, load_class, requested)") : nullptr;
     if (!target) {
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         set_error(error, error_size, "target class not found: %s", dot_name.c_str());
@@ -191,23 +204,23 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     bool truncated = false;
     std::string out = "{\"className\":\"" + json_escape(class_name_of(env, target, get_name)) + "\"";
 
-    jclass super = (jclass)env->CallObjectMethod(target, get_super);
+    jclass super = (jclass)reflection_result(env, env->CallObjectMethod(target, get_super), "env->CallObjectMethod(target, get_super)");
     out += ",\"superclass\":";
     if (super) out += "\"" + json_escape(class_name_of(env, super, get_name)) + "\"";
     else out += "null";
     if (super) env->DeleteLocalRef(super);
 
-    jobjectArray interfaces = (jobjectArray)env->CallObjectMethod(target, get_interfaces);
+    jobjectArray interfaces = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_interfaces), "env->CallObjectMethod(target, get_interfaces)");
     out += ",\"interfaces\":";
     append_class_array(env, out, interfaces, get_name);
     if (interfaces) env->DeleteLocalRef(interfaces);
 
-    jobject class_loader = env->CallObjectMethod(target, get_loader);
+    jobject class_loader = reflection_result(env, env->CallObjectMethod(target, get_loader), "env->CallObjectMethod(target, get_loader)");
     out += ",\"classLoader\":";
     if (class_loader) {
         jclass object_class = env->FindClass("java/lang/Object");
         jmethodID to_string = env->GetMethodID(object_class, "toString", "()Ljava/lang/String;");
-        jstring loader_name = (jstring)env->CallObjectMethod(class_loader, to_string);
+        jstring loader_name = (jstring)reflection_result(env, env->CallObjectMethod(class_loader, to_string), "env->CallObjectMethod(class_loader, to_string)");
         out += "\"" + json_escape(jstring_to_utf(env, loader_name)) + "\"";
         if (loader_name) env->DeleteLocalRef(loader_name);
         env->DeleteLocalRef(object_class);
@@ -215,24 +228,24 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     } else out += "\"bootstrap\"";
 
     out += ",\"interface\":";
-    out += env->CallBooleanMethod(target, is_interface) ? "true" : "false";
+    out += reflection_result(env, env->CallBooleanMethod(target, is_interface), "env->CallBooleanMethod(target, is_interface)") ? "true" : "false";
     out += ",\"enum\":";
-    out += env->CallBooleanMethod(target, is_enum) ? "true" : "false";
+    out += reflection_result(env, env->CallBooleanMethod(target, is_enum), "env->CallBooleanMethod(target, is_enum)") ? "true" : "false";
 
     out += ",\"constructors\":[";
-    jobjectArray ctors = (jobjectArray)env->CallObjectMethod(target, get_constructors);
+    jobjectArray ctors = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_constructors), "env->CallObjectMethod(target, get_constructors)");
     jsize ctor_count = ctors ? env->GetArrayLength(ctors) : 0;
     if (ctor_count > MAX_MEMBERS) { ctor_count = MAX_MEMBERS; truncated = true; }
     for (jsize i = 0; i < ctor_count; i++) {
         jobject ctor = env->GetObjectArrayElement(ctors, i);
-        jobjectArray params = (jobjectArray)env->CallObjectMethod(ctor, ctor_params);
-        jint modifiers = env->CallIntMethod(ctor, ctor_modifiers);
+        jobjectArray params = (jobjectArray)reflection_result(env, env->CallObjectMethod(ctor, ctor_params), "env->CallObjectMethod(ctor, ctor_params)");
+        jint modifiers = reflection_result(env, env->CallIntMethod(ctor, ctor_modifiers), "env->CallIntMethod(ctor, ctor_modifiers)");
         if (i) out += ",";
         out += "{\"params\":";
         append_params(env, out, params, get_name);
         out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
         out += ",\"synthetic\":";
-        out += env->CallBooleanMethod(ctor, ctor_synthetic) ? "true" : "false";
+        out += reflection_result(env, env->CallBooleanMethod(ctor, ctor_synthetic), "env->CallBooleanMethod(ctor, ctor_synthetic)") ? "true" : "false";
         out += "}";
         if (params) env->DeleteLocalRef(params);
         if (ctor) env->DeleteLocalRef(ctor);
@@ -241,15 +254,15 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     out += "]";
 
     out += ",\"methods\":[";
-    jobjectArray methods = (jobjectArray)env->CallObjectMethod(target, get_methods);
+    jobjectArray methods = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_methods), "env->CallObjectMethod(target, get_methods)");
     jsize method_count = methods ? env->GetArrayLength(methods) : 0;
     if (method_count > MAX_MEMBERS) { method_count = MAX_MEMBERS; truncated = true; }
     for (jsize i = 0; i < method_count; i++) {
         jobject method = env->GetObjectArrayElement(methods, i);
-        jstring name = (jstring)env->CallObjectMethod(method, method_name);
-        jclass return_class = (jclass)env->CallObjectMethod(method, method_return);
-        jobjectArray params = (jobjectArray)env->CallObjectMethod(method, method_params);
-        jint modifiers = env->CallIntMethod(method, method_modifiers);
+        jstring name = (jstring)reflection_result(env, env->CallObjectMethod(method, method_name), "env->CallObjectMethod(method, method_name)");
+        jclass return_class = (jclass)reflection_result(env, env->CallObjectMethod(method, method_return), "env->CallObjectMethod(method, method_return)");
+        jobjectArray params = (jobjectArray)reflection_result(env, env->CallObjectMethod(method, method_params), "env->CallObjectMethod(method, method_params)");
+        jint modifiers = reflection_result(env, env->CallIntMethod(method, method_modifiers), "env->CallIntMethod(method, method_modifiers)");
         if (i) out += ",";
         out += "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
         out += ",\"return\":\"" + json_escape(class_name_of(env, return_class, get_name)) + "\"";
@@ -257,9 +270,9 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
         append_params(env, out, params, get_name);
         out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
         out += ",\"synthetic\":";
-        out += env->CallBooleanMethod(method, method_synthetic) ? "true" : "false";
+        out += reflection_result(env, env->CallBooleanMethod(method, method_synthetic), "env->CallBooleanMethod(method, method_synthetic)") ? "true" : "false";
         out += ",\"bridge\":";
-        out += env->CallBooleanMethod(method, method_bridge) ? "true" : "false";
+        out += reflection_result(env, env->CallBooleanMethod(method, method_bridge), "env->CallBooleanMethod(method, method_bridge)") ? "true" : "false";
         out += "}";
         if (name) env->DeleteLocalRef(name);
         if (return_class) env->DeleteLocalRef(return_class);
@@ -270,20 +283,20 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     out += "]";
 
     out += ",\"fields\":[";
-    jobjectArray fields = (jobjectArray)env->CallObjectMethod(target, get_fields);
+    jobjectArray fields = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_fields), "env->CallObjectMethod(target, get_fields)");
     jsize field_count = fields ? env->GetArrayLength(fields) : 0;
     if (field_count > MAX_MEMBERS) { field_count = MAX_MEMBERS; truncated = true; }
     for (jsize i = 0; i < field_count; i++) {
         jobject field = env->GetObjectArrayElement(fields, i);
-        jstring name = (jstring)env->CallObjectMethod(field, field_name);
-        jclass type = (jclass)env->CallObjectMethod(field, field_type);
-        jint modifiers = env->CallIntMethod(field, field_modifiers);
+        jstring name = (jstring)reflection_result(env, env->CallObjectMethod(field, field_name), "env->CallObjectMethod(field, field_name)");
+        jclass type = (jclass)reflection_result(env, env->CallObjectMethod(field, field_type), "env->CallObjectMethod(field, field_type)");
+        jint modifiers = reflection_result(env, env->CallIntMethod(field, field_modifiers), "env->CallIntMethod(field, field_modifiers)");
         if (i) out += ",";
         out += "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
         out += ",\"type\":\"" + json_escape(class_name_of(env, type, get_name)) + "\"";
         out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
         out += ",\"synthetic\":";
-        out += env->CallBooleanMethod(field, field_synthetic) ? "true" : "false";
+        out += reflection_result(env, env->CallBooleanMethod(field, field_synthetic), "env->CallBooleanMethod(field, field_synthetic)") ? "true" : "false";
         out += "}";
         if (name) env->DeleteLocalRef(name);
         if (type) env->DeleteLocalRef(type);
@@ -295,6 +308,10 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     out += truncated ? "true" : "false";
     out += "}";
 
+    if (!reflection_error.empty()) {
+        set_error(error, error_size, "reflection failed: %s", reflection_error.c_str());
+        return 0;
+    }
     char *copy = strdup(out.c_str());
     if (!copy) {
         set_error(error, error_size, "out of memory");

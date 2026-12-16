@@ -8,15 +8,20 @@ import org.json.JSONObject
 import java.io.File
 
 internal class ScopeDocuments(private val file: File, private val files: DeviceFiles) {
+    companion object { const val MAX_BYTES = 512 * 1024 }
+    private fun bounded(raw: String): String {
+        if (raw.toByteArray(Charsets.UTF_8).size > MAX_BYTES) throw DeviceFault("SCOPE_TOO_LARGE", "serialized scope exceeds 512 KiB; document unchanged")
+        return raw
+    }
     fun raw():String {check(!file.exists()||file.length()<=512*1024);return (if(file.exists())file.readText()else ScopeJson.encode(ScopeConfig.EMPTY)).also{ScopeJson.decode(it)}}
-    fun restoreExact(raw:String,expected:String){if(snapshot().getString("scopeRevision")!=expected)throw DeviceFault("STALE_SCOPE","scope changed before exact restore");ScopeJson.decode(raw);files.write(file,raw,420)}
+    @Synchronized fun restoreExact(raw:String,expected:String){if(snapshot().getString("scopeRevision")!=expected)throw DeviceFault("STALE_SCOPE","scope changed before exact restore");ScopeJson.decode(raw);files.write(file,bounded(raw),420)}
     fun snapshot(): JSONObject {
         check(!file.exists() || file.length() <= 512 * 1024) { "scope document too large" }
         val raw = if (file.exists()) file.readText() else ScopeJson.encode(ScopeConfig.EMPTY)
         ScopeJson.decode(raw) // Malformed existing state is never replaced by an empty allowlist.
         return JSONObject().put("document", JSONObject(raw)).put("scopeRevision", DeviceRpc.sha256(raw.toByteArray()))
     }
-    fun patch(params: JSONObject): JSONObject {
+    @Synchronized fun patch(params: JSONObject): JSONObject {
         val before = snapshot()
         if (params.optString("scopeRevision") != before.getString("scopeRevision")) throw DeviceFault("STALE_SCOPE", "scope changed outside this request")
         val doc = before.getJSONObject("document")
@@ -31,10 +36,10 @@ internal class ScopeDocuments(private val file: File, private val files: DeviceF
         if (params.has("set")) { current.clear(); current.addAll(values("set")) }
         current.removeAll(values("remove").toSet()); current.addAll(values("add"))
         doc.put("packages", JSONArray(current.sorted())) // Preserve the COMPLETE policy and unknown fields.
-        files.write(file, doc.toString(2), 420)
+        files.write(file, bounded(doc.toString(2)), 420)
         return snapshot().put("ok", true)
     }
-    fun replace(raw: String, expected: String? = null): JSONObject {
+    @Synchronized fun replace(raw: String, expected: String? = null): JSONObject {
         val before = snapshot()
         if (expected != null && expected != before.getString("scopeRevision")) throw DeviceFault("STALE_SCOPE", "scope changed outside this request")
         val input = JSONObject(raw)
@@ -84,7 +89,7 @@ internal class ScopeDocuments(private val file: File, private val files: DeviceF
         }
         if (policy.length() > 0) merged.put("policy", policy) else merged.remove("policy")
         for(pkg in authorities.keys())original.optJSONObject("policy")?.opt(pkg)?.let{val current=merged.optJSONObject("policy")?:JSONObject();current.put(pkg,it);merged.put("policy",current)}
-        files.write(file, merged.toString(2), 420)
+        files.write(file, bounded(merged.toString(2)), 420)
         return snapshot().put("ok", true)
     }
 }

@@ -253,13 +253,14 @@ export function adbShell(sel: Selector, command: string, timeout = READ_TIMEOUT)
       else { pending.push(chunk); cb(); }
     },
     read() { },
-    final(cb) { if (sock && open) sock.write(v2Frame(V2.closeStdin, Buffer.alloc(0))); cb(); },
+    final(cb) { if (sock && open) sock.write(v2Frame(V2.closeStdin, Buffer.alloc(0))); else pendingCloseStdin=true; cb(); },
     destroy(err, cb) { sock?.destroy(); cb(err); },
   }) as AdbStream;
   let sock: net.Socket | null = null; let open = false;
   const pending: Buffer[] = [];
+  let pendingCloseStdin=false;
   let vbuf = Buffer.alloc(0); let ended = false;
-  const flushPending = () => { for (const c of pending) sock!.write(v2Frame(V2.stdin, c)); pending.length = 0; };
+  const flushPending = () => { for (const c of pending) sock!.write(v2Frame(V2.stdin, c)); pending.length = 0;if(pendingCloseStdin){sock!.write(v2Frame(V2.closeStdin,Buffer.alloc(0)));pendingCloseStdin=false;} };
   void (async () => {
     try {
       sock = await openTransport(sel, timeout);

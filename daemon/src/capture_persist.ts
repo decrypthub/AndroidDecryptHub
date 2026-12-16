@@ -1,4 +1,4 @@
-import {captureHistoryIfOpen} from './capture_history.ts';
+import {captureHistoryIfOpen,captureHistoryFor} from './capture_history.ts';
 import {scanJsonlSync,jsonlScanStats,JSONL_MAX_LINE_BYTES,type JsonlLine,type JsonlScanStats} from './jsonl_stream.ts';
 import {captureMatchesScope,deviceRequestScope,captureDeviceKey,captureScopeKey,type AgentDeviceBinding} from './agent_scope.ts';
 // Package-scoped capture log on disk. Agent still only rings+drains; Host owns the durable store.
@@ -211,7 +211,7 @@ export interface PackageCaptureStat {
 }
 
 /** Per-package disk stats for the packages/<pkg>/captures.jsonl logs. */
-export function listPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
+function listLegacyPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
   const root=join(dataDir,'packages');if(!existsSync(root))return [];
   const scoped=!!(captureScopeKey()||deviceRequestScope()?.package),out:PackageCaptureStat[]=[];
   for(const name of readdirSync(root)){
@@ -229,6 +229,33 @@ export function listPackageCaptureStats(dataDir: string): PackageCaptureStat[] {
     if(scoped&&!lines)continue;
     // Scoped bytes describe retained serialized records, not the physical shared-file allocation.
     out.push({package:name,lines,bytes,oldestTs,newestTs});
+  }
+  return out.sort((a,b)=>a.package.localeCompare(b.package));
+}
+
+function captureHistoryForRead(dataDir:string){return captureHistoryIfOpen(dataDir)??(existsSync(join(dataDir,'capture-history.sqlite'))?captureHistoryFor(dataDir):undefined);}
+/** SQLite is authoritative. Merge only legacy rows absent from that archive, honoring
+ * tombstones and authenticated scope on both sources. Iteration does not load the DB in RAM. */
+function* mergedPackageCaptures(dataDir:string,pkg:string,history:NonNullable<ReturnType<typeof captureHistoryForRead>>):Generator<{record:any;text:string}>{
+  const deleted=deletedCaptureIds(dataDir,pkg);
+  for(const record of history.records(pkg))if(!deleted.has(record.id)&&captureMatchesScope(record))yield{record,text:JSON.stringify(record)};
+  const path=packageCapturesPath(dataDir,pkg);if(!path||!existsSync(path))return;
+  for(const line of scanJsonlSync(path,{strict:true})){
+    let record:any;try{record=JSON.parse(line.text);}catch{continue;}
+    if(!record||!Number.isSafeInteger(record.id)||deleted.has(record.id))continue;
+    record={...record,package:record.package||pkg};if(!captureMatchesScope(record))continue;
+    const archived=history.find(record.id);if(archived&&archived.package===pkg&&captureDeviceKey(archived.deviceBinding)===captureDeviceKey(record.deviceBinding))continue;
+    yield{record,text:line.text};
+  }
+}
+export function listPackageCaptureStats(dataDir:string):PackageCaptureStat[]{
+  const history=captureHistoryForRead(dataDir);if(!history)return listLegacyPackageCaptureStats(dataDir);
+  const root=join(dataDir,'packages'),pkgs=new Set(history.packages());
+  if(existsSync(root))for(const name of readdirSync(root))if(safePackageDirName(name)&&existsSync(join(root,name,'captures.jsonl')))pkgs.add(name);
+  const out:PackageCaptureStat[]=[];
+  for(const pkg of pkgs){let bytes=0,lines=0,oldestTs=0,newestTs=0;
+    for(const {record,text}of mergedPackageCaptures(dataDir,pkg,history)){lines++;bytes+=Buffer.byteLength(text)+1;const ts=Number(record.ts)||0;if(ts&&(!oldestTs||ts<oldestTs))oldestTs=ts;newestTs=Math.max(newestTs,ts);}
+    if(lines)out.push({package:pkg,lines,bytes,oldestTs,newestTs});
   }
   return out.sort((a,b)=>a.package.localeCompare(b.package));
 }
@@ -271,7 +298,7 @@ export function pruneCapturesOlderThan(dataDir: string, maxAgeDays: number, now 
 }
 
 /** Compatibility text export is bounded. Larger exports need a streamed artifact, not MCP JSON. */
-export function readPackageCapturesJsonl(dataDir: string, pkg: string): string | null {
+function readLegacyPackageCapturesJsonl(dataDir: string, pkg: string): string | null {
   const path = packageCapturesPath(dataDir, pkg);
   if (!path || !existsSync(path)) return null;
   const tooLarge=()=>Object.assign(new Error('Capture text export exceeds 64 MiB; use a paged query or streamed artifact'),{code:'CAPTURE_EXPORT_TOO_LARGE'});
@@ -283,6 +310,17 @@ export function readPackageCapturesJsonl(dataDir: string, pkg: string): string |
     bytes+=line.bytes+(lines.length?1:0);if(bytes>JSONL_MAX_LINE_BYTES)throw tooLarge();lines.push(line.text);
   }
   return lines.join('\n');
+}
+
+export function readPackageCapturesJsonl(dataDir:string,pkg:string):string|null{
+  if(!safePackageDirName(pkg))return null;
+  const history=captureHistoryForRead(dataDir);if(!history)return readLegacyPackageCapturesJsonl(dataDir,pkg);
+  const rows:{id:number;text:string}[]=[];let bytes=0;
+  for(const {record,text}of mergedPackageCaptures(dataDir,pkg,history)){
+    bytes+=Buffer.byteLength(text)+1;if(bytes>JSONL_MAX_LINE_BYTES)throw Object.assign(new Error('Capture text export exceeds 64 MiB; use a paged query or streamed artifact'),{code:'CAPTURE_EXPORT_TOO_LARGE'});
+    rows.push({id:record.id,text});
+  }
+  return rows.length?rows.sort((a,b)=>a.id-b.id).map(row=>row.text).join('\n')+'\n':null;
 }
 
 // Drop the entire packages/ tree under dataDir.

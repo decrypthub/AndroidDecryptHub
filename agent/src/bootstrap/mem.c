@@ -7,6 +7,9 @@
 #include <sys/mman.h>
 #include <stdint.h>
 
+// mem_read.c owns the shared short-lived SIGSEGV/SIGBUS guard for reads AND writes.
+ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n, int executable);
+
 // Build a JSON array of maps regions. limit<=0 = all. *total set to line count.
 // *truncated set to 1 iff the buffer could not grow (OOM data-loss) — distinct from the
 // intentional `limit` cap. Returns malloc'd string (caller frees) or NULL.
@@ -119,8 +122,7 @@ int adh_mem_write_checked(unsigned long long addr, const void *src, size_t len) 
     if (!adh_mem_region_of(addr, perms, &lo, &hi)) return 0;
     if (perms[1] != 'w') return 0;
     if (addr + len > hi) return 0;                // leaves the mapping
-    memcpy((void *)(uintptr_t)addr, src, len);
-    return 1;
+    return adh_mem_copy_guarded((void *)(uintptr_t)addr, src, len, perms[2] == 'x') == (ssize_t)len;
 }
 
 static int prot_from_perms(const char *perms) {
@@ -189,10 +191,15 @@ void cmd_write(int fd, const char *id, const char *addr_hex, const char *hex, in
     unsigned char before[4096];
     int have_before = 0;
     if (perms[0] == 'r') {
-        memcpy(before, (void *)(uintptr_t)addr, (size_t)len);
+        if (adh_mem_copy_guarded(before, (void *)(uintptr_t)addr, (size_t)len, 0) < 0) {
+            snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"write\",\"ok\":false,"
+                     "\"error\":\"before-image read faulted; mapping changed or backing file truncated\"}\n", idj);
+            send_line(fd, err); return;
+        }
         have_before = 1;
     }
     int mp_used = 0;
+    int write_ok = 0, restore_errno = 0;
     if (!writable) {
         const long page = sysconf(_SC_PAGESIZE);
         if (page <= 0) {
@@ -210,17 +217,23 @@ void cmd_write(int fd, const char *id, const char *addr_hex, const char *hex, in
                      "\"error\":\"mprotect(%s|w) failed: errno %d\"}\n", idj, perms, errno);
             send_line(fd, err); return;
         }
-        memcpy((void *)(uintptr_t)addr, bytes, (size_t)len);
+        write_ok = adh_mem_copy_guarded((void *)(uintptr_t)addr, bytes, (size_t)len, prot & PROT_EXEC) == len;
         mp_used = 1;
-        // Code pages: the target may fetch the old instructions from its I-cache.
-        if (perms[2] == 'x') __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + (unsigned long long)len));
         if (mprotect((void *)pstart, span, prot) != 0) {
             // The bytes are already written; report the weakened protection instead of claiming
             // a clean patch. The host can retry/restore.
-            LOGE("cmd_write: restoring protection on %p failed (errno %d)", (void *)pstart, errno);
+            restore_errno = errno;
+            LOGE("cmd_write: restoring protection on %p failed (errno %d)", (void *)pstart, restore_errno);
         }
     } else {
-        memcpy((void *)(uintptr_t)addr, bytes, (size_t)len);
+        // RWX/JIT pages need the exact same cache synchronization as forced RX writes.
+        write_ok = adh_mem_copy_guarded((void *)(uintptr_t)addr, bytes, (size_t)len, perms[2] == 'x') == len;
+    }
+    if (!write_ok || restore_errno) {
+        snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"write\",\"ok\":false,"
+                 "\"error\":\"%s\",\"mayHaveWritten\":true,\"protectionRestoreErrno\":%d}\n", idj,
+                 write_ok ? "original protection could not be restored" : "memory write faulted; bytes may be partially changed", restore_errno);
+        send_line(fd, err); return;
     }
     char before_hex[8193];
     before_hex[0] = 0;
@@ -345,6 +358,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
     const char *route = adh_mem_backend_name();   // captured before the fd is released
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) {
+        adh_mem_fd_release();
         char err[160];
         snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"scan_magic\",\"ok\":false,\"error\":\"read maps\"}\n", idj);
         send_line(fd, err); return;
@@ -451,6 +465,7 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
     const char *route = adh_mem_backend_name();   // captured before the fd is released
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) {
+        adh_mem_fd_release();
         char e[160]; snprintf(e, sizeof(e), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"search\",\"ok\":false,\"error\":\"read maps\"}\n", idj);
         send_line(fd, e); return; }
 

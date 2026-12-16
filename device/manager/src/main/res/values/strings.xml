@@ -43,7 +43,8 @@
     <string name="save">保存</string>
     <string name="saving">正在保存</string>
     <string name="scope_saved">已保存。网页上的应用名单会更新；新勾选的应用要重新打开才会注入。</string>
-    <string name="scope_save_failed">无法保存。请确认 ADH 设备服务正在运行。</string>
+    <string name="scope_save_failed">无法保存：范围已更改或结果未确认。草稿未重新绑定，请检查后放弃草稿并重新载入。</string>
+    <string name="scope_discard_reload">放弃草稿并重新载入</string>
     <string name="apps_load_failed">无法读取注入范围</string>
     <string name="apps_load_failed_detail">请确认 ADH 设备服务正在运行后重试。</string>
     <string name="apps_catalog_unavailable">未能枚举全部已安装应用，已显示注入范围中的包。</string>

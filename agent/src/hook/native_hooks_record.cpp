@@ -5,6 +5,18 @@
 static __thread uintptr_t t_stack_lo;
 static __thread uintptr_t t_stack_hi;
 static __thread int t_stack_known;
+static thread_local int t_native_recorder_depth;
+// memAfter supports up to 128 bytes of stack-passed arguments. This outgoing
+// area is separate from the 352-byte regs bank and seq_out; SP stays 16-aligned.
+extern "C" void adh_native_hook_stack_copy(void *dst,uint64_t orig_sp) {
+    NativeErrnoGuard guard;
+    memset(dst,0,128);
+    adh_mem_read_direct(dst,128,orig_sp);
+}
+struct NativeRecorderDepth {
+    NativeRecorderDepth(){++t_native_recorder_depth;}
+    ~NativeRecorderDepth(){--t_native_recorder_depth;}
+};
 
 static void adh_stack_bounds_once(void) {
     if (t_stack_known) return;
@@ -29,9 +41,10 @@ static int adh_walk_x29(uint64_t fp, uint64_t *out, int max) {
     adh_stack_bounds_once();
     if (!t_stack_hi) return 0;
     int n = 0;
-    while (n < max && fp >= t_stack_lo && fp + 16 <= t_stack_hi) {
-        uint64_t next = *(volatile uint64_t *)(uintptr_t)fp;
-        uint64_t ret = *(volatile uint64_t *)(uintptr_t)(fp + 8);
+    while (n < max && fp >= t_stack_lo && fp <= t_stack_hi && t_stack_hi-fp>=16 && !(fp&7)) {
+        uint64_t frame[2];
+        if(adh_mem_read_direct(frame,sizeof(frame),fp)!=sizeof(frame)) break;
+        uint64_t next=frame[0],ret=frame[1];
         if (!ret) break;
         out[n++] = ret;
         if (next <= fp) break;
@@ -45,7 +58,7 @@ static int adh_walk_x29(uint64_t fp, uint64_t *out, int max) {
 // the saved frame instead).
 extern "C" uint64_t adh_native_hook_record_site(uint64_t *regs, int hook_id) {
     if (hook_id < 0 || hook_id >= ADH_NATIVE_MAX_HOOKS) return 0;
-    g_native_hook_inflight[hook_id].fetch_add(1, std::memory_order_acquire);
+    // Exposed thunk pages are retained permanently; only the recorder needs a lease.
     return adh_native_hook_record(regs, hook_id, nullptr);
 }
 extern "C" void adh_native_hook_leave_site(int slot) {
@@ -68,7 +81,7 @@ extern "C" void adh_native_site_epilogue(void) {
         "ldp q2, q3, [sp, #160]\n"
         "ldp x29, x30, [sp, #80]\n"
         "ldr x18, [sp, #96]\n"
-        "add sp, sp, #256\n"
+        "add sp, sp, #352\n"
         "ret\n");
 }
 extern "C" unsigned long long adh_native_hook_inflight(int slot) {
@@ -101,6 +114,8 @@ extern "C" unsigned long long adh_native_hook_hits(int hook_id) {
 // record - silently drops every post-call copy. Measured cost of that bug: three separate analysis
 // rounds on this target concluded "memAfter produced nothing" when the records were there, unjoinable.
 extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t *seq_out) {
+    if (t_native_recorder_depth>0) { if(seq_out){seq_out[0]=0;seq_out[1]=0;} return 0; }
+    NativeRecorderDepth depth;
     if (seq_out) { seq_out[0] = 0; seq_out[1] = 0; }
     if (!regs || hook_id < 0 || hook_id >= ADH_NATIVE_MAX_HOOKS) return 0;
     NativeErrnoGuard errno_guard;
@@ -138,7 +153,7 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     // x0..x18 block. An in-hook instruction trace starts INSIDE the traced function, after its own
     // prologue saved these, so it must see the real values - zeros make any function that keeps its
     // state pointer here fault on first dereference.
-    const uint64_t in_sp = regs[32];
+    const uint64_t in_sp = regs[ADH_REG_ORIG_SP];
     const uint64_t in19 = regs[33], in20 = regs[34], in21 = regs[35], in22 = regs[36];
     const uint64_t in23 = regs[37], in24 = regs[38], in25 = regs[39], in26 = regs[40];
     const uint64_t in27 = regs[41], in28 = regs[42];
@@ -227,9 +242,12 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     if (mem_asked) {
         const uint64_t inreg[9] = { in0, in1, in2, in3, in4, in5, in6, in7, in8 };
         if (mem_auto) {
+            unsigned char candidates[9][64]; int candidate_got[9];
+            hook_mem_copy_auto(inreg,candidates,candidate_got);
             for (int r = 0; r <= 8 && mem_nwin < ADH_MEM_WIN_MAX; r++) {
-                int got = hook_mem_copy(inreg[r], mem_bytes[mem_nwin], 64);
+                int got = candidate_got[r];
                 if (got <= 0) continue;
+                memcpy(mem_bytes[mem_nwin],candidates[r],(size_t)got);
                 mem_reg[mem_nwin] = r;
                 mem_off[mem_nwin] = 0;
                 mem_len[mem_nwin] = 64;

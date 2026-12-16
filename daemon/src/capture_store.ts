@@ -142,11 +142,13 @@ export function clearPackageCaptureStore(pkg: string): string[] {
 
 
 export function packageCaptureDiskStats() {
+  // Unified durable history, not just the legacy JSONL hot window.
   return listPackageCaptureStats(DATA_DIR);
 }
 
 
 export function exportPackageCapturesJsonl(pkg: string): string | null {
+  // Runtime pages commit to SQLite and need not have a captures.jsonl sibling.
   return readPackageCapturesJsonl(DATA_DIR, pkg);
 }
 

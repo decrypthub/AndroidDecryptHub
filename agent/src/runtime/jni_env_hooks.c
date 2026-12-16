@@ -34,6 +34,14 @@ _Static_assert(ENV_SLOT_SetStaticDoubleField == ENV_SLOT_GetObjectField + 35,
                "the field list must stay at 36 entries, one table entry each");
 
 static pthread_mutex_t g_env_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+// The config pair is copied under the same lock as reactivation. A busy control
+// update fails open/pass-through rather than mixing values from two generations.
+int env_override_snapshot(int index,long long *i,double *d) {
+    if(pthread_mutex_trylock(&g_env_hook_lock)!=0) return 0;
+    int on=slot_active(index) && __atomic_load_n(&g_env_hooks[index].override_active,__ATOMIC_ACQUIRE);
+    if(on){*i=g_env_hooks[index].override_i;*d=g_env_hooks[index].override_d;}
+    pthread_mutex_unlock(&g_env_hook_lock);return on;
+}
 // Marks the current thread as running ADH instrumentation code (label resolution, class
 // names, array-length reads). Only our own nested JNI calls are suppressed by it: the target's
 // own call always runs with the flag clear, so Java->JNI callbacks made *inside* a hooked call
@@ -61,7 +69,7 @@ static unsigned long long g_env_hook_table = 0;
 }
  int slot_active(int index) {
     return __atomic_load_n(&g_env_hooks[index].active, __ATOMIC_ACQUIRE)&&
-       adh_controller_epoch_active(g_env_hooks[index].controller_epoch);
+       adh_controller_epoch_active(__atomic_load_n(&g_env_hooks[index].controller_epoch,__ATOMIC_ACQUIRE));
 }
 // True while the slot may still emit a record - the gate for all expensive detail work.
  int env_budget_left(int index) {
@@ -76,7 +84,10 @@ static unsigned long long g_env_hook_table = 0;
         __atomic_add_fetch(&g_env_hooks[index].dropped, 1, __ATOMIC_RELAXED);
         return;
     }
-    snprintf(g_env_hooks[index].last, sizeof(g_env_hooks[index].last), "%s", value ? value : "");
+    if(pthread_mutex_trylock(&g_env_hook_lock)==0) {
+        snprintf(g_env_hooks[index].last, sizeof(g_env_hooks[index].last), "%s", value ? value : "");
+        pthread_mutex_unlock(&g_env_hook_lock);
+    }
     char valuej[1024], json[1280];
     json_escape(value ? value : "", valuej, sizeof(valuej));
     snprintf(json, sizeof(json), "{\"function\":\"%s\",\"value\":\"%s\",\"ok\":%s}",
@@ -168,28 +179,28 @@ static void append_quoted_string(JNIEnv *env, jobject obj, char *out, size_t out
 static void render_signature_args(JNIEnv *env, const char *sig, char *out, size_t out_size,
                                   int from_va, const jvalue *jargs, va_list ap) {
     size_t w = 0;
+    if(!out || !out_size) return;
     out[0] = 0;
-    if (!sig || sig[0] != '(') return;
+    if (!sig || sig[0] != '(' || (!from_va && !jargs)) return;
     const char *p = sig + 1;
     int index = 0;
     int first = 1;
     while (*p && *p != ')' && index < ENV_ARG_PARAMS) {
         char desc[96];
         size_t dl = 0;
-        if (*p == '[') {
-            while (*p == '[' && dl + 1 < sizeof(desc)) desc[dl++] = *p++;
-            if (*p == 'L') {
-                while (*p && *p != ';' && dl + 1 < sizeof(desc)) desc[dl++] = *p++;
-                if (*p == ';') desc[dl++] = *p++;
-            } else if (*p) {
-                desc[dl++] = *p++;
-            }
-        } else if (*p == 'L') {
-            while (*p && *p != ';' && dl + 1 < sizeof(desc)) desc[dl++] = *p++;
-            if (*p == ';') desc[dl++] = *p++;
-        } else if (*p) {
-            desc[dl++] = *p++;
-        }
+        const char *begin=p;
+        while(*p=='[') ++p;
+        if(*p=='L') {
+            const char *name=++p;
+            while(*p && *p!=';' && *p!=')' && *p!='(') ++p;
+            if(*p!=';' || p==name) return; // no argument bank access on a malformed descriptor
+            ++p;
+        } else if(*p && strchr("ZBCSIJFD",*p)) ++p;
+        else return;
+        // Traversal consumed the WHOLE descriptor regardless of display capacity.
+        size_t descriptor_len=(size_t)(p-begin);
+        dl=descriptor_len<sizeof(desc)-1?descriptor_len:sizeof(desc)-1;
+        memcpy(desc,begin,dl);
         desc[dl] = 0;
         char one[ENV_ARG_CHARS + 8] = "";
         char type = desc[0];
@@ -202,7 +213,15 @@ static void render_signature_args(JNIEnv *env, const char *sig, char *out, size_
         } else {
             switch (type) {
                 case 'Z': case 'B': case 'C': case 'S': case 'I': {
-                    jint v = from_va ? va_arg(ap, jint) : jargs[index].i;
+                    jint v;
+                    if(from_va) v=va_arg(ap,jint);
+                    else switch(type) {
+                        case 'Z':v=jargs[index].z;break;
+                        case 'B':v=jargs[index].b;break;
+                        case 'C':v=jargs[index].c;break;
+                        case 'S':v=jargs[index].s;break;
+                        default:v=jargs[index].i;break;
+                    }
                     if (type == 'Z') snprintf(one, sizeof(one), "%s", v ? "true" : "false");
                     else snprintf(one, sizeof(one), "%d", (int)v);
                     break;
@@ -218,12 +237,14 @@ static void render_signature_args(JNIEnv *env, const char *sig, char *out, size_
                     snprintf(one, sizeof(one), "%g", v);
                     break;
                 }
-                default: snprintf(one, sizeof(one), "?"); break;
+                default: return;
             }
         }
-        int written = snprintf(out + w, out_size > w ? out_size - w : 0, "%s%s",
+        if(w>=out_size) return;
+        int written = snprintf(out + w, out_size - w, "%s%s",
                                first ? "" : ",", one);
         if (written < 0) break;
+        if((size_t)written>=out_size-w) return;
         w += (size_t)written;
         first = 0;
         index++;
@@ -489,7 +510,7 @@ static void send_env_result(int fd, const char *id, const char *action, const ch
                         first ? "" : ",", g_env_hooks[i].name,
                         g_env_hooks[i].installed ? "true" : "false",
                         slot_active(i) ? "true" : "false",
-                        g_env_hooks[i].hits, g_env_hooks[i].dropped,
+                        __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED), __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
                         (unsigned long long)(uintptr_t)g_env_hooks[i].slot, slot_perms,
                         (unsigned long long)(uintptr_t)live,
                         (unsigned long long)(uintptr_t)g_env_hooks[i].original,
@@ -565,7 +586,7 @@ static void send_env_status(int fd, const char *id, const char *function, const 
                         first ? "" : ",", g_env_hooks[i].name,
                         g_env_hooks[i].installed ? "true" : "false",
                         slot_active(i) ? "true" : "false",
-                        g_env_hooks[i].hits, g_env_hooks[i].dropped,
+                        __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED), __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
                         (unsigned long long)(uintptr_t)g_env_hooks[i].slot, slot_perms,
                         (unsigned long long)(uintptr_t)live,
                         (unsigned long long)(uintptr_t)g_env_hooks[i].original,
@@ -862,15 +883,15 @@ static int env_hook_install_index(int index, int override_active, long long over
                      g_env_hooks[index].name);
             return 0;
         }
-        g_env_hooks[index].hits = 0;
-        g_env_hooks[index].dropped = 0;
+        __atomic_store_n(&g_env_hooks[index].hits,0,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_env_hooks[index].dropped,0,__ATOMIC_RELAXED);
         g_env_hooks[index].override_i = override_i;
         g_env_hooks[index].override_d = override_d;
-        // Release AFTER the values so a wrapper that sees the flag with an acquire load also sees them.
+        // Publish the entire override pair under the same lock as field-wrapper snapshots.
         __atomic_store_n(&g_env_hooks[index].override_active, override_active ? 1 : 0, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&g_env_hook_lock);
-        g_env_hooks[index].controller_epoch=epoch;
+        __atomic_store_n(&g_env_hooks[index].controller_epoch,epoch,__ATOMIC_RELEASE);
         __atomic_store_n(&g_env_hooks[index].active, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_env_hook_lock);
         adh_controller_resource("jni-env",g_env_hooks[index].name,epoch);
         return 1;
     }
@@ -898,16 +919,16 @@ static int env_hook_install_index(int index, int override_active, long long over
         snprintf(error, error_size, "%s: table page could not be made writable", g_env_hooks[index].name);
         return 0;
     }
-    g_env_hooks[index].controller_epoch=epoch;
-    __atomic_store_n(&g_env_hooks[index].active, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_env_hook_lock);
     g_env_hooks[index].slot = slot;
     g_env_hooks[index].installed = 1;
     g_env_hooks[index].override_i = override_i;
     g_env_hooks[index].override_d = override_d;
     __atomic_store_n(&g_env_hooks[index].override_active, override_active ? 1 : 0, __ATOMIC_RELEASE);
-    g_env_hooks[index].hits = 0;
-    g_env_hooks[index].dropped = 0;
+    __atomic_store_n(&g_env_hooks[index].hits,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].dropped,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].controller_epoch,epoch,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_env_hooks[index].active,1,__ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_env_hook_lock);
     adh_controller_resource("jni-env",g_env_hooks[index].name,epoch);
     return 1;

@@ -341,7 +341,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
         })),
       });
     } },
-    { path: '/api/captures/packages', handler: () => send(200, { packages: packageCaptureDiskStats() }) },
+    { path: '/api/captures/packages', handler: () => send(200, { packages: packageCaptureDiskStats(), storage: 'sqlite-history+legacy-jsonl', bytesKind: 'serialized-records' }) },
     { path: '/api/captures/export', handler: () => {
       const pkg = String(url.searchParams.get('package') || '');
       if (!pkg) return send(400, { error: '需要 package' });

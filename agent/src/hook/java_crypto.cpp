@@ -281,6 +281,9 @@ extern "C" int adh_java_crypto_stop(void) {
     g_observing.store(false,std::memory_order_release);for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);
     g_observing_generation.store(0,std::memory_order_release);
     int attached=0;JNIEnv *env=adh_jni_attach(&attached);int pending=0;
+    // Match worker/reconcile ordering: install -> crypto policy -> bridge monitor.
+    // Never wait for the install lock while holding g_crypto_lock.
+    adh_javahook_install_lock();
     pthread_mutex_lock(&g_crypto_lock);
     for(auto &ready:g_jca_ready)ready.store(false,std::memory_order_release);g_observing.store(false,std::memory_order_release);
     g_observing_generation.store(0,std::memory_order_release);
@@ -295,6 +298,7 @@ extern "C" int adh_java_crypto_stop(void) {
     // bridge loader globals while the first inactive installation is still in flight.
     if(retained_hooks&&!adh_javahook_clear_crypto(env))pending++;
     pthread_mutex_unlock(&g_crypto_lock);
+    adh_javahook_install_unlock();
     if(attached)adh_jni_detach(attached);return pending;
 }
 

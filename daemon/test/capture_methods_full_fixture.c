@@ -40,6 +40,7 @@ static int index_of(const char *s) { for(int i=0;i<ADH_CM_COUNT;i++)if(!strcmp(s
 void *adh_resolve_sym(const char *m,const char*s) { int i=index_of(s);return i<0?NULL:&originals[i]; }
 static int belongs(const char *m,int bank,int i) {
  if(!m||!m[0])return i<2;
+ if(!strcmp(m,"ambiguous")&&i<2)return 1;
  const char *expected = i<2?(bank?"cryptoB":"cryptoA"):i<9?(bank?"fileB":"fileA"):(bank?"sysB":"sysA");
  return !strcmp(m,expected);
 }
@@ -72,6 +73,19 @@ int adh_capture_got_replace_by_name_ex(const char*m,const char*s,void*w,void**sl
  }return n;
 }
 int adh_capture_got_replace_by_name(const char*m,const char*s,void*w) {return adh_capture_got_replace_by_name_ex(m,s,w,NULL,NULL,NULL,0);}
+// Deterministic relocation adapter for the new prepare-before-publish path.
+// Count first, never publish an ambiguous slot, and retain the expected-value CAS.
+int adh_got_unique_slot(const char*m,const char*s,void**slot,void**old) {
+ if(slot)*slot=NULL;if(old)*old=NULL;int i=index_of(s),n=0;void **found=NULL;
+ if(!m||!m[0]||i<0)return 0;
+ for(int b=0;b<2;b++)if(belongs(m,b,i)){n++;found=&slots[b][i];}
+ if(n==1){if(slot)*slot=found;if(old)*old=*found;}return n;
+}
+int adh_capture_got_replace_prepared(const char*m,const char*s,void*w,void*expected) {
+ void *slot=NULL,*old=NULL;int i=index_of(s);
+ if(!expected||adh_got_unique_slot(m,s,&slot,&old)!=1||old!=expected)return -1;
+ wrappers[i]=w;return adh_capture_slot_publish(&ledger,(void**)slot,expected,w,0,slot_read,slot_swap);
+}
 int adh_capture_got_restore(void*w) {return adh_capture_slot_restore(&ledger,w,slot_read,slot_swap);}
 void adh_capture_got_state(void*w,struct AdhCaptureSlotState*out) {adh_capture_slot_state(&ledger,w,slot_read,out);}
 unsigned adh_capture_got_pending(void) {return adh_capture_slots_pending(&ledger);}
@@ -92,6 +106,10 @@ static void select_bits(uint32_t bits,const char *expected) {
 int main(int argc,char**argv) {
  CHECK(argc==2);const char*name=argv[1];for(int i=0;i<ADH_CM_COUNT;i++)wrappers[i]=NULL;
  for(int b=0;b<2;b++)for(int i=0;i<ADH_CM_COUNT;i++)slots[b][i]=&originals[i];
+ // The resident TLS forwarder is immutable once published. Seed its exact prior
+ // before the first start, not by pretending it can change after warmup.
+ static char priorA,priorB;
+ if(!strcmp(name,"exact-prior"))slots[0][ADH_CM_SSL_WRITE]=&priorA;
  adh_capture_set_families(1,1,1,1,1,1,1);adh_cmd_capture_start(-1,"warmup","cryptoA","fileA","sysA");adh_cmd_capture_stop(-1,"warmup");adh_capture_set_families(1,1,1,1,1,1,0);java_stop_calls=0;
 
  if(!strcmp(name,"java-stop")) {
@@ -101,11 +119,25 @@ int main(int argc,char**argv) {
  } else if(!strcmp(name,"java-family-policy")) {
    adh_capture_set_families(0,1,0,0,0,0,0);CHECK(java_family_fixture==2);
  } else if(!strcmp(name,"exact-prior")||!strcmp(name,"multi-prior")) {
-   static char priorA,priorB;slots[0][ADH_CM_SSL_WRITE]=&priorA;slots[1][ADH_CM_SSL_WRITE]=&priorB;
+   slots[0][ADH_CM_SSL_WRITE]=&priorA;slots[1][ADH_CM_SSL_WRITE]=&priorB;
    select_bits(UINT32_C(1)<<ADH_CM_SSL_WRITE,NULL);
    if(!strcmp(name,"multi-prior")){adh_capture_got_replace_by_name_ex("","SSL_write",wrappers[ADH_CM_SSL_WRITE],NULL,NULL,NULL,0);}
    else adh_cmd_capture_start(-1,"f","cryptoA","","");
    CHECK(slots[0][ADH_CM_SSL_WRITE]==wrappers[ADH_CM_SSL_WRITE]);adh_cmd_capture_stop(-1,"f");CHECK(slots[0][ADH_CM_SSL_WRITE]==&priorA);CHECK(slots[1][ADH_CM_SSL_WRITE]==&priorB);
+ } else if(!strcmp(name,"immutable-tls")||!strcmp(name,"ambiguous-tls")||!strcmp(name,"prepared-conflict")) {
+   select_bits(UINT32_C(1)<<ADH_CM_SSL_WRITE,NULL);
+   if(!strcmp(name,"immutable-tls")) {
+     slots[0][ADH_CM_SSL_WRITE]=&priorA;
+     adh_cmd_capture_start(-1,"f","cryptoA","","");
+     CHECK(slots[0][ADH_CM_SSL_WRITE]==&priorA);CHECK(owned(0)==0);
+     adh_cmd_capture_stop(-1,"f");CHECK(slots[0][ADH_CM_SSL_WRITE]==&priorA);
+   } else if(!strcmp(name,"ambiguous-tls")) {
+     adh_cmd_capture_start(-1,"f","ambiguous","","");
+     CHECK(owned(0)==0&&owned(1)==0);CHECK(adh_capture_got_pending()==0);
+   } else {
+     CHECK(adh_capture_got_replace_prepared("cryptoA","SSL_write",wrappers[ADH_CM_SSL_WRITE],&priorA)==-1);
+     CHECK(slots[0][ADH_CM_SSL_WRITE]==&originals[ADH_CM_SSL_WRITE]);CHECK(adh_capture_got_pending()==0);
+   }
  } else if(!strcmp(name,"unreadable-stop")||!strcmp(name,"capacity")||!strcmp(name,"publish-failure")||!strcmp(name,"live-ownership")) {
 #if ADH_HAS_SLOTS
    if(!strcmp(name,"unreadable-stop")) {

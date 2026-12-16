@@ -111,11 +111,13 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
         jobject value = (*env)->CallObjectMethod(env, field, field_get, obj);
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         jstring value_string = (jstring)(*env)->CallStaticObjectMethod(env, str_class, value_of, value);
+        int value_threw = (*env)->ExceptionCheck(env);
+        if (value_threw) { (*env)->ExceptionClear(env); value_string = NULL; }
         char name_buf[96] = "";
         if (name) { const char *s = (*env)->GetStringUTFChars(env, name, NULL); if (s) { strncpy(name_buf, s, sizeof(name_buf)-1); (*env)->ReleaseStringUTFChars(env, name, s); } }
 
         // Measure, then copy to fit. The ceiling is declared and every clip is counted.
-        char *value_buf = NULL; int clipped = 0;
+        char *value_buf = value_threw ? strdup("<toString threw>") : NULL; int clipped = 0;
         if (value_string) {
             jsize vlen = (*env)->GetStringUTFLength(env, value_string);
             size_t vcap = ((size_t)vlen > INSPECT_VALUE_CAP) ? INSPECT_VALUE_CAP : (size_t)vlen;

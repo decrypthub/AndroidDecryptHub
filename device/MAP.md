@@ -28,6 +28,19 @@ USB/配对 LAN RPC 也进入同一个 DeviceOperations。
 
 ## 验证与部署
 
+### Wave 4A 资源与 CAS 边界（本机 JVM 验证；未部署）
+
+- 持久 LAN/USB 会话各上限 16，握手 5 秒、空闲 30 秒；实际 RPC 共用独立 4 槽门限，DATA 另有 2 槽 bulk 限制。空闲会话不占 RPC 槽。
+- Agent 本地连接按 PID/UID/starttime/bulk 分池：最多 8 条空闲、每代际 2 条、2 秒回收，16 条借用上限。内核身份与健康检查失败丢弃；仅在未发送前替换已关闭的缓存连接，发送或回包错误绝不重放。
+- Agent 原始线帧上限与 Android JSON 重序列化大小分开；64 KiB decoded bulk 可在 AOSP 转义后通过 1 MiB Device 帧。scope 最终 UTF-8 文档写前限制 512 KiB；大回执保留 CAS 元数据。
+- `DeviceOperations.writeReserved` 的 32 KiB 摘要仅落盘，同步回执保留完整 result；摘要另保留有界 target 身份。完整同步 envelope 仍受 1 MiB 帧限制，超限后不重放，查询原持久结算。回归见 `DeviceLiveReceiptTest`。
+- Device effects 仍串行预留/执行，远程 I/O 不持有账本锁；预留 fsync 后立即检查绝对单调时限。过期回执为 failed / DEADLINE_EXCEEDED / mayHaveExecuted=false，不执行，也不判为 unknown。
+- Controller 成功 claim/recover 后淘汰同进程旧代际句柄，并清理过期句柄；历史操作证据不删。续租独立于慢 effect。
+- Manager dirty draft 固定原 scopeRevision，刷新不重基；显式放弃并重载后才能采用新基线。ScopeWriter 在 IO dispatcher 执行 Binder 保存；证书流只读上限加一字节。
+- files.read/writeText/readback 统一使用 stat generation revision（内容 SHA 仅为 sha256 字段）。processes.list 默认 owner user 0，可显式列其他 userId；process.control 当前仅支持 user 0，拒绝跨 profile 的快照。EMFILE 等不可访问错误不伪装退出。
+- PackageCatalog 有界并发 drain 与 5 秒 deadline；revision 由目录内容生成。early prepared bytes 按 package/UID/deployment/Agent+APK stat 缓存，变更或撤销失效，返回副本。
+- 新回归：AgentBulkEscapingTest、Wave4BoundariesTest、DeviceFileRevisionTest、PreparedHookDeliveryTest、BoundedCommandOutputTest、Wave4ManagerTest，及现有 AgentControllers/DeviceNetwork/ProcessCatalog/DaemonScopeRepository 测试。Android UDS、Binder 与 SELinux 实机边界仍待部署后验收。
+
 运行 :core:testDebugUnitTest、:daemon:testDebugUnitTest、:manager:testDebugUnitTest 与两 APK assembleDebug。
 :daemon:writeDeviceRpcFixtureClasspath 用生产 Kotlin 域生成 Host 互通夹具，不装包、不连真机。
 Gradle 测试会重生成 BuildConfig，真实部署须在测试后用 Manager 实际 signer pin 和固定 collector SHA 重建 Daemon，核 APK 内结果。

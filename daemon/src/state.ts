@@ -10,6 +10,8 @@ import {DATA_DIR, CAPTURES, log} from "./host_environment.ts";
 import {jsonlScanStats, scanJsonlSync} from "./jsonl_stream.ts";
 import {SETTINGS_FILE, mergeSettings, settings, restorePackageFamilies} from "./host_settings.ts";
 import {loadCapturesFromDisk} from "./capture_persist.ts";
+import {forgetCaptureSession} from './capture_service.ts';
+import {forgetRuntimeController} from './runtime_gateway.ts';
 // Session hygiene. Every app restart dials in as a NEW session and the map was never pruned —
 // one afternoon of testing left 20 dead entries in the Web UI picker. Keep the recent past only:
 // per package at most OFFLINE_KEEP_PER_PACKAGE offline sessions, never anything older than
@@ -37,6 +39,7 @@ export function pruneSessions(now = Date.now()): string[] {
     });
   }
   for (const id of dropped) {
+    forgetCaptureSession(id);forgetRuntimeController(id);
     sessions.delete(id);
     // The per-session capture accounting dies with the session. Without this the map grows for
     // every app restart (measured 2026-10-01: 91 entries in one gate run) - and while the health

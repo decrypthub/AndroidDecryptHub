@@ -77,19 +77,36 @@ export class HookPlans {
     const policy=await agentCmd(run.session,'capture_policy',{action:'status'});
     return {ok:true,run,observed,policy,appliedIsHistorical:true,earlyReport:s.earlyPlan||null};
   }
-  async undo(id:string,lookup:Lookup){const recorded=this.run(id);if(!['applied','undone'].includes(recorded.state))fail('UNSUPPORTED_UNDO','partial/unknown run can contain unacknowledged effects; inspect and remove explicitly');if(recorded.state!=='undone'&&recorded.receipts.some((r:any)=>r.tool==='capture_start'))fail('UNSUPPORTED_UNDO','persistent capture ownership cannot be verified from a historical Host reply; inspect and explicitly capture_stop');const {run,observed,policy}=await this.observe(id,lookup);checkpoint(run.session);if(run.state==='undone')return {ok:true,alreadyUndone:true,run};
-    if(policy.policy!==familyFlags(this.get(run.digest).plan.families))fail('STALE_RUNTIME','agent family policy changed; re-plan undo explicitly');
+  async undo(id:string,lookup:Lookup){const recorded=this.run(id);if(!['applied','undone','undoing','partial_undo'].includes(recorded.state))fail('UNSUPPORTED_UNDO','partial/unknown run can contain unacknowledged effects; inspect and remove explicitly');if(recorded.state!=='undone'&&recorded.receipts.some((r:any)=>r.tool==='capture_start'))fail('UNSUPPORTED_UNDO','persistent capture ownership cannot be verified from a historical Host reply; inspect and explicitly capture_stop');
+    const file=join(this.root,'runs',id+'.json');
+    if((recorded.undoReceipts??[]).some((r:any)=>r.state==='dispatched'||r.state==='unknown')||['dispatched','unknown'].includes(recorded.undoPolicy?.state)){recorded.state='unknown';atomicWriteJson(file,recorded);fail('UNSUPPORTED_UNDO','an undo effect has no confirmed receipt; inspect the original operation, never replay');}
+    const {run,observed,policy}=await this.observe(id,lookup);checkpoint(run.session);if(run.state==='undone')return {ok:true,alreadyUndone:true,run};
+    if(run.undoPolicy?.state==='acknowledged'){run.state='undone';atomicWriteJson(file,run);return {ok:true,run};}
+    const installedPolicy=familyFlags(this.get(run.digest).plan.families);
+    if(policy.policy!==installedPolicy)fail('STALE_RUNTIME','agent family policy changed; re-plan undo explicitly');
+    const removed=new Set((run.undoReceipts??[]).filter((r:any)=>r.state==='acknowledged'||r.state===undefined&&r.reply?.ok===true).map((r:any)=>r.id));
     // Only owned, verifiable single hooks can be removed; never remove all hooks after an ambiguous batch.
-    for(const r of run.receipts){if(r.tool==='capture_policy')continue;
+    for(const r of run.receipts){if(r.tool==='capture_policy'||removed.has(r.id))continue;
       if(!['native_hook','java_hook'].includes(r.tool)||!Number.isInteger(r.reply.hookId))fail('UNSUPPORTED_UNDO','step lacks an individually owned hook id; inspect and remove explicitly');
       const reply=observed[r.tool],rows=reply?.status?.hooks||reply?.hooks||reply?.status;
       if(!Array.isArray(rows)||!rows.some((h:any)=>Number(h.id??h.hookId)===r.reply.hookId&&(r.tool!=='native_hook'||h.module===r.arguments.module&&h.symbol===r.arguments.symbol)))fail('STALE_RUNTIME','hook ownership is not verified');
     }
-    run.undoReceipts=[];for(const r of [...run.receipts].reverse()){checkpoint(run.session);if(r.tool==='capture_policy')continue;const reply=await lookup(r.tool)!.handler({action:'unhook',hookId:r.reply.hookId,session:run.session});run.undoReceipts.push({id:r.id,reply});atomicWriteJson(join(this.root,'runs',id+'.json'),run);if(reply.ok!==true)fail('PLAN_UNDO_UNCONFIRMED','undo step did not confirm');}
-    // Do not silently overwrite a family policy changed after this plan.
-    if(sessions.get(run.session)?.policy!==familyFlags(this.get(run.digest).plan.families))fail('STALE_RUNTIME','family policy changed; old policy not restored');
-    const previous=run.previousPolicy&&run.previousPolicy!=='default'?run.previousPolicy:'d=1,h=1,s=1,a=1,t=1,e=1,y=0';const reply=await agentCmd(run.session,'capture_policy',{families:previous});if(reply.ok!==true)fail('PLAN_UNDO_UNCONFIRMED','family restore unconfirmed');sessions.get(run.session)!.policy=previous;
-    run.state='undone';atomicWriteJson(join(this.root,'runs',id+'.json'),run);return {ok:true,run};
+    run.undoReceipts??=[];run.state='undoing';const persist=()=>atomicWriteJson(file,run);persist();
+    let pending:any;
+    try{
+      for(const r of [...run.receipts].reverse()){checkpoint(run.session);if(r.tool==='capture_policy'||removed.has(r.id))continue;
+        pending={id:r.id,tool:r.tool,hookId:r.reply.hookId,state:'dispatched',at:Date.now()};run.undoReceipts.push(pending);persist();
+        const reply=await lookup(r.tool)!.handler({action:'unhook',hookId:r.reply.hookId,session:run.session});pending.reply=reply;
+        pending.state=reply?.uncertain===true||reply?._operation?.state==='unknown'||reply?.code==='UNKNOWN_EXECUTION'?'unknown':reply?.ok===true?'acknowledged':'rejected';persist();
+        if(pending.state!=='acknowledged')fail('PLAN_UNDO_UNCONFIRMED','undo step did not confirm');pending=undefined;
+      }
+      // Policy restoration is also a fenced, journaled effect, not an unrecorded final step.
+      checkpoint(run.session);if(sessions.get(run.session)?.policy!==installedPolicy)fail('STALE_RUNTIME','family policy changed; old policy not restored');
+      const previous=run.previousPolicy&&run.previousPolicy!=='default'?run.previousPolicy:'d=1,h=1,s=1,a=1,t=1,e=1,y=0';
+      pending=run.undoPolicy={state:'dispatched',at:Date.now(),policy:previous};persist();
+      const reply=await agentCmd(run.session,'capture_policy',{families:previous});pending.reply=reply;pending.state=reply?.uncertain===true?'unknown':reply.ok===true?'acknowledged':'rejected';persist();if(pending.state!=='acknowledged')fail('PLAN_UNDO_UNCONFIRMED','family restore unconfirmed');pending=undefined;sessions.get(run.session)!.policy=previous;
+      run.state='undone';persist();return {ok:true,run};
+    }catch(error){if(pending?.state==='dispatched')pending.state=(error instanceof OperationError&&!error.uncertain)?'rejected':'unknown';run.state=pending?.state==='unknown'||(error as any).uncertain?'unknown':'partial_undo';run.undoError={code:(error as any).code||'UNDO_FAILED',message:(error as Error).message};persist();throw error;}
   }
 }
 

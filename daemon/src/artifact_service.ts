@@ -104,7 +104,7 @@ export async function persistArtifact(
 
 /** Streamed artifact commit shared by memory/file bulk. No concatenated whole dump or inline MCP
  * result: sync the temporary file, then publish its verified hash/size/provenance after rename. */
-async function persistArtifactStream(chunks:AsyncIterable<Buffer>,fields:Pick<DumpMeta,'source'|'addr'|'tag'|'sessionId'|'package'>,requestedSize:number,note:string):Promise<{meta:DumpMeta;dedup:boolean;recorded:boolean}>{
+export async function persistArtifactStream(chunks:AsyncIterable<Buffer>,fields:Pick<DumpMeta,'source'|'addr'|'tag'|'sessionId'|'package'>,requestedSize:number,note:string):Promise<{meta:DumpMeta;dedup:boolean;recorded:boolean}>{
   const tmp=captureFile('bulk-'+randomUUID()+'.partial'),file=await open(tmp,'wx',0o600),hash=createHash('sha256');let size=0,prefix=Buffer.alloc(0),closed=false;
   try{
     for await(const chunk of chunks){checkpoint(fields.sessionId);if(chunk.length>65536||size+chunk.length>requestedSize)throw new Error('bulk artifact exceeded its fixed byte budget');if(prefix.length<16)prefix=Buffer.concat([prefix,chunk.subarray(0,16-prefix.length)]);hash.update(chunk);let offset=0;while(offset<chunk.length){const written=await file.write(chunk,offset,chunk.length-offset);if(written.bytesWritten<1)throw new Error('artifact write made no progress');offset+=written.bytesWritten;}size+=chunk.length;}

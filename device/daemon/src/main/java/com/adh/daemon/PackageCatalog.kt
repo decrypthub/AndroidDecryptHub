@@ -28,7 +28,6 @@ internal object PackageCatalog {
     private const val ICON_PX = 96
     internal data class Snapshot(val atMs: Long, val json: String, val revision: Long)
     private var catalogCache: Snapshot? = null
-    private var catalogRevision = 0L
     private val iconCache = LinkedHashMap<String, Pair<Long, ByteArray>>(256, 0.75f, true)
     private val iconCacheLock = Any()
 
@@ -38,7 +37,7 @@ internal object PackageCatalog {
         val now = nowMs()
         catalogCache?.let { if (now - it.atMs < 10_000) return it }
         val encoded = InstalledAppsJson.encode(list(context))
-        val snapshot = Snapshot(now, encoded, ++catalogRevision)
+        val snapshot = Snapshot(now, encoded, catalogContentRevision(encoded))
         catalogCache = snapshot
         return snapshot
     }
@@ -97,7 +96,7 @@ internal object PackageCatalog {
         }
         return apps
             .filterNot { HardExcludes.isExcluded(it.packageName) || it.packageName == AdhPaths.DAEMON_PKG }
-            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+            .sortedWith(compareBy<InstalledApp, String>(String.CASE_INSENSITIVE_ORDER) { it.label }.thenBy { it.packageName })
     }
 
     private fun listFromPackageManager(context: Context): List<InstalledApp> {
@@ -140,7 +139,7 @@ internal object PackageCatalog {
     }
 
     private fun packagesFromCmd(flag: String? = null): List<String> {
-        val args = mutableListOf("/system/bin/cmd", "package", "list", "packages")
+        val args = mutableListOf("/system/bin/cmd", "package", "list", "packages", "--user", "0")
         if (!flag.isNullOrBlank()) args.add(flag)
         val proc = runCatching {
             ProcessBuilder(args)
@@ -151,18 +150,12 @@ internal object PackageCatalog {
             Log.w(TAG, "cmd package failed to start", it)
             return emptyList()
         }
-        val lines = runCatching {
-            proc.inputStream.bufferedReader().use { it.readLines() }
-        }.getOrDefault(emptyList())
-        val finished = runCatching { proc.waitFor(5, TimeUnit.SECONDS) }.getOrDefault(false)
-        if (!finished) {
-            proc.destroyForcibly()
-            Log.w(TAG, "cmd package timed out")
-        }
-        return lines.mapNotNull { line ->
+        val output = runCatching { boundedCommandOutput(proc) }.getOrNull() ?: return emptyList()
+        val packages = output.lineSequence().mapNotNull { line ->
             val pkg = line.trim().removePrefix("package:").substringBefore('=').trim()
             pkg.takeIf { it.isNotEmpty() && it.contains('.') }
-        }
+        }.take(16385).toList()
+        return if (packages.size > 16384) emptyList() else packages
     }
 
     private fun drawableToPng(drawable: Drawable, sizePx: Int): ByteArray {

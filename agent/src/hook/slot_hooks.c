@@ -4,6 +4,7 @@
 #include "got.h"
 #include "native_hooks.h"
 #include "site_hooks.h"
+#include "../bootstrap/agent_internal.h"
 
 #include <android/log.h>
 #include <errno.h>
@@ -23,7 +24,11 @@
 
 #define ADH_SLOT_MAX_SLOTS_CTX 16
 #define ADH_SLOT_MAX_ENTRIES 8
-#define ADH_SLOT_PAGE_LEN 4096
+static size_t slot_page_len(void) {
+    long n=sysconf(_SC_PAGESIZE);
+    return n>0?(size_t)n:4096u;
+}
+#define ADH_SLOT_PAGE_LEN slot_page_len()
 #define ADH_SLOT_THUNK_STRIDE 256
 #define ADH_SLOT_SCAN_BUDGET (96u * 1024u * 1024u)
 #define ADH_SLOT_MAX_RANGES 4096
@@ -155,8 +160,15 @@ static int slot_scan(void *target, int max_slots, const struct slot_range *rs, i
             unsigned long long len = rs[r].end - rs[r].start;
             if (budget + (long long)len > (long long)ADH_SLOT_SCAN_BUDGET) { *truncated = 1; goto done; }
             budget += (long long)len;
-            for (unsigned long long a = rs[r].start; a + 8 <= rs[r].end && found < max_slots; a += 8) {
-                void *value = *(void **)(uintptr_t)a;
+            void *words[512];
+            for (unsigned long long chunk=rs[r].start; chunk<rs[r].end && found<max_slots;) {
+                size_t bytes=(size_t)(rs[r].end-chunk);
+                if(bytes>sizeof(words)) bytes=sizeof(words);
+                ssize_t got=adh_mem_read_in_region(words,bytes,chunk,rs[r].end);
+                if(got<0) got=0;
+                for(size_t w=0;w<(size_t)got/sizeof(void *) && found<max_slots;w++) {
+                unsigned long long a=chunk+w*sizeof(void *);
+                void *value = words[w];
                 if (value != target) continue;
                 // A writable data word that happens to equal the target is as likely to be a
                 // constant/RTTI entry as a call target, so writable slots are opt-in.
@@ -176,6 +188,8 @@ static int slot_scan(void *target, int max_slots, const struct slot_range *rs, i
                 slot_perms_of(rs, n, a, out[found].perms, sizeof(out[found].perms));
                 out[found].kind_got = adh_got_is_slot(out[found].mod, (void *)(uintptr_t)a);
                 found++;
+                }
+                chunk+=bytes;
             }
         }
     }
@@ -312,7 +326,7 @@ int adh_slot_hook_apply(int slot, void *target, int max_slots, const char *scope
     for (int i = 0; i < count; i++) {
         // A slot lives in data (often in a RELRO page), so the swap goes through the RO-page helper.
         ctx->entries[i].exposed = 1;
-        if (!adh_swap_pointer_in_ro_page(ctx->entries[i].at, ctx->entries[i].thunk)) {
+        if (adh_restore_pointer_if_owned(ctx->entries[i].at,ctx->entries[i].orig,ctx->entries[i].thunk)!=1) {
             snprintf(error, error_size, "could not patch data slot %p (errno=%d)", ctx->entries[i].at, errno);
             break;
         }
@@ -324,9 +338,7 @@ int adh_slot_hook_apply(int slot, void *target, int max_slots, const char *scope
         int restored = 1;
         for (int i = 0; i < count; i++) {
             if (!ctx->entries[i].exposed) continue;
-            if (*ctx->entries[i].at == ctx->entries[i].thunk &&
-                (!adh_swap_pointer_in_ro_page(ctx->entries[i].at, ctx->entries[i].orig) ||
-                 *ctx->entries[i].at != ctx->entries[i].orig)) {
+            if (adh_restore_pointer_if_owned(ctx->entries[i].at,ctx->entries[i].thunk,ctx->entries[i].orig)!=1) {
                 g_slot_last_kept_page = page;
                 g_slot_last_kept_slot = slot;
                 restored = 0;
@@ -367,7 +379,11 @@ int adh_slot_hook_revert(int slot, char *error, size_t error_size) {
     int changed_by_target = 0;
     for (int i = 0; i < count; i++) {
         if (!ctx->entries[i].exposed) continue;
-        void *now = *ctx->entries[i].at;
+        void *now=NULL;
+        if(adh_mem_read_direct(&now,sizeof(now),(uintptr_t)ctx->entries[i].at)!=sizeof(now)) {
+            pthread_mutex_unlock(&g_slot_lock);
+            snprintf(error,error_size,"could not read slot %p",ctx->entries[i].at); return 0;
+        }
         if (now == ctx->entries[i].orig) continue; // a retry after an earlier pending unhook
         if (now != ctx->entries[i].thunk) {
             // The target rewrote this slot itself (typical for a writable callback): leave ITS value
@@ -375,8 +391,9 @@ int adh_slot_hook_revert(int slot, char *error, size_t error_size) {
             changed_by_target++;
             continue;
         }
-        if (!adh_swap_pointer_in_ro_page(ctx->entries[i].at, ctx->entries[i].orig) ||
-            *ctx->entries[i].at != ctx->entries[i].orig) {
+        int result=adh_restore_pointer_if_owned(ctx->entries[i].at,ctx->entries[i].thunk,ctx->entries[i].orig);
+        if(result<0) {changed_by_target++;continue;}
+        if (result!=1) {
             pthread_mutex_unlock(&g_slot_lock);
             snprintf(error, error_size, "could not restore slot %p (%d/%d restored)", ctx->entries[i].at, restored, count);
             return 0;

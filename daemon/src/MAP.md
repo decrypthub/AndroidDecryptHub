@@ -16,6 +16,10 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | runtime_gateway.ts、runtime_event_receiver.ts、runtime_event_store.ts | Runtime 路由、独立 bulk、有界接收与原子事件/缺口/游标持久化 |
 | runtime_commands.ts、runtime_discovery.ts、runtime_diagnostics.ts、runtime_lease_store.ts | 命令通道/进度、只读发现、typed Device 诊断快照、controller 租约持久化 |
 
+`runtime_gateway.ts` 的 `checkedResponse` 保留嵌套/直接 Agent 业务错误的原始字符串或结构化消息；
+目标与 unknown 围栏不变。`runtime_receipts.test.ts` 是本机解码反例，真实通道另由
+`runtime_gateway.test.ts` 验证，不把夹具当作手机验收。
+
 ## 领域操作：直接导入所属模块
 
 | 模块 | 唯一职责 |
@@ -55,3 +59,11 @@ service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。�
 
 daemon 内运行 npm run typecheck、npm test。architecture_boundaries.test.ts 检查源码边界和静态循环；执行测试另行覆盖协议、授权、数据与持久化，静态门禁不替代执行。
 真实 CLI 互通设置 ADH_CLI_SOURCE 为 adh-cli/src；Kotlin 夹具用 device 的 :daemon:writeDeviceRpcFixtureClasspath 构建。本机可用的验证前提应补齐，不把 SKIP 当 PASS。
+
+Cross-layer native fixtures: `capture_methods.test.ts` uses unique-slot/prepared-CAS relocation
+adapters; `runtime_capture_authorization_native.test.ts` checks bootstrap-to-controller fencing
+and delayed publication; `runtime_capture_wire_native.test.ts` / `runtime_java_publication_native.test.ts`
+share the unavailable-JNI/install-mutex adapter. LAN reconciliation tests await the original durable
+Device receipt without replaying an effect or resolving Host `unknown`. Fixture details and limits:
+[development](../../docs/implementation/DEVELOPMENT.md), [capture](../../docs/implementation/CAPTURE_AND_UI.md),
+[state](../../docs/implementation/STATE_AND_OPERATIONS.md). No production source ownership changed.

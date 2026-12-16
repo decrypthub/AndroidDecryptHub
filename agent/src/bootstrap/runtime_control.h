@@ -44,6 +44,8 @@ uint64_t adh_controller_context_enter(uint64_t epoch);
 void adh_controller_context_leave(uint64_t previous);
 int adh_controller_install_permitted(uint64_t epoch);
 int adh_controller_epoch_active(uint64_t epoch);
+/* Epoch zero is live only before the first controller claim or recovery. */
+int adh_controller_bootstrap_active(void);
 void adh_controller_set_wake_fd(int fd);
 int adh_controller_maintenance_timeout_ms(void);
 void adh_controller_maintenance(void);

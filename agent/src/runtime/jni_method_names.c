@@ -7,7 +7,7 @@
 // wins, overloads disambiguate by signature.
 //
 // Cost control (this runs on target threads):
-//   * a fixed-size, lock-free, mid-keyed cache makes repeated calls O(1);
+//   * a fixed-size, trylocked, mid-keyed cache makes repeated calls O(1);
 //   * reflective scans are capped per process (ADH_METHOD_LOOKUPS); past that we return a
 //     partial label ("?#mid") so the caller still emits something correlatable;
 //   * callers only ask while they are still under their own event budget.
@@ -45,8 +45,7 @@ static unsigned int cache_index(void *mid) {
 static void cache_store(void *mid, const char *label, const char *sig) {
     unsigned int i = cache_index(mid);
     struct MethodCacheEntry *e = &g_method_cache[i];
-    // Lock-free-ish publish: fill the payload first, then the key. A racing reader either
-    // misses (key not yet set) or reads a complete entry.
+    // Caller holds g_method_name_lock across the complete key/payload transaction.
     __atomic_store_n(&e->mid, NULL, __ATOMIC_RELEASE);
     snprintf(e->label, sizeof(e->label), "%s", label);
     snprintf(e->sig, sizeof(e->sig), "%s", sig);
@@ -229,18 +228,19 @@ struct AdhMethodInfo *adh_jni_method_info(JNIEnv *env, jobject target, int kind,
     if (!env || !target || !mid) return out;
 
     struct MethodCacheEntry *e = &g_method_cache[cache_index(mid)];
-    if (__atomic_load_n(&e->mid, __ATOMIC_ACQUIRE) == (void *)mid) {
+    if (pthread_mutex_trylock(&g_method_name_lock)!=0) {
+        snprintf(out->label,sizeof(out->label),"?#mid=0x%llx",(unsigned long long)(uintptr_t)mid);return out;
+    }
+    if (e->mid == (void *)mid) {
         snprintf(out->label, sizeof(out->label), "%s", e->label);
         snprintf(out->sig, sizeof(out->sig), "%s", e->sig);
         out->ok = 1;
+        pthread_mutex_unlock(&g_method_name_lock);
         return out;
     }
     if (__atomic_load_n(&g_method_lookups, __ATOMIC_RELAXED) >= ADH_METHOD_LOOKUPS) {
         snprintf(out->label, sizeof(out->label), "?#mid=0x%llx", (unsigned long long)(uintptr_t)mid);
-        return out;
-    }
-    if (pthread_mutex_trylock(&g_method_name_lock) != 0) {   // never block a target thread
-        snprintf(out->label, sizeof(out->label), "?#mid=0x%llx", (unsigned long long)(uintptr_t)mid);
+        pthread_mutex_unlock(&g_method_name_lock);
         return out;
     }
     __atomic_add_fetch(&g_method_lookups, 1, __ATOMIC_RELAXED);

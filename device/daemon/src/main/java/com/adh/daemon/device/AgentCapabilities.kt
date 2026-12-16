@@ -6,6 +6,7 @@ import com.adh.core.AgentEvents
 import com.adh.core.AgentRuntime
 import com.adh.core.AgentControl
 import com.adh.core.AgentBulk
+import com.adh.core.DeviceRpc
 import com.adh.core.ScopeJson
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +15,12 @@ import java.util.UUID
 internal interface AgentConnection : AutoCloseable {
     val hello: JSONObject
     fun request(command: JSONObject): JSONObject
+    /** Protocol validation failed outside the transport: never return this socket to a pool. */
+    fun invalidate() {}
 }
+
+internal inline fun <T> AgentConnection.checkedUse(block: (AgentConnection) -> T): T =
+    try { block(this) } catch (error: Throwable) { invalidate(); throw error } finally { close() }
 
 internal fun interface AgentConnector {
     /** Implementations must verify kernel socket peer PID/UID and bound I/O before returning. */
@@ -93,7 +99,7 @@ internal class AgentCapabilities(
             limits.optLong("maxRequestBytes") !in 1..AgentFrame.MAX_REQUEST_BYTES.toLong() || limits.optLong("maxResponseBytes") !in 1..AgentFrame.MAX_RESPONSE_BYTES.toLong())
             throw DeviceFault("UNSUPPORTED_AGENT_PROTOCOL", "Agent frame limits are incompatible")
         val allowed = (0 until readOps.length()).map { readOps.getString(it) }.toSet().intersect(AgentRuntime.READ_OPS)
-        val route = JSONObject().put("target", JSONObject(actual.toString()).put("deviceId", operations.identity.deviceId).put("bootId", operations.identity.bootId).put("agentInstanceId", instance))
+        val route = JSONObject().put("target", JSONObject(actual.toString()).apply { remove("userId") }.put("deviceId", operations.identity.deviceId).put("bootId", operations.identity.bootId).put("agentInstanceId", instance))
             .put("protocol", AgentRuntime.PROTOCOL).put("readOps", JSONArray(allowed.sorted())).put("limits", JSONObject(limits.toString())).put("writeSupported", false)
         hello.optJSONObject("events")?.takeIf { AgentEvents.negotiated(it) }?.let { route.put("events", JSONObject(it.toString())) }
         hello.optJSONObject("controller")?.takeIf { AgentControl.manifest(it) }?.let { route.put("controller", JSONObject(it.toString())).put("writeSupported", true) }
@@ -114,7 +120,7 @@ internal class AgentCapabilities(
         val delegated = if (dataRead && !memory) controllers.bulkProof(params, principal) else null
         if (!bulkSlots.tryAcquire()) throw DeviceFault("BULK_BUSY", "bounded bulk workers are busy; control capacity remains available")
         try {
-            connector.connectBulk(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+            connector.connectBulk(actual, AgentRuntime.REQUEST_BUDGET_MS).checkedUse { connection ->
                 val hello = connection.hello
                 if (hello.optString("protocol") != AgentBulk.PROTOCOL || hello.optString("t") !in setOf("bulkHello", "runtimeHello")) throw DeviceFault("UNSUPPORTED_AGENT_PROTOCOL", "independent bulk hello is not negotiated")
                 if (listOf("package", "process", "starttimeTicks", "agentInstanceId").any { hello.opt(it) !is String } || listOf("pid", "uid").any { hello.opt(it) !is Int && hello.opt(it) !is Long }) throw DeviceFault("AGENT_INVALID_REPLY", "bulk identity field types differ")
@@ -132,12 +138,14 @@ internal class AgentCapabilities(
                 }
                 else command.put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
                 val reply = connection.request(command)
-                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean || reply.toString().toByteArray(Charsets.UTF_8).size > (if (dataRead) AgentBulk.MAX_WIRE_BYTES else AgentBulk.MAX_BYTES))
+                // The raw Agent frame cap is enforced by readAgentReply. AOSP JSONStringer
+                // escapes every '/', so a valid 64 KiB base64 body can nearly double here.
+                if (reply.optString("t") != "cmdResult" || reply.optString("id") != id || reply.optString("op") != op || reply.opt("ok") !is Boolean)
                     throw DeviceFault("AGENT_INVALID_REPLY", "bulk page identity or byte cap differs")
                 if (memory && reply.getBoolean("ok")) {
                     try {
                         val bytes = java.util.Base64.getDecoder().decode(reply.getString("b64"))
-                        require(java.util.Base64.getEncoder().encodeToString(bytes) == reply.getString("b64") && bytes.size <= params.getInt("size"))
+                        require(java.util.Base64.getEncoder().encodeToString(bytes) == reply.getString("b64") && bytes.size <= minOf(params.getInt("size"), AgentBulk.MAX_BYTES))
                         require(reply.getString("source") == "memory" && reply.getInt("read") == bytes.size && reply.opt("complete") is Boolean && reply.getBoolean("complete") == (bytes.size == params.getInt("size")))
                         require(reply.getString("consistency") == "live-nonatomic")
                     } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "bulk memory byte count or completeness differs") }
@@ -146,7 +154,10 @@ internal class AgentCapabilities(
                 else if (!dataRead) AgentEventReplies.validate(reply, params.getString("afterSeq"), params.getInt("limit"))
                 verifyProcess(target); principal.authorize(method)
                 delegated?.finish?.invoke(if (source == "file" && reply.getBoolean("ok")) reply.getInt("read") else reply.toString().toByteArray(Charsets.UTF_8).size)
-                return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentBulk.PROTOCOL).put("response", reply).put("ok", reply.getBoolean("ok"))
+                return JSONObject().put("target", JSONObject(target.toString())).put("protocol", AgentBulk.PROTOCOL).put("response", reply).put("ok", reply.getBoolean("ok")).also {
+                    // Reserve ample space for the Device response envelope and state revision.
+                    if (it.toString().toByteArray(Charsets.UTF_8).size > DeviceRpc.MAX_FRAME - 4096) throw DeviceFault("AGENT_INVALID_REPLY", "bulk response exceeds Device framing budget")
+                }
             }
         } catch (error: DeviceFault) { throw error }
         catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "bulk page unconfirmed; cursor not acknowledged and no fallback") }
@@ -158,7 +169,7 @@ internal class AgentCapabilities(
             require(reply.getString("source") == "file" && reply.getString("transferId") == params.getString("transferId"))
             val offset = AgentEvents.sequence(reply.get("offset")); val next = AgentEvents.sequence(reply.get("nextOffset")); val total = AgentEvents.sequence(reply.get("totalBytes"))
             val body = java.util.Base64.getDecoder().decode(reply.getString("b64"))
-            require(java.util.Base64.getEncoder().encodeToString(body) == reply.getString("b64") && body.size <= params.getInt("size") && reply.getInt("read") == body.size)
+            require(java.util.Base64.getEncoder().encodeToString(body) == reply.getString("b64") && body.size <= minOf(params.getInt("size"), AgentBulk.MAX_BYTES) && reply.getInt("read") == body.size)
             require(offset == AgentEvents.sequence(params.get("offset")) && next == offset + java.math.BigInteger.valueOf(body.size.toLong()) && next <= total)
             require(reply.opt("complete") is Boolean && reply.getBoolean("complete") == (java.math.BigInteger.valueOf(body.size.toLong()) == (total - offset).min(java.math.BigInteger.valueOf(params.getInt("size").toLong()))))
             require(reply.opt("eof") is Boolean && reply.getBoolean("eof") == (next == total) && reply.getString("consistency") == "fixed-inode-live-version-checked")
@@ -191,7 +202,7 @@ internal class AgentCapabilities(
                 val actual = processes.identity(row.getInt("pid"))
                 for (key in listOf("package", "process", "pid", "uid", "starttimeTicks")) if (actual.get(key).toString() != row.get(key).toString()) throw DeviceFault("TARGET_CHANGED", "process changed during route discovery")
                 packages.verify(pkg, actual.getInt("uid"))
-                connector.connect(actual, 250).use { connection ->
+                connector.connect(actual, 250).checkedUse { connection ->
                     val route = hello(connection, actual)
                     verifyProcess(route.getJSONObject("target"))
                     routes.put(route)
@@ -210,7 +221,7 @@ internal class AgentCapabilities(
         val target = params.getJSONObject("target"); val actual = verifyProcess(target)
         principal.authorize(method)
         try {
-            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).checkedUse { connection ->
                 hello(connection, actual, target.getString("agentInstanceId"))
                 if (connection.hello.optJSONObject("captureSnapshot")?.optString("protocol") != AgentCaptureSnapshot.PROTOCOL)
                     throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "dedicated capture snapshot is not advertised; no discovery/fallback")
@@ -233,7 +244,7 @@ internal class AgentCapabilities(
         val target = params.getJSONObject("target"); val op = if (events) AgentEvents.OP else params.getString("op")
         val actual = verifyProcess(target)
         try {
-            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).checkedUse { connection ->
                 val route = hello(connection, actual, target.getString("agentInstanceId"))
                 if (events) {
                     if (!route.has("events")) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Agent does not negotiate the stateless events extension")
@@ -303,7 +314,7 @@ internal class AgentCapabilities(
         }
         var sent = false
         try {
-            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).use { connection ->
+            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).checkedUse { connection ->
                 val route = hello(connection, actual, target.getString("agentInstanceId"))
                 if (!route.has("controller")) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Runtime controller protocol is not negotiated; no fallback")
                 principal.authorize(permission)

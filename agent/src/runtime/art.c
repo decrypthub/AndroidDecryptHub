@@ -115,6 +115,7 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
     jclass dex_path_list_class = (*env)->FindClass(env, "dalvik/system/DexPathList");
     jclass element_class = (*env)->FindClass(env, "dalvik/system/DexPathList$Element");
     jclass dexfile_class = (*env)->FindClass(env, "dalvik/system/DexFile");
+    jclass long_array_class = (*env)->FindClass(env, "[J");
     jclass class_class = (*env)->FindClass(env, "java/lang/Class");
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
 
@@ -134,37 +135,69 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
 
     size_t capacity = 1 << 14, length = 0; char *records = (char *)malloc(capacity); if (records) records[0] = 0;
     int record_count = 0, loader_count = 0;
+    jobject *seen_loaders = NULL; size_t seen_loader_count = 0, seen_loader_capacity = 0;
     unsigned long long seen[512]; int seen_count = 0;
 
     if (get_all && key_set && iterator && path_list_field && dex_elements_field &&
-        dexfile_field && cookie_field && records) {
+        dexfile_field && cookie_field && long_array_class && get_parent && has_next && next && get_context_loader && records) {
         jobject map = (*env)->CallStaticObjectMethod(env, thread_class, get_all);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); map = NULL; }
         jobject set = map ? (*env)->CallObjectMethod(env, map, key_set) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); set = NULL; }
         jobject iterator_obj = set ? (*env)->CallObjectMethod(env, set, iterator) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); iterator_obj = NULL; }
         while (iterator_obj && (*env)->CallBooleanMethod(env, iterator_obj, has_next)) {
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
             jobject thread = (*env)->CallObjectMethod(env, iterator_obj, next);
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
             jobject loader = thread ? (*env)->CallObjectMethod(env, thread, get_context_loader) : NULL;
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); if (loader) (*env)->DeleteLocalRef(env, loader); if (thread) (*env)->DeleteLocalRef(env, thread); continue; }
             int depth = 0;
             while (loader && depth++ < 16) {
+                int duplicate_loader = 0;
+                for (size_t i = 0; i < seen_loader_count; ++i) {
+                    if ((*env)->IsSameObject(env, loader, seen_loaders[i])) { duplicate_loader = 1; break; }
+                }
+                // Its parents were already walked as well: stop BEFORE reading cookies.
+                if (duplicate_loader) break;
+                if (seen_loader_count == seen_loader_capacity) {
+                    size_t next_capacity = seen_loader_capacity ? seen_loader_capacity * 2 : 32;
+                    jobject *grown = realloc(seen_loaders, next_capacity * sizeof(*seen_loaders));
+                    if (!grown) break;
+                    seen_loaders = grown; seen_loader_capacity = next_capacity;
+                }
+                jobject retained = (*env)->NewGlobalRef(env, loader);
+                if (!retained) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); break; }
+                seen_loaders[seen_loader_count++] = retained;
+                if ((*env)->PushLocalFrame(env, 64) < 0) { (*env)->ExceptionClear(env); break; }
                 if ((*env)->IsInstanceOf(env, loader, base_dex_classloader_class)) {
                     loader_count++;
                     char loader_name[128] = "";
                     jobject loader_class = (*env)->GetObjectClass(env, loader);
                     if (loader_class && get_name) { jstring name = (jstring)(*env)->CallObjectMethod(env, loader_class, get_name);
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); name = NULL; }
                         if (name) { const char *s = (*env)->GetStringUTFChars(env, name, NULL); if (s) { strncpy(loader_name, s, sizeof(loader_name) - 1); (*env)->ReleaseStringUTFChars(env, name, s); } } }
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); goto next_loader; }
                     jobject path_list = (*env)->GetObjectField(env, loader, path_list_field);
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); goto next_loader; }
                     jobjectArray elements = path_list ? (jobjectArray)(*env)->GetObjectField(env, path_list, dex_elements_field) : NULL;
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); goto next_loader; }
                     jsize element_count = elements ? (*env)->GetArrayLength(env, elements) : 0;
-                    jclass long_array_class = (*env)->FindClass(env, "[J");
                     for (jsize element_index = 0; element_index < element_count; element_index++) {
                         jobject element = (*env)->GetObjectArrayElement(env, elements, element_index);
                         jobject dexfile = element ? (*env)->GetObjectField(env, element, dexfile_field) : NULL;
+                        if ((*env)->ExceptionCheck(env)) {
+                            (*env)->ExceptionClear(env); if (element) (*env)->DeleteLocalRef(env, element); continue;
+                        }
                         jobject cookie = dexfile ? (*env)->GetObjectField(env, dexfile, cookie_field) : NULL;
+                        if ((*env)->ExceptionCheck(env)) {
+                            (*env)->ExceptionClear(env); if (element) (*env)->DeleteLocalRef(env, element); if (dexfile) (*env)->DeleteLocalRef(env, dexfile); continue;
+                        }
                         if (cookie && (*env)->IsInstanceOf(env, cookie, long_array_class)) {
                             jlongArray array = (jlongArray)cookie;
                             jsize cookie_count = (*env)->GetArrayLength(env, array);
                             jlong *values = (*env)->GetLongArrayElements(env, array, NULL);
-                            for (jsize cookie_index = 0; cookie_index < cookie_count && record_count < 256; cookie_index++) {
+                            for (jsize cookie_index = 0; values && cookie_index < cookie_count && record_count < 256; cookie_index++) {
                                 unsigned long long pointer = (unsigned long long)values[cookie_index];
                                 if (pointer < 0x10000) continue;
                                 struct DexView view;
@@ -188,21 +221,28 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
                                     }
                                 }
                             }
-                            (*env)->ReleaseLongArrayElements(env, array, values, JNI_ABORT);
+                            if (values) (*env)->ReleaseLongArrayElements(env, array, values, JNI_ABORT);
+                            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
                         }
                         if (element) (*env)->DeleteLocalRef(env, element);
                         if (dexfile) (*env)->DeleteLocalRef(env, dexfile);
                         if (cookie) (*env)->DeleteLocalRef(env, cookie);
                     }
                 }
+next_loader:
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
                 jobject parent = (*env)->CallObjectMethod(env, loader, get_parent);
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); parent = NULL; }
                 (*env)->DeleteLocalRef(env, loader);
-                loader = parent;
+                loader = (*env)->PopLocalFrame(env, parent);
             }
+            if (loader) (*env)->DeleteLocalRef(env, loader);
             if (thread) (*env)->DeleteLocalRef(env, thread);
         }
     }
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+    for (size_t i = 0; i < seen_loader_count; ++i) (*env)->DeleteGlobalRef(env, seen_loaders[i]);
+    free(seen_loaders);
     adh_mem_fd_release();          // no standing /proc/self/mem fd after the command returns
     (*env)->PopLocalFrame(env, NULL);
     adh_jni_detach(did);

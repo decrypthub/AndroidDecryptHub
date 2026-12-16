@@ -11,7 +11,7 @@ import { adbTrackDevices } from './adb_wire.ts';
 import {stopRuntimeDataReceivers} from "./capture_service.ts";
 import { initializeHost } from './host_lifecycle.ts';
 import { initializeOperations } from './operation_host.ts';
-import {broadcastLive, wss} from "./live_events.ts";
+import {broadcastLive, wss, sendBoundedLive} from "./live_events.ts";
 import {captureTimers} from "./capture_store.ts";
 import {log} from "./host_environment.ts";
 import {pruneSessions} from "./state.ts";
@@ -30,7 +30,7 @@ httpServer.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url ?? '/', 'http://localhost');
   if (!shuttingDown && pathname === '/ws') {
     wss.handleUpgrade(req, socket, head, (ws) => {
-      ws.send(JSON.stringify({ event: 'snapshot', data: [...sessions.values()], ts: Date.now() }));
+      sendBoundedLive(ws,JSON.stringify({ event: 'snapshot', data: [...sessions.values()], ts: Date.now() }));
     });
   } else socket.destroy();
 });

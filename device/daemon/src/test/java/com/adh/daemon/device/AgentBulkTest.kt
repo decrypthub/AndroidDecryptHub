@@ -22,6 +22,7 @@ class AgentBulkTest {
         var controlCalls = 0; var bulkCalls = 0
         var beforeBulk: () -> Unit = {}
         var mutate: (JSONObject) -> Unit = {}
+        var aosp = false
         init {
             File(p, "cmdline").writeText("com.adh.fixture\u0000")
             File(p, "status").writeText("Uid:\t10101\t10101\t10101\t10101\n")
@@ -39,11 +40,18 @@ class AgentBulkTest {
                         if (bulk) {
                             bulkCalls++; beforeBulk()
                             if (command.getString("op") == "bulk_read") {
-                                val bytes = ByteArray(command.getInt("size")) { 0x5a }
+                                val bytes = ByteArray(command.getInt("size")) { if (aosp) 0xff.toByte() else 0x5a }
                                 return JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", "bulk_read").put("ok", true).put("source", "memory")
-                                    .put("b64", java.util.Base64.getEncoder().encodeToString(bytes)).put("read", bytes.size).put("complete", true).put("consistency", "live-nonatomic").also { mutate(it) }
+                                    .put("b64", java.util.Base64.getEncoder().encodeToString(bytes)).put("read", bytes.size).put("complete", true).put("consistency", "live-nonatomic").also { mutate(it) }.let { reply ->
+                                        if (!aosp) reply else object : JSONObject(reply.toString()) {
+                                            override fun toString(): String = super.toString().replace("/", "\\/")
+                                        }
+                                    }
                             }
-                            assertEquals("events_read", command.getString("op")); return SyntheticAgentEvents.reply(command).also { mutate(it) }
+                            assertEquals("events_read", command.getString("op"))
+                            val reply = SyntheticAgentEvents.reply(command).also { mutate(it) }
+                            val wire = java.io.ByteArrayOutputStream().apply { AgentFrame.write(this, reply, AgentFrame.MAX_RESPONSE_BYTES) }
+                            return readAgentReply(java.io.ByteArrayInputStream(wire.toByteArray()), AgentBulk.MAX_BYTES)
                         }
                         controlCalls++; throw AssertionError("bulk must not enter control")
                     }
@@ -97,5 +105,14 @@ class AgentBulkTest {
         f.mutate = { it.put("read", 1) }
         assertEquals("AGENT_INVALID_REPLY", (runCatching { f.operations.read("agent.bulk.read", params, principal = f.principal) }.exceptionOrNull() as DeviceFault).code)
         assertEquals("UNSUPPORTED_SOURCE", (runCatching { f.operations.read("agent.bulk.read", JSONObject(params.toString()).put("source", "shell"), principal = f.principal) }.exceptionOrNull() as DeviceFault).code)
+    }
+    @Test fun aospSlashEscapingDoesNotReject64KiBOfFF() {
+        val f = Fixture(); f.aosp = true
+        val result = f.operations.read("agent.bulk.read", JSONObject().put("target", f.target()).put("source", "memory").put("addr", "0x1234").put("size", AgentBulk.MAX_BYTES), principal = f.principal)
+        val response = result.getJSONObject("response")
+        assertTrue(response.toString().toByteArray().size > AgentBulk.MAX_WIRE_BYTES)
+        assertArrayEquals(ByteArray(65536) { 0xff.toByte() }, java.util.Base64.getDecoder().decode(response.getString("b64")))
+        val escapedDevice = DeviceRpc.response("aosp", result).toString().replace("/", "\\/").toByteArray()
+        assertTrue(escapedDevice.size < DeviceRpc.MAX_FRAME)
     }
 }

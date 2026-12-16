@@ -38,6 +38,7 @@
 
 namespace {
 struct Watch {
+    int watched_tid=0;
     uint64_t owner_epoch=0,generation=0;
     pthread_t thread{};
     int thread_started=0,cancel=0,clearing=0;
@@ -67,6 +68,7 @@ struct Watch {
 };
 Watch g_watch[ADH_HW_WATCH_MAX];
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+thread_local int t_requested_tid=0;
 
 // "arm when this native hook returns" table, keyed by the USER-VISIBLE hook id.
 struct AfterArm {
@@ -97,7 +99,7 @@ static void *hw_watch_thread(void *arg) {
     pfd.events = POLLIN;
     pfd.revents = 0;
     int rc=0;
-    struct ActiveDone {Watch*w;~ActiveDone(){__atomic_store_n(&w->active,0,__ATOMIC_RELEASE);}} done{w};
+    struct ActiveDone {Watch*w;~ActiveDone(){if(w->fd>=0)ioctl(w->fd,PERF_EVENT_IOC_DISABLE,0);__atomic_store_n(&w->active,0,__ATOMIC_RELEASE);}} done{w};
     for(int waited=0;waited<15000;waited+=100) {
         if(__atomic_load_n(&w->cancel,__ATOMIC_ACQUIRE)||!adh_controller_epoch_active(w->owner_epoch))return nullptr;
         rc=poll(&pfd,1,100);if(rc!=0)break;
@@ -224,8 +226,12 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
     attr.exclude_hv = 1;
     attr.disabled = 0;
     attr.wakeup_events = 1;   // wake the poller on the very first event
-    // pid 0 = this process, cpu -1 = all CPUs (a breakpoint must follow the thread).
-    long fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+    // pid=0 watches ONLY this thread, not the process. Use the explicit requested
+    // TID, or report the real arming thread on the legacy/default entry point.
+    w->watched_tid=t_requested_tid>0?t_requested_tid:(int)gettid();
+    char task_path[80];snprintf(task_path,sizeof(task_path),"/proc/self/task/%d",w->watched_tid);
+    if(access(task_path,F_OK)!=0){snprintf(out,outsz,"{\"ok\":false,\"error\":\"tid is not a live thread in this process\"}");return -1;}
+    long fd = syscall(SYS_perf_event_open, &attr, w->watched_tid, -1, -1, 0);
     if (fd < 0) {
         int e = errno;
         snprintf(out, outsz,
@@ -261,6 +267,7 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
     int prc = pthread_create(&th, &ta, hw_watch_thread, w);
     pthread_attr_destroy(&ta);
     if (prc != 0) {
+        ioctl(w->fd,PERF_EVENT_IOC_DISABLE,0);
         munmap(w->ring, w->ring_size);
         close(w->fd);
         w->ring = nullptr;
@@ -272,10 +279,10 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
     w->thread=th;w->thread_started=1;
     char resource[64];snprintf(resource,sizeof(resource),"%d:%llu",free_slot,(unsigned long long)w->generation);adh_controller_resource("hardware-watch",resource,epoch);
     snprintf(out, outsz,
-             "{\"ok\":true,\"slot\":%d,\"addr\":\"0x%llx\",\"len\":%d,\"mode\":\"%s\","
+             "{\"ok\":true,\"slot\":%d,\"addr\":\"0x%llx\",\"len\":%d,\"mode\":\"%s\",\"watchedTid\":%d,"
              "\"note\":\"the first access is reported as HW_WATCH (faulting ip + call chain); "
-             "one shot per arm, poll status for the hit\"}",
-             free_slot, (unsigned long long)w->addr, len, w->mode);
+             "one shot per arm; ONLY watchedTid is watched (default is the arming thread), poll status for the hit\"}",
+             free_slot, (unsigned long long)w->addr, len, w->mode,w->watched_tid);
     return free_slot;
 }
 
@@ -316,11 +323,11 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
                                (unsigned long long)g_watch[i].hit_chain[k]);
             }
             n += snprintf(out + n, outsz > n ? outsz - n : 0,
-                          "%s{\"slot\":%d,\"active\":%s,\"addr\":\"0x%llx\",\"len\":%d,\"mode\":\"%s\","
+                          "%s{\"slot\":%d,\"active\":%s,\"addr\":\"0x%llx\",\"len\":%d,\"mode\":\"%s\",\"watchedTid\":%d,"
                           "\"pollRc\":%d,\"revents\":%d,\"records\":%d,\"lastType\":%d,\"lastSize\":%u,"
                           "\"head\":\"0x%llx\",\"hit\":{\"ip\":\"0x%llx\",\"tid\":%u,\"frames\":%zu}}",
                           i ? "," : "", i, g_watch[i].active ? "true" : "false",
-                          (unsigned long long)g_watch[i].addr, g_watch[i].len, g_watch[i].mode,
+                          (unsigned long long)g_watch[i].addr, g_watch[i].len, g_watch[i].mode,g_watch[i].watched_tid,
                           g_watch[i].poll_rc, g_watch[i].poll_revents, g_watch[i].records,
                           g_watch[i].last_type, g_watch[i].last_size, g_watch[i].head_seen,
                           (unsigned long long)g_watch[i].hit_ip, g_watch[i].hit_tid,
@@ -397,6 +404,15 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
     snprintf(out, outsz, "{\"ok\":false,\"error\":\"action must be set, after, hit, clear or status\"}");
     pthread_mutex_unlock(&g_lock);
     return -1;
+}
+
+// Optional-tid command adapter; the existing public symbol remains unchanged.
+// The dispatcher owns JSON parsing, keeping the perf backend independent of it.
+extern "C" int adh_hw_watch_cmd_tid(const char *action,const char *addr_hex,int len,const char *mode,
+                                    int slot,int tid,char *out,size_t outsz) {
+    if(tid<0){snprintf(out,outsz,"{\"ok\":false,\"error\":\"tid must be positive or 0 for the arming thread\"}");return -1;}
+    struct TidScope {int previous;explicit TidScope(int tid):previous(t_requested_tid){t_requested_tid=tid;}~TidScope(){t_requested_tid=previous;}} scope(tid);
+    return adh_hw_watch_cmd(action,addr_hex,len,mode,slot,out,outsz);
 }
 
 // Arm from inside a hook's after-stub: the caller (native_hooks) passes the saved x0..x8.

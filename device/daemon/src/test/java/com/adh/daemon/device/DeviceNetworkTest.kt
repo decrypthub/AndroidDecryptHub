@@ -13,6 +13,29 @@ import java.util.Base64
 
 class DeviceNetworkTest {
     private fun root() = Files.createTempDirectory("adh-p4-unit-").toFile()
+    @Test fun twoHostsWithControlAndDataStreamsDoNotStarveAThirdHandshake() {
+        val files = DeviceFiles(root()); val identity = DeviceIdentity(files,"00000000-0000-4000-8000-000000000001")
+        val operations = DeviceOperations(identity,files,DeviceBackend { _, _ -> JSONObject() })
+        val network = DeviceNetwork(operations, files, true)
+        val context = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
+            override fun getAcceptedIssuers() = emptyArray<java.security.cert.X509Certificate>()
+            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+        }), null) }
+        val streams = mutableListOf<javax.net.ssl.SSLSocket>()
+        try {
+            val port = network.execute("lan.configure", JSONObject().put("enabled", true).put("address", "127.0.0.1").put("port", 0)).getInt("port")
+            repeat(5) { index ->
+                val socket = (context.socketFactory.createSocket("127.0.0.1", port) as javax.net.ssl.SSLSocket).apply { soTimeout = 2000 }
+                streams.add(socket); socket.startHandshake()
+                val hello = JSONObject().put("protocol", DeviceRpc.PROTOCOL).put("id", "hello-$index").put("method", "device.hello")
+                    .put("params", JSONObject().put("clientNonce", "a".repeat(64)).put("authentication", JSONObject().put("type", "lan-open").put("clientId", java.util.UUID.randomUUID().toString())))
+                DeviceRpc.write(socket.outputStream, hello)
+                assertTrue(DeviceRpc.read(socket.inputStream)!!.getBoolean("ok"))
+            }
+            assertEquals(5, streams.size)
+        } finally { streams.forEach { runCatching { it.close() } }; network.close() }
+    }
     @Test fun tlsIdentityPersistsAndListenerIsDisabledUntilAnExplicitConfiguration() {
         val dir=root();val files=DeviceFiles(dir);val identity=DeviceIdentity(files,"00000000-0000-4000-8000-000000000001")
         val ops=DeviceOperations(identity,files,DeviceBackend{_,_->JSONObject()});val network=DeviceNetwork(ops,files,true)

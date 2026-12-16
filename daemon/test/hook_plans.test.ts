@@ -75,3 +75,25 @@ test('explicit capture module blanks cannot inherit broad legacy settings',async
     const stopped=f.calls.filter(x=>x.op==='capture_stop').length;await assert.rejects(()=>f.plans.undo(op.id,lookup),(e:any)=>e.code==='UNSUPPORTED_UNDO');assert.equal(f.calls.filter(x=>x.op==='capture_stop').length,stopped);
   }finally{Object.assign(settings.capture,before);f.close();}
 });
+
+test('partial undo persists per-hook receipts and resumes only the unconfirmed remaining hooks',async()=>{
+ const f=fixture();try{
+  const p=plan();p.steps.push({...p.steps[0],id:'second'});const saved=f.plans.put(p,0,lookup),op=await f.execute('apply',()=>f.plans.apply(saved.digest,f.sid,lookup));assert.equal(op.state,'succeeded');
+  let rejected=false;const removals:number[]=[];
+  const flaky=(name:string)=>{const tool=lookup(name);if(!tool||name!=='native_hook')return tool;return{...tool,handler:async(args:any)=>{
+   if(args.action==='unhook'){removals.push(args.hookId);if(args.hookId===1&&!rejected){rejected=true;return{ok:false,error:'definitive fixture rejection'};}}
+   return tool.handler(args);
+  }};};
+  const first=await f.execute('undo',()=>f.plans.undo(op.id,flaky));assert.equal(first.state,'failed');const partial=f.plans.run(op.id);assert.equal(partial.state,'partial_undo');assert.equal(partial.undoReceipts[0].state,'acknowledged');assert.equal(partial.undoReceipts[1].state,'rejected');assert.deepEqual(f.hooks.map(h=>h.id),[1]);
+  const second=await f.execute('undo',()=>f.plans.undo(op.id,flaky));assert.equal(second.state,'succeeded',JSON.stringify(second.error));assert.deepEqual(removals,[2,1,1]);assert.equal(f.plans.run(op.id).state,'undone');assert.equal(f.hooks.length,0);
+ }finally{f.close();}
+});
+
+test('uncertain undo and crash-reserved removals become unknown and can never be replayed',async()=>{
+ const f=fixture();try{
+  const saved=f.plans.put(plan(),0,lookup),op=await f.execute('apply',()=>f.plans.apply(saved.digest,f.sid,lookup));let removes=0;
+  const uncertain=(name:string)=>{const tool=lookup(name);return name==='native_hook'?{...tool,handler:async(args:any)=>{if(args.action==='unhook'){removes++;throw Object.assign(new Error('lost removal receipt'),{uncertain:true});}return tool.handler(args);}}:tool;};
+  await f.execute('undo',()=>f.plans.undo(op.id,uncertain));assert.equal(f.plans.run(op.id).state,'unknown');assert.equal(f.plans.run(op.id).undoReceipts[0].state,'unknown');await assert.rejects(()=>f.plans.undo(op.id,uncertain),(e:any)=>e.code==='UNSUPPORTED_UNDO');assert.equal(removes,1);
+  const run=f.plans.run(op.id);run.state='undoing';run.undoReceipts[0].state='dispatched';writeFileSync(join(f.root,'plans','runs',op.id+'.json'),JSON.stringify(run));await assert.rejects(()=>f.plans.undo(op.id,uncertain),(e:any)=>e.code==='UNSUPPORTED_UNDO');assert.equal(f.plans.run(op.id).state,'unknown');assert.equal(removes,1);
+ }finally{f.close();}
+});

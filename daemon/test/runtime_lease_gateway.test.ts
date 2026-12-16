@@ -14,7 +14,8 @@ import {sessions} from "../src/session_store.ts";
 import {DATA_DIR} from "../src/host_environment.ts";
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 
-test('actual controller renewals use one durable metadata slot, skip busy/no-work, and shutdown releases only known exact owners',async()=>{
+test('actual controller renewals use one durable metadata slot, retry busy before 60s expiry, and shutdown releases only known exact owners',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
   const dir=mkdtempSync(join(tmpdir(),'adh-lease-gateway-')),frames:any[]=[],now=Date.now;let offset=0,revision=0;
   const targets:RuntimeAgentTarget[]=Array.from({length:3},(_,n)=>({deviceId:'00000000-0000-4000-8000-000000000001',bootId:'00000000-0000-4000-8000-000000000002',agentInstanceId:String(n+1).repeat(32),package:'com.adh.leasefixture'+n,process:'com.adh.leasefixture'+n+':p'+n,pid:101+n,uid:10001,starttimeTicks:String(300+n)}));
   const methods={'agent.routes':'read','device.state':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.controller.renew':'write','agent.controller.release':'write','agent.request.write':'write'};
@@ -55,9 +56,14 @@ test('actual controller renewals use one durable metadata slot, skip busy/no-wor
     for(let n=0;n<3;n++){offset+=47000;assert.equal(await maintainRuntimeController(first),true);}
     assert.equal(getOperations().list().totalOperations,count,'actual renewals also create no Host business rows');
     assert.equal(readdirSync(join(DATA_DIR,'controller-leases')).length,1,'all renewals share a single slot');
-    offset+=40000;holdNext=true;const running=execute(first);while(!held)await new Promise(r=>setTimeout(r,1));offset+=6000;
+    offset+=39000;holdNext=true;const running=execute(first);while(!held)await new Promise<void>(r=>setImmediate(r));offset+=11000;
     await assert.rejects(()=>maintainRuntimeController(first),(e:any)=>e.code==='LEASE_MAINTENANCE_BUSY');held();assert.equal((await running).ok,true);
-    assert.equal(await maintainRuntimeController(first),true,'busy skips one attempt; it does not permanently disable maintenance');
+    const beforeRetry=frames.filter(f=>f.method==='agent.controller.renew').length;
+    offset+=2000;t.mock.timers.tick(2000);
+    for(let n=0;n<50&&frames.filter(f=>f.method==='agent.controller.renew').length===beforeRetry;n++)await new Promise<void>(r=>setImmediate(r));
+    assert.equal(frames.filter(f=>f.method==='agent.controller.renew').length,beforeRetry+1,'a t=50s foreground write gets an automatic bounded retry at t=52s');
+    for(let n=0;n<10;n++)await new Promise<void>(r=>setImmediate(r));
+    assert.ok(runtimeControllerView(first).expiresAt!>Date.now()+50000);
     assert.equal((await execute(clean)).ok,true);assert.equal((await execute(lostRenew)).ok,true);
     unknownEffect=true;assert.equal((await execute(first))._operation.state,'unknown');
     offset+=47000;unknownRenew=true;await assert.rejects(()=>maintainRuntimeController(lostRenew),(e:any)=>e.code==='UNKNOWN_EXECUTION');

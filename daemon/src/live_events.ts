@@ -24,7 +24,7 @@ export function broadcastLive(event: string, data: unknown) {
 
 export const LIVE_CLIENT_BUFFER_MAX=1024*1024;
 
-function sendBoundedLive(client:WebSocket,message:string){
-  if(client.bufferedAmount>LIVE_CLIENT_BUFFER_MAX){client.terminate();return;}
+export function sendBoundedLive(client:WebSocket,message:string){
+  if(client.bufferedAmount+Buffer.byteLength(message)>LIVE_CLIENT_BUFFER_MAX){client.terminate();return;}
   client.send(message);
 }

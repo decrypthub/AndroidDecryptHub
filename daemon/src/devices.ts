@@ -19,7 +19,7 @@ export class Devices {
   private connections=new Map<string,DeviceConnection>();
   private dataChannels=new Map<DeviceConnection,Promise<DeviceConnection>>();
   private dataClosing=new WeakMap<DeviceConnection,ReturnType<DeviceConnection['close']>>();
-  private closeData(data:DeviceConnection){let job=this.dataClosing.get(data);if(!job){job=data.close();this.dataClosing.set(data,job);}return job;}
+  private closeData(data:DeviceConnection){let job=this.dataClosing.get(data);if(!job){job=Promise.resolve().then(()=>data.close());this.dataClosing.set(data,job);}return job;}
   private heartbeats=new Map<DeviceConnection,BaseHeartbeat>();
   private diagnostics=new WeakMap<DeviceConnection,ConnectionDiagnostic>();
   private dataPeers=new WeakMap<DeviceConnection,DeviceConnection>();
@@ -156,11 +156,14 @@ export class Devices {
       job=this.openFreshDataConnection(base);this.dataChannels.set(base,job);
       job.then(data=>{
         this.dataPeers.set(base,data);
-        data.rpc.stream.once('close',()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+        const onBaseClose=()=>{void detached(()=>this.closeData(data)).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);};
+        const onDataClose=()=>{base.rpc.stream.off('close',onBaseClose);if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);if(this.dataPeers.get(base)===data)this.dataPeers.delete(base);void detached(()=>this.closeData(data)).catch(()=>{});};
+        data.rpc.stream.once('close',onDataClose);
         // A peer-initiated socket event can run in the already-completed connect/read ALS
         // context. Exact owned transport cleanup is lifecycle work, not a new business effect;
         // do not poison its cached Promise with that old operation's checkpoint failure.
-        base.rpc.stream.once('close',()=>{void detached(()=>this.closeData(data)).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
+        base.rpc.stream.once('close',onBaseClose);
+        if(data.rpc.stream.destroyed)onDataClose();
         if(base.rpc.stream.destroyed||this.baseClosing.has(base))void detached(()=>this.closeData(data)).catch(()=>{});
       },()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
     }

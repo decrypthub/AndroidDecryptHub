@@ -91,3 +91,17 @@ test('peer-initiated base close cleans exact owned forwards without inheriting t
     assert.equal(f.engine.getOperation(connected.id).state,'succeeded');assert.equal(f.commands.filter(c=>c.includes('--remove')).length,2);
   }finally{await f.close();}
 });
+
+test('repeated peer DATA closes remove only the owned forward and detach their base close listener',async()=>{
+ const f=await fixture();try{
+  const connected=await f.execute({action:'connect',serial:'fixture'}),connectionId=f.engine.getOperation(connected.id,true).result.connectionId,base=f.devices.connectionFor({deviceId,connectionId});
+  const listeners=base.rpc.stream.listenerCount('close');
+  for(let i=0;i<12;i++){
+   const data=await f.devices.openDataConnection({deviceId,connectionId});assert.equal(f.mappings.size,2);assert.equal(base.rpc.stream.listenerCount('close'),listeners+1);
+   f.mappings.get(data.port)!.sockets.forEach(s=>s.end());
+   for(let n=0;n<200&&f.mappings.has(data.port);n++)await new Promise(r=>setTimeout(r,2));
+   assert.equal(f.mappings.size,1);assert.equal(base.rpc.stream.listenerCount('close'),listeners);assert.equal(base.rpc.stream.destroyed,false);
+  }
+  assert.equal(f.commands.filter(c=>c.includes('--remove')).length,12);
+ }finally{await f.close();}
+});

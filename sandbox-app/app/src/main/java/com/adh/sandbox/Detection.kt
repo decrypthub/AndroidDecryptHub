@@ -12,6 +12,18 @@ object Detection {
     // Restores a known 8-byte buffer, calls adh_mem_window_target (which then flips byte 0),
     // and returns (mutatedByte << 8) | sum. The hit-time window must still show the original bytes.
     @JvmStatic external fun memWindowProbe(): Int
+    // Deterministic regression targets; existing probes and activity behavior stay unchanged.
+    @JvmStatic external fun stackArgsProbe(): Long
+    @JvmStatic external fun stackArgsVtableProbe(): Long
+    @JvmStatic external fun stackArgsOutValue(): Long
+    @JvmStatic external fun stackArgsOutAddr(): Long
+    @JvmStatic external fun stackArgsVtableAddr(): Long
+    @JvmStatic external fun jniNarrowAFormProbe(): Int
+    @JvmStatic external fun jniNestedCriticalProbe(): Int
+    @JvmStatic external fun efaultWriteProbe(): String
+    @JvmStatic external fun allFfBufferAddr(): Long
+    @JvmStatic external fun allFfBufferChecksum(): Int
+    @JvmStatic external fun noargDoubleReturn(): Double
     @JvmStatic external fun jniRegisterProbe(): Int
     @JvmStatic external fun jniRegisteredProbe(): Int
     // v4.18 JNIEnv table probe: native code calls FindClass / GetMethodID / GetStaticMethodID /

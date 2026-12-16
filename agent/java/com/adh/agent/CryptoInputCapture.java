@@ -43,12 +43,13 @@ final class CryptoInputCapture {
     static final class State {
         final WeakReference<Object> receiver;final long objectId;final int family;
         long flowId,generation,windowId;int updates,aadUpdates,busy;
-        boolean known,gap,context;
+        boolean known,gap,context,evicted;
         final Bytes in=new Bytes(),out=new Bytes(),aad=new Bytes();
         byte[] key,iv;int keyTotal,ivTotal;String op;
         State(Object receiver,int family,long generation){this.receiver=new WeakReference<Object>(receiver);this.family=family;objectId=nextObject++;clearMeta();cycle(generation,false);}
         void clearMeta(){if(key!=null)Arrays.fill(key,(byte)0);if(iv!=null)Arrays.fill(iv,(byte)0);key=iv=null;keyTotal=ivTotal=0;context=false;op=family==1?"digest":family==2?"mac":"doFinal";}
-        void cycle(long generation,boolean known){in.clear();out.clear();aad.clear();updates=aadUpdates=0;this.generation=generation;windowId=window;flowId=nextFlow++;this.known=known&&busy<=1;gap=busy>1;}
+        void cycle(long generation,boolean known){in.clear();out.clear();aad.clear();updates=aadUpdates=0;this.generation=generation;windowId=window;flowId=nextFlow++;this.known=known&&!evicted&&busy<=1;gap=evicted||busy>1;}
+        void evict(){evicted=true;known=false;gap=true;if(busy==0)wipe();}
         void wipe(){clearMeta();in.clear();out.clear();aad.clear();}
     }
     static final class Call {
@@ -65,10 +66,10 @@ final class CryptoInputCapture {
     private static boolean init(int mode){return mode==1||mode==3;}
     private static boolean update(int mode){return mode==9||mode==13||mode==17;}
     private static boolean terminal(int mode){return mode==2||mode==4||mode==5;}
-    static void clear(){synchronized(LOCK){for(State s:states)s.wipe();states.clear();window++;}}
+    static void clear(){synchronized(LOCK){for(State s:states)s.evict();states.clear();window++;}}
     private static State state(Object receiver,int family,long generation){
         for(int i=states.size()-1;i>=0;i--){State s=states.get(i);Object object=s.receiver.get();if(object==null){s.wipe();states.remove(i);continue;}if(object==receiver){if(s.generation!=generation||s.windowId!=window){s.clearMeta();s.cycle(generation,false);}return s;}}
-        if(states.size()>=OBJECTS){State old=states.remove(0);old.wipe();}
+        if(states.size()>=OBJECTS){int victim=0;for(int i=0;i<states.size();i++)if(states.get(i).busy==0){victim=i;break;}states.remove(victim).evict();}
         State s=new State(receiver,family,generation);states.add(s);return s;
     }
     private static boolean base(Object receiver){
@@ -147,13 +148,13 @@ final class CryptoInputCapture {
             s.out.append(output);
             Snapshot snapshot=new Snapshot();snapshot.input=s.in.snapshot();snapshot.output=s.out.snapshot();snapshot.aad=s.aad.snapshot();snapshot.key=s.key==null?null:s.key.clone();snapshot.iv=s.iv==null?null:s.iv.clone();snapshot.keyTotal=s.keyTotal;snapshot.ivTotal=s.ivTotal;
             snapshot.objectId=s.objectId;snapshot.flowId=s.flowId;snapshot.family=s.family;snapshot.op=s.op;snapshot.total=s.in.total;snapshot.outputTotal=s.out.total;snapshot.aadTotal=s.aad.total;snapshot.updates=s.updates;snapshot.aadUpdates=s.aadUpdates;
-            boolean known=s.known&&!s.gap&&generation!=0&&base;
+            boolean known=!s.evicted&&s.known&&!s.gap&&generation!=0&&base;
             snapshot.flags=TRACKED|(known&&!s.in.gap?COMPLETE:GAP)|(s.in.total>s.in.used?TRUNCATED:0)|(known&&!s.out.gap?OUT_COMPLETE:OUT_GAP)|(s.out.total>s.out.used?OUT_TRUNCATED:0)|(known&&!s.aad.gap?AAD_COMPLETE:AAD_GAP)|(s.aad.total>s.aad.used?AAD_TRUNCATED:0)|(s.context||s.family==1?CONTEXT:0);
             s.cycle(generation,generation!=0&&base);return snapshot;
         }
     }
     static void close(Call call){
         if(call==null)return;ArrayList<Call> stack=calls.get();stack.remove(call);if(stack.isEmpty())calls.remove();
-        synchronized(LOCK){if(call.state!=null){if(!call.done){call.state.known=false;call.state.gap=true;if(init(call.mode))call.state.clearMeta();}call.state.busy=Math.max(0,call.state.busy-1);}}
+        synchronized(LOCK){if(call.state!=null){if(!call.done){call.state.known=false;call.state.gap=true;if(init(call.mode))call.state.clearMeta();}call.state.busy=Math.max(0,call.state.busy-1);if(call.state.evicted&&call.state.busy==0)call.state.wipe();}}
     }
 }

@@ -22,12 +22,29 @@ void read_cmdline(char *out, size_t n) {
 }
 
 void json_escape(const char *in, char *out, size_t n) {
+    if (!out || !n) return;
     size_t o = 0;
-    for (size_t i = 0; in[i] && o + 2 < n; i++) {
-        char c = in[i];
-        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = c; }
-        else if ((unsigned char)c < 0x20) { out[o++] = ' '; }
-        else out[o++] = c;
+    for (size_t i = 0; in && in[i]; i++) {
+        unsigned char c = (unsigned char)in[i];
+        char escaped[7];
+        const char *s = escaped;
+        size_t len = 1;
+        escaped[0] = (char)c;
+        switch (c) {
+            case '"': s = "\\\""; len = 2; break;
+            case '\\': s = "\\\\"; len = 2; break;
+            case '\b': s = "\\b"; len = 2; break;
+            case '\f': s = "\\f"; len = 2; break;
+            case '\n': s = "\\n"; len = 2; break;
+            case '\r': s = "\\r"; len = 2; break;
+            case '\t': s = "\\t"; len = 2; break;
+            default:
+                if (c < 0x20) { snprintf(escaped, sizeof(escaped), "\\u%04x", c); len = 6; }
+                break;
+        }
+        if (len >= n - o) break;  // never emit half an escape
+        memcpy(out + o, s, len);
+        o += len;
     }
     out[o] = 0;
 }
@@ -41,48 +58,69 @@ static int hex_nibble(char c) {
 }
 
 int json_get_str(const char *json, const char *key, char *out, size_t n) {
+    if (!out || !n) return 0;
+    out[0] = 0;
+    if (!json || !key) return 0;
     char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":\"", key);
     const char *p = strstr(json, pat);
     if (!p) { out[0] = 0; return 0; }
     p += strlen(pat);
     size_t o = 0;
-    while (*p && *p != '"' && o + 1 < n) {
-        unsigned char c = (unsigned char)*p++;
-        if (c != '\\') { out[o++] = (char)c; continue; }
-        if (!*p) break;
-        char esc = *p++;
-        switch (esc) {
-            case '"': c = '"'; break;
-            case '\\': c = '\\'; break;
-            case '/': c = '/'; break;
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
+    while (*p && *p != '"') {
+        unsigned cp = (unsigned char)*p++;
+        if (cp < 0x20) goto fail;
+        if (cp == '\\') {
+          if (!*p) goto fail;
+          char esc = *p++;
+          switch (esc) {
+            case '"': cp = '"'; break;
+            case '\\': cp = '\\'; break;
+            case '/': cp = '/'; break;
+            case 'b': cp = '\b'; break;
+            case 'f': cp = '\f'; break;
+            case 'n': cp = '\n'; break;
+            case 'r': cp = '\r'; break;
+            case 't': cp = '\t'; break;
             case 'u': {
-                if (!p[0] || !p[1] || !p[2] || !p[3]) { p += strlen(p); break; }
-                int h0 = hex_nibble(p[0]), h1 = hex_nibble(p[1]), h2 = hex_nibble(p[2]), h3 = hex_nibble(p[3]);
-                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) { p += 4; break; }
-                unsigned cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-                p += 4;
-                if (cp < 0x80) { out[o++] = (char)cp; }
-                else if (cp < 0x800 && o + 2 < n) {
-                    out[o++] = (char)(0xc0 | (cp >> 6));
-                    out[o++] = (char)(0x80 | (cp & 0x3f));
-                } else if (o + 3 < n) {
-                    out[o++] = (char)(0xe0 | (cp >> 12));
-                    out[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
-                    out[o++] = (char)(0x80 | (cp & 0x3f));
+                cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    int h = hex_nibble(*p);
+                    if (h < 0) goto fail;
+                    cp = (cp << 4) | (unsigned)h; p++;
                 }
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (p[0] != '\\' || p[1] != 'u') goto fail;
+                    p += 2;
+                    unsigned low = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int h = hex_nibble(*p);
+                        if (h < 0) goto fail;
+                        low = (low << 4) | (unsigned)h; p++;
+                    }
+                    if (low < 0xdc00 || low > 0xdfff) goto fail;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) goto fail;
+                if (!cp) goto fail;  // C string callers cannot represent embedded NUL
+                size_t len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+                if (len >= n - o) goto fail;
+                if (len == 4) out[o++] = (char)(0xf0 | (cp >> 18));
+                if (len >= 3) out[o++] = (char)((len == 3 ? 0xe0 : 0x80) | ((cp >> 12) & (len == 3 ? 0x0f : 0x3f)));
+                if (len >= 2) out[o++] = (char)((len == 2 ? 0xc0 : 0x80) | ((cp >> 6) & (len == 2 ? 0x1f : 0x3f)));
+                out[o++] = (char)((len == 1 ? 0 : 0x80) | (cp & (len == 1 ? 0x7f : 0x3f)));
                 continue;
             }
-            default: c = (unsigned char)esc; break;
+            default: goto fail;
+          }
         }
-        if (o + 1 < n) out[o++] = (char)c;
+        if (o + 1 >= n) goto fail;
+        out[o++] = (char)cp;
     }
+    if (*p != '"') goto fail;
     out[o] = 0;
     return 1;
+fail:
+    out[0] = 0;
+    return 0;
 }
 long long json_get_num(const char *json, const char *key) {
     char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":", key);

@@ -1,4 +1,5 @@
 #include "early_wire.h"
+#include "runtime_control.h"
 #include "../hook/native_hooks.h"
 #include "../capture/capture.h"
 #include <sys/syscall.h>
@@ -28,6 +29,7 @@ static int apply(const AdhEarlyStep& step,int* hookId,void*){
 extern "C" const char* adh_early_status_json(){return status;}
 extern "C" __attribute__((visibility("default"))) int adh_agent_apply_early_v1(const void* wire,size_t size,const char* package,const char* actualAgentSha){
     if(!adh_agent_copy_owner()||attempted)return 0;attempted=true;AdhEarlyPlan plan;
+    if(!adh_controller_bootstrap_active()){snprintf(status,sizeof(status),"{\"state\":\"rejected\",\"error\":\"CONTROLLER_FENCED\",\"phase\":\"post-specialize-before-agent-start\"}");return 0;}
     if(!adh_early_parse(wire,size,package,uint32_t(getuid()),actualAgentSha,uint64_t(time(nullptr)),plan)){snprintf(status,sizeof(status),"{\"state\":\"rejected\",\"phase\":\"post-specialize-before-agent-start\"}");return 0;}
     char flags[64];snprintf(flags,sizeof(flags),"d=%d,h=%d,s=%d,a=%d,t=%d,e=%d,y=%d",!!(plan.families&1),!!(plan.families&2),!!(plan.families&4),!!(plan.families&8),!!(plan.families&16),!!(plan.families&32),!!(plan.families&64));adh_agent_set_policy(flags);
     auto result=adh_early_run(plan,apply,nullptr);std::string steps;for(unsigned n=0;n<plan.count;n++){char row[128];snprintf(row,sizeof(row),"%s{\"step\":%u,\"installed\":%d,\"hookId\":%d}",n?",":"",n,result.counts[n],result.hookIds[n]);steps+=row;}

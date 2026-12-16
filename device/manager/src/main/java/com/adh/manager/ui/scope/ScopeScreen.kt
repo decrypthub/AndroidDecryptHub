@@ -41,6 +41,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -112,6 +113,7 @@ fun ScopeScreen(
     var canControlPackages by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshVersion++ }
+    // A background load may update the catalogue, never a dirty draft's CAS baseline.
     LaunchedEffect(draft.persistFailed) {
         if (draft.persistFailed) snackbar.showSnackbar(saveFailedMessage)
     }
@@ -129,6 +131,8 @@ fun ScopeScreen(
             return@LaunchedEffect
         }
         canControlPackages = withContext(Dispatchers.IO) { repository.supportsPackageControl() }
+        val beforeSelection = draft.selected
+        val wasDirty = draft.dirty
         val loaded = runCatching {
             withContext(Dispatchers.IO) { repository.load() }
         }.onFailure {
@@ -138,7 +142,7 @@ fun ScopeScreen(
             loading = false
             return@LaunchedEffect
         }
-        if (!draft.dirty) {
+        if (!wasDirty && !draft.dirty && draft.selected == beforeSelection) {
             draft.selected = loaded.packages
         }
         if (!filterReady) {
@@ -274,6 +278,9 @@ fun ScopeScreen(
                     }
                 },
                 actions = {
+                    if (draft.dirty && draft.persistFailed) TextButton(onClick = {
+                        repository.discardDraft(); draft.dirty = false; draft.persistFailed = false; refreshVersion++
+                    }) { Text(stringResource(R.string.scope_discard_reload)) }
                     if (searching) {
                         if (query.isNotEmpty()) {
                             IconButton(onClick = { query = "" }) {

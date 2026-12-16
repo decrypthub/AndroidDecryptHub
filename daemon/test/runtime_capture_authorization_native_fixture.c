@@ -73,6 +73,16 @@ int adh_capture_got_replace_by_name_ex(const char*m,const char*s,void*w,void**sl
     if(slot)*slot=&slots[i];if(old)*old=previous;return 1;
 }
 int adh_capture_got_replace_by_name(const char*m,const char*s,void*w){return adh_capture_got_replace_by_name_ex(m,s,w,NULL,NULL,NULL,0);}
+// Single deterministic GOT relocation, with the same expected-value fence as production.
+int adh_got_unique_slot(const char*m,const char*s,void**slot,void**old){
+    if(slot)*slot=NULL;if(old)*old=NULL;int i=symbol_index(s);
+    if(!m||!m[0]||i<0)return 0;if(slot)*slot=&slots[i];if(old)*old=slots[i];return 1;
+}
+int adh_capture_got_replace_prepared(const char*m,const char*s,void*w,void*expected){
+    void*slot=NULL,*old=NULL;int i=symbol_index(s);
+    if(!expected||adh_got_unique_slot(m,s,&slot,&old)!=1||old!=expected)return -1;
+    wrappers[i]=w;return adh_capture_slot_publish(&ledger,(void**)slot,expected,w,0,slot_read,slot_swap);
+}
 int adh_capture_got_restore(void*w){return adh_capture_slot_restore(&ledger,w,slot_read,slot_swap);}
 void adh_capture_got_state(void*w,struct AdhCaptureSlotState*out){adh_capture_slot_state(&ledger,w,slot_read,out);}
 unsigned adh_capture_got_pending(void){return adh_capture_slots_pending(&ledger);}
@@ -145,7 +155,10 @@ static void inflight_case(int same_epoch,int property){
 static void* delayed_write(void*v){char*bytes=v;assert(((int(*)(void*,void*,int))wrappers[ADH_CM_SSL_WRITE])((void*)5,bytes,3)==3);return NULL;}
 static void publication_case(void){
     int fd=control_open();claim(fd,1000);start_capture(fd);all_wrappers(0);unsigned long long before=journal_head(fd);
-    publication_wait=1;pthread_t thread;assert(!pthread_create(&thread,NULL,delayed_write,(void*)1));
+    // TLS now safely copies before the publication lock. An unreadable pointer
+    // correctly exits before this barrier; use readable bytes to reach it and
+    // still require expiry to prevent the event from being published.
+    char bytes[]="old";publication_wait=1;pthread_t thread;assert(!pthread_create(&thread,NULL,delayed_write,bytes));
     pthread_mutex_lock(&original_lock);while(!publication_entered)pthread_cond_wait(&original_cond,&original_lock);pthread_mutex_unlock(&original_lock);
     usleep(1100000);assert(!adh_controller_epoch_active(strtoull(epoch,NULL,10)));
     pthread_mutex_lock(&original_lock);publication_wait=0;pthread_cond_broadcast(&original_cond);pthread_mutex_unlock(&original_lock);pthread_join(thread,NULL);
@@ -154,8 +167,20 @@ static void publication_case(void){
 }
 static void epoch_zero_case(void){
     adh_cmd_capture_start(-7,"fixture-unowned","fixture-tls","fixture-file","fixture-sys");
-    for(int i=0;i<ADH_CM_COUNT;i++)assert(wrappers[i]);int fd=control_open();unsigned long long before=journal_head(fd);all_wrappers(1);no_new_events(fd,before);close(fd);
-    puts("PASS production epoch zero cannot authorize built-in wrappers even before first controller claim");
+    for(int i=0;i<ADH_CM_COUNT;i++)assert(wrappers[i]);
+    // Wave 1 intentionally permits local early-plan bootstrap before any claim.
+    // The first controller claim must irrevocably fence those cached epoch-zero
+    // wrappers; they cannot inherit that controller's otherwise valid authority.
+    assert(adh_controller_epoch_active(0));all_wrappers(0);
+    int fd=control_open();unsigned long long before=journal_head(fd);assert(before>0);
+    control_request(fd,"controller_status",",\"principalId\":\"principal-A\"","\"ok\":true");
+    assert(json_get_str(answer,"controllerVersion",version,sizeof(version)));
+    char fields[512];snprintf(fields,sizeof(fields),",\"principalId\":\"principal-A\",\"leaseMs\":60000,\"expectedControllerVersion\":\"%s\",\"operationId\":\"no-adopt-bootstrap\"",version);
+    control_request(fd,"controller_acquire",fields,"CONTROLLER_BUSY");
+    recover_owner(fd,"retain");assert(!adh_controller_epoch_active(0));
+    all_wrappers(1);no_new_events(fd,before);read_status(fd);assert(strstr(answer,"\"authorized\":false"));
+    revoke_owner(fd);assert(!adh_controller_epoch_active(0));all_wrappers(1);no_new_events(fd,before);close(fd);
+    puts("PASS production local bootstrap emits before first claim; claim/revoke permanently fence cached epoch-zero wrappers without adopting or replaying them");
 }
 int main(int argc,char**argv){
     assert(argc==2);signal(SIGPIPE,SIG_IGN);assert(getuid()==0);for(int i=0;i<ADH_CM_COUNT;i++)slots[i]=originals[i];adh_capture_set_families(1,1,1,1,1,1,1);

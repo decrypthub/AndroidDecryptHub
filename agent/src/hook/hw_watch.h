@@ -24,6 +24,9 @@ extern "C" {
 // out receives a JSON object. Returns 0 on success, -1 on failure with a reason in out.
 int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const char *mode,
                      int slot, char *out, size_t outsz);
+// tid == 0 watches the arming thread; a positive tid selects that thread explicitly.
+int adh_hw_watch_cmd_tid(const char *action, const char *addr_hex, int len, const char *mode,
+                         int slot, int tid, char *out, size_t outsz);
 
 // Arm one watchpoint at an address computed inside a hook's after-stub (regs = saved x0..x8).
 // Configured with adh_hw_watch_config_after(hook uid, "x0:8"). Returns the slot, or -1.

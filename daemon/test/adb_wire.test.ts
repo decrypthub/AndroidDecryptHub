@@ -30,6 +30,19 @@ async function fakeAdb(handler: (service: string, sock: net.Socket) => void): Pr
 }
 const okayThen = (sock: net.Socket, ...writes: Buffer[]) => { sock.write(Buffer.concat([Buffer.from('OKAY'), ...writes])); };
 
+test('shell early end queues stdin EOF after all pre-open stdin frames',async()=>{
+ const frames:{id:number;body:string}[]=[];let complete:()=>void=()=>{};const eof=new Promise<void>(r=>complete=r);
+ const srv=await fakeAdb((_svc,sock)=>{
+  sock.on('error',()=>{});
+  let buffer=Buffer.alloc(0);sock.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(buffer.length>=5&&buffer.length>=5+buffer.readUInt32LE(1)){
+   const size=buffer.readUInt32LE(1),id=buffer[0];frames.push({id,body:buffer.subarray(5,5+size).toString()});buffer=buffer.subarray(5+size);
+   if(id===4){complete();sock.end(v2Frame(3,Buffer.from([0])));}
+  }});setTimeout(()=>sock.write('OKAY'),20);
+ });
+ process.env.ADH_ADB_SERVER_PORT=String(srv.port);const wire=await import('../src/adb_wire.ts?earlyEnd='+srv.port),stream=wire.adbShell({},'fixture-stdin');stream.on('error',()=>{});stream.resume();
+ try{stream.write('first');stream.end('last');await Promise.race([eof,new Promise(r=>setTimeout(r,1000))]);assert.deepEqual(frames,[{id:0,body:'first'},{id:0,body:'last'},{id:4,body:''}]);}finally{stream.destroy();srv.close();}
+});
+
 process.env.ADH_ADB_SERVER_PORT = '0'; // 占位，逐测试改
 // 端口在模块求值时读取：每个测试 import('../src/adb_wire.ts?port=N') 得到独立实例
 

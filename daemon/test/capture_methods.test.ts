@@ -11,7 +11,7 @@ const cmds=readFileSync(join(root,'agent/src/bootstrap/agent_cmds.c'),'utf8');
 const fixture=fileURLToPath(new URL('capture_methods_full_fixture.c',import.meta.url));
 const builder=fileURLToPath(new URL('runtime_local_native_build.py',import.meta.url));
 const base=resolve(fileURLToPath(new URL('../../.tmp/',import.meta.url)));mkdirSync(base,{recursive:true});const dir=mkdtempSync(join(base,'capture-methods-full-'));
-const modes=['defaults','none','single-tls','java-only-crypto','family-off','repeat-retarget','stop-ownership','revision','active-reject','catalog-status','malformed','exact-prior','multi-prior','unreadable-stop','capacity','publish-failure','live-ownership','java-stop','java-family-policy',...Array.from({length:14},(_,i)=>`method-${i}`)];
+const modes=['defaults','none','single-tls','java-only-crypto','family-off','repeat-retarget','stop-ownership','revision','active-reject','catalog-status','malformed','exact-prior','multi-prior','immutable-tls','ambiguous-tls','prepared-conflict','unreadable-stop','capacity','publish-failure','live-ownership','java-stop','java-family-policy',...Array.from({length:14},(_,i)=>`method-${i}`)];
 const win=process.platform==='win32',linux=(p:string)=>win?'/mnt/'+p[0].toLowerCase()+p.slice(2).replaceAll('\\','/'):p;
 const probe=spawnSync(win?'wsl.exe':'sh',[...(win?['--user','root','--exec','sh']:[]),'-c','command -v cc >/dev/null && command -v c++ >/dev/null && command -v nm >/dev/null && command -v python3 >/dev/null && test "$(id -u)" = 0'],{encoding:'utf8',windowsHide:true,timeout:30000});
 const available=probe.status===0;let evidence:any,result:any;
@@ -24,7 +24,9 @@ test('persistent method command is actually advertised and dispatched',()=>{
 });
 test('shipping capture installers and stop are wired to the exact-prior ownership ledger',()=>{
  const got=readFileSync(join(root,'agent/src/hook/got.c'),'utf8');
- assert.match(capture,/adh_capture_got_replace_by_name_ex/);assert.match(capture,/adh_capture_got_restore/);
+ // TLS now prepares a unique slot before publication; system hooks still use the ownership ledger.
+ assert.match(capture,/adh_got_unique_slot/);assert.match(capture,/adh_capture_got_replace_prepared/);assert.match(capture,/adh_capture_got_restore/);
+ assert.match(got,/value!=expected/);assert.match(got,/adh_capture_slot_publish\(&g_capture_slots/);
  assert.doesNotMatch(capture,/\badh_got_replace(?:_by_name(?:_ex)?)?\(/);
  assert.match(got,/capture_owned \? adh_capture_slot_publish/);
  assert.match(got,/adh_capture_slot_restore\(&g_capture_slots/);
