@@ -1,20 +1,26 @@
 package com.adh.manager.ui.scope
 
-import android.graphics.drawable.Drawable
+import android.os.SystemClock
 import android.util.Log
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,30 +28,30 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,10 +62,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,6 +77,13 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import com.adh.core.PackageControl
 import com.adh.manager.R
 import com.adh.manager.data.ScopeRepository
+import com.adh.manager.ui.ManagerUiCache
+import com.adh.manager.ui.components.AdhCard
+import com.adh.manager.ui.components.AdhEmptyState
+import com.adh.manager.ui.components.AdhMonoTag
+import com.adh.manager.ui.components.AdhSkeletonBox
+import com.adh.manager.ui.theme.AdhThemeTokens
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,17 +96,21 @@ data class AppRow(
 
 private enum class AppListFilter {
     Enabled,
-    All,
+    Personal,
+    System,
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private const val CATALOG_TTL_MS = 15_000L
+
 @Composable
 fun ScopeScreen(
     repository: ScopeRepository,
     draft: ScopeDraft,
     onPersist: () -> Unit,
+    uiCache: ManagerUiCache = remember { ManagerUiCache() },
 ) {
     val context = LocalContext.current
+    val ext = AdhThemeTokens.colors
     val snackbar = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val saveFailedMessage = stringResource(R.string.scope_save_failed)
@@ -100,62 +118,105 @@ fun ScopeScreen(
 
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
-    var listFilter by remember { mutableStateOf(AppListFilter.Enabled) }
-    var filterReady by remember { mutableStateOf(false) }
-    var showSystem by remember { mutableStateOf(false) }
+    val listFilter = when (uiCache.scopeFilterOrdinal) {
+        AppListFilter.Enabled.ordinal -> AppListFilter.Enabled
+        AppListFilter.Personal.ordinal -> AppListFilter.Personal
+        AppListFilter.System.ordinal -> AppListFilter.System
+        else -> if (uiCache.scopeLoadedOnce && draft.selected.isEmpty()) AppListFilter.Personal else AppListFilter.Enabled
+    }
+    fun selectFilter(filter: AppListFilter) {
+        uiCache.scopeFilterOrdinal = filter.ordinal
+    }
+
     val searchFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    var rows by remember { mutableStateOf<List<AppRow>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var loadFailed by remember { mutableStateOf(false) }
-    var catalogIncomplete by remember { mutableStateOf(false) }
-    var daemonUnavailable by remember { mutableStateOf(false) }
-    var canControlPackages by remember { mutableStateOf(false) }
-    var refreshVersion by remember { mutableStateOf(0) }
+    val rows = uiCache.scopeRows
+    var loading by remember { mutableStateOf(!uiCache.scopeLoadedOnce) }
+    val loadFailed = uiCache.scopeLoadFailed
+    val catalogIncomplete = uiCache.scopeCatalogIncomplete
+    val daemonUnavailable = uiCache.scopeDaemonUnavailable
+    val canControlPackages = uiCache.scopeCanControl
+    var refreshVersion by remember { mutableIntStateOf(0) }
+    var forceReloadVersion by remember { mutableIntStateOf(0) }
+    var handledForceReload by remember { mutableIntStateOf(0) }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshVersion++ }
     // A background load may update the catalogue, never a dirty draft's CAS baseline.
     LaunchedEffect(draft.persistFailed) {
         if (draft.persistFailed) snackbar.showSnackbar(saveFailedMessage)
     }
 
-    LaunchedEffect(repository, refreshVersion) {
-        loading = true
-        loadFailed = false
-        catalogIncomplete = false
-        daemonUnavailable = false
+    LaunchedEffect(repository, refreshVersion, forceReloadVersion) {
+        if (refreshVersion == 0 && forceReloadVersion == 0) return@LaunchedEffect
+        val forced = forceReloadVersion != handledForceReload
+        handledForceReload = forceReloadVersion
+        if (!uiCache.scopeLoadedOnce) loading = true
         val status = withContext(Dispatchers.IO) { repository.moduleStatus() }
         if (status.daemonAvailable == false) {
-            daemonUnavailable = true
-            canControlPackages = false
+            uiCache.scopeDaemonUnavailable = true
+            uiCache.scopeCanControl = false
+            uiCache.scopeLoadFailed = false
+            uiCache.scopeLoadedOnce = true
             loading = false
             return@LaunchedEffect
         }
-        canControlPackages = withContext(Dispatchers.IO) { repository.supportsPackageControl() }
+        uiCache.scopeDaemonUnavailable = false
+        uiCache.scopeCanControl = withContext(Dispatchers.IO) { repository.supportsPackageControl() }
         val beforeSelection = draft.selected
         val wasDirty = draft.dirty
-        val loaded = runCatching {
+        val loaded = try {
             withContext(Dispatchers.IO) { repository.load() }
-        }.onFailure {
-            Log.e(TAG, "scope read failed", it)
-        }.getOrElse {
-            loadFailed = true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.e(TAG, "scope read failed", t)
+            if (!uiCache.scopeLoadedOnce) {
+                uiCache.scopeLoadFailed = true
+            }
             loading = false
             return@LaunchedEffect
         }
+        uiCache.scopeLoadFailed = false
         if (!wasDirty && !draft.dirty && draft.selected == beforeSelection) {
             draft.selected = loaded.packages
         }
-        if (!filterReady) {
-            listFilter = if (draft.selected.isEmpty()) AppListFilter.All else AppListFilter.Enabled
-            filterReady = true
+        if (uiCache.scopeFilterOrdinal < 0) {
+            uiCache.scopeFilterOrdinal = if (draft.selected.isEmpty()) {
+                AppListFilter.Personal.ordinal
+            } else {
+                AppListFilter.Enabled.ordinal
+            }
         }
 
-        val catalog = runCatching {
+        val now = SystemClock.elapsedRealtime()
+        val hasFreshCatalog = uiCache.scopeLoadedOnce &&
+            !uiCache.scopeCatalogIncomplete &&
+            uiCache.scopeRows.isNotEmpty() &&
+            (now - uiCache.scopeLastCatalogMs) < CATALOG_TTL_MS
+        if (!forced && hasFreshCatalog) {
+            loading = false
+            return@LaunchedEffect
+        }
+
+        val catalog = try {
             withContext(Dispatchers.IO) { repository.listApplications() }
-        }.onFailure {
-            Log.e(TAG, "installed application catalog failed", it)
-        }.getOrDefault(emptyList())
-        catalogIncomplete = catalog.isEmpty()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.e(TAG, "installed application catalog failed", t)
+            emptyList()
+        }
+
+        // Keep previously loaded full catalog if a transient refresh returns empty.
+        if (catalog.isEmpty() && uiCache.scopeRows.isNotEmpty() && !uiCache.scopeCatalogIncomplete) {
+            loading = false
+            return@LaunchedEffect
+        }
+
+        uiCache.scopeCatalogIncomplete = catalog.isEmpty()
+        if (catalog.isNotEmpty()) {
+            uiCache.scopeLastCatalogMs = now
+        }
 
         val merged = LinkedHashMap<String, AppRow>()
         for (app in catalog) {
@@ -173,21 +234,35 @@ fun ScopeScreen(
                 isSystem = false,
             )
         }
-        rows = merged.values.sortedWith(
+        val nextRows = merged.values.sortedWith(
             compareByDescending<AppRow> { loaded.packages.contains(it.packageName) }
                 .thenBy { it.label.lowercase() },
         )
+        if (nextRows != uiCache.scopeRows) {
+            uiCache.scopeRows = nextRows
+        }
+        uiCache.scopeLoadedOnce = true
         loading = false
     }
 
     val selected = draft.selected
-    val filtered = remember(rows, query, showSystem, listFilter, selected) {
+    val enabledCount = remember(rows, selected) {
+        rows.count { selected.contains(it.packageName) }
+    }
+    val personalCount = remember(rows) {
+        rows.count { !it.isSystem }
+    }
+    val systemCount = remember(rows) {
+        rows.count { it.isSystem }
+    }
+    val filtered = remember(rows, query, listFilter, selected) {
         val normalized = query.trim().lowercase()
         rows.filter { row ->
             val enabled = selected.contains(row.packageName)
             val inTab = when (listFilter) {
                 AppListFilter.Enabled -> enabled
-                AppListFilter.All -> showSystem || !row.isSystem
+                AppListFilter.Personal -> !row.isSystem
+                AppListFilter.System -> row.isSystem
             }
             inTab && (normalized.isEmpty() ||
                 row.label.lowercase().contains(normalized) ||
@@ -219,30 +294,58 @@ fun ScopeScreen(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            TopAppBar(
-                title = {
+    LaunchedEffect(searching) {
+        if (searching) {
+            searchFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Fixed-height 64dp top bar matching HomeScreen and peer tabs with zero SubcomposeLayout jitter.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .windowInsetsPadding(WindowInsets.statusBars),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .padding(start = if (searching) 4.dp else 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (searching) {
+                        IconButton(onClick = { closeSearch() }) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = stringResource(R.string.back),
+                            )
+                        }
                         BasicTextField(
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.titleMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Normal,
                             ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            cursorBrush = SolidColor(ext.signalGreen),
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .weight(1f)
                                 .focusRequester(searchFocus),
                             decorationBox = { inner ->
                                 Box(contentAlignment = Alignment.CenterStart) {
                                     if (query.isEmpty()) {
                                         Text(
                                             text = stringResource(R.string.search_apps),
-                                            style = MaterialTheme.typography.titleMedium,
+                                            style = MaterialTheme.typography.bodyLarge,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -252,36 +355,6 @@ fun ScopeScreen(
                                 }
                             },
                         )
-                    } else {
-                        Column {
-                            Text(
-                                text = stringResource(R.string.apps_title),
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = stringResource(R.string.scope_selected, draft.selected.size),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                },
-                navigationIcon = {
-                    if (searching) {
-                        IconButton(onClick = { closeSearch() }) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = stringResource(R.string.back),
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    if (draft.dirty && draft.persistFailed) TextButton(onClick = {
-                        repository.discardDraft(); draft.dirty = false; draft.persistFailed = false; refreshVersion++
-                    }) { Text(stringResource(R.string.scope_discard_reload)) }
-                    if (searching) {
                         if (query.isNotEmpty()) {
                             IconButton(onClick = { query = "" }) {
                                 Icon(
@@ -291,61 +364,78 @@ fun ScopeScreen(
                             }
                         }
                     } else {
-                        if (listFilter == AppListFilter.All) {
-                            IconButton(onClick = { showSystem = !showSystem }) {
-                                Icon(
-                                    Icons.Rounded.FilterList,
-                                    contentDescription = stringResource(
-                                        if (showSystem) R.string.hide_system_apps else R.string.show_system_apps,
-                                    ),
-                                    tint = if (showSystem) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.apps_title),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            AdhMonoTag(
+                                text = draft.selected.size.toString(),
+                                containerColor = if (draft.selected.isNotEmpty()) ext.signalGreenSoft
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                contentColor = if (draft.selected.isNotEmpty()) ext.signalGreenText
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                borderColor = if (draft.selected.isNotEmpty()) ext.signalGreen.copy(alpha = 0.25f)
+                                else ext.hairline,
+                            )
                         }
                         IconButton(onClick = { searching = true }) {
                             Icon(
                                 Icons.Rounded.Search,
                                 contentDescription = stringResource(R.string.search_apps),
+                                tint = MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     }
-                },
-            )
-        },
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
-            LaunchedEffect(searching) {
-                if (searching) {
-                    searchFocus.requestFocus()
-                    keyboard?.show()
                 }
+                HorizontalDivider(thickness = 1.dp, color = ext.hairline)
             }
+
             ScopeFilterBar(
-                showEnabled = listFilter == AppListFilter.Enabled,
-                onShowEnabled = { listFilter = AppListFilter.Enabled },
-                onShowAll = { listFilter = AppListFilter.All },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                selected = listFilter,
+                enabledCount = if (loading) null else enabledCount,
+                personalCount = if (loading) null else personalCount,
+                systemCount = if (loading) null else systemCount,
+                onSelect = ::selectFilter,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             )
 
+            if (draft.dirty && draft.persistFailed) {
+                DraftConflictBanner(
+                    onDiscardReload = {
+                        repository.discardDraft()
+                        draft.dirty = false
+                        draft.persistFailed = false
+                        forceReloadVersion++
+                    },
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                )
+            }
+
             when {
-                loading -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                daemonUnavailable -> EmptyState(
+                loading -> ScopeLoadingSkeleton()
+                daemonUnavailable -> AdhEmptyState(
+                    icon = Icons.Rounded.ErrorOutline,
                     title = stringResource(R.string.status_daemon_unavailable),
                     body = stringResource(R.string.status_daemon_unavailable_detail),
+                    isError = true,
                 )
-                loadFailed -> EmptyState(
+                loadFailed -> AdhEmptyState(
+                    icon = Icons.Rounded.ErrorOutline,
                     title = stringResource(R.string.apps_load_failed),
                     body = stringResource(R.string.apps_load_failed_detail),
+                    isError = true,
                 )
                 filtered.isEmpty() -> {
                     val enabledEmpty = listFilter == AppListFilter.Enabled && query.isBlank()
-                    val catalogEmpty = catalogIncomplete && query.isBlank() && listFilter == AppListFilter.All
-                    EmptyState(
+                    val catalogEmpty = catalogIncomplete && query.isBlank() && listFilter != AppListFilter.Enabled
+                    AdhEmptyState(
+                        icon = Icons.Rounded.Apps,
                         title = stringResource(
                             when {
                                 catalogEmpty -> R.string.apps_catalog_empty
@@ -357,6 +447,8 @@ fun ScopeScreen(
                             if (catalogEmpty) R.string.apps_catalog_empty_detail
                             else R.string.apps_empty_detail,
                         ),
+                        actionLabel = if (enabledEmpty) stringResource(R.string.scope_browse_all) else null,
+                        onAction = if (enabledEmpty) ({ selectFilter(AppListFilter.Personal) }) else null,
                     )
                 }
                 else -> Column(modifier = Modifier.weight(1f)) {
@@ -365,33 +457,44 @@ fun ScopeScreen(
                             text = stringResource(R.string.apps_catalog_unavailable),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 8.dp),
                         )
                     }
                     LazyColumn(
+                        state = uiCache.scopeListState,
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(filtered, key = { it.packageName }) { row ->
+                            val cachedIcon = uiCache.appIcons[row.packageName]
                             AppRowItem(
                                 row = row,
                                 checked = draft.selected.contains(row.packageName),
-                                onCheckedChange = { checked ->
-                                    draft.selected = if (checked) draft.selected + row.packageName
+                                showSystemBadge = row.isSystem && listFilter == AppListFilter.Enabled,
+                                cachedBitmap = cachedIcon,
+                                onToggleInjection = { enabled ->
+                                    draft.selected = if (enabled) draft.selected + row.packageName
                                     else draft.selected - row.packageName
                                     onPersist()
                                 },
                                 canControl = canControlPackages,
                                 onForceStop = { controlApp(row, restart = false) },
                                 onRestart = { controlApp(row, restart = true) },
-                                loadIcon = { pkg ->
-                                    withContext(Dispatchers.IO) {
-                                        runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()
-                                            ?: repository.applicationIcon(pkg)?.let { bytes ->
-                                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                                    ?.let { android.graphics.drawable.BitmapDrawable(context.resources, it) }
-                                            }
+                                loadIconBitmap = { pkg ->
+                                    uiCache.appIcons[pkg] ?: withContext(Dispatchers.IO) {
+                                        val drawable = runCatching {
+                                            context.packageManager.getApplicationIcon(pkg)
+                                        }.getOrNull()
+                                        val bmp = runCatching {
+                                            drawable?.toBitmap(width = 96, height = 96)?.asImageBitmap()
+                                        }.getOrNull() ?: repository.applicationIcon(pkg)?.let { bytes ->
+                                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                                ?.asImageBitmap()
+                                        }
+                                        bmp
+                                    }?.also { bmp ->
+                                        uiCache.appIcons[pkg] = bmp
                                     }
                                 },
                             )
@@ -400,34 +503,93 @@ fun ScopeScreen(
                 }
             }
         }
+
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 8.dp),
+        )
     }
 }
 
 private const val TAG = "AdhScopeScreen"
 
 @Composable
-private fun ScopeFilterBar(
-    showEnabled: Boolean,
-    onShowEnabled: () -> Unit,
-    onShowAll: () -> Unit,
+private fun DraftConflictBanner(
+    onDiscardReload: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val ext = AdhThemeTokens.colors
+    AdhCard(
+        modifier = modifier,
+        containerColor = ext.dangerSoft,
+        borderColor = ext.danger.copy(alpha = 0.28f),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.scope_save_failed),
+                style = MaterialTheme.typography.bodySmall,
+                color = ext.dangerText,
+            )
+            TextButton(
+                onClick = onDiscardReload,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.scope_discard_reload),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ext.dangerText,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScopeFilterBar(
+    selected: AppListFilter,
+    enabledCount: Int?,
+    personalCount: Int?,
+    systemCount: Int?,
+    onSelect: (AppListFilter) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = AdhThemeTokens.colors
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, ext.hairline),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Row(modifier = Modifier.padding(4.dp)) {
+        Row(
+            modifier = Modifier.padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             ScopeFilterSegment(
                 text = stringResource(R.string.scope_filter_enabled),
-                selected = showEnabled,
-                onClick = onShowEnabled,
+                count = enabledCount,
+                selected = selected == AppListFilter.Enabled,
+                onClick = { onSelect(AppListFilter.Enabled) },
                 modifier = Modifier.weight(1f),
             )
             ScopeFilterSegment(
-                text = stringResource(R.string.scope_filter_all),
-                selected = !showEnabled,
-                onClick = onShowAll,
+                text = stringResource(R.string.scope_filter_personal),
+                count = personalCount,
+                selected = selected == AppListFilter.Personal,
+                onClick = { onSelect(AppListFilter.Personal) },
+                modifier = Modifier.weight(1f),
+            )
+            ScopeFilterSegment(
+                text = stringResource(R.string.scope_filter_system),
+                count = systemCount,
+                selected = selected == AppListFilter.System,
+                onClick = { onSelect(AppListFilter.System) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -437,55 +599,77 @@ private fun ScopeFilterBar(
 @Composable
 private fun ScopeFilterSegment(
     text: String,
+    count: Int?,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
+    val contentColor = if (selected) MaterialTheme.colorScheme.onPrimary
+    else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
         modifier = modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .height(36.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
             .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = if (selected) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+        if (count != null) {
+            Text(
+                text = count.toString(),
+                style = AdhThemeTokens.monoSmall,
+                color = contentColor.copy(alpha = if (selected) 0.78f else 0.7f),
+                maxLines = 1,
+            )
+        }
     }
 }
 
 @Composable
-private fun EmptyState(title: String, body: String) {
+private fun ScopeLoadingSkeleton() {
+    val ext = AdhThemeTokens.colors
     Column(
         modifier = Modifier
-            .fillMaxSize()
-            .padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(
-            Icons.Rounded.Apps,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(42.dp),
-        )
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(top = 14.dp),
-        )
-        if (body.isNotEmpty()) {
-            Text(
-                text = body,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
-            )
+        repeat(6) {
+            Surface(
+                color = ext.cardSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, ext.hairline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    AdhSkeletonBox(
+                        modifier = Modifier.size(40.dp),
+                        height = 40.dp,
+                        cornerRadius = 10.dp,
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AdhSkeletonBox(modifier = Modifier.fillMaxWidth(0.45f), height = 14.dp)
+                        AdhSkeletonBox(modifier = Modifier.fillMaxWidth(0.72f), height = 11.dp)
+                    }
+                    AdhSkeletonBox(modifier = Modifier.width(20.dp), height = 20.dp, cornerRadius = 6.dp)
+                }
+            }
         }
     }
 }
@@ -494,97 +678,186 @@ private fun EmptyState(title: String, body: String) {
 private fun AppRowItem(
     row: AppRow,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    showSystemBadge: Boolean,
+    cachedBitmap: ImageBitmap?,
+    onToggleInjection: (Boolean) -> Unit,
     canControl: Boolean,
     onForceStop: () -> Unit,
     onRestart: () -> Unit,
-    loadIcon: suspend (String) -> Drawable?,
+    loadIconBitmap: suspend (String) -> ImageBitmap?,
 ) {
-    var icon by remember(row.packageName) { mutableStateOf<Drawable?>(null) }
+    val ext = AdhThemeTokens.colors
+    var bitmap by remember(row.packageName) { mutableStateOf(cachedBitmap) }
     var menuOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(row.packageName) { icon = loadIcon(row.packageName) }
-    val bitmap = remember(icon) {
-        runCatching { icon?.toBitmap(width = 96, height = 96)?.asImageBitmap() }.getOrNull()
+    LaunchedEffect(row.packageName) {
+        if (bitmap == null) {
+            bitmap = loadIconBitmap(row.packageName)
+        }
     }
-    Row(
+
+    val containerColor = if (checked) {
+        if (ext.isDark) Color(0xFF111E1A) else Color(0xFFF3FBF8)
+    } else {
+        ext.cardSurface
+    }
+    val borderColor = if (checked) {
+        ext.signalGreen.copy(alpha = if (ext.isDark) 0.48f else 0.44f)
+    } else {
+        ext.hairline
+    }
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                color = if (checked) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.48f)
-                else MaterialTheme.colorScheme.background,
-                shape = RoundedCornerShape(8.dp),
-            )
-            .clickable { onCheckedChange(!checked) }
-            .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { menuOpen = true },
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = null,
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .background(
-                        MaterialTheme.colorScheme.surfaceContainerHighest,
-                        RoundedCornerShape(8.dp),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.Apps, contentDescription = null, modifier = Modifier.size(22.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 11.dp, bottom = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val currentBitmap = bitmap ?: cachedBitmap
+            if (currentBitmap != null) {
+                Image(
+                    bitmap = currentBitmap,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, ext.hairline, RoundedCornerShape(10.dp)),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .border(1.dp, ext.hairline, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.Apps,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = row.label,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = row.packageName,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
-        if (canControl) {
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = row.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (showSystemBadge) {
+                        AdhMonoTag(
+                            text = stringResource(R.string.scope_system_badge),
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            borderColor = ext.hairline,
+                        )
+                    }
+                }
+                Text(
+                    text = row.packageName,
+                    style = AdhThemeTokens.monoSmall.copy(fontWeight = FontWeight.Normal),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (checked) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = stringResource(R.string.scope_status_on),
+                    tint = ext.signalGreen,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
             Box {
                 IconButton(onClick = { menuOpen = true }) {
                     Icon(
                         Icons.Rounded.MoreVert,
                         contentDescription = stringResource(R.string.app_actions),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 DropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
+                    shape = RoundedCornerShape(12.dp),
+                    containerColor = ext.cardSurface,
+                    border = BorderStroke(1.dp, ext.hairline),
+                    shadowElevation = 2.dp,
                 ) {
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.app_force_stop)) },
+                        text = {
+                            Text(
+                                text = stringResource(
+                                    if (checked) R.string.scope_action_disable
+                                    else R.string.scope_action_enable,
+                                ),
+                                color = if (checked) ext.dangerText else ext.signalGreenText,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        },
                         onClick = {
                             menuOpen = false
-                            onForceStop()
+                            onToggleInjection(!checked)
                         },
-                        leadingIcon = { Icon(Icons.Rounded.Stop, contentDescription = null) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.app_restart)) },
-                        onClick = {
-                            menuOpen = false
-                            onRestart()
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (checked) Icons.Rounded.DoNotDisturbOn
+                                else Icons.Rounded.CheckCircleOutline,
+                                contentDescription = null,
+                                tint = if (checked) ext.dangerText else ext.signalGreenText,
+                            )
                         },
-                        leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null) },
                     )
+                    if (canControl) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 2.dp),
+                            thickness = 1.dp,
+                            color = ext.hairline,
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.app_restart)) },
+                            onClick = {
+                                menuOpen = false
+                                onRestart()
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.app_force_stop)) },
+                            onClick = {
+                                menuOpen = false
+                                onForceStop()
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.Stop, contentDescription = null) },
+                        )
+                    }
                 }
             }
         }

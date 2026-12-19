@@ -1,22 +1,38 @@
 package com.adh.manager.ui.cert
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -24,10 +40,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,6 +53,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +67,13 @@ import com.adh.core.CaCertStore
 import com.adh.manager.R
 import com.adh.manager.data.ScopeRepository
 import com.adh.manager.data.readCertificateInput
+import com.adh.manager.ui.ManagerUiCache
+import com.adh.manager.ui.components.AdhCard
+import com.adh.manager.ui.components.AdhEmptyState
+import com.adh.manager.ui.components.AdhMonoTag
+import com.adh.manager.ui.components.AdhSectionHeader
+import com.adh.manager.ui.components.AdhStatusPill
+import com.adh.manager.ui.theme.AdhThemeTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,14 +84,16 @@ import java.time.ZoneId
 @Composable
 fun CaCertScreen(
     repository: ScopeRepository,
+    uiCache: ManagerUiCache = remember { ManagerUiCache() },
 ) {
     val context = LocalContext.current
+    val ext = AdhThemeTokens.colors
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    var loading by remember { mutableStateOf(true) }
-    var daemonDown by remember { mutableStateOf(false) }
-    var unsupported by remember { mutableStateOf(false) }
-    var certs by remember { mutableStateOf<List<CaCert>>(emptyList()) }
+    var loading by remember { mutableStateOf(!uiCache.certsLoadedOnce) }
+    val daemonDown = uiCache.certsDaemonDown
+    val unsupported = uiCache.certsUnsupported
+    val certs = uiCache.certs
     var busy by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableStateOf(0) }
     var pendingDelete by remember { mutableStateOf<CaCert?>(null) }
@@ -81,23 +108,28 @@ fun CaCertScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshVersion++ }
 
     LaunchedEffect(repository, refreshVersion) {
-        loading = true
+        if (refreshVersion == 0) return@LaunchedEffect
+        if (!uiCache.certsLoadedOnce) loading = true
         val status = withContext(Dispatchers.IO) { repository.moduleStatus() }
         if (status.daemonAvailable == false) {
-            daemonDown = true
-            unsupported = false
-            certs = emptyList()
+            uiCache.certsDaemonDown = true
+            uiCache.certsUnsupported = false
+            uiCache.certs = emptyList()
+            uiCache.certsLoadedOnce = true
             loading = false
             return@LaunchedEffect
         }
-        daemonDown = false
+        uiCache.certsDaemonDown = false
         val supported = withContext(Dispatchers.IO) { repository.supportsCaCerts() }
-        unsupported = !supported
-        certs = if (supported) {
-            withContext(Dispatchers.IO) { runCatching { repository.listCaCerts() }.getOrDefault(emptyList()) }
+        uiCache.certsUnsupported = !supported
+        uiCache.certs = if (supported) {
+            withContext(Dispatchers.IO) {
+                runCatching { repository.listCaCerts() }.getOrDefault(emptyList())
+            }
         } else {
             emptyList()
         }
+        uiCache.certsLoadedOnce = true
         loading = false
     }
 
@@ -145,13 +177,22 @@ fun CaCertScreen(
                 TextButton(onClick = {
                     rebootPrompt = null
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { runCatching { repository.rebootDevice() }.getOrDefault(false) }
+                        val ok = withContext(Dispatchers.IO) {
+                            runCatching { repository.rebootDevice() }.getOrDefault(false)
+                        }
                         if (!ok) snackbar.showSnackbar(rebootFailed)
                     }
-                }) { Text(stringResource(R.string.cert_reboot_now)) }
+                }) {
+                    Text(
+                        stringResource(R.string.cert_reboot_now),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { rebootPrompt = null }) { Text(stringResource(R.string.cert_reboot_later)) }
+                TextButton(onClick = { rebootPrompt = null }) {
+                    Text(stringResource(R.string.cert_reboot_later))
+                }
             },
         )
     }
@@ -175,68 +216,204 @@ fun CaCertScreen(
                             snackbar.showSnackbar(deleteFailed)
                         }
                     }
-                }) { Text(stringResource(R.string.cert_delete)) }
+                }) {
+                    Text(
+                        stringResource(R.string.cert_delete),
+                        color = ext.dangerText,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
             },
         )
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.cert_title), fontWeight = FontWeight.SemiBold) },
-                actions = {
+    val pendingCount = certs.count { !it.active }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .windowInsetsPadding(WindowInsets.statusBars),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.cert_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (!loading && !daemonDown && !unsupported) {
+                            AdhMonoTag(
+                                text = certs.size.toString(),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                borderColor = ext.hairline,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { picker.launch(Unit) },
                         enabled = !busy && !daemonDown && !unsupported,
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.cert_import))
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = stringResource(R.string.cert_import),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
                     }
-                },
-            )
-        },
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
-            if (loading || busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                HorizontalDivider(thickness = 1.dp, color = ext.hairline)
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
             when {
-                daemonDown -> Message(
+                daemonDown -> AdhEmptyState(
+                    icon = Icons.Rounded.ErrorOutline,
                     title = stringResource(R.string.status_daemon_unavailable),
-                    detail = stringResource(R.string.status_daemon_unavailable_detail),
+                    body = stringResource(R.string.status_daemon_unavailable_detail),
+                    isError = true,
                 )
-                unsupported -> Message(
+                unsupported -> AdhEmptyState(
+                    icon = Icons.Rounded.VerifiedUser,
                     title = stringResource(R.string.cert_title),
-                    detail = stringResource(R.string.cert_unsupported),
+                    body = stringResource(R.string.cert_unsupported),
                 )
-                certs.isEmpty() && !loading -> Message(
+                certs.isEmpty() && !loading -> AdhEmptyState(
+                    icon = Icons.Rounded.VerifiedUser,
                     title = stringResource(R.string.cert_empty),
-                    detail = stringResource(R.string.cert_empty_detail),
+                    body = stringResource(R.string.cert_empty_detail),
+                    tags = listOf(".pem", ".crt", ".cer", ".der"),
+                    actionLabel = stringResource(R.string.cert_import),
+                    onAction = { picker.launch(Unit) },
                 )
-                else -> LazyColumn(
+                !loading -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (pendingCount > 0) {
+                        item(key = "pending_reboot_banner") {
+                            PendingRebootBanner(
+                                pendingCount = pendingCount,
+                                onReboot = { rebootPrompt = RebootPrompt.Pending },
+                            )
+                        }
+                    }
+                    item(key = "section_header") {
+                        AdhSectionHeader(
+                            title = stringResource(R.string.cert_section_installed),
+                            trailing = certs.size.toString(),
+                        )
+                    }
                     items(certs, key = { it.fileName }) { cert ->
                         CertRow(cert = cert, onDelete = { pendingDelete = cert })
                     }
-                    if (certs.any { !it.active }) {
-                        item {
-                            Button(
-                                onClick = { rebootPrompt = RebootPrompt.Pending },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(stringResource(R.string.cert_reboot_action))
-                            }
-                        }
-                    }
                 }
+            }
+            if (loading || busy) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter),
+                    color = ext.signalGreen,
+                    trackColor = Color.Transparent,
+                )
+            }
+        }
+        }
+
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun PendingRebootBanner(
+    pendingCount: Int,
+    onReboot: () -> Unit,
+) {
+    val ext = AdhThemeTokens.colors
+    AdhCard(
+        containerColor = ext.warningSoft,
+        borderColor = ext.warning.copy(alpha = 0.3f),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = ext.warningText,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = stringResource(R.string.cert_pending_banner_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ext.warningText,
+                    )
+                    Text(
+                        text = stringResource(R.string.cert_pending_banner_body, pendingCount),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.warningText.copy(alpha = 0.88f),
+                    )
+                }
+            }
+            Button(
+                onClick = onReboot,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                contentPadding = PaddingValues(vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RestartAlt,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.cert_reboot_action),
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
     }
@@ -244,64 +421,89 @@ fun CaCertScreen(
 
 @Composable
 private fun CertRow(cert: CaCert, onDelete: () -> Unit) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 4.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    val ext = AdhThemeTokens.colors
+    AdhCard(shape = RoundedCornerShape(14.dp)) {
+        Column(
+            modifier = Modifier.padding(start = 14.dp, top = 14.dp, end = 6.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = cert.subject.ifBlank { cert.fileName },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = cert.fileName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = stringResource(R.string.cert_valid, day(cert.notBeforeMs), day(cert.notAfterMs)),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = stringResource(if (cert.active) R.string.cert_active else R.string.cert_waiting),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (cert.active) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.tertiary
-                    },
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (cert.active) ext.signalGreenSoft else ext.warningSoft)
+                        .border(
+                            1.dp,
+                            if (cert.active) ext.signalGreen.copy(alpha = 0.28f)
+                            else ext.warning.copy(alpha = 0.28f),
+                            RoundedCornerShape(10.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (cert.active) Icons.Rounded.VerifiedUser else Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = if (cert.active) ext.signalGreenText else ext.warningText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = cert.subject.ifBlank { cert.fileName },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(R.string.cert_valid, day(cert.notBeforeMs), day(cert.notAfterMs)),
+                        style = AdhThemeTokens.monoSmall.copy(fontWeight = FontWeight.Normal),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = stringResource(R.string.cert_delete),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.cert_delete))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                AdhMonoTag(
+                    text = cert.fileName,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    borderColor = ext.hairline,
+                )
+                AdhStatusPill(
+                    label = stringResource(if (cert.active) R.string.cert_active else R.string.cert_waiting),
+                    dotColor = if (cert.active) ext.signalGreen else ext.warning,
+                    textColor = if (cert.active) ext.signalGreenText else ext.warningText,
+                    containerColor = if (cert.active) ext.signalGreenSoft else ext.warningSoft,
+                    borderColor = if (cert.active) ext.signalGreen.copy(alpha = 0.25f) else ext.warning.copy(alpha = 0.28f),
+                )
             }
         }
-    }
-}
-
-@Composable
-private fun Message(title: String, detail: String) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(text = title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Text(
-            text = detail,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
