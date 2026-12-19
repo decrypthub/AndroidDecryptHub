@@ -355,7 +355,7 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
       error = verdict.attempted > 0
         ? `0/${verdict.attempted} capture hooks installed (${missing || 'none matched'})`
         : '0 capture hooks installed (no requested hook families were active or matched loaded modules)';
-      hint = 'Target may use a private/statically-linked TLS stack or no matching symbols in the selected module; inspect loaded modules via maps_query / native_symbols or hook the Java layer via java_hook.';
+      hint = 'On device-runtime, prefer capture_controls(action="discover" -> "apply") for managed capture configuration. Target may also use a private/statically-linked TLS stack or have no matching symbols in the selected module; inspect loaded modules via maps_query / native_symbols or hook the Java layer via java_hook.';
     } else {
       code = 'PARTIAL_HOOK_INSTALL';
       const missing = verdict.notInstalled.slice(0, 8).join(', ');

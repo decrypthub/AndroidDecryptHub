@@ -87,6 +87,10 @@ export function errorHint(code: string, message = ''): string | undefined {
       return 'Multiple overloads matched; pass the exact comma-separated params list from java_enum, or use java_hook(action="hookAll").';
     case 'NO_HOOKS_INSTALLED':
       return '0 native capture hooks matched loaded modules (target may use private/static TLS). For managed capture configuration use capture_controls(action="discover"|"apply"); for private TLS/app logic inspect modules with maps_query/native_symbols or hook Java via java_hook.';
+    case 'STALE_CAPTURE_RUNTIME':
+      return 'Call capture_controls(action="discover"|"get", session=...) first, then pass both expectedRevision (from revision) and runtimeToken (from runtime.token) into capture_controls(action="apply").';
+    case 'STALE_CAPTURE_CONFIG':
+      return 'Call capture_controls(action="get", session=...) to read the latest revision, then retry save/apply with expectedRevision set to that revision.';
     case 'DEVICE_OPERATION_FAILED':
       return 'Check runtime_diagnostics(session=...) or operations(action="get", id=...) for the underlying device/agent rejection details.';
     default:

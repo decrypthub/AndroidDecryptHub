@@ -122,7 +122,8 @@ export class CaptureControls {
    const previousFlags=new Map<string,string>(String(before?.policy??'').split(',').map((p:string)=>p.split('=') as [string,string]));const flags=CAPTURE_FEATURES.slice(0,7).map(([key],i)=>{const flag='dhsatey'[i];if(board&&featureBoard(key)!==board){const value=previousFlags.get(flag);if(value!=='0'&&value!=='1')fail('CAPTURE_POLICY_UNCONFIRMED','其他板块策略未确认');return flag+'='+value;}return flag+'='+(featureCaptureEnabled(config,key)?'1':'0');}).join(',');
 
    if(apply){
-    if(!before||a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME','进程或运行时版本已改变，未执行；请刷新后核对草稿');
+    if(!before||!a.runtimeToken)fail('STALE_CAPTURE_RUNTIME','缺少 runtimeToken；请先调用 capture_controls(action="discover"|"get", session=...) 读取最新的 revision 与 runtime.token，再在 apply 中传入 expectedRevision 与 runtimeToken');
+    if(a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME','进程或运行时版本已改变，未执行；请重新调用 capture_controls(action="discover"|"get", session=...) 获取最新 revision 与 runtime.token 后再 apply');
     if(this.deps.held(a.session))fail('CAPTURE_OWNER_CONFLICT','此进程由已有 Hook 计划持有，不能覆盖其他计划');
     if(!before.native.supported||!(target.caps?.ops??[]).includes('capture_stop')||!(target.caps?.ops??[]).includes('capture_policy'))fail('UNSUPPORTED_CAPTURE_CONTROL','Agent 缺少安全停止/方法配置能力，请升级后重试');
     if([...desired.chosen].some(x=>x.startsWith('java.'))&&(!before.java.supported||!before.java.discovered||before.java.truncated))fail('JAVA_CATALOG_REQUIRED','请先读取完整 Java 方法目录');

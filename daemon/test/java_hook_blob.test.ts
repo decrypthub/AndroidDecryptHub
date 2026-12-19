@@ -225,8 +225,16 @@ test('long UTF-8 String JSON frame (3344B) is retrievable untruncated via captur
   const detail = await tool('capture_detail').handler({ id: captures[0].id, includeBlobs: true, blobFormat: 'utf8' });
   assert.equal(detail.blobs.length, 1);
   assert.equal(detail.blobs[0].complete, true);
+  assert.equal(detail.blobs[0].artifactPathScope, 'host-local');
+  assert.equal(detail.blobs[0].readVia.tool, 'artifact_read');
+  assert.equal(detail.blobs[0].readVia.arguments.blobId, blobId);
   assert.equal(detail.blobs[0].slice.data, fullFrame);
   assert.ok(detail.blobs[0].slice.data.includes('hello grok full message'));
+
+  const lc = await tool('live_captures').handler({ session: sid, hookId: 2, includeText: true, limit: 10 });
+  assert.equal(lc.total, 1);
+  assert.equal(lc.captures[0].argTruncated, true);
+  assert.deepEqual(lc.captures[0].blobIds, [blobId]);
 });
 
 test('mergeCaptureConfigPatch merges partial features/modules without dropping untouched keys and rejects unknown keys', () => {
