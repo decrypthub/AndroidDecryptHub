@@ -102,6 +102,20 @@ def test_control_explicit_versions_are_not_refreshed_and_partial_versions_are_re
     assert len(calls) == 1
 
 
+def test_control_recover_observes_and_submits_capture_controls_recover(host):
+    endpoint, calls = host
+    # Missing --session fails fast without touching the Host.
+    assert cli.main(["control", "recover", "--endpoint", endpoint]) == 1
+    assert len(calls) == 0
+    # Valid session observes once and submits capture_controls(action=recover, disposition=retain).
+    cli.main(["control", "recover", "--session", "sess-1", "--disposition", "retain", "--endpoint", endpoint])
+    assert [call[0]["params"]["arguments"]["action"] for call in calls] == ["snapshot", "submit"]
+    submit = calls[-1][0]["params"]["arguments"]
+    assert submit["tool"] == "capture_controls"
+    assert submit["arguments"] == {"action": "recover", "session": "sess-1", "disposition": "retain"}
+    assert submit["_operation"]["expectedRevision"] == 7
+
+
 def test_http_timeout_does_not_report_confirmed_cancellation(monkeypatch):
     def timeout(*args, **kwargs):
         raise TimeoutError('synthetic network timeout')

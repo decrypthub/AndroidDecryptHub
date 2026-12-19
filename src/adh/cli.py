@@ -111,10 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
     tasks.add_argument("--operator", action="store_true")
     tasks.add_argument("--json", action="store_true")
 
-    control = sub.add_parser("control", help="read state versions or explicitly transfer operator control")
-    control.add_argument("action", choices=["snapshot", "takeover", "release", "resolve", "hold"])
+    control = sub.add_parser("control", help="read state versions, recover an expired Runtime lease, or transfer operator control")
+    control.add_argument("action", choices=["snapshot", "takeover", "release", "resolve", "hold", "recover"])
     control.add_argument("--session")
     control.add_argument("--resource")
+    control.add_argument("--disposition", choices=["retain", "cleanup"], default="retain",
+                         help="for `control recover`: retain existing hooks/evidence (default) or cleanup")
     control.add_argument("--revision", type=int)
     control.add_argument("--epoch", type=int)
     control.add_argument("--host-epoch", type=int)
@@ -469,23 +471,42 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     metadata["taskId"] = args.task_id
                 value = _operation_rpc(client, {"action": "submit", "tool": args.tool_name, "arguments": values, "_operation": metadata})
         elif args.command == "control":
-            target = {key: val for key, val in {"session": args.session, "resource": args.resource}.items() if val}
-            values = {"action": args.action, **target}
-            if args.action != "snapshot":
+            if args.action == "recover":
+                if not args.session:
+                    raise ValueError("`control recover` requires --session <sessionId>")
+                tool_args = {"action": "recover", "session": args.session, "disposition": args.disposition}
                 numbers = [args.revision, args.epoch, args.host_epoch]
                 if any(n is not None for n in numbers) and not all(n is not None for n in numbers):
                     raise ValueError("supply --revision, --epoch and --host-epoch together")
-                if args.acknowledge and args.action != "resolve":
-                    raise ValueError("--acknowledge only applies to resolve")
-                snapshot = _operation_rpc(client, {"action": "snapshot", **target}) if numbers[0] is None else None
+                snapshot = _operation_rpc(client, {"action": "snapshot", "tool": "capture_controls", "arguments": tool_args}) if numbers[0] is None else None
                 if snapshot and snapshot.get("ok") is False:
                     print(json.dumps(snapshot, ensure_ascii=False, indent=2))
                     return 1
-                values["_operation"] = {"expectedRevision": snapshot["revision"] if snapshot else args.revision,
-                                         "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
-                                         "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch}
-                values["acknowledge"] = args.acknowledge
-            value = _operation_rpc(client, values)
+                metadata = {
+                    "expectedRevision": snapshot["revision"] if snapshot else args.revision,
+                    "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
+                    "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch,
+                    "idempotencyKey": uuid.uuid4().hex,
+                }
+                value = _operation_rpc(client, {"action": "submit", "tool": "capture_controls", "arguments": tool_args, "_operation": metadata})
+            else:
+                target = {key: val for key, val in {"session": args.session, "resource": args.resource}.items() if val}
+                values = {"action": args.action, **target}
+                if args.action != "snapshot":
+                    numbers = [args.revision, args.epoch, args.host_epoch]
+                    if any(n is not None for n in numbers) and not all(n is not None for n in numbers):
+                        raise ValueError("supply --revision, --epoch and --host-epoch together")
+                    if args.acknowledge and args.action != "resolve":
+                        raise ValueError("--acknowledge only applies to resolve")
+                    snapshot = _operation_rpc(client, {"action": "snapshot", **target}) if numbers[0] is None else None
+                    if snapshot and snapshot.get("ok") is False:
+                        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+                        return 1
+                    values["_operation"] = {"expectedRevision": snapshot["revision"] if snapshot else args.revision,
+                                             "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
+                                             "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch}
+                    values["acknowledge"] = args.acknowledge
+                value = _operation_rpc(client, values)
         else:
             values = {"action": args.action, "limit": args.limit, "offset":args.offset, "includeResult": args.include_result}
             if args.action == "create":
