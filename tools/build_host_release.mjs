@@ -1,6 +1,6 @@
 // Cross-platform prebuilt Host distribution (Windows x64, macOS arm64/x64, Linux x64/arm64):
 // no repo checkout, npm install, or Python installation required.
-import {chmodSync, cpSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync} from 'node:fs';
+import {chmodSync, cpSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, readdirSync, statSync} from 'node:fs';
 import {resolve, dirname, join, relative, isAbsolute, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
@@ -35,6 +35,25 @@ export function ownedChild(parent, child) {
   const rel = relative(root, target);
   assert(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel), 'path outside release directory');
   return target;
+}
+
+function copyDereferenced(src, dest, ancestors = new Set()) {
+  const st = lstatSync(src);
+  const actual = st.isSymbolicLink() ? realpathSync(src) : src;
+  const ast = st.isSymbolicLink() ? statSync(actual) : st;
+  if (ast.isDirectory()) {
+    const canon = realpathSync(actual);
+    if (ancestors.has(canon)) return;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(canon);
+    mkdirSync(dest, {recursive: true});
+    for (const name of readdirSync(actual)) {
+      copyDereferenced(join(actual, name), join(dest, name), nextAncestors);
+    }
+    return;
+  }
+  copyFileSync(actual, dest);
+  if (process.platform !== 'win32') chmodSync(dest, ast.mode & 0o777);
 }
 
 export function inventory(root) {
@@ -150,7 +169,7 @@ function main() {
   }
   const cliRuntime = join(dirname(cli), '_internal');
   assert(existsSync(cliRuntime), 'CLI must use onedir packaging; do not rely on onefile TEMP extraction');
-  cpSync(cliRuntime, join(stage, '_internal'), {recursive: true, dereference: true});
+  copyDereferenced(cliRuntime, join(stage, '_internal'));
   copyFileSync(pythonLicense, join(stage, 'licenses/Python-LICENSE.txt'));
   copyFileSync(pyinstallerLicense, join(stage, 'licenses/PyInstaller-COPYING.txt'));
 
