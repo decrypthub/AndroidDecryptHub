@@ -82,9 +82,11 @@ function requireSession(sid: string) {
 async function armCapture(steps: RecipeStep[], sid: string) {
   return guard(steps, 'capture_on', async () => {
     const r: any = await setCapture(sid, true);
-    // setCapture derives the verdict (installed vs attempted); ok:true alone would only mean the
-    // command ran, which is why the counts are reported here too.
-    return { on: r?.ok === true && r?.on !== false, installed: r?.installed ?? null, attempted: r?.attempted ?? null, skipped: r?.skipped ?? null };
+    // Never treat an unsuccessful or zero-hook capture_start as a passing recipe step.
+    if (r?.ok !== true || r?.on === false || Number(r?.installed ?? 0) <= 0) {
+      throw new Error(String(r?.error || `capture hooks failed to arm (installed=${r?.installed ?? 0}/${r?.attempted ?? 0})`));
+    }
+    return { on: true, installed: r?.installed ?? null, attempted: r?.attempted ?? null, skipped: r?.skipped ?? null };
   });
 }
 
@@ -195,7 +197,7 @@ async function captureWindow(sid: string, opts: RecipeOptions): Promise<RecipeRe
 async function httpCapture(sid: string, opts: RecipeOptions): Promise<RecipeResult> {
   const s = requireSession(sid);
   const steps: RecipeStep[] = [];
-  await armCapture(steps, sid);
+  const armed = await armCapture(steps, sid);
   const trig = opts.trigger as { className?: string; method?: string; params?: string; args?: unknown[] } | undefined;
   if (trig && trig.className && trig.method) {
     await guard(steps, 'trigger', async () => {
@@ -211,11 +213,16 @@ async function httpCapture(sid: string, opts: RecipeOptions): Promise<RecipeResu
   await guard(steps, 'observe', async () => { await sleep(waitMs); return { waitedMs: waitMs }; });
   await guard(steps, 'drain', async () => { await drainSession(sid); return { drained: true }; });
   const http: any = await guard(steps, 'http', async () => httpSummary(sid, Number(opts.samples ?? 8)));
+  const captureStep = steps.find((x) => x.step === 'capture_on');
   return {
     recipe: 'http_capture', session: sid, package: s.package, ok: steps.every((x) => x.ok), steps,
     summary: {
       ...(http ?? {}),
-      hint: 'records:0 is normal for QUIC or a private TLS stack; the crypto counts show whether the app encrypts on its own',
+      captureArmed: !!armed,
+      ...(captureStep && !captureStep.ok ? { captureError: captureStep.error } : {}),
+      hint: armed
+        ? 'records:0 is normal for QUIC or a private TLS stack; the crypto counts show whether the app encrypts on its own'
+        : 'capture_on failed (0 native TLS hooks installed); use java_hook on the app HTTP/TLS client or inspect loaded modules with maps_query / native_symbols',
     },
   };
 }

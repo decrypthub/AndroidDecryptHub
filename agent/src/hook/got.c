@@ -173,10 +173,30 @@ void adh_perms_of_addr(void *addr, char *out, int out_size) {
 static int packed_reloc_slots(unsigned long long base, unsigned long long address,
                               unsigned long long size, unsigned long long *out, int max);
 
+struct phdr_base_query {
+    const char *full;
+    const char *basename;
+    int match_full;
+    unsigned long long base;
+};
+static int phdr_match_name(const char *dlpi_name, const char *full, const char *basename, int match_full) {
+    if (!dlpi_name || !dlpi_name[0]) return 0;
+    if (match_full) return strcmp(dlpi_name, full) == 0;
+    const char *bn = strrchr(dlpi_name, '/');
+    bn = bn ? bn + 1 : dlpi_name;
+    return strcmp(bn, basename) == 0;
+}
+static int phdr_base_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct phdr_base_query *q = (struct phdr_base_query *)data;
+    if (!info || !info->dlpi_addr || !info->dlpi_name) return 0;
+    if (!phdr_match_name(info->dlpi_name, q->full, q->basename, q->match_full)) return 0;
+    q->base = (unsigned long long)(uintptr_t)info->dlpi_addr;
+    return 1;
+}
+
 // Module base lookup. Accepts a basename ("libadhdetect.so") or a full /proc/self/maps
-// path: the reloc scan below feeds it a maps path while the command layer passes a bare
-// module name, and both must resolve to the same module (regression: passing a path made
-// the by-name GOT replacement silently match nothing -> "hooked:0" with ok:true).
+// path (including split-APK `.../split_config.arm64_v8a.apk!/lib/arm64-v8a/libfoo.so`).
 static unsigned long long module_base_of(const char *name) {
     if (!name || !name[0]) return 0;
     // Asking for OUR own module by name must never resolve to a different mapping that shares the
@@ -192,6 +212,12 @@ static unsigned long long module_base_of(const char *name) {
     }
     const char *slash = strrchr(name, '/');
     const char *wanted = slash ? slash + 1 : name;
+    // Prefer bionic's dynamic linker table first so split-APK embedded .so libraries
+    // (`.../split_config.arm64_v8a.apk!/lib/arm64-v8a/libfoo.so`) resolve reliably even when
+    // /proc/self/maps only shows the enclosing .apk path at a non-zero file offset.
+    struct phdr_base_query q = { name, wanted, slash != NULL, 0 };
+    dl_iterate_phdr(phdr_base_cb, &q);
+    if (q.base) return q.base;
     unsigned long long base = 0;
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) return 0;
@@ -1003,25 +1029,49 @@ static void *resolve_in_image(unsigned long long base, const char *symbol, int p
 //
 // So do not guess: try every offset-0 candidate and keep a result only if the resolved address
 // is really executable. That is a property of the answer, not of the guess.
+struct phdr_cand_query {
+    const char *wanted;
+    unsigned long long *cands;
+    int *ncand;
+    int cap;
+};
+static int phdr_cand_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct phdr_cand_query *q = (struct phdr_cand_query *)data;
+    if (!info || !info->dlpi_addr || !info->dlpi_name) return 0;
+    const char *slash = strrchr(q->wanted, '/');
+    const char *bn = slash ? slash + 1 : q->wanted;
+    if (!phdr_match_name(info->dlpi_name, q->wanted, bn, slash != NULL)) return 0;
+    unsigned long long addr = (unsigned long long)(uintptr_t)info->dlpi_addr;
+    for (int i = 0; i < *q->ncand; i++) if (q->cands[i] == addr) return 0;
+    if (*q->ncand < q->cap) q->cands[(*q->ncand)++] = addr;
+    return 0;
+}
+
 static void *resolve_sym_ex(const char *mod_substr, const char *symbol, int prefix) {
     unsigned long long cands[16];
     int ncand = 0;
+    struct phdr_cand_query pq = { mod_substr, cands, &ncand, (int)(sizeof(cands) / sizeof(cands[0])) };
+    dl_iterate_phdr(phdr_cand_cb, &pq);
     FILE *m = fopen("/proc/self/maps", "r");
-    if (!m) return NULL;
-    char line[512];
-    while (fgets(line, sizeof(line), m)) {
-        char sa[32], ea[32], perms[8], off[32], dev[16], path[400] = "";
-        unsigned long long inode = 0;
-        if (sscanf(line, "%31[0-9a-f]-%31[0-9a-f] %7s %31s %15s %llu %399[^\n]",
-                   sa, ea, perms, off, dev, &inode, path) < 6) continue;
-        char *pp = path; while (*pp == ' ') pp++;
-        const char *bn = strrchr(pp, '/'); bn = bn ? bn + 1 : pp;
-        if (strcmp(bn, mod_substr) != 0) continue;
-        if (strcmp(off, "0") && strcmp(off, "00000000")) continue;
-        unsigned long long s = strtoull(sa, NULL, 16);
-        if (ncand < (int)(sizeof(cands) / sizeof(cands[0]))) cands[ncand++] = s;
+    if (m) {
+        char line[512];
+        while (fgets(line, sizeof(line), m)) {
+            char sa[32], ea[32], perms[8], off[32], dev[16], path[400] = "";
+            unsigned long long inode = 0;
+            if (sscanf(line, "%31[0-9a-f]-%31[0-9a-f] %7s %31s %15s %llu %399[^\n]",
+                       sa, ea, perms, off, dev, &inode, path) < 6) continue;
+            char *pp = path; while (*pp == ' ') pp++;
+            const char *bn = strrchr(pp, '/'); bn = bn ? bn + 1 : pp;
+            if (strcmp(bn, mod_substr) != 0) continue;
+            if (strcmp(off, "0") && strcmp(off, "00000000")) continue;
+            unsigned long long s = strtoull(sa, NULL, 16);
+            int dup = 0;
+            for (int i = 0; i < ncand; i++) if (cands[i] == s) { dup = 1; break; }
+            if (!dup && ncand < (int)(sizeof(cands) / sizeof(cands[0]))) cands[ncand++] = s;
+        }
+        fclose(m);
     }
-    fclose(m);
     if (ncand == 0) return NULL;
 
     // Prefer an answer that is executable; fall back to any parse that succeeded (the caller

@@ -1,5 +1,16 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-19 — Agent 实战可用性 6 项修复（租约恢复、大 `byte[]` 产物、split-APK `.so`、去假成功与分页摘要）
+
+- **控制租约加固与显式恢复**：`daemon/src/runtime_gateway.ts` 按 Agent 能力上限协商租约（最高 120s）、扩大续租窗口并对瞬时繁忙/离线/过期版本重试续期；新增 `recoverRuntimeController(sid, disposition='retain'|'cleanup')`，经 `capture_controls(action="recover")` 与 `adh control recover --session <sid>` 显式观测并恢复（含残留资源/孤儿租约场景），无需杀进程重来。
+- **消除 `capture_start` / `recipe http_capture` 假成功与错误套娃**：`capture_service.ts` 在 0 Hook 安装时返回 `ok: false, on: false, code: NO_HOOKS_INSTALLED` 及可执行 `hint`；`recipes.ts` 的 `armCapture()` 在失败/0 安装时显式失败并把 `captureArmed`/`captureError` 暴露到 `http_capture` 摘要；`runtime_gateway.ts` 的 `checkedResponse()` 逐层解包内嵌业务错误与具体内层错误码，`error_codes.ts` 补齐 `NO_HOOKS_INSTALLED`/`CONTROLLER_EXPIRED` 分类与提示。
+- **`java_hook` 大 `byte[]` 完整产物捕获**：`AdhJavaHookBridge.java`（经 `tools/build_java_hook_bridge.sh` 重生成嵌入 DEX/头）+ `java_lsplant.cpp` + `capture.c` 对超过 `1024B` 的 `byte[]` 参数/返回值自动快照（上限 256 KiB、按 12 KiB 分块写入 `JAVA_HOOK_BLOB` 通道，原文本保留短 hex 预览与 `blob=jb_...` 引用）；Host `java_hook_blobs.ts` 自动拼装并落盘去重到 artifact store，`capture_detail` 自动附带 `blobs[]` 元数据/切片，新增只读分页工具 `artifact_read`（按 `blobId` 或 `sha` 切片读取）。
+- **split-APK 内嵌 `.so` 寻址**：`agent/src/bootstrap/mem.c`（`build_maps_json`）与 `agent/src/hook/got.c`（`module_base_of` / `resolve_sym_ex`）优先结合 `dl_iterate_phdr` 标注并解析 `split_config.*.apk!/lib/.../*.so`，使 `memory_maps`/`maps_query`/`native_symbols` 等原生链路可直接按模块名寻址。
+- **机器友好输出（默认分页与摘要）**：`maps_query.ts` 新增 `offset`/`nextOffset` 与按模块聚合的 `summarizeMaps()`，`memory_maps`/`maps_query` 默认 `limit=100`；`http_exchange.ts` 新增 `formatHttpExchangesView()`，`http_exchanges` 默认 `summary` 摘要模式（`limit=20`，支持 `seq`/`host`/`url`/`method`/`status`/`includeBodies` 下钻）。
+- **验证边界（未发布公开 Release）**：
+  - 离线：`libadh_agent.so`（1,337,120 B）与 Java 桥 DEX 重新构建通过；`daemon` 全量回归 **1,032 passed / 0 failed / 0 skipped**；`verify_pick.mjs --run` 3/3（含 `verify_v71_mcp_registry.sh`、`verify_v87_mcp_operability.sh`、`verify_v83_java_trace.sh`）通过；`adh-cli` pytest **61 passed**；文档索引与 MCP 工具文档检查通过。
+  - 专用测试机 `aa165071`（PGP110 / Android 15，仅更新 `/data/adb/modules/adh/libadh_agent.so`）：针对真实 `com.spotify.music` 实测确认 `memory_maps(summary=true)` 将 3,706 个区域压缩为 1,897 B 摘要，`maps_query` + `native_symbols(module="liborbit-jni-spotify.so")` 成功从 `split_config.arm64_v8a.apk!/lib/arm64-v8a/liborbit-jni-spotify.so` 解析出 2,242 个真实符号，`capture_start` 无效模块返回 `ok: false / on: false / NO_HOOKS_INSTALLED`，`capture_controls(action="recover", disposition="retain")` 在不杀死目标进程前提下成功通过 `agent.controller.recover` 恢复 120s 租约。
+
 ## 2026-12-16 — ADH v3.1.2（安装/更新/卸载全链路加固与真机闭环验证）
 
 - **安装/更新/卸载 10 项加固**：`customize.sh` 增加 `arm64-v8a` 校验、流式 `pm install -S` 回退、真实报错透出与 `.manager_install_pending` 首启自愈标记；`service.sh` 增加 `module.prop` 写去重与一次性待装 Manager 自愈；`action.sh` 同步补齐流式 `pm install` 回退；`uninstall.sh` 改为先停 `service.sh` 看门狗再停 `adh-device-daemon`、显式 `/system/bin/getprop`、双子壳脱离 + `trap '' HUP`、全用户 `pm uninstall` + `--user 0` 回退；Manager `HomeScreen.kt` 修复手动刷新后缓存失效 bug 与无浏览器跳转防崩，`UpdateJson.kt` 补充 HTTP 200 校验与 `disconnect()`；扩展 `tools/test_module_scripts.mjs` 契约门禁。

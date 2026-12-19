@@ -36,7 +36,9 @@ AAD 与普通输入分别标记。安装不完整不能广告完整覆盖；有�
 |---|---|---|---|
 | 一键脱壳 | [runUnpackBundle](../../daemon/src/unpack_service.ts)：编排采集、产物、历史运行摘要 | MCP / `adh unpack` / `POST /api/unpack/run` | `dump_inventory.test.ts` |
 | SO / DEX 清单与重建 | [dump_service](../../daemon/src/dump_service.ts)：`inventoryUnpack` / `reconstructSo` | MCP / HTTP API | `dump_inventory.test.ts` |
-| maps | [maps_query](../../daemon/src/maps_query.ts)：`queryMaps` / `resolveAddress` | MCP / HTTP API | `maps_query.test.ts`、`maps_view.test.ts` |
+| maps 与 HTTP 视图 | [maps_query](../../daemon/src/maps_query.ts)：`queryMaps` / `summarizeMaps` · [http_exchange](../../daemon/src/http_exchange.ts)：`formatHttpExchangesView` | MCP (`memory_maps` / `maps_query` / `http_exchanges`) | `maps_query.test.ts`、`maps_view.test.ts`、`agent_friendly_views.test.ts` |
+| `java_hook` 大 `byte[]` 产物 | [AdhJavaHookBridge](../../agent/java/com/adh/agent/AdhJavaHookBridge.java) · [java_hook_blobs](../../daemon/src/java_hook_blobs.ts) | MCP (`capture_detail` / `artifact_read`) | `bridge_lifecycle.test.ts`、`java_hook_blob.test.ts` |
+| split-APK 内嵌 `.so` 寻址 | [mem.c](../../agent/src/bootstrap/mem.c) · [got.c](../../agent/src/hook/got.c) (`dl_iterate_phdr`) | MCP (`memory_maps` / `native_symbols` / `native_hook`) | 真机 `liborbit-jni-spotify.so` 实测 |
 
 “脱壳”是运行时 DEX / SO / 内存获取与重建的辅助工作流，不保证还原所有壳或自动获得原始 APK。
 Agent 负责有界执行/读取，Device 负责认证路由与传输；不要把 bundle / 重建 / 索引放进目标进程。

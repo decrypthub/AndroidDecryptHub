@@ -6,7 +6,7 @@ import {selectAgentSession} from './agent_scope.ts';
 export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean }
 const readTools = new Set([
-  'quick_triage','analysis_guide','process_list','backends','capabilities','dumps_list','runtime_diagnostics','agent_ping',
+  'quick_triage','analysis_guide','process_list','backends','capabilities','dumps_list','artifact_read','runtime_diagnostics','agent_ping',
   'memory_maps','maps_query','memory_read','memory_disasm','memory_search','memory_scan_magic','got_enum',
   'java_enum','java_call_result','art_dexfiles','object_inspect','live_captures','capture_detail','http_exchanges','file_probe',
   'flow_correlate','crypto_identify','detect_summary','detect_modules','scope_list','fs_list','fs_read',

@@ -21,6 +21,8 @@ void adh_cmd_capture_snapshot(int fd, const char *id);
 int adh_capture_register_reporter(JNIEnv *env, const char *report_class);
 // Push a bounded, target-generated text event (for example a Java hook callback) into the existing capture ring.
 void adh_capture_push_text(const char *func, const char *text);
+// Push a bounded binary blob chunk tagged with func + path metadata into the existing capture ring.
+void adh_capture_push_blob(const char *func, const char *path, const unsigned char *data, int len);
 // Per-package hook policy (which families the target's process is allowed to see installed).
 // Applied by the NEXT install, whoever issues it: the agent has no module name of its own to arm
 // with (see the note above adh_cmd_capture_start in capture.c).

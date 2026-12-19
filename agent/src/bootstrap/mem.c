@@ -3,6 +3,7 @@
 #include "agent_internal.h"
 #include <fcntl.h>
 #include <errno.h>
+#include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <stdint.h>
@@ -10,15 +11,64 @@
 // mem_read.c owns the shared short-lived SIGSEGV/SIGBUS guard for reads AND writes.
 ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n, int executable);
 
+// Annotate APK/ZIP-backed ELF mappings (extractNativeLibs=false / split APKs) with their real
+// linker `dlpi_name` (e.g. `.../split_config.arm64_v8a.apk!/lib/arm64-v8a/libfoo.so`) so maps,
+// native_symbols, disasm and backtrace can address archive-embedded .so modules by name.
+struct phdr_so_span {
+    unsigned long long start;
+    unsigned long long end;
+    char name[512];
+};
+struct phdr_so_list {
+    struct phdr_so_span *items;
+    size_t count;
+    size_t cap;
+};
+static int collect_archive_so_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct phdr_so_list *list = (struct phdr_so_list *)data;
+    if (!info || !info->dlpi_name || !strstr(info->dlpi_name, "!/")) return 0;
+    unsigned long long lo = ~0ULL, hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD || !info->dlpi_phdr[i].p_memsz) continue;
+        unsigned long long s = (unsigned long long)info->dlpi_phdr[i].p_vaddr;
+        unsigned long long e = s + (unsigned long long)info->dlpi_phdr[i].p_memsz;
+        if (s < lo) lo = s;
+        if (e > hi) hi = e;
+    }
+    if (!hi || lo == ~0ULL) return 0;
+    if (list->count >= list->cap) {
+        size_t next = list->cap ? list->cap * 2 : 32;
+        if (next > 1024) return 0;
+        struct phdr_so_span *grown = (struct phdr_so_span *)realloc(list->items, next * sizeof(*grown));
+        if (!grown) return 0;
+        list->items = grown;
+        list->cap = next;
+    }
+    struct phdr_so_span *sp = &list->items[list->count++];
+    sp->start = (unsigned long long)(uintptr_t)info->dlpi_addr + lo;
+    sp->end = (unsigned long long)(uintptr_t)info->dlpi_addr + hi;
+    snprintf(sp->name, sizeof(sp->name), "%s", info->dlpi_name);
+    return 0;
+}
+static int ends_with_archive_ext(const char *p) {
+    size_t n = strlen(p);
+    if (n < 4) return 0;
+    const char *ext = p + n - 4;
+    return strcasecmp(ext, ".apk") == 0 || strcasecmp(ext, ".zip") == 0 || strcasecmp(ext, ".jar") == 0;
+}
+
 // Build a JSON array of maps regions. limit<=0 = all. *total set to line count.
 // *truncated set to 1 iff the buffer could not grow (OOM data-loss) — distinct from the
 // intentional `limit` cap. Returns malloc'd string (caller frees) or NULL.
 char *build_maps_json(int limit, int *total, int *truncated) {
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) { *total = 0; if (truncated) *truncated = 0; return NULL; }
+    struct phdr_so_list archive_sos = { NULL, 0, 0 };
+    dl_iterate_phdr(collect_archive_so_cb, &archive_sos);
     size_t cap = 1 << 16, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { fclose(m); *total = 0; if (truncated) *truncated = 1; return NULL; }
+    if (!buf) { free(archive_sos.items); fclose(m); *total = 0; if (truncated) *truncated = 1; return NULL; }
     buf[0] = 0;
     int count = 0, emitted = 0, trunc = 0;
     char line[1024];
@@ -31,7 +81,18 @@ char *build_maps_json(int limit, int *total, int *truncated) {
                         sa, ea, perms, off, dev, &inode, path);
         if (nf < 6) continue;
         char *p = path; while (*p == ' ') p++;
-        char epath[640]; json_escape(p, epath, sizeof(epath));
+        const char *effective_path = p;
+        if (archive_sos.count > 0 && ends_with_archive_ext(p)) {
+            unsigned long long rs = strtoull(sa, NULL, 16);
+            unsigned long long re = strtoull(ea, NULL, 16);
+            for (size_t i = 0; i < archive_sos.count; i++) {
+                if (rs >= archive_sos.items[i].start && re <= archive_sos.items[i].end) {
+                    effective_path = archive_sos.items[i].name;
+                    break;
+                }
+            }
+        }
+        char epath[640]; json_escape(effective_path, epath, sizeof(epath));
         char rec[900];
         int w = snprintf(rec, sizeof(rec),
             "%s{\"start\":\"%s\",\"end\":\"%s\",\"perms\":\"%s\",\"offset\":\"%s\",\"dev\":\"%s\",\"inode\":%llu,\"path\":\"%s\"}",
@@ -48,6 +109,7 @@ char *build_maps_json(int limit, int *total, int *truncated) {
         emitted++;
     }
     fclose(m);
+    free(archive_sos.items);
     *total = count;
     if (truncated) *truncated = trunc;
     return buf;

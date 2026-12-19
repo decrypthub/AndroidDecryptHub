@@ -528,3 +528,151 @@ export function assembleHttpExchanges(records: TlsChunk[]): HttpAssembly {
   exchanges.sort((a, b) => (a.ts - b.ts) || (a.tsNs - b.tsNs) || (a.seq - b.seq) || a.id.localeCompare(b.id));
   return { exchanges, noConn, http2, http2Idle, consumedIds, caveat: HTTP_EXCHANGE_CAVEAT };
 }
+
+export interface HttpExchangesViewOptions {
+  summary?: boolean;
+  includeBodies?: boolean;
+  includeHeaders?: boolean;
+  limit?: number;
+  offset?: number;
+  seq?: number;
+  host?: string;
+  url?: string;
+  method?: string;
+  status?: string;
+  maxBodyChars?: number;
+}
+
+export interface HttpPartSummary {
+  startLine: string;
+  bodyBytes: number;
+  binary: boolean;
+  complete: boolean;
+  textTruncated: boolean;
+  contentType?: string;
+  contentEncoding?: string;
+  decoded: boolean;
+  headerText?: string;
+  bodyPreview?: string;
+  note?: string;
+}
+
+function extractHeaderValue(headerText: string, name: string): string | undefined {
+  if (!headerText) return undefined;
+  const target = name.toLowerCase() + ':';
+  for (const line of headerText.split(/\r?\n/)) {
+    if (line.toLowerCase().startsWith(target)) return line.slice(target.length).trim();
+  }
+  return undefined;
+}
+
+function summarizePart(part: HttpPart | null, includeHeaders: boolean): HttpPartSummary | null {
+  if (!part) return null;
+  const contentType = extractHeaderValue(part.headerText, 'content-type');
+  const preview = !part.binary && part.bodyText ? part.bodyText.slice(0, 160) : undefined;
+  return {
+    startLine: part.startLine,
+    bodyBytes: part.bodyBytes,
+    binary: part.binary,
+    complete: part.complete,
+    textTruncated: part.textTruncated,
+    ...(contentType ? { contentType } : {}),
+    ...(part.contentEncoding ? { contentEncoding: part.contentEncoding } : {}),
+    decoded: part.decoded,
+    ...(includeHeaders ? { headerText: part.headerText } : {}),
+    ...(preview ? { bodyPreview: preview } : {}),
+    ...(part.note ? { note: part.note } : {}),
+  };
+}
+
+function trimPartBody(part: HttpPart | null, maxBodyChars?: number): HttpPart | null {
+  if (!part || !maxBodyChars || maxBodyChars <= 0) return part;
+  if (part.bodyText.length <= maxBodyChars && (!part.bodyHex || part.bodyHex.length <= maxBodyChars * 2)) return part;
+  return {
+    ...part,
+    bodyText: part.bodyText.length > maxBodyChars ? part.bodyText.slice(0, maxBodyChars) : part.bodyText,
+    ...(part.bodyHex && part.bodyHex.length > maxBodyChars * 2 ? { bodyHex: part.bodyHex.slice(0, maxBodyChars * 2) } : {}),
+    textTruncated: true,
+  };
+}
+
+/** Agent-friendly filtered, paginated, and summary-by-default projection over assembled HTTP exchanges. */
+export function formatHttpExchangesView(assembly: HttpAssembly, opts: HttpExchangesViewOptions = {}) {
+  const total = assembly.exchanges.length;
+  const seqFilter = opts.seq !== undefined && Number.isFinite(Number(opts.seq)) ? Number(opts.seq) : null;
+  const hostNeedle = opts.host ? String(opts.host).trim().toLowerCase() : '';
+  const urlNeedle = opts.url ? String(opts.url).trim().toLowerCase() : '';
+  const methodNeedle = opts.method ? String(opts.method).trim().toUpperCase() : '';
+  const statusNeedle = opts.status ? String(opts.status).trim() : '';
+
+  const matched = assembly.exchanges.filter((ex) => {
+    if (seqFilter !== null && ex.seq !== seqFilter) return false;
+    if (methodNeedle) {
+      const m = (ex.request?.startLine ?? '').split(/\s+/)[0]?.toUpperCase() ?? '';
+      if (m !== methodNeedle) return false;
+    }
+    if (statusNeedle && !ex.status.startsWith(statusNeedle)) return false;
+    if (hostNeedle) {
+      const host = (extractHeaderValue(ex.request?.headerText ?? '', 'host') ?? extractHeaderValue(ex.request?.headerText ?? '', ':authority') ?? '').toLowerCase();
+      if (!host.includes(hostNeedle) && !ex.label.toLowerCase().includes(hostNeedle)) return false;
+    }
+    if (urlNeedle) {
+      const start = (ex.request?.startLine ?? '').toLowerCase();
+      if (!ex.label.toLowerCase().includes(urlNeedle) && !start.includes(urlNeedle)) return false;
+    }
+    return true;
+  });
+
+  const offset = Math.max(0, Math.floor(Number(opts.offset ?? 0) || 0));
+  const rawLimit = opts.limit === undefined ? 20 : Math.floor(Number(opts.limit) || 0);
+  const limit = Math.max(1, Math.min(100, rawLimit));
+  const page = matched.slice(offset, offset + limit);
+  const truncated = offset + page.length < matched.length;
+  // Default to compact summary unless caller explicitly asks for bodies, summary:false, or drills into a single seq.
+  const fullMode = opts.includeBodies === true || opts.summary === false || (seqFilter !== null && opts.summary !== true);
+  const includeHeaders = opts.includeHeaders === true;
+  const maxBodyChars = opts.maxBodyChars && Number(opts.maxBodyChars) > 0 ? Math.floor(Number(opts.maxBodyChars)) : undefined;
+
+  const exchanges = fullMode
+    ? page.map((ex) => ({
+        ...ex,
+        request: trimPartBody(ex.request, maxBodyChars),
+        response: trimPartBody(ex.response, maxBodyChars),
+      }))
+    : page.map((ex) => ({
+        id: ex.id,
+        seq: ex.seq,
+        sessionId: ex.sessionId,
+        conn: ex.conn,
+        label: ex.label,
+        status: ex.status,
+        ts: ex.ts,
+        tsNs: ex.tsNs,
+        captureIds: ex.captureIds,
+        request: summarizePart(ex.request, includeHeaders),
+        response: summarizePart(ex.response, includeHeaders),
+        ...(ex.note ? { note: ex.note } : {}),
+      }));
+
+  const hints: string[] = [];
+  if (!fullMode && exchanges.length > 0) hints.push('Summary mode omits full bodies/headers; pass seq:<N> or includeBodies:true to inspect full payloads.');
+  if (truncated) hints.push(`Showing ${page.length}/${matched.length} matched exchanges; pass offset:${offset + page.length} or filter by host/url/method/status.`);
+
+  return {
+    mode: fullMode ? 'full' : 'summary',
+    total,
+    matched: matched.length,
+    returned: exchanges.length,
+    offset,
+    ...(truncated ? { nextOffset: offset + page.length } : {}),
+    truncated,
+    exchanges,
+    noConn: assembly.noConn,
+    http2: assembly.http2,
+    http2Idle: assembly.http2Idle,
+    consumedIdsCount: assembly.consumedIds.length,
+    ...(fullMode ? { consumedIds: assembly.consumedIds } : {}),
+    caveat: assembly.caveat,
+    ...(hints.length ? { hint: hints.join(' ') } : {}),
+  };
+}

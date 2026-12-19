@@ -270,6 +270,11 @@ void adh_capture_push_text(const char *func, const char *text) {
     if (!func || !text) return;
     capture(func, (const unsigned char *)text, (int)strlen(text));
 }
+
+void adh_capture_push_blob(const char *func, const char *path, const unsigned char *data, int len) {
+    if (!func || !data || len <= 0) return;
+    capture_keyed(func, data, len, NULL, 0, NULL, 0, 0, path, NULL);
+}
 // Append hex without one snprintf per byte. TLS records are up to 16 KiB, so the old
 // per-byte snprintf loop dominated drain time and kept the producer-visible lock/window hot.
 static size_t emit_hex(char *out, size_t len, size_t cap, const unsigned char *data, int n) {

@@ -469,6 +469,35 @@ static void JNICALL adh_java_hook_native_report(JNIEnv *env, jclass, jint hook_i
     adh_capture_push_text("JAVA_HOOK", json.c_str());
 }
 
+static void JNICALL adh_java_hook_native_blob(JNIEnv *env, jclass, jint hook_id,
+                                              jstring blob_id, jbyteArray data, jint total_length) {
+    uint64_t epoch = 0, gen = 0;
+    if (!env || !blob_id || !data || !java_hook_snapshot((int)hook_id, &epoch, &gen)) return;
+    std::string id_s = jstring_to_utf(env, blob_id);
+    if (id_s.empty() || id_s.size() > 64) return;
+    jsize arr_len = env->GetArrayLength(data);
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return; }
+    if (arr_len <= 0) return;
+    constexpr jsize kMaxBlobBytes = 256 * 1024;
+    constexpr jsize kChunkBytes = 12288;
+    jsize capture_len = arr_len < kMaxBlobBytes ? arr_len : kMaxBlobBytes;
+    int orig_total = total_length >= capture_len ? (int)total_length : (int)capture_len;
+    int total_chunks = (int)((capture_len + kChunkBytes - 1) / kChunkBytes);
+    std::vector<unsigned char> chunk((size_t)kChunkBytes);
+    for (int idx = 0; idx < total_chunks; idx++) {
+        if (!java_hook_still_valid((int)hook_id, epoch, gen)) return;
+        jsize off = (jsize)idx * kChunkBytes;
+        jsize n = capture_len - off;
+        if (n > kChunkBytes) n = kChunkBytes;
+        env->GetByteArrayRegion(data, off, n, reinterpret_cast<jbyte *>(chunk.data()));
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return; }
+        char path[160];
+        snprintf(path, sizeof(path), "%s|%d|%d|%d|%d|%d",
+                 id_s.c_str(), idx, total_chunks, orig_total, (int)capture_len, (int)hook_id);
+        adh_capture_push_blob("JAVA_HOOK_BLOB", path, chunk.data(), (int)n);
+    }
+}
+
 static void JNICALL adh_java_crypto_native(JNIEnv *env, jclass, jint hook_id, jstring target,
                                            jstring algo, jstring op, jbyteArray key, jbyteArray iv,
                                            jbyteArray in, jbyteArray out) {
@@ -626,11 +655,16 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         }
     }
 
-    JNINativeMethod natives[5] = {
+    JNINativeMethod natives[6] = {
         {
             const_cast<char *>("nativeReport"),
             const_cast<char *>("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
             reinterpret_cast<void *>(adh_java_hook_native_report),
+        },
+        {
+            const_cast<char *>("nativeBlob"),
+            const_cast<char *>("(ILjava/lang/String;[BI)V"),
+            reinterpret_cast<void *>(adh_java_hook_native_blob),
         },
         {
             const_cast<char *>("nativeCrypto"),
@@ -642,7 +676,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         {const_cast<char*>("nativeControllerActive"),const_cast<char*>("(J)Z"),
          reinterpret_cast<void*>(+[](JNIEnv*,jclass,jlong epoch)->jboolean{return adh_controller_epoch_active((uint64_t)epoch)?JNI_TRUE:JNI_FALSE;})},
     };
-    if (env->RegisterNatives(bridge_class, natives, 5) != JNI_OK) {
+    if (env->RegisterNatives(bridge_class, natives, 6) != JNI_OK) {
         error = "failed to register AdhJavaHookBridge.nativeReport";
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         return nullptr;

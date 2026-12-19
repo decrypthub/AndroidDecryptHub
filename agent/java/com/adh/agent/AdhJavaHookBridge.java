@@ -8,8 +8,10 @@ import java.util.IdentityHashMap;
 import java.net.Socket;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -85,7 +87,23 @@ public final class AdhJavaHookBridge {
         CryptoInputCapture.clear();
     }
 
+    private static final AtomicLong BLOB_SEQ = new AtomicLong(0);
+    private static final int BLOB_THRESHOLD_BYTES = 1024;
+    private static final int BLOB_PREVIEW_BYTES = 256;
+    private static final int MAX_BLOB_BYTES = 256 * 1024;
+    private static final int MAX_BLOBS_PER_CALL = 4;
+
+    private static final class BlobRef {
+        final String id;
+        final byte[] data;
+        final int totalLength;
+        BlobRef(String id, byte[] data, int totalLength) {
+            this.id = id; this.data = data; this.totalLength = totalLength;
+        }
+    }
+
     private static native void nativeReport(int hookId, String target, String arg, String ret, String error, String stack);
+    private static native void nativeBlob(int hookId, String blobId, byte[] data, int totalLength);
     private static native boolean nativeControllerActive(long controllerEpoch);
     private static native void nativeCrypto(int hookId, String target, String algo, String op, byte[] key, byte[] iv, byte[] in, byte[] out);
 
@@ -113,9 +131,18 @@ public final class AdhJavaHookBridge {
         }
     }
 
-    private void report(long epoch, String arg, String ret, String error, String stack) {
+    private void report(long epoch, String arg, String ret, String error, String stack, List<BlobRef> blobs) {
         if (!observing(epoch)) return;
         if (silent) return;
+        if (blobs != null && !blobs.isEmpty()) {
+            for (int i = 0; i < blobs.size(); i++) {
+                if (!observing(epoch)) return;
+                BlobRef ref = blobs.get(i);
+                try { nativeBlob(hookId, ref.id, ref.data, ref.totalLength); }
+                catch (Throwable ignored) {}
+            }
+        }
+        if (!observing(epoch)) return;
         nativeReport(hookId, target, arg, ret, error, stack);
     }
 
@@ -189,6 +216,7 @@ public final class AdhJavaHookBridge {
         final long epoch;
         final boolean observe;
         String argText = "", stackText = "";
+        List<BlobRef> blobs = null;
         synchronized (this) {
             epoch = observationEpoch;
             observe = observing(epoch);
@@ -199,10 +227,12 @@ public final class AdhJavaHookBridge {
                 if (captureStack) {
                     try { stack = stackTrace(); } catch (Throwable t) { stack = "<stack capture failed>"; }
                 }
+                List<BlobRef> collector = silent ? null : new ArrayList<BlobRef>(2);
                 String arg;
-                try { arg = renderArgs(args, isStatic ? 0 : 1); } catch (Throwable t) { arg = "<toString failed>"; }
+                try { arg = renderArgs(args, isStatic ? 0 : 1, hookId, collector); } catch (Throwable t) { arg = "<toString failed>"; }
                 // toString/getEncoded can themselves call a controller on this same thread.
                 argText = arg; stackText = stack;
+                if (collector != null && !collector.isEmpty()) blobs = collector;
                 if (observing(epoch)) { lastStack = stackText; lastArg = argText; }
             }
         }
@@ -212,7 +242,7 @@ public final class AdhJavaHookBridge {
             while (!ready && System.nanoTime() < deadline) Thread.yield();
         }
         if (!ready || backup == null) {
-            observedError(epoch, argText, stackText, "hook backup not ready");
+            observedError(epoch, argText, stackText, "hook backup not ready", blobs);
             throw new IllegalStateException("hook backup not ready");
         }
         Object receiver = isStatic ? null : (args != null && args.length > 0 ? args[0] : null);
@@ -228,28 +258,28 @@ public final class AdhJavaHookBridge {
                     String rendered = rewritten == null ? "null" : String.valueOf(rewritten);
                     if (observing(epoch)) { params[argIndex] = rewritten; argText = "@trust".equals(argValue) ? "trust-all" : rendered; lastArg = argText; }
                 } catch (Throwable t) {
-                    observedError(epoch, argText, stackText, "argument rewrite failed: " + bounded(t)); throw t;
+                    observedError(epoch, argText, stackText, "argument rewrite failed: " + bounded(t), blobs); throw t;
                 }
             }
         }
         if (isConstructor) {
             try {
                 backup.invoke(receiver, params);
-                observedReturn(epoch, argText, stackText, receiver, params, receiver, false);
+                observedReturn(epoch, argText, stackText, receiver, params, receiver, false, blobs);
                 return receiver;
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
-                observedError(epoch, argText, stackText, cause); throw cause;
-            } catch (Throwable t) { observedError(epoch, argText, stackText, t); throw t; }
+                observedError(epoch, argText, stackText, cause, blobs); throw cause;
+            } catch (Throwable t) { observedError(epoch, argText, stackText, t, blobs); throw t; }
         }
         synchronized (this) {
             // TrustManagerFactory must run its original to retain its policy after revocation.
             if (observing(epoch) && skipOriginal && !"@trust".equals(overrideReturn)) {
                 try {
                     Object replaced = skippedReturn(params);
-                    observedReturn(epoch, argText, stackText, receiver, params, replaced, false);
+                    observedReturn(epoch, argText, stackText, receiver, params, replaced, false, blobs);
                     return replaced;
-                } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + bounded(t)); throw t; }
+                } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + bounded(t), blobs); throw t; }
             }
         }
         CryptoInputCapture.Call jcaCall=null;
@@ -266,32 +296,33 @@ public final class AdhJavaHookBridge {
                 } catch (Throwable ignored) { /* Retain the original trust policy on wrapper failure. */ }
             }
             if (jcaCall!=null) finishJca(epoch,jcaCall,receiver,params,result);
-            observedReturn(epoch, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode));
+            observedReturn(epoch, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode), blobs);
             return result;
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            observedError(epoch, argText, stackText, cause); throw cause;
-        } catch (Throwable t) { observedError(epoch, argText, stackText, t); throw t; }
+            observedError(epoch, argText, stackText, cause, blobs); throw cause;
+        } catch (Throwable t) { observedError(epoch, argText, stackText, t, blobs); throw t; }
         finally { try { CryptoInputCapture.close(jcaCall); } catch (Throwable ignored) {} }
     }
 
-    private synchronized void observedReturn(long epoch, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto) {
+    private synchronized void observedReturn(long epoch, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto, List<BlobRef> blobs) {
         try {
         if (!observing(epoch)) return;
-        String rendered = bounded(result);
+        List<BlobRef> collector = blobs != null ? blobs : (silent ? null : new ArrayList<BlobRef>(1));
+        String rendered = bounded(result, 0, new IdentityHashMap<Object[], Boolean>(), hookId, collector);
         if (!observing(epoch)) return;
         lastArg = arg; lastStack = stack; lastReturn = rendered; lastError = "";
-        report(epoch, arg, lastReturn, lastError, stack);
+        report(epoch, arg, lastReturn, lastError, stack, collector);
         if (crypto && cryptoMode != 0 && observing(epoch)) recordCrypto(epoch, receiver, params, result);
         } catch (Throwable ignored) { /* Observation must never replace the original return. */ }
     }
-    private synchronized void observedError(long epoch, String arg, String stack, Object error) {
+    private synchronized void observedError(long epoch, String arg, String stack, Object error, List<BlobRef> blobs) {
         try {
         if (!observing(epoch)) return;
         String rendered = bounded(error);
         if (!observing(epoch)) return;
         lastArg = arg; lastStack = stack; lastError = rendered;
-        report(epoch, arg, "", lastError, stack);
+        report(epoch, arg, "", lastError, stack, blobs);
         } catch (Throwable ignored) { /* Preserve the original exception and its identity. */ }
     }
 
@@ -383,10 +414,10 @@ public final class AdhJavaHookBridge {
     }
 
     private static String bounded(Object value) {
-        return bounded(value, 0, new IdentityHashMap<Object[], Boolean>());
+        return bounded(value, 0, new IdentityHashMap<Object[], Boolean>(), 0, null);
     }
 
-    private static String bounded(Object value, int depth, IdentityHashMap<Object[], Boolean> seen) {
+    private static String bounded(Object value, int depth, IdentityHashMap<Object[], Boolean> seen, int hookId, List<BlobRef> blobs) {
         try {
         if (depth >= 4) return "<max-depth>";
         if (value == null) return "null";
@@ -395,16 +426,28 @@ public final class AdhJavaHookBridge {
             return cap(String.valueOf(value));
         }
         // A protocol analysis is blocked by "byte[]@1234abc": the body/plaintext IS the answer,
-        // so render a bounded hex head plus the true length instead of an identity string.
+        // so render a bounded hex head plus the true length instead of an identity string. For
+        // buffers above BLOB_THRESHOLD_BYTES, also snapshot the raw bytes as an out-of-band blob
+        // artifact referenced by blob=<id> so large payloads are never lost to the text cap.
         if (value instanceof byte[]) {
             byte[] raw = (byte[]) value;
-            int n = Math.min(raw.length, MAX_ARG_BYTES);
-            StringBuilder sb = new StringBuilder(n * 2 + 16);
+            String blobId = null;
+            if (blobs != null && raw.length > BLOB_THRESHOLD_BYTES && blobs.size() < MAX_BLOBS_PER_CALL) {
+                blobId = "jb_" + hookId + "_" + BLOB_SEQ.incrementAndGet();
+                int snapLen = Math.min(raw.length, MAX_BLOB_BYTES);
+                byte[] copy = Arrays.copyOf(raw, snapLen);
+                blobs.add(new BlobRef(blobId, copy, raw.length));
+            }
+            int limit = (blobId != null && raw.length > MAX_ARG_BYTES) ? BLOB_PREVIEW_BYTES : MAX_ARG_BYTES;
+            int n = Math.min(raw.length, limit);
+            StringBuilder sb = new StringBuilder(n * 2 + 40);
             for (int i = 0; i < n; i++) {
                 int b = raw[i] & 0xff;
                 sb.append(HEX[b >>> 4]).append(HEX[b & 0x0f]);
             }
-            return sb.append(raw.length > n ? "...(" : "(").append(raw.length).append("B)").toString();
+            sb.append(raw.length > n ? "...(" : "(").append(raw.length).append("B");
+            if (blobId != null) sb.append(", blob=").append(blobId);
+            return sb.append(')').toString();
         }
         if (value instanceof char[]) return cap(new String((char[]) value));
         if (value instanceof int[]) return cap(Arrays.toString((int[]) value));
@@ -418,7 +461,7 @@ public final class AdhJavaHookBridge {
             Object[] array = (Object[]) value;
             if (seen.containsKey(array)) return "<cycle>";
             seen.put(array, Boolean.TRUE);
-            try { return cap(renderArray(array, depth, seen), MAX_ARG_CHARS); }
+            try { return cap(renderArray(array, depth, seen, hookId, blobs), MAX_ARG_CHARS); }
             finally { seen.remove(array); }
         }
         if (value instanceof java.net.URI || value instanceof java.net.URL) return cap(String.valueOf(value));
@@ -445,25 +488,25 @@ public final class AdhJavaHookBridge {
     }
 
     /** All call arguments, receiver excluded. One argument keeps the historical bare-value form. */
-    private static String renderArgs(Object[] args, int from) {
+    private static String renderArgs(Object[] args, int from, int hookId, List<BlobRef> blobs) {
         if (args == null || args.length <= from) return "";
         int count = args.length - from;
-        if (count == 1) return bounded(args[from]);
+        if (count == 1) return bounded(args[from], 0, new IdentityHashMap<Object[], Boolean>(), hookId, blobs);
         StringBuilder sb = new StringBuilder();
         for (int i = from; i < args.length; i++) {
             if (sb.length() > 0) sb.append(", ");
-            sb.append(i - from).append('=').append(bounded(args[i]));
+            sb.append(i - from).append('=').append(bounded(args[i], 0, new IdentityHashMap<Object[], Boolean>(), hookId, blobs));
             if (sb.length() >= MAX_ARG_CHARS) break;
         }
         return cap(sb.toString(), MAX_ARG_CHARS);
     }
 
-    private static String renderArray(Object[] values, int depth, IdentityHashMap<Object[], Boolean> seen) {
+    private static String renderArray(Object[] values, int depth, IdentityHashMap<Object[], Boolean> seen, int hookId, List<BlobRef> blobs) {
         StringBuilder sb = new StringBuilder("[");
         int n = Math.min(values.length, 8);
         for (int i = 0; i < n; i++) {
             if (i > 0) sb.append(", ");
-            try { sb.append(bounded(values[i], depth + 1, seen)); }
+            try { sb.append(bounded(values[i], depth + 1, seen, hookId, blobs)); }
             catch (Throwable ignored) { sb.append("<render-error>"); }
             if (sb.length() >= MAX_ARG_CHARS) break;
         }

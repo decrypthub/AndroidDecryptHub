@@ -33,3 +33,17 @@ test('large successful live receipt retains target and full response',()=>{
   const response={ok:true,slots:Array.from({length:228},(_,slot)=>({slot,detail:'x'.repeat(200)}))};
   assert.equal(checked({state:'succeeded',result:{target,response}},target),response);
 });
+test('unwraps nested error code/message instead of echoing DEVICE_OPERATION_FAILED tautology',()=>{
+  const inner={target,response:{ok:false,operation:{state:'failed',operationId:'rt-42',error:{code:'CONTROLLER_EXPIRED',message:'lease expired on target'}}}};
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-9',result:inner},target),(e:any)=>{
+    assert.equal(e.code,'CONTROLLER_EXPIRED');
+    assert.equal(e.message,'lease expired on target');
+    return true;
+  });
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-10',result:{target,response:{}}},target),(e:any)=>{
+    assert.equal(e.code,'DEVICE_OPERATION_FAILED');
+    assert.ok(!e.message.includes('DEVICE_OPERATION_FAILED'));
+    assert.ok(e.message.includes('dev-10'));
+    return true;
+  });
+});

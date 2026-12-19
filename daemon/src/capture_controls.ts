@@ -6,7 +6,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {atomicWriteJson} from './storage.ts';
 import {localEffect,OperationError} from './execution_context.ts';
 import {assertRequestedTarget,assertSessionScope,verifyAgentBinding,validDeviceSerial,validPackage,deviceRequestScope,captureDeviceKey} from './agent_scope.ts';
-import {claimRuntimeController,runtimeControllerView} from './runtime_gateway.ts';
+import {claimRuntimeController,recoverRuntimeController,runtimeControllerView} from './runtime_gateway.ts';
 import {DATA_DIR} from "./host_environment.ts";
 import {sessions} from "./session_store.ts";
 import {sendCmd} from "./runtime_commands.ts";
@@ -124,4 +124,4 @@ export class CaptureControls {
 }
 let controller:CaptureControls|undefined;
 export function getCaptureControls(){return controller??=new CaptureControls(join(DATA_DIR,'capture-controls'),{target:id=>sessions.get(id),observe:observeCaptureSession,command:sendCmd,verify:verifyAgentBinding,held:id=>getHookPlans().heldSessions().has(id),drain:drainSession,pause:pauseCaptureDrains,resume:resumeCaptureDrains,ensureDrain:id=>startCaptureLoop(id),clearMemo:clearCaptureEchoMemo});}
-export async function captureControlAction(a:any){const c=getCaptureControls();switch(a.action??'get'){case'get':return c.status(a);case'observe':return c.status(a,true);case'claim':{await claimRuntimeController(a.session);return c.status(a);}case'discover':return c.discover(a);case'save':return c.change(a,false);case'apply':return c.change(a,true);case'board':return c.changeBoard(a);default:return fail('INVALID_ACTION','未知的 Hook 管理动作');}}
+export async function captureControlAction(a:any){const c=getCaptureControls();const withSessionTarget=(input:any)=>{const s=input?.session?sessions.get(input.session):undefined;return s?{...input,package:input.package??s.package,deviceId:input.deviceId??s.route?.target?.deviceId,serial:input.serial??s.deviceBinding?.serial}:input;};switch(a.action??'get'){case'get':return c.status(withSessionTarget(a));case'observe':return c.status(withSessionTarget(a),true);case'claim':{await claimRuntimeController(a.session);return c.status(withSessionTarget(a));}case'recover':{const disposition=a.disposition==='cleanup'?'cleanup':'retain';const rec=await recoverRuntimeController(a.session,disposition);const target=withSessionTarget(a);const status=target.package&&(target.deviceId||target.serial)?await c.status(target):{ok:true,session:a.session};return {...status,ok:true,recovery:rec};}case'discover':return c.discover(withSessionTarget(a));case'save':return c.change(withSessionTarget(a),false);case'apply':return c.change(withSessionTarget(a),true);case'board':return c.changeBoard(a);default:return fail('INVALID_ACTION','未知的 Hook 管理动作');}}

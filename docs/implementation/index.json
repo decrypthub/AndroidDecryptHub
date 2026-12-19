@@ -171,12 +171,17 @@
           "symbol": "maintainRuntimeController"
         },
         {
+          "path": "daemon/src/runtime_gateway.ts",
+          "symbol": "recoverRuntimeController"
+        },
+        {
           "path": "device/core/src/main/java/com/adh/core/AgentControl.kt"
         }
       ],
       "tests": [
         "daemon/test/operation_scope.test.ts",
         "daemon/test/runtime_lease_gateway.test.ts",
+        "daemon/test/runtime_lease_recover.test.ts",
         "daemon/test/operations.test.ts",
         "device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt",
         "daemon/test/runtime_capture_authorization_native.test.ts",
@@ -264,12 +269,22 @@
         {
           "path": "daemon/src/maps_query.ts",
           "symbol": "queryMaps"
+        },
+        {
+          "path": "daemon/src/maps_query.ts",
+          "symbol": "summarizeMaps"
+        },
+        {
+          "path": "daemon/src/java_hook_blobs.ts",
+          "symbol": "ingestJavaHookBlobChunk"
         }
       ],
       "tests": [
         "daemon/test/dump_inventory.test.ts",
         "daemon/test/maps_query.test.ts",
-        "daemon/test/maps_view.test.ts"
+        "daemon/test/maps_view.test.ts",
+        "daemon/test/agent_friendly_views.test.ts",
+        "daemon/test/java_hook_blob.test.ts"
       ],
       "testMeaning": "Inventory, projection and feedback tests; not universal unpack success."
     },

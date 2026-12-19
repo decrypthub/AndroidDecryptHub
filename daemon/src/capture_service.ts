@@ -15,6 +15,7 @@ import {RuntimeEventReceiver} from "./runtime_event_receiver.ts";
 import {getDevices} from "./device_host.ts";
 import {forgetRuntimeController} from './runtime_gateway.ts';
 import {callDeviceDataCapability} from "./device_data.ts";
+import {ingestJavaHookBlobChunk} from "./java_hook_blobs.ts";
 // ---- capture ops ---------------------------------------------------------
 // The one-shot probe endpoints install-and-restore their OWN hooks on the same GOT slot
 // the continuous capture uses. Suspend continuous capture around them (pause the drain +
@@ -220,7 +221,7 @@ export interface CaptureToggle {
   drained?: number; drainedOk?: boolean; dropped?: number;
   drainLoop?: 'armed' | 'started' | 'none';
   /** Set when arm was refused because one-click unpack is in progress or just finished. */
-  captureSuppressed?: boolean; captureProtected?: boolean; error?: string;
+  captureSuppressed?: boolean; captureProtected?: boolean; code?: string; error?: string; hint?: string;
   reply: any;
 }
 
@@ -341,13 +342,37 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
   const reply = await sendCmd(sid, 'capture_start', armedMods, 15_000);
   recordCaptureHooks(sid, reply);
   const verdict = captureInstallVerdict(reply);
+  let code: string | undefined;
+  let error: string | undefined;
+  let hint: string | undefined;
+  if (!verdict.ok) {
+    if (reply?.ok === false && reply?.error) {
+      code = typeof reply.code === 'string' ? reply.code : 'CAPTURE_START_REJECTED';
+      error = String(reply.error);
+    } else if (verdict.installed === 0) {
+      code = 'NO_HOOKS_INSTALLED';
+      const missing = verdict.notInstalled.slice(0, 8).join(', ');
+      error = verdict.attempted > 0
+        ? `0/${verdict.attempted} capture hooks installed (${missing || 'none matched'})`
+        : '0 capture hooks installed (no requested hook families were active or matched loaded modules)';
+      hint = 'Target may use a private/statically-linked TLS stack or no matching symbols in the selected module; inspect loaded modules via maps_query / native_symbols or hook the Java layer via java_hook.';
+    } else {
+      code = 'PARTIAL_HOOK_INSTALL';
+      const missing = verdict.notInstalled.slice(0, 8).join(', ');
+      error = `only ${verdict.installed}/${verdict.attempted} capture hooks installed; missing: ${missing}`;
+      hint = 'Specify an explicit cryptoModule/fileModule/sysModule or inspect active methods via capture_controls(action="get").';
+    }
+  }
   return {
-    ok: verdict.ok, on: true, session: sid,
+    ok: verdict.ok, on: verdict.ok, session: sid,
     installed: verdict.installed, attempted: verdict.attempted, notInstalled: verdict.notInstalled,
     partial: verdict.partial,
     complete: verdict.complete,
     drainLoop: captureTimers.has(sid) ? 'armed' : 'started',
     rearmed: true, drainedBeforeRearm: Number(drained.response?.count ?? 0) || 0,
+    ...(code ? { code } : {}),
+    ...(error ? { error } : {}),
+    ...(hint ? { hint } : {}),
     reply,
   };
 }
@@ -468,6 +493,10 @@ export function projectCaptureRecords(sid: string, r: any, now: number,projectOn
   }
   for (const [k, t] of recentJavaIn) if (now - t > 2000) recentJavaIn.delete(k);
   for (const c of (r.captures ?? [])) {
+    if (c.func === 'JAVA_HOOK_BLOB') {
+      ingestJavaHookBlobChunk(sid, pkg, String(c.path ?? ''), String(c.hex ?? ''));
+      continue;
+    }
     if (!projectOnly&&c.hex && recentJavaIn.has(`${sid}:${c.hex}`)) continue;
     const { algo, op } = classify(c.func);
     const category = categoryOf(c.func);

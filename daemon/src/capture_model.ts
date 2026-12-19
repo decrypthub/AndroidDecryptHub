@@ -146,7 +146,7 @@ export function previewForCapture(func: string, hex: string): string {
 // stamps func: EVP_*/HMAC_* (crypto), SSL_read/write (net), open*/read/write/close (file),
 // ptrace/access/faccessat/sysprop/propread (system) — see cmd_capture_start.
 export function categoryOf(func: string): CapCategory {
-  if (func === 'JAVA_HOOK' || func === 'NATIVE_HOOK' || func === 'NATIVE_HOOK_MEM' || func === 'JNI_NATIVE' || func === 'JNI_ONLOAD' || func === 'JNI_ENV') return 'system';
+  if (func === 'JAVA_HOOK' || func === 'JAVA_HOOK_BLOB' || func === 'NATIVE_HOOK' || func === 'NATIVE_HOOK_MEM' || func === 'JNI_NATIVE' || func === 'JNI_ONLOAD' || func === 'JNI_ENV') return 'system';
   // A library mapped at runtime belongs with the system/hook observations: it is context for the
   // other records (what appeared, and when), not a payload of its own.
   if (func === 'MODULE_LOAD') return 'system';
@@ -158,6 +158,7 @@ export function categoryOf(func: string): CapCategory {
 
 export function classify(func: string): { algo: string; op: string } {
   if (func === 'JAVA_HOOK') return { algo: 'Java Hook', op: '方法调用' };
+  if (func === 'JAVA_HOOK_BLOB') return { algo: 'Java Hook', op: '二进制块' };
   if (func === 'NATIVE_HOOK') return { algo: 'Native Hook', op: '函数调用' };
   if (func === 'NATIVE_HOOK_MEM') return { algo: '函数参数', op: '入口内容' };
   if (func === 'JNI_NATIVE') return { algo: 'JNI Hook', op: 'RegisterNatives' };

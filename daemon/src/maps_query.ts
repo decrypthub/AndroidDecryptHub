@@ -29,6 +29,8 @@ export interface MapsQuery {
   maxSize?: number;
   /** 0 or omitted = no limit; the reply always reports matched/truncated. */
   limit?: number;
+  /** Zero-based start index into matched rows for pagination. */
+  offset?: number;
   /** Resolve this address: returns the containing region + module-relative offset. */
   addr?: string;
 }
@@ -56,8 +58,34 @@ export interface MapsResult {
   total: number;
   matched: number;
   returned: number;
+  offset?: number;
+  nextOffset?: number;
   truncated: boolean;
   regions: MapsRow[];
+  resolved?: MapsResolved;
+}
+
+export interface MapsModuleSummary {
+  path: string;
+  base: string;
+  end: string;
+  totalSize: number;
+  regionCount: number;
+  perms: string[];
+  exec: boolean;
+}
+
+export interface MapsSummaryResult {
+  ok: true;
+  mode: 'summary';
+  totalRegions: number;
+  matchedRegions: number;
+  totalModules: number;
+  returned: number;
+  offset: number;
+  nextOffset?: number;
+  truncated: boolean;
+  modules: MapsModuleSummary[];
   resolved?: MapsResolved;
 }
 
@@ -131,14 +159,18 @@ export function queryMaps(raw: RawRegion[], q: MapsQuery = {}): MapsResult {
     if (q.maxSize !== undefined && row.size > Number(q.maxSize)) return false;
     return true;
   });
-  const limit = Number(q.limit) > 0 ? Math.min(Number(q.limit), 500) : matches.length;
-  const returned = matches.slice(0, limit);
+  const offset = Math.max(0, Math.floor(Number(q.offset ?? 0) || 0));
+  const limit = Number(q.limit) > 0 ? Math.min(Math.floor(Number(q.limit)), 500) : Math.max(0, matches.length - offset);
+  const returned = matches.slice(offset, offset + limit);
+  const truncated = offset + returned.length < matches.length;
   const result: MapsResult = {
     ok: true,
     total,
     matched: matches.length,
     returned: returned.length,
-    truncated: matches.length > returned.length,
+    ...(offset > 0 ? { offset } : {}),
+    ...(truncated ? { nextOffset: offset + returned.length } : {}),
+    truncated,
     regions: returned,
   };
   if (q.addr) {
@@ -146,4 +178,62 @@ export function queryMaps(raw: RawRegion[], q: MapsQuery = {}): MapsResult {
     if (resolved) result.resolved = resolved;
   }
   return result;
+}
+
+/** Group matching maps regions by backing path (or "[anonymous]") for compact Agent inspection. */
+export function summarizeMaps(raw: RawRegion[], q: MapsQuery = {}): MapsSummaryResult {
+  const all = queryMaps(raw, { ...q, limit: undefined, offset: 0 });
+  const groups = new Map<string, {
+    path: string;
+    base: bigint;
+    end: bigint;
+    totalSize: number;
+    regionCount: number;
+    perms: Set<string>;
+    exec: boolean;
+  }>();
+  for (const row of all.regions) {
+    const key = row.path || '[anonymous]';
+    const start = toBig(row.start)!;
+    const end = toBig(row.end)!;
+    let g = groups.get(key);
+    if (!g) {
+      g = { path: key, base: start, end, totalSize: 0, regionCount: 0, perms: new Set(), exec: false };
+      groups.set(key, g);
+    }
+    if (start < g.base) g.base = start;
+    if (end > g.end) g.end = end;
+    g.totalSize += row.size;
+    g.regionCount++;
+    if (row.perms) g.perms.add(row.perms);
+    if (row.perms.includes('x')) g.exec = true;
+  }
+  const modules: MapsModuleSummary[] = [...groups.values()]
+    .sort((a, b) => (a.base < b.base ? -1 : a.base > b.base ? 1 : 0))
+    .map((g) => ({
+      path: g.path,
+      base: hex(g.base),
+      end: hex(g.end),
+      totalSize: g.totalSize,
+      regionCount: g.regionCount,
+      perms: [...g.perms],
+      exec: g.exec,
+    }));
+  const offset = Math.max(0, Math.floor(Number(q.offset ?? 0) || 0));
+  const limit = Number(q.limit) > 0 ? Math.min(Math.floor(Number(q.limit)), 500) : 100;
+  const page = modules.slice(offset, offset + limit);
+  const truncated = offset + page.length < modules.length;
+  return {
+    ok: true,
+    mode: 'summary',
+    totalRegions: all.total,
+    matchedRegions: all.matched,
+    totalModules: modules.length,
+    returned: page.length,
+    offset,
+    ...(truncated ? { nextOffset: offset + page.length } : {}),
+    truncated,
+    modules: page,
+    ...(all.resolved ? { resolved: all.resolved } : {}),
+  };
 }

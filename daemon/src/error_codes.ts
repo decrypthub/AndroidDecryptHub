@@ -18,6 +18,8 @@ export type ErrorCode =
   | 'UNSUPPORTED_OP'
   | 'TARGET_CRASHED'
   | 'CAPTURE_LOSS'
+  | 'NO_HOOKS_INSTALLED'
+  | 'CONTROLLER_EXPIRED'
   | 'HELPER_MISSING'
   | 'DEVICE_UNAVAILABLE'
   | 'UNKNOWN';
@@ -29,6 +31,8 @@ interface Rule { code: ErrorCode; re: RegExp }
 // failure mode this module exists to prevent. BAD_ARG is last so it cannot shadow the others.
 const RULES: Rule[] = [
   { code: 'CAPTURE_LOSS', re: /dropped|evicted|complete:\s*false|ring .*full|storeLoss|incomplete/i },
+  { code: 'NO_HOOKS_INSTALLED', re: /0\/\d+ capture hooks installed|0 capture hooks installed|no hooks installed/i },
+  { code: 'CONTROLLER_EXPIRED', re: /CONTROLLER_EXPIRED|controller lease expired|expired controller/i },
   { code: 'HELPER_MISSING', re: /build_root_watch|helper|not built|prepare failed|missing helper/i },
   { code: 'UNSUPPORTED_OP', re: /unsupported|unknown (op|operation)|not available|old agent|does not support|not implemented|no such op/i },
   { code: 'NO_SESSION', re: /no session|no online agent|session .*not found|session required|需要.*session|没有在线/i },
@@ -67,6 +71,12 @@ export function errorHint(code: string, message = ''): string | undefined {
       return 'Capture ring dropped records; treat observed counts as partial and never conclude absence of traffic/calls.';
     case 'UNKNOWN_EXECUTION':
       return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
+    case 'CONTROLLER_EXPIRED':
+      return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh run capture_controls --arguments \'{"action":"recover","package":"...","session":"..."}\'` to observe state and recover cleanly without killing the target process.';
+    case 'NO_HOOKS_INSTALLED':
+      return '0 native capture hooks matched loaded modules (target may use private/static TLS). Inspect modules with maps_query/native_symbols or hook the Java layer via java_hook.';
+    case 'DEVICE_OPERATION_FAILED':
+      return 'Check runtime_diagnostics(session=...) or operations(action="get", id=...) for the underlying device/agent rejection details.';
     default:
       if (/only adb and explicit LAN/i.test(message)) {
         return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port).';
