@@ -9,7 +9,7 @@ on:
       cli_version:
         description: 'adh-cli version to bundle (PyPI android-decrypt-hub)'
         required: false
-        default: '0.4.0'
+        default: '0.5.0'
 
 permissions:
   contents: write
@@ -68,7 +68,7 @@ jobs:
       - name: Build onedir adh CLI from PyPI
         shell: bash
         env:
-          CLI_VER: ${{ github.event.inputs.cli_version || '0.4.0' }}
+          CLI_VER: ${{ github.event.inputs.cli_version || '0.5.0' }}
         run: |
           python -m pip install --upgrade pip pyinstaller "android-decrypt-hub==${CLI_VER}"
           mkdir -p _cli_build
@@ -81,7 +81,7 @@ jobs:
       - name: Locate runtime licenses and build Host package
         shell: bash
         env:
-          CLI_VER: ${{ github.event.inputs.cli_version || '0.4.0' }}
+          CLI_VER: ${{ github.event.inputs.cli_version || '0.5.0' }}
         run: |
           PY_LIC="$(python -c 'import pathlib, sys; p = pathlib.Path(sys.base_prefix)/"LICENSE.txt"; print(p if p.exists() else "")')"
           if [ -z "$PY_LIC" ]; then
