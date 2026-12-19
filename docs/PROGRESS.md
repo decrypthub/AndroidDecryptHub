@@ -1,5 +1,15 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-19 — Grok 实战清单 9 项修复（长 String 产物、JAVA_HOOK hookId 过滤、partial 吞错、批量挂载与对象 toString）
+
+- **`JAVA_HOOK` 长 `String` 完整产物 + 有界 `toString()`**：`AdhJavaHookBridge.java`（重生成嵌入 DEX/头）对超 512 字符的 `String` / `CharSequence` / `org.json.*` 参数与返回值自动快照 UTF-8 写入 `JAVA_HOOK_BLOB`（上限 256 KiB）并在文本中注明原字符数、字节数与 `blob=jb_<hookId>_<seq>`；对覆写了 `toString()` 的业务对象（如 Kotlin data/sealed class）在重入守卫、框架类跳过表与异常隔离下安全输出 `<ClassName>: <toString>`（超长同样自动落盘为 blob）。
+- **`live_captures` `hookId` 过滤 & 状态清晰化**：`capture_model.ts` 与 `capture_store.ts` 补齐 `JAVA_HOOK` 的 `hookId` 提取与历史回退解析，`live_captures(hookId=N)` 同时支持 Java/Native Hook；返回新增 `legacyTimerOn`、`runtimeOnline` 与 `hookStateNote` 消除 `on: false` 误解。
+- **修复 `runtimeState=partial` 吞错并输出候选签名 / ClassLoader**：`runtime_gateway.ts` 的 `checkedResponse()` 在 `operation.state === 'partial' | 'failed-before-dispatch'` 时同样解包 `operation.response.error` 并归类 `CLASS_NOT_FOUND` / `METHOD_NOT_FOUND` / `AMBIGUOUS_METHOD`；`java_lsplant.cpp` 方法不匹配时直接附带最多 12 个候选重载签名，`java_enum.cpp` / `java_lsplant.cpp` 类找不到时附带实际 `ClassLoader` 与完整异常；`error_codes.ts` 同步新增分类与提示。
+- **效率与易用性**：`java_hook` 新增 `action="batch"`（单次 `_operation` 挂载 1..16 个目标、逐项回执不中断其余目标）；`capture_controls` `save`/`apply` 新增 `patch` 增量合并（`mergeCaptureConfigPatch`）并在仅传 `session` 时自动推断设备与包名；`capture_start` 文档显式标注 `device-runtime` 首选 `capture_controls`。
+- **验证（离线 + 专用机 `aa165071` `ai.x.grok` 实测，未发新 Release）**：
+  - 离线：`libadh_agent.so`（`1,340,528 B`）编译通过；`daemon` 全量 **1,036 passed / 0 failed / 0 skipped**；`tsc --noEmit` 0 错误；`verify_pick.mjs --run` 3/3、文档索引与 `generate_mcp_docs --check` 全部通过。
+  - 真机 `aa165071`（`ai.x.grok`）：实测 `java_enum(NoSuchClass)` 返回 `CLASS_NOT_FOUND + PathClassLoader + ClassNotFoundException`；`java_hook` 错签名 `ai.x.grok.chat.websocket.a.o(..., kotlin.coroutines.Continuation)` 返回 `METHOD_NOT_FOUND` 并直接列出 `available overloads: o(java.lang.String,java.lang.String,mq0.c)`，且后续 `batch` / `unhook` 正常无运行态污染；3,188 B JSON `String` 参数与 3,214 B 返回值均经 `JAVA_HOOK_BLOB` 完整落盘并在 `capture_detail(includeBlobs=true, blobFormat="utf8")` 逐字节还原，`live_captures(hookId=2)` 精准命中。
+
 ## 2026-12-19 — ADH v3.2.0 与 adh-cli 0.5.0 正式发布（Manager UI 重构 & Agent 实战六大修复）
 
 - **版本统一升至 `v3.2.0 / versionCode 42`**（`module.prop` / `update.json` / `manager` / `daemon` / `AGENT_VER` / `daemon/package*.json` / `.github/workflows/release.yml` 配套 `adh-cli 0.5.0`），新增 [RELEASE_3.2.0.md](RELEASE_3.2.0.md)。

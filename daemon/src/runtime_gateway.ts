@@ -54,14 +54,15 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
   if(result?.state==='failed'){
     const operation=wrapped?.response?.operation,business=operation?.response;
     if(wrapped?.target&&!targetEqual(wrapped.target,expected))throw new DeviceError('TARGET_CHANGED','failed Runtime receipt belongs to another process generation',result?.mayHaveExecuted===true);
-    const original=operation?.state==='failed'&&business?.ok===false?business.error:operation?.error!==undefined?operation.error:wrapped?.response?.ok===false?wrapped.response.error:wrapped?.error!==undefined?wrapped.error:undefined;
+    const original=(operation?.state==='failed'||operation?.state==='partial'||operation?.state==='failed-before-dispatch')&&business?.ok===false?business.error:operation?.error!==undefined?operation.error:wrapped?.response?.ok===false?wrapped.response.error:wrapped?.error!==undefined?wrapped.error:undefined;
     const extractMsg=(v)=>typeof v==='string'&&v.trim()?v.trim():typeof v?.message==='string'&&v.message.trim()?v.message.trim():undefined;
     const extractCode=(v)=>typeof v?.code==='string'&&v.code.trim()?v.code.trim():typeof v==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(v)?v:undefined;
+    const inferBusinessCode=(msg)=>{if(!msg)return undefined;if(/target class not (?:found|initialized)|ClassNotFoundException/i.test(msg))return 'CLASS_NOT_FOUND';if(/target (?:method|constructor) not found/i.test(msg))return 'METHOD_NOT_FOUND';if(/ambiguous target|multiple overloads/i.test(msg))return 'AMBIGUOUS_METHOD';return undefined;};
     const originalMessage=extractMsg(original);
-    const originalCode=extractCode(original);
+    const originalCode=extractCode(original)??inferBusinessCode(originalMessage);
     const topCode=typeof result.code==='string'&&result.code.trim()?result.code.trim():typeof result.error?.code==='string'&&result.error.code.trim()?result.error.code.trim():undefined;
     const topMessage=extractMsg(result.error)??extractMsg(result.message);
-    const generic=(c)=>!c||c==='DEVICE_OPERATION_FAILED';
+    const generic=(c)=>!c||c==='DEVICE_OPERATION_FAILED'||c==='AGENT_REJECTED';
     const code=String((!generic(topCode)?topCode:originalCode)??topCode??originalCode??(originalMessage!==undefined?'AGENT_REJECTED':'DEVICE_OPERATION_FAILED'));
     const fallbackDetail=[operation?.state?`runtimeState=${operation.state}`:'',result.operationId?`deviceOp=${result.operationId}`:'',operation?.operationId?`runtimeOp=${operation.operationId}`:''].filter(Boolean).join(', ');
     const message=String(originalMessage??(topMessage&&topMessage!==code?topMessage:undefined)??(fallbackDetail?`device runtime operation failed without detail (${fallbackDetail})`:'device runtime operation failed without underlying reason'));

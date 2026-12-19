@@ -47,3 +47,17 @@ test('unwraps nested error code/message instead of echoing DEVICE_OPERATION_FAIL
     return true;
   });
 });
+test('unwraps partial runtimeState business errors for java_hook and java_enum with structured codes',()=>{
+  const methodMiss={target,response:{ok:false,operation:{state:'partial',operationId:'rt-43',response:{ok:false,error:'target method not found: ai.x.grok.chat.websocket.a.o(java.lang.String,kotlin.coroutines.Continuation); available overloads: o(java.lang.String,mq0.c)'}}}};
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-11',result:methodMiss},target),(e:any)=>{
+    assert.equal(e.code,'METHOD_NOT_FOUND');
+    assert.match(e.message,/available overloads: o\(java\.lang\.String,mq0\.c\)/);
+    return true;
+  });
+  const classMiss={target,response:{ok:false,operation:{state:'partial',operationId:'rt-44',response:{ok:false,error:'target class not found: ai.x.grok.NoSuch (classLoader=dalvik.system.PathClassLoader): java.lang.ClassNotFoundException: ai.x.grok.NoSuch'}}}};
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-12',result:classMiss},target),(e:any)=>{
+    assert.equal(e.code,'CLASS_NOT_FOUND');
+    assert.match(e.message,/PathClassLoader/);
+    return true;
+  });
+});

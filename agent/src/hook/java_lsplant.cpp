@@ -761,7 +761,17 @@ static jclass load_app_class(JNIEnv *env, const std::string &class_name, std::st
     if (name) env->DeleteLocalRef(name);
     if (!target_class) {
         std::string detail = pending_exception_text(env);
+        std::string loader_cls;
+        jclass obj_cls = env->GetObjectClass(loader);
+        jmethodID get_name = (obj_cls && class_class) ? env->GetMethodID(class_class, "getName", "()Ljava/lang/String;") : nullptr;
+        if (obj_cls && get_name) {
+            jstring ln = (jstring)env->CallObjectMethod(obj_cls, get_name);
+            loader_cls = jstring_to_utf(env, ln);
+            if (ln) env->DeleteLocalRef(ln);
+        }
+        if (obj_cls) env->DeleteLocalRef(obj_cls);
         error = "target class not initialized: " + dot_name;
+        if (!loader_cls.empty()) error += " (classLoader=" + loader_cls + ")";
         if (!detail.empty()) error += ": " + detail;
         return nullptr;
     }
@@ -886,8 +896,63 @@ static jobject find_target_method(JNIEnv *env, jclass target_class, const std::s
     }
 
     if (!found) {
+        std::string candidates;
+        std::string other_names;
+        int cand_count = 0, name_count = 0;
+        jclass ccur = (jclass)env->NewLocalRef(target_class);
+        for (int depth = 0; ccur && depth < (want_ctor ? 1 : 5) && cand_count < 12; depth++) {
+            jobjectArray members = (jobjectArray)env->CallObjectMethod(ccur, want_ctor ? get_declared_ctors : get_declared_methods);
+            if (members) {
+                jsize count = env->GetArrayLength(members);
+                for (jsize i = 0; i < count; i++) {
+                    jobject m = env->GetObjectArrayElement(members, i);
+                    if (!m) continue;
+                    std::string mname = want_ctor ? "<init>" : "";
+                    if (!want_ctor) {
+                        jstring jn = (jstring)env->CallObjectMethod(m, method_get_name);
+                        mname = jstring_to_utf(env, jn);
+                        if (jn) env->DeleteLocalRef(jn);
+                    }
+                    if (want_ctor || mname == method_name) {
+                        if (cand_count < 12) {
+                            jobjectArray ptypes = (jobjectArray)env->CallObjectMethod(m, want_ctor ? ctor_get_params : method_get_params);
+                            jsize pcnt = ptypes ? env->GetArrayLength(ptypes) : 0;
+                            std::string sig = mname + "(";
+                            for (jsize j = 0; j < pcnt; j++) {
+                                jclass pc = (jclass)env->GetObjectArrayElement(ptypes, j);
+                                jstring pn = pc ? (jstring)env->CallObjectMethod(pc, get_name) : nullptr;
+                                if (j > 0) sig += ",";
+                                sig += jstring_to_utf(env, pn);
+                                if (pn) env->DeleteLocalRef(pn);
+                                if (pc) env->DeleteLocalRef(pc);
+                            }
+                            if (ptypes) env->DeleteLocalRef(ptypes);
+                            sig += ")";
+                            if (cand_count > 0) candidates += "; ";
+                            candidates += sig;
+                            cand_count++;
+                        }
+                    } else if (depth == 0 && name_count < 12 && !mname.empty()) {
+                        if (name_count > 0) other_names += ", ";
+                        other_names += mname;
+                        name_count++;
+                    }
+                    env->DeleteLocalRef(m);
+                }
+                env->DeleteLocalRef(members);
+            } else if (adh_jni_exception_check(env)) {
+                adh_jni_exception_clear(env);
+            }
+            jclass parent = want_ctor ? nullptr : (jclass)env->CallObjectMethod(ccur, get_super);
+            if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+            env->DeleteLocalRef(ccur);
+            ccur = parent;
+        }
+        if (ccur) env->DeleteLocalRef(ccur);
         error = std::string(want_ctor ? "target constructor not found: " : "target method not found: ") +
                 class_name + "." + method_name + "(" + params + ")";
+        if (!candidates.empty()) error += "; available overloads: " + candidates;
+        else if (!other_names.empty()) error += "; declared methods on class: " + other_names;
         return nullptr;
     }
     if (matches > 1) {

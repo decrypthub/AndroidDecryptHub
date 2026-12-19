@@ -8,6 +8,7 @@ import java.util.IdentityHashMap;
 import java.net.Socket;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -92,6 +93,7 @@ public final class AdhJavaHookBridge {
     private static final int BLOB_PREVIEW_BYTES = 256;
     private static final int MAX_BLOB_BYTES = 256 * 1024;
     private static final int MAX_BLOBS_PER_CALL = 4;
+    private static final ThreadLocal<Integer> TOSTRING_DEPTH = new ThreadLocal<Integer>();
 
     private static final class BlobRef {
         final String id;
@@ -413,6 +415,47 @@ public final class AdhJavaHookBridge {
         return sb.length() <= MAX_STACK_CHARS ? sb.toString() : sb.substring(0, MAX_STACK_CHARS) + "...";
     }
 
+    private static String renderText(String text, int hookId, List<BlobRef> blobs) {
+        if (text == null) return "null";
+        if (text.length() <= MAX_VALUE_CHARS) return text;
+        String blobId = null;
+        int utf8Len = -1;
+        if (blobs != null && blobs.size() < MAX_BLOBS_PER_CALL) {
+            try {
+                byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+                utf8Len = utf8.length;
+                blobId = "jb_" + hookId + "_" + BLOB_SEQ.incrementAndGet();
+                byte[] copy = utf8.length <= MAX_BLOB_BYTES ? utf8 : Arrays.copyOf(utf8, MAX_BLOB_BYTES);
+                blobs.add(new BlobRef(blobId, copy, utf8.length));
+            } catch (Throwable ignored) {
+                blobId = null;
+            }
+        }
+        StringBuilder sb = new StringBuilder(MAX_VALUE_CHARS + 64);
+        sb.append(text, 0, MAX_VALUE_CHARS).append("...(").append(text.length()).append(" chars");
+        if (blobId != null) {
+            sb.append(", ").append(utf8Len).append("B, blob=").append(blobId);
+        }
+        return sb.append(')').toString();
+    }
+
+    private static boolean shouldInvokeCustomToString(Object value, String name) {
+        if (name.startsWith("android.content.") || name.startsWith("android.view.") ||
+            name.startsWith("android.graphics.") || name.startsWith("android.app.") ||
+            name.startsWith("android.os.Handler") || name.startsWith("android.os.Looper") ||
+            name.startsWith("java.io.") || name.startsWith("java.nio.channels.") ||
+            name.startsWith("java.lang.ClassLoader") || name.startsWith("java.lang.Thread") ||
+            name.startsWith("dalvik.system.")) {
+            return false;
+        }
+        try {
+            Method m = value.getClass().getMethod("toString");
+            return m.getDeclaringClass() != Object.class;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static String bounded(Object value) {
         return bounded(value, 0, new IdentityHashMap<Object[], Boolean>(), 0, null);
     }
@@ -421,7 +464,7 @@ public final class AdhJavaHookBridge {
         try {
         if (depth >= 4) return "<max-depth>";
         if (value == null) return "null";
-        if (value instanceof String) return cap((String) value);
+        if (value instanceof String) return renderText((String) value, hookId, blobs);
         if (value instanceof Number || value instanceof Boolean || value instanceof Character) {
             return cap(String.valueOf(value));
         }
@@ -449,7 +492,7 @@ public final class AdhJavaHookBridge {
             if (blobId != null) sb.append(", blob=").append(blobId);
             return sb.append(')').toString();
         }
-        if (value instanceof char[]) return cap(new String((char[]) value));
+        if (value instanceof char[]) return renderText(new String((char[]) value), hookId, blobs);
         if (value instanceof int[]) return cap(Arrays.toString((int[]) value));
         if (value instanceof long[]) return cap(Arrays.toString((long[]) value));
         if (value instanceof short[]) return cap(Arrays.toString((short[]) value));
@@ -464,23 +507,44 @@ public final class AdhJavaHookBridge {
             try { return cap(renderArray(array, depth, seen, hookId, blobs), MAX_ARG_CHARS); }
             finally { seen.remove(array); }
         }
-        if (value instanceof java.net.URI || value instanceof java.net.URL) return cap(String.valueOf(value));
-        if (value instanceof CharSequence) return cap(String.valueOf(value));
+        if (value instanceof java.net.URI || value instanceof java.net.URL) return renderText(String.valueOf(value), hookId, blobs);
+        if (value instanceof CharSequence) return renderText(String.valueOf(value), hookId, blobs);
         if (value instanceof java.util.Map || value instanceof java.util.Collection) {
             try {
-                return cap(String.valueOf(value));
+                return renderText(String.valueOf(value), hookId, blobs);
             } catch (Throwable ignored) {
                 return value.getClass().getName();
             }
         }
-        if (value instanceof Throwable) return cap(String.valueOf(value));
+        if (value instanceof Throwable) return renderText(String.valueOf(value), hookId, blobs);
         // org.json objects are the shape most request payloads take; their toString is the payload.
         String name = value.getClass().getName();
         if (name.startsWith("org.json.")) {
             try {
-                return cap(String.valueOf(value));
+                return renderText(String.valueOf(value), hookId, blobs);
             } catch (Throwable ignored) {
                 return name;
+            }
+        }
+        // Kotlin data classes / sealed events / Protobuf messages / OkHttp requests override toString().
+        // Invoke safely with a re-entrancy guard and length/blob bounding so polymorphic dispatchers
+        // (e.g. fj.t5) reveal both their concrete runtime class and field payload instead of only @hash.
+        if (shouldInvokeCustomToString(value, name)) {
+            Integer curDepth = TOSTRING_DEPTH.get();
+            int d = curDepth == null ? 0 : curDepth.intValue();
+            if (d < 2) {
+                TOSTRING_DEPTH.set(Integer.valueOf(d + 1));
+                try {
+                    String rendered = String.valueOf(value);
+                    if (rendered != null && !rendered.isEmpty()) {
+                        return name + ": " + renderText(rendered, hookId, blobs);
+                    }
+                } catch (Throwable ignored) {
+                    // Fall back to identity below.
+                } finally {
+                    if (d == 0) TOSTRING_DEPTH.remove();
+                    else TOSTRING_DEPTH.set(Integer.valueOf(d));
+                }
             }
         }
         return name + "@" + Integer.toHexString(System.identityHashCode(value));

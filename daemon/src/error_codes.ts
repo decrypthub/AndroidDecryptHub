@@ -20,6 +20,9 @@ export type ErrorCode =
   | 'CAPTURE_LOSS'
   | 'NO_HOOKS_INSTALLED'
   | 'CONTROLLER_EXPIRED'
+  | 'CLASS_NOT_FOUND'
+  | 'METHOD_NOT_FOUND'
+  | 'AMBIGUOUS_METHOD'
   | 'HELPER_MISSING'
   | 'DEVICE_UNAVAILABLE'
   | 'UNKNOWN';
@@ -31,6 +34,9 @@ interface Rule { code: ErrorCode; re: RegExp }
 // failure mode this module exists to prevent. BAD_ARG is last so it cannot shadow the others.
 const RULES: Rule[] = [
   { code: 'CAPTURE_LOSS', re: /dropped|evicted|complete:\s*false|ring .*full|storeLoss|incomplete/i },
+  { code: 'CLASS_NOT_FOUND', re: /target class not (?:found|initialized)|ClassNotFoundException/i },
+  { code: 'METHOD_NOT_FOUND', re: /target (?:method|constructor) not found/i },
+  { code: 'AMBIGUOUS_METHOD', re: /ambiguous target|multiple overloads/i },
   { code: 'NO_HOOKS_INSTALLED', re: /0\/\d+ capture hooks installed|0 capture hooks installed|no hooks installed/i },
   { code: 'CONTROLLER_EXPIRED', re: /CONTROLLER_EXPIRED|controller lease expired|expired controller/i },
   { code: 'HELPER_MISSING', re: /build_root_watch|helper|not built|prepare failed|missing helper/i },
@@ -72,9 +78,15 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'UNKNOWN_EXECUTION':
       return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
     case 'CONTROLLER_EXPIRED':
-      return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh run capture_controls --arguments \'{"action":"recover","package":"...","session":"..."}\'` to observe state and recover cleanly without killing the target process.';
+      return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh control recover --session <sid>` to observe state and recover cleanly without killing the target process.';
+    case 'CLASS_NOT_FOUND':
+      return 'Class was not found in the app ClassLoader (obfuscated name or not yet loaded). Use dex_index_search or art_dexfiles to verify the exact class name.';
+    case 'METHOD_NOT_FOUND':
+      return 'Method or parameter signature did not match. Inspect the available overloads listed in the error, call java_enum on the class, or use java_hook(action="hookAll", params="*").';
+    case 'AMBIGUOUS_METHOD':
+      return 'Multiple overloads matched; pass the exact comma-separated params list from java_enum, or use java_hook(action="hookAll").';
     case 'NO_HOOKS_INSTALLED':
-      return '0 native capture hooks matched loaded modules (target may use private/static TLS). Inspect modules with maps_query/native_symbols or hook the Java layer via java_hook.';
+      return '0 native capture hooks matched loaded modules (target may use private/static TLS). For managed capture configuration use capture_controls(action="discover"|"apply"); for private TLS/app logic inspect modules with maps_query/native_symbols or hook Java via java_hook.';
     case 'DEVICE_OPERATION_FAILED':
       return 'Check runtime_diagnostics(session=...) or operations(action="get", id=...) for the underlying device/agent rejection details.';
     default:

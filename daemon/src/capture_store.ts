@@ -202,7 +202,17 @@ export function filterLiveCaptures<T extends { category: string; package?: strin
   if (opts.package) out = out.filter((c) => capturePackage(c) === opts.package);
   // hookId is a number, so "unset" must not be tested with truthiness alone: hookId 0 is not a thing
   // (ids start at 1) but a caller passing 0 by mistake should get no records rather than all of them.
-  if (opts.hookId !== undefined && opts.hookId !== null) out = out.filter((c) => c.hookId === opts.hookId);
+  if (opts.hookId !== undefined && opts.hookId !== null) {
+    out = out.filter((c) => {
+      if (c.hookId !== undefined) return c.hookId === opts.hookId;
+      const raw = c as unknown as { func?: string; hex?: string };
+      if (raw.func === 'JAVA_HOOK' && typeof raw.hex === 'string' && raw.hex.length >= 20) {
+        const m = /\{"hookId":(\d+)/.exec(Buffer.from(raw.hex.slice(0, 128), 'hex').toString('utf8'));
+        return m ? Number(m[1]) === opts.hookId : false;
+      }
+      return false;
+    });
+  }
   return out as T[];
 }
 

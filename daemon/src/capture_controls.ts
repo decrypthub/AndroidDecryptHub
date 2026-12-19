@@ -22,6 +22,33 @@ const RETIRED_NATIVE_METHODS=new Set(["native.EVP_AEAD_CTX_seal", "native.EVP_AE
 export function pruneRetiredNativeMethods(config:any){return {...config,features:Object.fromEntries(Object.entries(config.features).map(([key,value]:[string,any])=>[key,{...value,methods:value.methods.filter((id:string)=>!RETIRED_NATIVE_METHODS.has(id))}]))};}
 export function emptyCaptureConfig(){return {schemaVersion:1,features:Object.fromEntries(CAPTURE_FEATURES.map(([key])=>[key,{enabled:false,methods:[] as string[]}])),modules:{crypto:'',file:'',system:''},boards:captureBoards()};}
 function exact(value:any,keys:string[]){if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!keys.includes(k)))fail('INVALID_CAPTURE_CONFIG','配置包含未知字段或不是对象');}
+export function mergeCaptureConfigPatch(base: ReturnType<typeof emptyCaptureConfig>, patch: any) {
+  exact(patch, ['schemaVersion', 'features', 'modules', 'boards']);
+  if (patch.schemaVersion !== undefined && patch.schemaVersion !== 1) fail('INVALID_CAPTURE_CONFIG', '配置版本不支持');
+  const next = {
+    schemaVersion: 1,
+    features: { ...base.features },
+    modules: { ...base.modules },
+    boards: captureBoards(base.boards),
+  };
+  if (patch.features !== undefined) {
+    exact(patch.features, CAPTURE_FEATURES.map(([k]) => k));
+    for (const [key] of CAPTURE_FEATURES) {
+      if (Object.hasOwn(patch.features, key)) next.features[key] = patch.features[key];
+    }
+  }
+  if (patch.modules !== undefined) {
+    exact(patch.modules, ['crypto', 'file', 'system']);
+    for (const key of ['crypto', 'file', 'system'] as const) {
+      if (Object.hasOwn(patch.modules, key)) next.modules[key] = patch.modules[key];
+    }
+  }
+  if (patch.boards !== undefined) {
+    exact(patch.boards, [...CAPTURE_BOARDS]);
+    next.boards = { ...next.boards, ...patch.boards };
+  }
+  return next;
+}
 export function validateCaptureConfig(value:any,methods:any[],previousBoards?:ReturnType<typeof captureBoards>){
  exact(value,['schemaVersion','features','modules','boards']);if(value.schemaVersion!==1)fail('INVALID_CAPTURE_CONFIG','配置版本不支持');
  exact(value.features,CAPTURE_FEATURES.map(([k])=>k));exact(value.modules,['crypto','file','system']);
@@ -81,7 +108,8 @@ export class CaptureControls {
    record=this.read(a);if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG','配置已被其他页面修改，请保留草稿后刷新');target=this.target(a);
    if(apply&&!target)fail('TARGET_REQUIRED','应用配置必须选择明确的在线进程');
    const before=await this.runtime(a,target),catalogs=before?{native:before.native,java:before.java,methods:before.methods,historical:false}:record.catalogs;
-   const config=validateCaptureConfig(a.config,catalogs?.methods??[],record.config.boards),configured=desiredCaptureMethods(config,catalogs?.methods??[]);
+   const rawConfig=a.config!==undefined?a.config:a.patch!==undefined?mergeCaptureConfigPatch(record.config,a.patch):apply?record.config:undefined;
+   const config=validateCaptureConfig(rawConfig,catalogs?.methods??[],record.config.boards),configured=desiredCaptureMethods(config,catalogs?.methods??[]);
    let desired=configured,modules={...config.modules};const previousApplied=record.appliedBySession?.[a.session]??record.lastApplied;
    if(board&&before){
     const mask=BOARD_MASK[board],otherNative=before.methods.some((m:any)=>m.backend==='native'&&!(m.families&mask)&&captureMethodActive(m));

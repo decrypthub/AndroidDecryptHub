@@ -22,8 +22,13 @@ export function familyOf(algo: string): 'tls' | 'asymmetric' | 'hmac' | 'digest'
 }
 
 
-/** Pull the native-hook identity out of a record's own JSON head. Pure; unknown shapes yield {}. */
+/** Pull the hook identity out of a record's own JSON head (JAVA_HOOK, NATIVE_HOOK, NATIVE_HOOK_MEM). Pure; unknown shapes yield {}. */
 export function nativeHookIdentity(func: string, hex: string): { hookId?: number; seq?: number; phase?: string } {
+  if (func === 'JAVA_HOOK') {
+    const head = Buffer.from(hex.slice(0, 128), 'hex').toString('utf8');
+    const hookId = /\{"hookId":(\d+)/.exec(head)?.[1];
+    return hookId ? { hookId: Number(hookId) } : {};
+  }
   if (func !== 'NATIVE_HOOK' && func !== 'NATIVE_HOOK_MEM') return {};
   // A NATIVE_HOOK event is ~900 bytes: the registers come first and `seq` is near the END, so a
   // "just the head" window silently lost the seq while still finding the hookId (caught in

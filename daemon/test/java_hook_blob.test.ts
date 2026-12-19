@@ -12,6 +12,7 @@ import {
   readArtifactOrBlobSlice,
   resolveJavaHookBlob,
 } from '../src/java_hook_blobs.ts';
+import { emptyCaptureConfig, mergeCaptureConfigPatch } from '../src/capture_controls.ts';
 import { MCP_TOOLS } from '../src/mcp.ts';
 
 function tool(name: string) {
@@ -124,4 +125,118 @@ test('JAVA_HOOK_BLOB stays honest on missing chunks and truncated oversized buff
   const resolved = await resolveJavaHookBlob('jb_2_2');
   assert.equal(resolved!.truncated, true);
   assert.equal(resolved!.complete, false);
+});
+
+test('JAVA_HOOK hookId is lifted at ingest and live_captures filters both new and legacy JAVA_HOOK records by hookId', async () => {
+  clearJavaHookBlobs();
+  captures.splice(0);
+  const sid = 'sess_hookid_filter';
+  sessions.set(sid, {
+    sessionId: sid,
+    package: 'ai.x.grok',
+    process: 'ai.x.grok',
+    pid: 29161,
+    uid: 10373,
+    starttimeTicks: '25701993',
+    online: true,
+    connectedAt: Date.now(),
+    lastSeen: Date.now(),
+  } as any);
+
+  const ev2 = JSON.stringify({ hookId: 2, target: 'rt0.e.send(java.lang.String)', arg: 'hello', ret: 'true', error: '' });
+  const ev4 = JSON.stringify({ hookId: 4, target: 'ej.g.onMessage(java.lang.String)', arg: 'world', ret: 'null', error: '' });
+  projectCaptureRecords(sid, {
+    jcaptures: [],
+    captures: [
+      { func: 'JAVA_HOOK', path: '', hex: Buffer.from(ev2, 'utf8').toString('hex'), inl: ev2.length, tid: 1, tsNs: 10 },
+      { func: 'JAVA_HOOK', path: '', hex: Buffer.from(ev4, 'utf8').toString('hex'), inl: ev4.length, tid: 1, tsNs: 11 },
+    ],
+  }, Date.now());
+
+  // Also simulate a legacy persisted JAVA_HOOK record without pre-lifted hookId property.
+  captures.push({
+    id: 999999,
+    sessionId: sid,
+    package: 'ai.x.grok',
+    source: 'native',
+    category: 'system',
+    func: 'JAVA_HOOK',
+    algo: 'Java Hook',
+    op: '方法调用',
+    inl: ev4.length,
+    tid: 1,
+    tsNs: 12,
+    ts: Date.now(),
+    hex: Buffer.from(ev4, 'utf8').toString('hex'),
+    preview: ev4.slice(0, 60),
+  } as any);
+
+  const filtered = await tool('live_captures').handler({ session: sid, hookId: 4, limit: 200 });
+  assert.equal(filtered.total, 2);
+  assert.equal(filtered.captures.length, 2);
+  assert.equal(filtered.captures.every((c: any) => c.hookId === 4), true);
+  assert.equal(filtered.runtimeOnline, true);
+  assert.equal(typeof filtered.legacyTimerOn, 'boolean');
+  assert.ok(filtered.hookStateNote);
+});
+
+test('long UTF-8 String JSON frame (3344B) is retrievable untruncated via capture_detail and artifact_read', async () => {
+  clearJavaHookBlobs();
+  captures.splice(0);
+  const sid = 'sess_str_blob';
+  sessions.set(sid, {
+    sessionId: sid,
+    package: 'ai.x.grok',
+    process: 'ai.x.grok',
+    pid: 29161,
+    uid: 10373,
+    starttimeTicks: '25701993',
+    online: true,
+    connectedAt: Date.now(),
+    lastSeen: Date.now(),
+  } as any);
+
+  const fullFrame = JSON.stringify({
+    session_id: '78fc2481-fc47-49e5-83e0-96f1609dede5',
+    event: {
+      type: 'response.create',
+      castle_request_token: 'T'.repeat(3000),
+      item: { x_grok: { input_chunks: [{ text: 'hello grok full message' }] } },
+    },
+  });
+  const utf8 = Buffer.from(fullFrame, 'utf8');
+  assert.ok(utf8.length > 3000);
+  const blobId = 'jb_2_99';
+  const hookJson = JSON.stringify({
+    hookId: 2,
+    target: 'rt0.e.send(java.lang.String)',
+    arg: `${fullFrame.slice(0, 512)}...(${fullFrame.length} chars, ${utf8.length}B, blob=${blobId})`,
+    ret: 'true',
+    error: '',
+  });
+  projectCaptureRecords(sid, {
+    jcaptures: [],
+    captures: [
+      { func: 'JAVA_HOOK_BLOB', path: `${blobId}|0|1|${utf8.length}|${utf8.length}|2`, hex: utf8.toString('hex'), inl: utf8.length, tid: 5, tsNs: 200 },
+      { func: 'JAVA_HOOK', path: '', hex: Buffer.from(hookJson, 'utf8').toString('hex'), inl: Buffer.byteLength(hookJson), tid: 5, tsNs: 201 },
+    ],
+  }, Date.now());
+
+  const detail = await tool('capture_detail').handler({ id: captures[0].id, includeBlobs: true, blobFormat: 'utf8' });
+  assert.equal(detail.blobs.length, 1);
+  assert.equal(detail.blobs[0].complete, true);
+  assert.equal(detail.blobs[0].slice.data, fullFrame);
+  assert.ok(detail.blobs[0].slice.data.includes('hello grok full message'));
+});
+
+test('mergeCaptureConfigPatch merges partial features/modules without dropping untouched keys and rejects unknown keys', () => {
+  const base = emptyCaptureConfig();
+  base.modules.crypto = 'libssl.so';
+  const merged = mergeCaptureConfigPatch(base, {
+    features: { tls: { enabled: true, methods: ['native.SSL_read', 'native.SSL_write'] } },
+  });
+  assert.equal(merged.features.tls.enabled, true);
+  assert.deepEqual(merged.features.tls.methods, ['native.SSL_read', 'native.SSL_write']);
+  assert.equal(merged.modules.crypto, 'libssl.so');
+  assert.throws(() => mergeCaptureConfigPatch(base, { unknownKey: 1 }), /配置包含未知字段/);
 });
