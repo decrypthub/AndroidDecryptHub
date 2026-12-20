@@ -205,7 +205,7 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
     if (a.action === 'stop') return stopRootWatch(a.id);
     throw new Error('root_watch action must be prepare/start/status/read/stop');
   } },
-  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or refresh and list known online sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
+  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or refresh known and allowlisted (scope.json) packages and list sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
     const {refreshRuntimeTarget}=await import("./runtime_discovery.ts"),{withDeviceScope,scopeSessionRows,deviceRequestScope}=await import('./agent_scope.ts');
     return withDeviceScope({...(a.deviceId?{deviceId:a.deviceId}:{}),...(a.connectionId?{connectionId:a.connectionId}:{}),...(a.package?{package:a.package}:{})},async()=>{
       const scope=deviceRequestScope(),pkg=a.package??scope?.package;
@@ -213,14 +213,25 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
         await refreshRuntimeTarget(pkg);
       }else{
         const pkgs=new Set<string>();
+        // Include both online AND offline known device-runtime packages so a restarted app
+        // whose previous session just went offline is rediscovered by argless process_list().
         for(const s of sessions.values()){
-          if(!s.online||s.route?.kind!=='device-runtime'||!s.package)continue;
+          if(s.route?.kind!=='device-runtime'||!s.package)continue;
           if(scope?.deviceId&&s.route.target.deviceId!==scope.deviceId)continue;
           if(scope?.connectionId&&s.route.connectionId!==scope.connectionId)continue;
           pkgs.add(s.package);
         }
+        // Also union the device's current injection allowlist (scope.json, capped at 32)
+        // so fresh Host starts or newly launched allowlisted apps are discovered without passing package.
+        try{
+          const allowlist=await readScopeFile();
+          for(const p of allowlist.packages){
+            if(pkgs.size>=32)break;
+            pkgs.add(p);
+          }
+        }catch{/* best-effort allowlist lookup */}
         for(const p of pkgs){
-          try{await refreshRuntimeTarget(p);}catch{/* best-effort refresh per known package */}
+          try{await refreshRuntimeTarget(p);}catch{/* best-effort refresh per package */}
         }
       }
       return scopeSessionRows([...sessions.values()]);

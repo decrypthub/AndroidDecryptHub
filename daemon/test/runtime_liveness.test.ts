@@ -13,6 +13,7 @@ import {sendCmd} from '../src/runtime_commands.ts';
 import {sessions} from '../src/session_store.ts';
 import {executeManaged,getOperations,targetResource} from '../src/operation_host.ts';
 import {MCP_TOOLS} from '../src/mcp.ts';
+import {stopRuntimeDataReceivers} from '../src/capture_service.ts';
 
 const target:RuntimeAgentTarget={
   deviceId:'00000000-0000-4000-8000-000000000011',
@@ -27,13 +28,18 @@ const target:RuntimeAgentTarget={
 
 test('A.1/A.2/A.3: TARGET_NOT_FOUND evicts dead session on command, sibling-incomplete refresh and argless process_list; CONTROLLER_BUSY includes observed status',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'adh-liveness-'));
-  const methods={'agent.routes':'read','device.state':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.request.write':'write'};
+  const methods={'agent.routes':'read','device.state':'read','scope.get':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.request.write':'write'};
   const controller={protocol:'adh.controller/1',controlledOps:['java_hook']};
-  let discovery:any,pingError:string|null=null,claimBusy=false,routeCalls=0;
+  const restartedTarget:RuntimeAgentTarget={...target,agentInstanceId:'f'.repeat(32),pid:23787,starttimeTicks:'1450'};
+  let discovery:any,pingError:string|null=null,claimBusy=false,routeCalls=0,scopePackages:string[]=[];
   let stream:Duplex;
   stream=new Duplex({read(){},write(data,_encoding,done){
     const f=JSON.parse(data.subarray(4).toString());done();
     const response=(value:any)=>({target,response:{t:'cmdResult',id:'runtime-id',ok:true,...value}});
+    if(f.method==='scope.get'){
+      queueMicrotask(()=>stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:f.id,ok:true,result:{document:{version:2,mode:'allowlist',packages:scopePackages}}})));
+      return;
+    }
     if(f.method==='agent.routes'){
       routeCalls++;
       const result=discovery??{complete:true,routes:[{target,readOps:['ping'],controller,limits:{maxRequestBytes:65536}}],unavailable:[]};
@@ -92,14 +98,34 @@ test('A.1/A.2/A.3: TARGET_NOT_FOUND evicts dead session on command, sibling-inco
     const beforeRoutes=routeCalls;
     const processList=MCP_TOOLS.find(t=>t.name==='process_list')!;
     const rows=await processList.handler({});
-    assert.ok(routeCalls>beforeRoutes,'argless process_list must refresh known online package');
+    assert.ok(routeCalls>beforeRoutes,'argless process_list must refresh known package');
     const row=rows.find((r:any)=>r.sessionId===sid);
     assert.equal(row?.online,false);
     assert.equal(session.online,false);
 
+    // A.2 regression: after previous session is offline, restarting the app into a new PID is
+    // rediscovered immediately by argless process_list({}) without passing package.
+    discovery={complete:true,routes:[{target:restartedTarget,readOps:['ping'],controller,limits:{maxRequestBytes:65536}}],unavailable:[]};
+    const afterRestart=await processList.handler({});
+    const restartedRow=afterRestart.find((r:any)=>r.pid===restartedTarget.pid);
+    assert.ok(restartedRow,'argless process_list must rediscover restarted runtime after old session went offline');
+    assert.equal(restartedRow.online,true);
+    const restartedSid=restartedRow.sessionId;
+
+    // A.2 allowlist discovery: even with an empty session map, argless process_list({}) discovers running scope.json packages.
+    sessions.delete(sid);
+    sessions.delete(restartedSid);
+    scopePackages=[target.package];
+    const fromScope=await processList.handler({});
+    const scopedRow=fromScope.find((r:any)=>r.pid===restartedTarget.pid);
+    assert.ok(scopedRow,'argless process_list must discover running allowlisted scope.json packages');
+    assert.equal(scopedRow.online,true);
+    sessions.delete(scopedRow.sessionId);
+
     // A.1: direct sendCmd receiving TARGET_NOT_FOUND also marks session offline immediately
+    sessions.set(sid,session);
     session.online=true;
     await assert.rejects(()=>sendCmd(sid,'ping'),(e:any)=>e.code==='TARGET_NOT_FOUND');
     assert.equal(session.online,false);
-  }finally{forgetRuntimeController(sid);devices.close();sessions.delete(sid);getOperations().close();rmSync(dir,{recursive:true,force:true});}
+  }finally{stopRuntimeDataReceivers();forgetRuntimeController(sid);devices.close();sessions.delete(sid);getOperations().close();rmSync(dir,{recursive:true,force:true});}
 });
