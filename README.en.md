@@ -12,13 +12,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.5.0**.
+Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.5.1**.
 
 Full connection authentication and TLS are not implemented. P1 operator credentials coordinate human control only. Use the Host on a trusted LAN, and do not point an MCP client at the HTTP `/mcp` endpoint directly.
 
 ## P1 durable operations and control
 
-This branch pairs with AndroidDecryptHub 3.2.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.5.0. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.2.2 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.5.1. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
 
 ```bash
 adh tasks create --title "Request analysis" --endpoint 127.0.0.1:18088 --json
