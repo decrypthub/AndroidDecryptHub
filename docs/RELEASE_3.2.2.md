@@ -17,6 +17,12 @@
    - `capture_controls(action="apply")` 区分缺失/过期 `runtimeToken` 与配置 `revision` 冲突并附带完整刷新步骤。
    - `java_hook(action="batch")` 部分成功返回 `code: "PARTIAL"`、全败返回 `code: "BATCH_FAILED"`；`capture_detail.blobs[]` 标注 `artifactPathScope: "host-local"` 与跨端 `readVia`；`live_captures` 为参数截断行标注 `argTruncated: true` 与 `blobIds`。
 
+## 运维与恢复注意事项
+
+- **Host 重启后需显式重连设备**：Host 进程重启后不会自动重连手机，请先调用 `devices(action="connect", transport="adb", serial="<serial>")`（或 LAN 连接），再调用 `process_list({})` 自动发现运行中的白名单会话。
+- **Host 重启后的 `java_hook status` 调用顺序**：`java_hook(action="status")` 属于受控读取（`controlledRead`），新 Host 尚未接管控制器时会返回 `CONTROLLER_REQUIRED`；正确顺序为先执行 `capture_controls(action="recover", ...)` 或 `claim`，再查 `java_hook(action="status")`。
+- **`recover` 的 `retain` 与 `cleanup` 区别**：`disposition="retain"` 用于保留上代控制器的证据与既有钩子，但**不会解除**方法与抓包注册表占用；如需对同一方法重新挂载钩子或重新配置抓包，请使用 `disposition="cleanup"` 清理上代残留后立即重挂。
+
 ## 升级说明
 
 - **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.2.2.zip` 并重启。
