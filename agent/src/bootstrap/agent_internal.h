@@ -21,7 +21,14 @@
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
 #define AGENT_VER   "3.2.3"
 #define TAG         "rt.agent"
-#define LOGI(...)   __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#ifdef __cplusplus
+extern "C" {
+#endif
+int adh_agent_log_verbose(void);
+#ifdef __cplusplus
+}
+#endif
+#define LOGI(...)   do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__); } while (0)
 #define LOGE(...)   __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 // Wire framing (v2.0, WS-D): [u32 len BE][u8 type][payload of len bytes].

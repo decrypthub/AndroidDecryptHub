@@ -116,10 +116,16 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       } catch (e) { return send(504, { error: (e as Error).message }); }
     } },    { method: 'POST', path: '/api/native/got_enum', handler: async () => {
       const body = await readBody(req);
-      const { session, module, filter } = JSON.parse(body || '{}');
+      const { session, module, filter, offset, limit } = JSON.parse(body || '{}');
       const sid = pickSid(session);
       if (!sid || !module) return send(400, { error: 'need session, module' });
-      try { const r = await sendCmd(sid, 'got_enum', { module, filter: filter ?? '' }, 20_000); return send(r.ok ? 200 : 502, r); }
+      try {
+        const args: Record<string, unknown> = { module, filter: filter ?? '' };
+        if (offset != null) args.offset = Math.max(0, Math.floor(Number(offset) || 0));
+        if (limit != null) args.limit = Math.max(1, Math.min(512, Math.floor(Number(limit) || 512)));
+        const r = await sendCmd(sid, 'got_enum', args, 20_000);
+        return send(r.ok ? 200 : 502, r);
+      }
       catch (e) { return send(504, { error: (e as Error).message }); }
     } },    { method: 'POST', path: '/api/native/hook', handler: async () => {
       const body = await readBody(req);

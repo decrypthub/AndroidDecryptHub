@@ -19,6 +19,8 @@ void adh_capture_switch_state(struct AdhCaptureSwitchState *out); /* command gua
 int adh_java_capture_switch_state(struct AdhCaptureSwitchState *out, int *changing);
 void adh_cmd_capture_snapshot(int fd, const char *id);
 int adh_capture_register_reporter(JNIEnv *env, const char *report_class);
+void adh_capture_set_reporter_binder(void (*binder)(void));
+void adh_capture_try_bind_reporter(void);
 // Push a bounded, target-generated text event (for example a Java hook callback) into the existing capture ring.
 void adh_capture_push_text(const char *func, const char *text);
 // Push a bounded binary blob chunk tagged with func + path metadata into the existing capture ring.
@@ -55,6 +57,7 @@ int adh_capture_text_json(char *out, size_t cap, const char *in, size_t length);
 void adh_cmd_events_read(int fd, const char *id, const char *after_seq, int limit);
 void adh_cmd_bulk_events_read(int fd, const char *id, const char *after_seq, int limit,
                               const char *stream_id);
+size_t adh_capture_events_allocated_bytes(void);
 #endif
 
 #ifdef __cplusplus

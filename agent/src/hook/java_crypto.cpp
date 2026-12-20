@@ -11,8 +11,9 @@
 #include <string>
 #include <vector>
 #include <atomic>
+extern "C" int adh_agent_log_verbose(void);
 extern "C" int send_line(int fd, const char *line);
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "rt.agent", __VA_ARGS__)
+#define LOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO, "rt.agent", __VA_ARGS__); } while (0)
 
 static pthread_mutex_t g_crypto_lock = PTHREAD_MUTEX_INITIALIZER;
 static AdhCryptoRegistry g_registry;

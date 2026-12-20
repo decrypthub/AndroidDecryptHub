@@ -5,11 +5,6 @@
 #include "java_enum_internal.h"
 
 
-#define TAG "rt.enum"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-
-
 
 
 // A failed reflective invocation must be cleared BEFORE the very next JNI call.

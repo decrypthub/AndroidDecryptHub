@@ -12,8 +12,9 @@
 #include <cstring>
 #include <string>
 
+extern "C" int adh_agent_log_verbose(void);
 #define TAG "rt.agent"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__); } while (0)
 
 static int g_enabled = 1;
 static pthread_mutex_t g_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;

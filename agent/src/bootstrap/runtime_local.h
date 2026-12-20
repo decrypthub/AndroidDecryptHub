@@ -19,5 +19,6 @@ int adh_runtime_local_start(void);
 int adh_runtime_local_bootstrap(void);
 int adh_runtime_local_startup_status(struct AdhRuntimeLocalStartup *out);
 int adh_runtime_local_socket_name(char *out, size_t cap);
+int adh_runtime_local_listener_count(void);
 
 #endif

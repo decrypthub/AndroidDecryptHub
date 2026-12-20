@@ -529,12 +529,12 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
     free(status);
     LOGI("native_hook: action=%s ok=%d id=%d error=%s", action, ok, new_id, error);
 }
-static void cmd_got_enum(int fd, const char *id, const char *module, const char *filter) {
+static void cmd_got_enum(int fd, const char *id, const char *module, const char *filter, int offset, int limit) {
     char idj[64];
     json_escape(id, idj, sizeof(idj));
     char error[512] = "";
     char *json = NULL;
-    int ok = adh_got_enum_json(module, filter, &json, error, sizeof(error));
+    int ok = adh_got_enum_json_paged(module, filter, offset, limit, &json, error, sizeof(error));
     if (ok && json) {
         size_t len = strlen(json) + 512;
         char *out = (char *)malloc(len);
@@ -812,7 +812,9 @@ static int dispatch_unlocked(int fd, const char *line) {
             char gmodule[128] = "", gfilter[160] = "";
             json_get_str(line, "module", gmodule, sizeof(gmodule));
             json_get_str(line, "filter", gfilter, sizeof(gfilter));
-            cmd_got_enum(fd, id, gmodule, gfilter);
+            long long goffset = json_get_num(line, "offset");
+            long long glimit = json_get_num(line, "limit");
+            cmd_got_enum(fd, id, gmodule, gfilter, goffset > 0 ? (int)goffset : 0, glimit > 0 ? (int)glimit : 512);
         } else if (strcmp(op, "stealth") == 0) {
             char saction[16] = "";
             json_get_str(line, "action", saction, sizeof(saction));
@@ -831,6 +833,12 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_module_watch(fd, id, waction);
         } else if (strcmp(op, "java_capture") == 0) {
     #ifdef ADH_HAVE_LSPLANT
+            {
+                char jact[16] = ""; json_get_str(line, "action", jact, sizeof(jact));
+                if (strcmp(jact, "status") != 0 && strcmp(jact, "stop") != 0 && strcmp(jact, "off") != 0) {
+                    adh_capture_try_bind_reporter();
+                }
+            }
             adh_cmd_java_capture(fd, id, line);
     #else
             char idj[128], out[256]; json_escape(id,idj,sizeof(idj));

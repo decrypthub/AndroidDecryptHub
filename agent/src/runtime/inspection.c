@@ -1,5 +1,6 @@
 #include "inspection.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -10,6 +11,10 @@
 #include <pthread.h>
 
 #include "../bootstrap/agent_internal.h"
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+#include "../bootstrap/runtime_local.h"
+#endif
+#include "../capture/capture.h"
 #include "../hook/got.h"
 #include "jni.h"
 #include "jni_env_hooks.h"
@@ -454,14 +459,55 @@ struct footprint_counts {
     int rwx;
     int agent_exec;
     int zygisk_exec;
+    int threads;
+    int open_fds;
+    int runtime_listeners;
     unsigned long long exec_bytes;
     unsigned long long memfd_exec_bytes;
     unsigned long long anon_exec_bytes;
     unsigned long long anon_named_exec_bytes;
+    unsigned long long vm_rss_kib;
+    unsigned long long event_buf_kib;
 };
+
+static int count_proc_entries(const char *path, int subtract_self_fd) {
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == 0 || (de->d_name[1] == '.' && de->d_name[2] == 0))) continue;
+        n++;
+    }
+    closedir(dir);
+    if (subtract_self_fd && n > 0) n--;
+    return n;
+}
+
+static unsigned long long read_proc_vmrss_kib(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long kib = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            kib = strtoull(line + 6, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return kib;
+}
 
 static int footprint_scan(struct footprint_counts *c, int *module_count) {
     memset(c, 0, sizeof(*c));
+    c->threads = count_proc_entries("/proc/self/task", 0);
+    c->open_fds = count_proc_entries("/proc/self/fd", 1);
+    c->vm_rss_kib = read_proc_vmrss_kib();
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+    c->runtime_listeners = adh_runtime_local_listener_count();
+    c->event_buf_kib = (unsigned long long)(adh_capture_events_allocated_bytes() / 1024);
+#endif
     if (module_count) *module_count = 0;
     FILE *maps = fopen("/proc/self/maps", "r");
     if (!maps) return 0;
@@ -582,24 +628,26 @@ void adh_cmd_compat_probe(int fd, const char *id) {
     int dlopen_blocked = (dlprobe == NULL);
     if (dlprobe) dlclose(dlprobe);
 
-    char out[3072];
+    char out[4096];
     snprintf(out, sizeof(out),
         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"compat_probe\",\"ok\":true,"
         "\"agentVer\":\"%s\","
         "\"tracerPid\":%d,\"seccomp\":%d,\"backends\":{\"gotHook\":%s,\"jniReflect\":%s,\"artDexCapture\":%s,\"memRead\":%s},"
-        "\"memBackend\":\"%s\",\"memOpenErrno\":%d,\"libartJniGetVms\":%s,"
+        "\"memBackend\":\"%s\",\"memOpenErrno\":%d,\"libartJniGetVms\":%s,\"verboseLogging\":%s,"
         "\"mapsReadOk\":%s,\"mapsCount\":%d,\"moduleMappings\":%d,"
         "\"execMappings\":%d,\"fileExecMappings\":%d,\"memfdExecMappings\":%d,"
         "\"anonExecMappings\":%d,\"anonNamedExecMappings\":%d,\"rwxMappings\":%d,"
         "\"execKiB\":%llu,\"memfdExecKiB\":%llu,\"anonExecKiB\":%llu,\"anonNamedExecKiB\":%llu,"
         "\"agentExecMappings\":%d,\"zygiskExecMappings\":%d,"
+        "\"threads\":%d,\"openFds\":%d,\"runtimeListeners\":%d,\"vmRssKiB\":%llu,\"eventBufferKiB\":%llu,"
         "\"baselineValid\":%s,"
-        "\"baseline\":{\"execMappings\":%d,\"anonExecMappings\":%d,\"anonNamedExecMappings\":%d,\"memfdExecMappings\":%d,\"rwxMappings\":%d,\"agentExecMappings\":%d,\"zygiskExecMappings\":%d},"
-        "\"delta\":{\"execMappings\":%d,\"anonExecMappings\":%d,\"anonNamedExecMappings\":%d,\"memfdExecMappings\":%d,\"rwxMappings\":%d},"
+        "\"baseline\":{\"execMappings\":%d,\"anonExecMappings\":%d,\"anonNamedExecMappings\":%d,\"memfdExecMappings\":%d,\"rwxMappings\":%d,\"agentExecMappings\":%d,\"zygiskExecMappings\":%d,\"threads\":%d,\"openFds\":%d,\"runtimeListeners\":%d,\"vmRssKiB\":%llu,\"eventBufferKiB\":%llu},"
+        "\"delta\":{\"execMappings\":%d,\"anonExecMappings\":%d,\"anonNamedExecMappings\":%d,\"memfdExecMappings\":%d,\"rwxMappings\":%d,\"threads\":%d,\"openFds\":%d,\"runtimeListeners\":%d,\"vmRssKiB\":%lld,\"eventBufferKiB\":%lld},"
         "\"dlopenSystemLibsBlocked\":%s}\n",
         idj, AGENT_VER, tracer, seccomp, got_ok ? "true" : "false", jni_ok ? "true" : "false",
         adh_jni_vm_available() ? "true" : "false", memread_ok ? "true" : "false",
         mem_backend, mem_open_errno, jni_symbol ? "true" : "false",
+        adh_agent_log_verbose() ? "true" : "false",
         maps_read_ok ? "true" : "false", cur.maps, module_count,
         cur.exec, cur.file_exec, cur.memfd_exec, cur.anon_exec, cur.anon_named_exec, cur.rwx,
         (unsigned long long)(cur.exec_bytes / 1024),
@@ -607,15 +655,23 @@ void adh_cmd_compat_probe(int fd, const char *id) {
         (unsigned long long)(cur.anon_exec_bytes / 1024),
         (unsigned long long)(cur.anon_named_exec_bytes / 1024),
         cur.agent_exec, cur.zygisk_exec,
+        cur.threads, cur.open_fds, cur.runtime_listeners, cur.vm_rss_kib, cur.event_buf_kib,
         bv ? "true" : "false",
         bv ? base->exec : -1, bv ? base->anon_exec : -1, bv ? base->anon_named_exec : -1,
         bv ? base->memfd_exec : -1, bv ? base->rwx : -1,
         bv ? base->agent_exec : -1, bv ? base->zygisk_exec : -1,
+        bv ? base->threads : -1, bv ? base->open_fds : -1, bv ? base->runtime_listeners : -1,
+        bv ? base->vm_rss_kib : 0ULL, bv ? base->event_buf_kib : 0ULL,
         bv ? (cur.exec - base->exec) : 0,
         bv ? (cur.anon_exec - base->anon_exec) : 0,
         bv ? (cur.anon_named_exec - base->anon_named_exec) : 0,
         bv ? (cur.memfd_exec - base->memfd_exec) : 0,
         bv ? (cur.rwx - base->rwx) : 0,
+        (bv && cur.threads >= 0 && base->threads >= 0) ? (cur.threads - base->threads) : 0,
+        (bv && cur.open_fds >= 0 && base->open_fds >= 0) ? (cur.open_fds - base->open_fds) : 0,
+        bv ? (cur.runtime_listeners - base->runtime_listeners) : 0,
+        bv ? ((long long)cur.vm_rss_kib - (long long)base->vm_rss_kib) : 0LL,
+        bv ? ((long long)cur.event_buf_kib - (long long)base->event_buf_kib) : 0LL,
         dlopen_blocked ? "true" : "false");
     send_line(fd, out);
     LOGI("compat_probe: tracer=%d seccomp=%d got=%d jni=%d exec=%d anon=%d rwx=%d",

@@ -1108,13 +1108,16 @@ static const char *reloc_type_name(unsigned long long type) {
     }
 }
 
-int adh_got_enum_json(const char *module, const char *filter, char **out_json,
-                      char *error, size_t error_size) {
+int adh_got_enum_json_paged(const char *module, const char *filter, int offset, int limit,
+                            char **out_json, char *error, size_t error_size) {
     if (out_json) *out_json = NULL;
     if (!module || !module[0]) {
         snprintf(error, error_size, "need module");
         return 0;
     }
+    if (offset < 0) offset = 0;
+    if (limit <= 0) limit = 512;
+    if (limit > 512) limit = 512;
     unsigned long long base = module_base_of(module);
     if (!base) {
         snprintf(error, error_size, "module not found: %s", module);
@@ -1158,8 +1161,11 @@ int adh_got_enum_json(const char *module, const char *filter, char **out_json,
     if (relaent == 0) relaent = 24;
     if (symtab < base) symtab += base;
     if (strtab < base) strtab += base;
-    const size_t cap = 512 * 1024;
-    char *entries = (char *)malloc(cap);
+    // Keep the entire got_enum cmdResult safely below runtime_control MAX_RESULT (64 KiB)
+    // so unfiltered enumeration on large .so modules paginates cleanly instead of overflowing.
+    const size_t entries_cap = 48 * 1024;
+    const size_t out_cap = 54 * 1024;
+    char *entries = (char *)malloc(entries_cap);
     if (!entries) {
         snprintf(error, error_size, "out of memory");
         return 0;
@@ -1168,14 +1174,16 @@ int adh_got_enum_json(const char *module, const char *filter, char **out_json,
     entries[0] = '[';
     entries[1] = 0;
     int count = 0;
+    int total = 0;
     int truncated = 0;
+    int byte_truncated = 0;
+    int stop_emitting = 0;
     const unsigned long long regions[2][2] = { { jmprel, pltrelsz }, { rela, relasz } };
-    for (int r = 0; r < 2 && !truncated; r++) {
+    for (int r = 0; r < 2; r++) {
         unsigned long long off = regions[r][0], sz = regions[r][1];
         if (!off || !sz) continue;
         if (off < base) off += base;
         for (unsigned long long e = off; e + relaent <= off + sz; e += relaent) {
-            if (elen > cap - 768) { truncated = 1; break; }
             unsigned long long r_offset = *(unsigned long long *)e;
             unsigned long long r_info = *(unsigned long long *)(e + 8);
             unsigned int sym_idx = (unsigned int)(r_info >> 32);
@@ -1186,41 +1194,69 @@ int adh_got_enum_json(const char *module, const char *filter, char **out_json,
             const char *name = (const char *)(strtab + st_name);
             if (!name || !name[0]) continue;
             if (filter && filter[0] && strcmp(name, filter) != 0) continue;
+            int idx = total++;
+            if (idx < offset) continue;
+            if (stop_emitting) continue;
+            if (count >= limit) {
+                truncated = 1;
+                stop_emitting = 1;
+                continue;
+            }
             unsigned long long slot_addr = r_offset < base ? base + r_offset : r_offset;
             void *value = *(void **)slot_addr;
             char name_escaped[512];
             json_escape(name, name_escaped, sizeof(name_escaped));
-            elen += snprintf(entries + elen, cap - elen,
-                             "%s{\"slot\":\"0x%llx\",\"symbol\":\"%s\",\"value\":\"0x%llx\",\"type\":\"%s\"}",
-                             count ? "," : "", slot_addr, name_escaped,
-                             (unsigned long long)(uintptr_t)value, reloc_type_name(type));
+            char item[768];
+            int item_len = snprintf(item, sizeof(item),
+                                    "%s{\"slot\":\"0x%llx\",\"symbol\":\"%s\",\"value\":\"0x%llx\",\"type\":\"%s\"}",
+                                    count ? "," : "", slot_addr, name_escaped,
+                                    (unsigned long long)(uintptr_t)value, reloc_type_name(type));
+            if (item_len <= 0 || (size_t)item_len >= sizeof(item)) continue;
+            if (elen + (size_t)item_len + 2 >= entries_cap) {
+                truncated = 1;
+                byte_truncated = 1;
+                stop_emitting = 1;
+                continue;
+            }
+            memcpy(entries + elen, item, (size_t)item_len);
+            elen += (size_t)item_len;
+            entries[elen] = 0;
             count++;
-            if (count >= 4096) { truncated = 1; break; }
         }
     }
-    if (elen + 2 >= cap) truncated = 1;
-    snprintf(entries + elen, cap - elen, "]");
+    entries[elen++] = ']';
+    entries[elen] = 0;
     char module_escaped[256];
     char filter_escaped[512];
     json_escape(module, module_escaped, sizeof(module_escaped));
     json_escape(filter ? filter : "", filter_escaped, sizeof(filter_escaped));
-    char *out = (char *)malloc(cap);
+    char next_offset_buf[32];
+    if (truncated) snprintf(next_offset_buf, sizeof(next_offset_buf), "%d", offset + count);
+    else snprintf(next_offset_buf, sizeof(next_offset_buf), "null");
+    char *out = (char *)malloc(out_cap);
     if (!out) {
         free(entries);
         snprintf(error, error_size, "out of memory");
         return 0;
     }
-    snprintf(out, cap,
-             "{\"module\":\"%s\",\"count\":%d,\"truncated\":%s,\"packed\":%s,\"packedSize\":%llu,\"filter\":\"%s\",\"entries\":%s,\"packedUnsupported\":%s}",
-             module_escaped, count, truncated ? "true" : "false",
+    snprintf(out, out_cap,
+             "{\"module\":\"%s\",\"count\":%d,\"total\":%d,\"offset\":%d,\"limit\":%d,\"nextOffset\":%s,\"truncated\":%s,\"byteTruncated\":%s,\"packed\":%s,\"packedSize\":%llu,\"filter\":\"%s\",\"entries\":%s,\"packedUnsupported\":%s}",
+             module_escaped, count, total, offset, limit, next_offset_buf,
+             truncated ? "true" : "false", byte_truncated ? "true" : "false",
              android_rela ? "true" : "false", (unsigned long long)android_relasz, filter_escaped, entries,
              android_rela ? "true" : "false");
     free(entries);
     char *copy = strdup(out);
-    free(out);    if (!copy) {
+    free(out);
+    if (!copy) {
         snprintf(error, error_size, "out of memory");
         return 0;
     }
     *out_json = copy;
     return 1;
+}
+
+int adh_got_enum_json(const char *module, const char *filter, char **out_json,
+                      char *error, size_t error_size) {
+    return adh_got_enum_json_paged(module, filter, 0, 512, out_json, error, error_size);
 }

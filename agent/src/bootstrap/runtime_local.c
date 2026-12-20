@@ -44,6 +44,8 @@ static pthread_mutex_t g_connection_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_connection_done;
 static int g_connection_ready;
 static int g_bulk_active;
+static int g_control_listener = -1;
+static int g_bulk_listener = -1;
 static int g_wake_pipe[2] = {-1, -1};
 static int make_bulk_listener(const struct LocalIdentity*,const char**);
 static int g_start_terminal,g_start_transient,g_bootstrap_requested;
@@ -529,64 +531,100 @@ static void *bulk_serve(void *arg) {
     }
     adh_frame_single_writer_end();adh_controller_peer_end();shutdown(fd,SHUT_RDWR);close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);return NULL;
 }
-static void *bulk_accept(void *arg) {
-    int listener=(int)(intptr_t)arg;
-    if(!listener_published()){close(listener);return NULL;}
-    for(;;){int fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(fd<0){if(errno==EINTR)continue;break;}
-        struct ucred peer;socklen_t length=sizeof(peer);int old=__atomic_load_n(&g_bulk_active,__ATOMIC_RELAXED),claimed=0;
-        if(!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length)&&length==sizeof(peer)&&peer.uid==0&&peer.pid>0)
-            while(old<4){if(__atomic_compare_exchange_n(&g_bulk_active,&old,old+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){claimed=1;break;}}
-        if(!claimed){close(fd);continue;}pthread_t thread;
-        if(pthread_create(&thread,NULL,bulk_serve,(void*)(intptr_t)fd)){close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);}else pthread_detach(thread);
-    }close(listener);return NULL;
-}
 static int make_bulk_listener(const struct LocalIdentity*identity,const char**stage) {
     struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;
     size_t n=strlen(identity->bulk_name);
     if(!n||n+1>sizeof(address.sun_path)){*stage="bulk-name";errno=ENAMETOOLONG;return -1;}
     memcpy(address.sun_path+1,identity->bulk_name,n);
-    *stage="bulk-socket";int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    *stage="bulk-socket";int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if(listener<0)return -1;
     *stage="bulk-bind";
     if(bind(listener,(struct sockaddr*)&address,(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+n))){int error=errno;close(listener);errno=error;return -1;}
     return listener;
 }
-static void *accept_connections(void *arg) {
-    int listener = (int)(intptr_t)arg;
-    if(!listener_published()){close(listener);return NULL;}
+int adh_runtime_local_listener_count(void) {
+    pthread_mutex_lock(&g_start_lock);
+    int n = g_started ? ((g_control_listener >= 0 ? 1 : 0) + (g_bulk_listener >= 0 ? 1 : 0)) : 0;
+    pthread_mutex_unlock(&g_start_lock);
+    return n;
+}
+static void *accept_connections(void *unused) {
+    (void)unused;
+    if(!listener_published()){
+        if(g_control_listener>=0)close(g_control_listener);
+        if(g_bulk_listener>=0)close(g_bulk_listener);
+        g_control_listener=g_bulk_listener=-1;
+        return NULL;
+    }
+    int control_fd = g_control_listener;
+    int bulk_fd = g_bulk_listener;
     int wake_r = g_wake_pipe[0];
     for (;;) {
-        struct pollfd fds[2] = {
-            {.fd = listener, .events = POLLIN, .revents = 0},
+        struct pollfd fds[3] = {
+            {.fd = control_fd, .events = POLLIN, .revents = 0},
+            {.fd = bulk_fd, .events = POLLIN, .revents = 0},
             {.fd = wake_r, .events = POLLIN, .revents = 0},
         };
-        nfds_t nfds = wake_r >= 0 ? 2 : 1;
+        nfds_t nfds = wake_r >= 0 ? 3 : 2;
         int prc = poll(fds, nfds, adh_controller_maintenance_timeout_ms());
         if (prc < 0) { if (errno == EINTR) continue; break; }
-        if (nfds == 2 && (fds[1].revents & POLLIN)) {
+        if (nfds == 3 && (fds[2].revents & POLLIN)) {
             unsigned char drain[64];
             while (read(wake_r, drain, sizeof(drain)) > 0) {}
         }
         adh_controller_maintenance();
-        if (fds[0].revents & (POLLERR | POLLNVAL)) break;
-        if (!(fds[0].revents & POLLIN)) continue;
-        int fd = accept4(listener,NULL,NULL,SOCK_CLOEXEC);
-        if (fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            break;
+        if ((fds[0].revents & (POLLERR | POLLNVAL)) || (fds[1].revents & (POLLERR | POLLNVAL))) break;
+        if (fds[0].revents & POLLIN) {
+            for (;;) {
+                int fd = accept4(control_fd,NULL,NULL,SOCK_CLOEXEC);
+                if (fd < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    goto done_accept;
+                }
+                struct ucred peer; socklen_t size = sizeof(peer);
+                if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
+                    peer.uid != 0 || peer.pid <= 0 ||
+                    connection_claim()) {
+                    close(fd); continue;
+                }
+                pthread_t thread;
+                if (pthread_create(&thread,NULL,serve,(void *)(intptr_t)fd)) {
+                    close(fd); connection_release();
+                } else pthread_detach(thread);
+            }
         }
-        struct ucred peer; socklen_t size = sizeof(peer);
-        if (getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size != sizeof(peer) ||
-            peer.uid != 0 || peer.pid <= 0 ||
-            connection_claim()) {
-            close(fd); continue;
+        if (fds[1].revents & POLLIN) {
+            for (;;) {
+                int fd = accept4(bulk_fd,NULL,NULL,SOCK_CLOEXEC);
+                if (fd < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    goto done_accept;
+                }
+                struct ucred peer; socklen_t length = sizeof(peer);
+                int old = __atomic_load_n(&g_bulk_active, __ATOMIC_RELAXED), claimed = 0;
+                if (!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length) && length == sizeof(peer) &&
+                    peer.uid == 0 && peer.pid > 0)
+                    while (old < 4) {
+                        if (__atomic_compare_exchange_n(&g_bulk_active,&old,old+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+                            claimed = 1; break;
+                        }
+                    }
+                if (!claimed) { close(fd); continue; }
+                pthread_t thread;
+                if (pthread_create(&thread,NULL,bulk_serve,(void *)(intptr_t)fd)) {
+                    close(fd); __atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);
+                } else pthread_detach(thread);
+            }
         }
-        pthread_t thread;
-        if (pthread_create(&thread,NULL,serve,(void *)(intptr_t)fd)) {
-            close(fd); connection_release();
-        } else pthread_detach(thread);
     }
-    close(listener);
+done_accept:
+    if (control_fd >= 0) close(control_fd);
+    if (bulk_fd >= 0) close(bulk_fd);
+    pthread_mutex_lock(&g_start_lock);
+    g_control_listener = g_bulk_listener = -1;
+    pthread_mutex_unlock(&g_start_lock);
     return NULL;
 }
 int adh_runtime_local_socket_name(char *out, size_t cap) {
@@ -677,13 +715,14 @@ int adh_runtime_local_start(void) {
     stage="bulk-listen";if(listen(bulk,4))goto done;
     stage="control-wake";if(pipe2(wake_pipe,O_CLOEXEC|O_NONBLOCK))goto done;
     g_identity=identity;
+    g_control_listener=listener;
+    g_bulk_listener=bulk;
     g_wake_pipe[0]=wake_pipe[0];g_wake_pipe[1]=wake_pipe[1];
-    // Both threads wait on g_start_lock. A partial thread-creation failure closes
-    // its unpublished sockets; no hello can expose a half-initialized generation.
-    pthread_t thread;stage="control-thread";error=pthread_create(&thread,NULL,accept_connections,(void*)(intptr_t)listener);
-    if(error){g_wake_pipe[0]=g_wake_pipe[1]=-1;errno=error;goto done;}pthread_detach(thread);listener=-1;
-    stage="bulk-thread";error=pthread_create(&thread,NULL,bulk_accept,(void*)(intptr_t)bulk);
-    if(error){g_wake_pipe[0]=g_wake_pipe[1]=-1;errno=error;goto done;}pthread_detach(thread);bulk=-1;
+    // Single accept thread serves both control and bulk listeners via poll().
+    // The thread waits on g_start_lock; on failure, unpublished sockets close cleanly.
+    pthread_t thread;stage="control-thread";error=pthread_create(&thread,NULL,accept_connections,NULL);
+    if(error){g_control_listener=g_bulk_listener=-1;g_wake_pipe[0]=g_wake_pipe[1]=-1;errno=error;goto done;}
+    pthread_detach(thread);listener=-1;bulk=-1;
     wake_pipe[0]=wake_pipe[1]=-1;adh_controller_set_wake_fd(g_wake_pipe[1]);
     g_started=1;rc=0;startup_state_locked(ADH_RUNTIME_START_READY,"ready",0);
 done:

@@ -6,6 +6,17 @@
 #include <errno.h>
 #include <time.h>
 
+static int g_agent_log_verbose = -1;
+
+int adh_agent_log_verbose(void) {
+    int v = __atomic_load_n(&g_agent_log_verbose, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    char buf[PROP_VALUE_MAX] = {0};
+    int on = (__system_property_get("debug.rt.verbose", buf) > 0 && buf[0] == '1') ? 1 : 0;
+    __atomic_store_n(&g_agent_log_verbose, on, __ATOMIC_RELAXED);
+    return on;
+}
+
 void prop(const char *key, char *out, size_t n) {
     out[0] = 0;
     char buf[PROP_VALUE_MAX] = {0};

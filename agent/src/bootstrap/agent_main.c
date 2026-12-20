@@ -65,7 +65,10 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
  char g_policy[64] = "";
 extern const char *adh_early_status_json(void);
 
+static void adh_agent_try_bind_reporter(void);
+
 static void do_start(void) {
+    adh_capture_set_reporter_binder(adh_agent_try_bind_reporter);
 #ifdef ADH_AGENT_LOCAL_RUNTIME
     // Caller-neutral control/bulk startup is independent of Host availability.
     // Only kernel-authenticated root broker peers can connect.
@@ -206,6 +209,11 @@ static int current_agent_copy_is_owner(void) {
     return 1;
 }
 
+static int reporter_watch_opted_in(void) {
+    char v[PROP_VALUE_MAX] = "";
+    return (__system_property_get("debug.rt.reporter_watch", v) > 0 && v[0] == '1') ? 1 : 0;
+}
+
 static void start_reporter_watch(void);   // defined below
 int adh_agent_copy_owner(void) { return current_agent_copy_is_owner(); }
 
@@ -215,14 +223,17 @@ void adh_agent_start(void) {
     if (!current_agent_copy_is_owner()) return;
     adh_footprint_capture_baseline();
     strncpy(g_entry, "start", sizeof(g_entry) - 1);
-    start_reporter_watch();
+    if (reporter_watch_opted_in()) start_reporter_watch();
     pthread_once(&g_once, do_start);
 }
 
 // If the target published its Java rich-capture reporter class via the "adh.reporter.class"
 // system property, bind adh_nreport_impl onto its nReport method (RegisterNatives). Target-
 // agnostic: the agent knows no class name.
+static int g_reporter_bound = 0;
+
 static int bind_reporter_from_prop(JNIEnv *env) {
+    if (__atomic_load_n(&g_reporter_bound, __ATOMIC_ACQUIRE)) return 1;
     jclass sysCls = (*env)->FindClass(env, "java/lang/System");
     jmethodID getProp = sysCls ? (*env)->GetStaticMethodID(env, sysCls, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;") : NULL;
     if (!getProp) { if (adh_jni_exception_check(env)) adh_jni_exception_clear(env); return 0; }
@@ -236,6 +247,7 @@ static int bind_reporter_from_prop(JNIEnv *env) {
     int ok = 0;
     if (cls && cls[0]) {
         ok = adh_capture_register_reporter(env, cls);
+        if (ok) __atomic_store_n(&g_reporter_bound, 1, __ATOMIC_RELEASE);
         LOGI("rich-capture reporter '%s' bind %s", cls, ok ? "ok" : "FAILED");
     }
     if (cls) (*env)->ReleaseStringUTFChars(env, jval, cls);
@@ -243,8 +255,20 @@ static int bind_reporter_from_prop(JNIEnv *env) {
     return ok;
 }
 
-// Zygisk starts before the app sets adh.reporter.class; poll briefly from the winning copy so the
-// reporter still binds without opening a second agent copy/session.
+// On-demand single-shot reporter bind (called when Java capture starts) so normal
+// processes pay zero background polling threads or repeated JVM attach/detach cycles.
+static void adh_agent_try_bind_reporter(void) {
+    if (__atomic_load_n(&g_reporter_bound, __ATOMIC_ACQUIRE)) return;
+    int did = 0;
+    JNIEnv *env = adh_jni_attach(&did);
+    if (env) {
+        bind_reporter_from_prop(env);
+        if (did) adh_jni_detach(did);
+    }
+}
+
+// Opt-in watcher for test fixtures where the target sets adh.reporter.class after
+// Zygisk postAppSpecialize; disabled by default to avoid startup JNI polling churn.
 #define ADH_REPORTER_WATCH_STEP_MS 50
 #define ADH_REPORTER_WATCH_TOTAL_MS 10000
 static void *reporter_watch_thread(void *arg) {
@@ -283,10 +307,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     LOGI("JNI_OnLoad — agent " AGENT_VER " starting");
     // Bind the Java rich-capture reporter (if the target opted in via adh.reporter.class) HERE —
     // before the target installs its JCE provider — so the binding is in place before any report
-    // fires. If the target sets the property later, the winning copy's watcher binds it.
+    // fires. Opt-in polling watcher only runs when debug.rt.reporter_watch=1.
     JNIEnv *env = NULL;
     int have_env = ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env);
-    if (have_env && !bind_reporter_from_prop(env)) start_reporter_watch();
+    if (have_env && !bind_reporter_from_prop(env) && reporter_watch_opted_in()) start_reporter_watch();
     pthread_once(&g_once, do_start);
     return JNI_VERSION_1_6;
 }

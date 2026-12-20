@@ -9,8 +9,9 @@
 #include <string.h>
 #include <time.h>
 
-#define ADH_JNI_TAG "adh_jni"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, ADH_JNI_TAG, __VA_ARGS__)
+extern int adh_agent_log_verbose(void);
+#define ADH_JNI_TAG "rt.jni"
+#define LOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO, ADH_JNI_TAG, __VA_ARGS__); } while (0)
 
 static JavaVM *g_vm = NULL;
 

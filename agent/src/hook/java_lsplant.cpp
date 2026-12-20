@@ -33,7 +33,8 @@
 #include <vector>
 
 #define LTAG "rt.java"
-#define LLOGI(...) __android_log_print(ANDROID_LOG_INFO,  LTAG, __VA_ARGS__)
+extern "C" int adh_agent_log_verbose(void);
+#define LLOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO,  LTAG, __VA_ARGS__); } while (0)
 #define LLOGE(...) __android_log_print(ANDROID_LOG_ERROR, LTAG, __VA_ARGS__)
 
 // ART owns SIGSEGV/SIGBUS, including implicit managed exceptions during JNI.

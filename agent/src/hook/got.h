@@ -58,6 +58,8 @@ int adh_got_unique_slot(const char *module, const char *symbol, void **slot_out,
 // list all entries. Returns a malloc-backed JSON object through out_json; callers free it.
 int adh_got_enum_json(const char *module, const char *filter, char **out_json,
                       char *error, size_t error_size);
+int adh_got_enum_json_paged(const char *module, const char *filter, int offset, int limit,
+                            char **out_json, char *error, size_t error_size);
 int adh_addr_is_executable(void *addr);
 // Swap one pointer-sized slot in a (possibly read-only/RELRO) page and restore the
 // original protection. Returns 1 on success. Used by the JNIEnv function-table hooks.

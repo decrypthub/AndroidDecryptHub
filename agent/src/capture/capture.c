@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <limits.h>
 #include <sys/system_properties.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -169,22 +170,44 @@ static int java_report_permit_valid(const JavaReportPermit *p) {
 }
 #endif
 #ifdef ADH_AGENT_LOCAL_RUNTIME
-// Compiled opt-in only; ready before Agent start/Host connect (early GOT hits).
-// No consumer state, pointers into target memory, producer malloc or JSON here.
+// Compiled opt-in only; lazily mmap-allocated on first capture/event write so idle
+// injected processes pay zero static 5MiB .bss footprint. No producer malloc or JSON.
 struct LocalEvent {
     unsigned long long seq;
     int kind;
     union { struct CapRec native; struct JCapRec java; } record;
 };
-static struct LocalEvent g_events[ADH_BULK_EVENTS_CAPACITY];
-_Static_assert(sizeof(g_events)<=5*1024*1024,"retained journal exceeds 5MiB budget");
-/* Scratch is protected by the same TRY lock. An expiry during target reads
- * discards scratch, never overwrites a retained historical slot. */
-static struct CapRec g_events_native_pending;
+struct LocalEventsArena {
+    struct LocalEvent slots[ADH_BULK_EVENTS_CAPACITY];
+    /* Scratch is protected by the same TRY lock. An expiry during target reads
+     * discards scratch, never overwrites a retained historical slot. */
+    struct CapRec native_pending;
+};
+_Static_assert(sizeof(((struct LocalEventsArena *)0)->slots)<=5*1024*1024,"retained journal exceeds 5MiB budget");
+static struct LocalEventsArena *g_events_arena;
 static pthread_mutex_t g_events_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_events_write, g_events_count;
 static unsigned long long g_events_seq, g_events_busy, g_events_overwritten, g_events_published;
 static int g_events_exhausted;
+static struct LocalEventsArena *events_arena_ensure_locked(void) {
+    struct LocalEventsArena *arena = __atomic_load_n(&g_events_arena, __ATOMIC_RELAXED);
+    if (arena) return arena;
+    void *mem = mmap(NULL, sizeof(struct LocalEventsArena), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return NULL;
+    arena = (struct LocalEventsArena *)mem;
+    __atomic_store_n(&g_events_arena, arena, __ATOMIC_RELEASE);
+    return arena;
+}
+static void events_arena_preallocate(void) {
+    if (__atomic_load_n(&g_events_arena, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_events_lock);
+    (void)events_arena_ensure_locked();
+    pthread_mutex_unlock(&g_events_lock);
+}
+size_t adh_capture_events_allocated_bytes(void) {
+    return __atomic_load_n(&g_events_arena, __ATOMIC_ACQUIRE) ? sizeof(struct LocalEventsArena) : 0;
+}
 static unsigned long long events_next_seq(void) {
     // Lock-free atomic allocation also covers a producer rejected by trylock.
     // Saturation poisons the channel rather than wrapping a cursor to zero.
@@ -211,7 +234,9 @@ static void events_native(const char *func, const unsigned char *in, int inl,
         return;
     }
     if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
-    struct CapRec *r=&g_events_native_pending;
+    struct LocalEventsArena *arena = events_arena_ensure_locked();
+    if (!arena) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct CapRec *r=&arena->native_pending;
     r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
     r->inl=inl; r->n=inl<CAP_BYTES?inl:CAP_BYTES; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
     r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
@@ -225,7 +250,7 @@ static void events_native(const char *func, const unsigned char *in, int inl,
     if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
     unsigned long long seq=events_next_seq();
     if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
-    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq; event->kind=0;
+    struct LocalEvent *event=&arena->slots[g_events_write]; event->seq=seq; event->kind=0;
     memcpy(&event->record.native,r,offsetof(struct CapRec,data)+(size_t)r->n);
     events_publish();
 }
@@ -236,10 +261,12 @@ static void events_java(const struct JCapRec *r, const JavaReportPermit *permit)
         return;
     }
     if (!java_report_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct LocalEventsArena *arena = events_arena_ensure_locked();
+    if (!arena) { pthread_mutex_unlock(&g_events_lock); return; }
     // Retained seq is allocated INSIDE the publication lock after rechecking permit.
     unsigned long long seq=events_next_seq();
     if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
-    struct LocalEvent *event=&g_events[g_events_write]; event->seq=seq; event->kind=1;
+    struct LocalEvent *event=&arena->slots[g_events_write]; event->seq=seq; event->kind=1;
     memcpy(&event->record.java,r,sizeof(*r));
     events_publish();
 }
@@ -264,6 +291,15 @@ static void capture(const char *func, const unsigned char *in, int inl) {
 // SSLEngine direct paths both end there). It is not a stable id across process restart.
 static void capture_conn(const char *func, const unsigned char *in, int inl, const void *ssl, const struct CapturePermit *permit) {
     capture_keyed(func, in, inl, NULL, 0, NULL, 0, (unsigned long long)(uintptr_t)ssl, NULL, permit);
+}
+
+static void (*g_reporter_binder)(void);
+void adh_capture_set_reporter_binder(void (*binder)(void)) {
+    __atomic_store_n(&g_reporter_binder, binder, __ATOMIC_RELEASE);
+}
+void adh_capture_try_bind_reporter(void) {
+    void (*fn)(void) = __atomic_load_n(&g_reporter_binder, __ATOMIC_ACQUIRE);
+    if (fn) fn();
 }
 
 void adh_capture_push_text(const char *func, const char *text) {
@@ -384,11 +420,12 @@ static void events_read_window(int fd, const char *id, const char *after_seq, in
     struct EventsSnapshot *s=malloc(sizeof(*s));
     if (!s) { events_error(fd,id,"OOM"); return; }
     if (pthread_mutex_trylock(&g_events_lock)) { free(s); events_error(fd,id,"BUSY"); return; }
-    int retained=g_events_count<window?g_events_count:window;
+    struct LocalEventsArena *arena = __atomic_load_n(&g_events_arena, __ATOMIC_RELAXED);
+    int retained = arena ? (g_events_count<window?g_events_count:window) : 0;
     int oldest=(g_events_write-retained+ADH_BULK_EVENTS_CAPACITY)%ADH_BULK_EVENTS_CAPACITY;
-    s->oldest=retained?g_events[oldest].seq:0;s->count=0;int eligible=0;size_t reserved=4096;
+    s->oldest=retained?arena->slots[oldest].seq:0;s->count=0;int eligible=0;size_t reserved=4096;
     for(int i=0;i<retained;i++) {
-        const struct LocalEvent*r=&g_events[(oldest+i)%ADH_BULK_EVENTS_CAPACITY];if(r->seq<=after)continue;eligible++;
+        const struct LocalEvent*r=&arena->slots[(oldest+i)%ADH_BULK_EVENTS_CAPACITY];if(r->seq<=after)continue;eligible++;
         size_t need=r->kind?JCAP_RECORD_RESERVE:((size_t)r->record.native.n*2+4096);
         if(s->count>=limit||need>budget-reserved)continue;
         /* Once a page is full it cannot skip a large record and publish later
@@ -1212,6 +1249,9 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
         char denied[256];snprintf(denied,sizeof(denied),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESOURCE_OWNERSHIP\"}",idj);send_line(fd,denied);return;
     }
     capture_permit_set(adh_controller_current_epoch(),0);
+#ifdef ADH_AGENT_LOCAL_RUNTIME
+    events_arena_preallocate();
+#endif
     if (g_capture_on) { int previous[17]; capture_native_restore(previous); }
     if (adh_capture_got_pending()) {
         char failed[256]; snprintf(failed, sizeof(failed), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":false,\"error\":\"RESTORE_INCOMPLETE\",\"pendingSlots\":%u}", idj, adh_capture_got_pending());

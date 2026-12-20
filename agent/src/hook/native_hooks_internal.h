@@ -38,8 +38,9 @@
 extern "C" int adh_mem_fd(void);
 extern "C" ssize_t adh_mem_read_direct(void *, size_t, unsigned long long);
 
+extern "C" int adh_agent_log_verbose(void);
 #define TAG "rt.hook"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__); } while (0)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 // bootstrap/util.c + bootstrap/mem.c live in C translation units and agent_internal.h is not
