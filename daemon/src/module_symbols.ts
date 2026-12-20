@@ -7,7 +7,7 @@
 //
 // It also owns the other direction - module -> its whole dynamic symbol table - because that is the
 // same dump, the same parser and the same honesty rule (`native_symbols`, see moduleSymbols below).
-import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
+import {modulesFromMaps, readDynSymbolsLive, reconstructSo} from "./dump_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
 import { parseDynSymbols, symbolize, type DynSymbol } from './backtrace.ts';
 import { finiteNumber } from './num.ts';
@@ -223,10 +223,12 @@ export function pageModuleSymbols(
  * live device cannot be made to produce on demand, so a unit test that could only grep this function
  * would leave them unverified. Production passes nothing.
  */
+const DEFAULT_MODULE_SYMBOL_DEPS = { loadModuleTable, reconstructSo, parseDynSymbols, readDynSymbolsLive };
+
 export async function moduleSymbols(
   session: string,
   opts: ModuleSymbolsOptions,
-  deps: { loadModuleTable: typeof loadModuleTable; reconstructSo: typeof reconstructSo; parseDynSymbols: typeof parseDynSymbols } = { loadModuleTable, reconstructSo, parseDynSymbols },
+  deps: { loadModuleTable: typeof loadModuleTable; reconstructSo: typeof reconstructSo; parseDynSymbols: typeof parseDynSymbols; readDynSymbolsLive?: typeof readDynSymbolsLive } = DEFAULT_MODULE_SYMBOL_DEPS,
 ): Promise<ModuleSymbolsResult> {
   const wanted = String(opts.module ?? '').trim();
   if (!wanted) throw new Error('need module (a name like libfoo.so, a path, or an unambiguous substring)');
@@ -237,7 +239,14 @@ export async function moduleSymbols(
   const archived = fromArchive(String(mod.path ?? ''));
   // An archive-mapped library short-circuits BEFORE the dump: reconstructSo would read a slice of a
   // zip as if it were ELF program headers.
-  const symbols = archived ? [] : deps.parseDynSymbols(await deps.reconstructSo(session, String(mod.base)));
+  let symbols: DynSymbol[] = [];
+  if (!archived) {
+    let fast: DynSymbol[] | null = null;
+    if (deps.readDynSymbolsLive) {
+      try { fast = await deps.readDynSymbolsLive(session, String(mod.base)); } catch { fast = null; }
+    }
+    symbols = fast !== null ? fast : deps.parseDynSymbols(await deps.reconstructSo(session, String(mod.base)));
+  }
   const symbolSource: ModuleSymbolsResult['symbolSource'] = archived ? 'archive-mapped' : 'dynsym';
   if (symbolSource === 'archive-mapped') {
     notes.push(`${mod.name} is mapped directly out of an archive (${String(mod.path).replace(/^.*\//, '')}), so it has no standalone ELF image in memory: no symbol table is claimed. Unpack the archive first, use native_analyze / native_xref / memory_search, or hook the module and read native_backtrace frames.`);

@@ -334,6 +334,8 @@ struct JavaHookContext {
     jobject bridge;             // global ref to AdhJavaHookBridge
     bool is_static;
     bool is_ctor;                 // constructor hook (args[0] is the new object)
+    int64_t installed_at_ms;
+    std::string class_loader;
     std::string target_name;
 };
 
@@ -372,6 +374,7 @@ static jfieldID g_bridge_capture_stack = nullptr;
 static jfieldID g_bridge_last_stack = nullptr;
 static jfieldID g_bridge_hook_id = nullptr;
 static jfieldID g_bridge_hits = nullptr;
+static jfieldID g_bridge_first_hit_ms = nullptr;
 static jfieldID g_bridge_last_arg = nullptr;
 static jfieldID g_bridge_last_return = nullptr;
 static jfieldID g_bridge_last_error = nullptr;
@@ -687,6 +690,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     g_bridge_is_ctor = env->GetFieldID(bridge_class, "isConstructor", "Z");
     g_bridge_hook_id = env->GetFieldID(bridge_class, "hookId", "I");
     g_bridge_hits = env->GetFieldID(bridge_class, "hits", "I");
+    g_bridge_first_hit_ms = env->GetFieldID(bridge_class, "firstHitMs", "J");
     g_bridge_last_arg = env->GetFieldID(bridge_class, "lastArg", "Ljava/lang/String;");
     g_bridge_last_return = env->GetFieldID(bridge_class, "lastReturn", "Ljava/lang/String;");
     g_bridge_last_error = env->GetFieldID(bridge_class, "lastError", "Ljava/lang/String;");
@@ -707,7 +711,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     g_bridge_loader = env->NewGlobalRef(bridge_loader);
 
     if (!g_bridge_class || !g_bridge_backup || !g_bridge_is_static || !g_bridge_is_ctor || !g_bridge_hook_id ||
-        !g_bridge_hits || !g_bridge_last_arg || !g_bridge_last_return || !g_bridge_last_error ||
+        !g_bridge_hits || !g_bridge_first_hit_ms || !g_bridge_last_arg || !g_bridge_last_return || !g_bridge_last_error ||
         !g_bridge_capture_stack || !g_bridge_last_stack || !g_bridge_controller_epoch ||
         !g_bridge_target || !g_bridge_skip_original || !g_bridge_override_return || !g_bridge_arg_index || !g_bridge_arg_value || !g_bridge_silent || !g_bridge_crypto || !g_bridge_ready || !g_bridge_active || !g_bridge_set_enabled || !g_bridge_clear_crypto) {
         error = "AdhJavaHookBridge fields are missing";
@@ -1077,6 +1081,50 @@ static int find_hook_slot_locked(int id) {
     return -1;
 }
 
+static int64_t wall_now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static std::string describe_class_loader(JNIEnv *env, jclass cls) {
+    if (!env || !cls) return "<unknown>";
+    jclass cClass = env->FindClass("java/lang/Class");
+    jmethodID getCL = cClass ? env->GetMethodID(cClass, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+    jobject loader = (cClass && getCL) ? env->CallObjectMethod(cls, getCL) : nullptr;
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); loader = nullptr; }
+    if (!loader) {
+        if (cClass) env->DeleteLocalRef(cClass);
+        return "<boot>";
+    }
+    std::string name = "ClassLoader";
+    jclass loaderCls = env->GetObjectClass(loader);
+    jmethodID getName = (cClass && loaderCls) ? env->GetMethodID(cClass, "getName", "()Ljava/lang/String;") : nullptr;
+    if (loaderCls && getName) {
+        jstring jn = (jstring)env->CallObjectMethod(loaderCls, getName);
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); jn = nullptr; }
+        if (jn) {
+            std::string s = jstring_to_utf(env, jn);
+            if (!s.empty()) name = s;
+            env->DeleteLocalRef(jn);
+        }
+    }
+    int hash = 0;
+    jclass cSys = env->FindClass("java/lang/System");
+    jmethodID idHash = cSys ? env->GetStaticMethodID(cSys, "identityHashCode", "(Ljava/lang/Object;)I") : nullptr;
+    if (cSys && idHash) {
+        hash = (int)env->CallStaticIntMethod(cSys, idHash, loader);
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); hash = 0; }
+    }
+    if (cSys) env->DeleteLocalRef(cSys);
+    if (loaderCls) env->DeleteLocalRef(loaderCls);
+    env->DeleteLocalRef(loader);
+    if (cClass) env->DeleteLocalRef(cClass);
+    char suffix[24];
+    snprintf(suffix, sizeof(suffix), "@%x", (unsigned int)hash);
+    return name + suffix;
+}
+
 static void reset_hook_slot(JavaHookContext &hook) {
     hook.id = 0;
     hook.generation = ++g_next_java_hook_generation;
@@ -1088,6 +1136,9 @@ static void reset_hook_slot(JavaHookContext &hook) {
     hook.backup_method = nullptr;
     hook.bridge = nullptr;
     hook.is_static = false;
+    hook.is_ctor = false;
+    hook.installed_at_ms = 0;
+    hook.class_loader.clear();
     hook.target_name.clear();
 }
 
@@ -1144,9 +1195,11 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     if (!target_class && adh_jni_exception_check(env)) { adh_jni_exception_clear(env); problem="capture bootstrap class unavailable"; }
     if (!target_class) return fail_hook(problem.c_str());
     std::string signature;
+    std::string loader_desc = describe_class_loader(env, target_class);
     jobject target = find_target_method(env, target_class, class_name, method_name, params ? params : "", signature, problem);
     env->DeleteLocalRef(target_class);
     if (!target) return fail_hook(problem.c_str());
+    const int64_t now_ms = wall_now_ms();
 
     const bool is_ctor = strcmp(method_name, "<init>") == 0 || strcmp(method_name, "constructor") == 0;
     if (is_ctor && (skip_original || (override_return && override_return[0]))) {
@@ -1210,6 +1263,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         jstring empty = env->NewStringUTF("");
         env->SetIntField(old_bridge, g_bridge_hook_id, hook_id);
         env->SetIntField(old_bridge, g_bridge_hits, 0);
+        env->SetLongField(old_bridge, g_bridge_first_hit_ms, 0);
         env->SetObjectField(old_bridge, g_bridge_last_arg, empty);
         env->SetObjectField(old_bridge, g_bridge_last_return, empty);
         env->SetObjectField(old_bridge, g_bridge_last_error, empty);
@@ -1242,6 +1296,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
         ctx.generation = ++g_next_java_hook_generation;
         ctx.active = owner == ADH_JAVA_OWNER_MANUAL ? 1 : 0;
         ctx.is_static = is_static; ctx.is_ctor = is_ctor;
+        ctx.installed_at_ms = now_ms; ctx.class_loader = loader_desc;
         pthread_mutex_unlock(&g_java_hooks_lock);
         if (hook_id_out) *hook_id_out = hook_id;
         env->DeleteLocalRef(target);
@@ -1256,6 +1311,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
 
     jstring empty = env->NewStringUTF("");
     env->SetIntField(bridge, g_bridge_hits, 0);
+    env->SetLongField(bridge, g_bridge_first_hit_ms, 0);
     env->SetObjectField(bridge, g_bridge_last_arg, empty);
     env->SetObjectField(bridge, g_bridge_last_return, empty);
     env->SetObjectField(bridge, g_bridge_last_error, empty);
@@ -1335,6 +1391,8 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     ctx.patched = 1;
     ctx.is_static = is_static;
     ctx.is_ctor = is_ctor;
+    ctx.installed_at_ms = now_ms;
+    ctx.class_loader = loader_desc;
     ctx.target_name = signature;
     pthread_mutex_unlock(&g_java_hooks_lock);
 
@@ -1592,10 +1650,12 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
         const JavaHookContext &hook = snapshots[i];
         if (hook.active != 1) { if (hook.patched) patched_count++; continue; }
         int hits = 0;
+        int64_t first_hit_ms = 0;
         std::string last_arg, last_return, last_error, last_stack;
         bool capture_stack = false;
         if (env && hook.bridge) {
             hits = env->GetIntField(hook.bridge, g_bridge_hits);
+            if (g_bridge_first_hit_ms) first_hit_ms = (int64_t)env->GetLongField(hook.bridge, g_bridge_first_hit_ms);
             last_arg = get_string_field(env, hook.bridge, g_bridge_last_arg);
             last_return = get_string_field(env, hook.bridge, g_bridge_last_return);
             last_error = get_string_field(env, hook.bridge, g_bridge_last_error);
@@ -1606,6 +1666,7 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
         const bool epoch_active = hook_epoch == 0 ? (adh_controller_bootstrap_active() != 0) : (adh_controller_epoch_active(hook_epoch) != 0);
         const bool owned_by_current = current_epoch == 0 ? (hook_epoch == 0) : (hook_epoch == current_epoch);
         const bool stale = !owned_by_current || !epoch_active;
+        const char *verdict = (hits > 0 || first_hit_ms > 0) ? "fired" : "installed-never-fired";
         if (stale) stale_count++; else owned_count++;
         if (active_count) hooks += ",";
         hooks += "{\"id\":" + std::to_string(hook.id) +
@@ -1614,6 +1675,10 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                  ",\"epochActive\":" + std::string(epoch_active ? "true" : "false") +
                  ",\"ownedByCurrentController\":" + std::string(owned_by_current ? "true" : "false") +
                  ",\"stale\":" + std::string(stale ? "true" : "false") +
+                 ",\"classLoader\":\"" + json_escape(hook.class_loader) + "\"" +
+                 ",\"installedAtMs\":" + std::to_string((long long)hook.installed_at_ms) +
+                 ",\"firstHitMs\":" + std::to_string((long long)first_hit_ms) +
+                 ",\"verdict\":\"" + std::string(verdict) + "\"" +
                  ",\"target\":\"" + json_escape(hook.target_name) + "\"" +
                  ",\"hits\":" + std::to_string(hits) +
                  ",\"lastArg\":\"" + json_escape(last_arg) + "\"" +

@@ -113,6 +113,143 @@ export async function reconstructSo(sid: string, baseHex: string): Promise<Buffe
   return image;
 }
 
+/**
+ * Fast surgical ELF64 dynamic symbol reader: reads ONLY ehdr + phdrs + PT_DYNAMIC + hash +
+ * .dynsym + .dynstr (~50-300 KiB total) instead of dumping a 50+ MiB .so image over ADB.
+ * Returns null if the mapping is not a readable ELF64 with PT_DYNAMIC so callers can fall back.
+ */
+export async function readDynSymbolsLive(
+  sid: string,
+  baseHex: string,
+): Promise<{ addr: bigint; size: bigint; name: string; kind: 'func' | 'object' }[] | null> {
+  const base = BigInt('0x' + baseHex.replace(/^0x/i, ''));
+  const ehdr = await readMem(sid, base, 64);
+  if (ehdr.length < 64 || ehdr.readUInt32LE(0) !== 0x464c457f || ehdr[4] !== 2) return null;
+  const phoff = ehdr.readBigUInt64LE(32);
+  const phentsize = ehdr.readUInt16LE(54);
+  const phnum = ehdr.readUInt16LE(56);
+  if (phnum === 0 || phnum > 128 || phentsize < 56) return null;
+  const phBuf = await readMem(sid, base + phoff, phnum * phentsize);
+  if (phBuf.length < phnum * phentsize) return null;
+
+  let minVaddr: bigint | null = null;
+  let maxEnd = 0n;
+  let dynVaddr: bigint | null = null;
+  let dynFilesz = 0n;
+  for (let i = 0; i < phnum; i++) {
+    const o = i * phentsize;
+    const type = phBuf.readUInt32LE(o);
+    const vaddr = phBuf.readBigUInt64LE(o + 16);
+    const filesz = phBuf.readBigUInt64LE(o + 32);
+    const memsz = phBuf.readBigUInt64LE(o + 40);
+    if (type === 1) {
+      if (minVaddr === null || vaddr < minVaddr) minVaddr = vaddr;
+      if (vaddr + memsz > maxEnd) maxEnd = vaddr + memsz;
+    } else if (type === 2) {
+      dynVaddr = vaddr;
+      dynFilesz = filesz;
+    }
+  }
+  if (minVaddr === null || dynVaddr === null || dynFilesz < 16n) return null;
+  const imgSize = maxEnd - minVaddr;
+  if (imgSize <= 0n || imgSize > 512n * 1024n * 1024n) return null;
+  const loadBias = base - minVaddr;
+  const toVa = (p: bigint) => (p >= base && p < base + imgSize ? p : loadBias + p);
+
+  const dynReadLen = Math.min(Number(dynFilesz), 65536);
+  const dynBuf = await readMem(sid, loadBias + dynVaddr, dynReadLen);
+  if (dynBuf.length < 16) return null;
+
+  let symtab: bigint | null = null, strtab: bigint | null = null, strsz = 0n;
+  let hash: bigint | null = null, gnuHash: bigint | null = null;
+  for (let o = 0; o + 16 <= dynBuf.length; o += 16) {
+    const tag = dynBuf.readBigUInt64LE(o);
+    const val = dynBuf.readBigUInt64LE(o + 8);
+    if (tag === 0n) break;
+    if (tag === 6n) symtab = val;
+    else if (tag === 5n) strtab = val;
+    else if (tag === 10n) strsz = val;
+    else if (tag === 4n) hash = val;
+    else if (tag === 0x6ffffef5n) gnuHash = val;
+  }
+  if (symtab === null || strtab === null) return [];
+  const symVa = toVa(symtab);
+  const strVa = toVa(strtab);
+
+  let count = 0;
+  if (hash !== null) {
+    const hBuf = await readMem(sid, toVa(hash), 8);
+    if (hBuf.length >= 8) count = hBuf.readUInt32LE(4);
+  }
+  if ((!count || count > 200000) && gnuHash !== null) {
+    const ghVa = toVa(gnuHash);
+    const ghHdr = await readMem(sid, ghVa, 16);
+    if (ghHdr.length >= 16) {
+      const nbuckets = ghHdr.readUInt32LE(0);
+      const symoffset = ghHdr.readUInt32LE(4);
+      const bloomSize = ghHdr.readUInt32LE(8);
+      if (nbuckets > 0 && nbuckets <= 200000 && bloomSize <= 200000) {
+        const bucketsVa = ghVa + 16n + BigInt(bloomSize) * 8n;
+        const bucketsBuf = await readMem(sid, bucketsVa, nbuckets * 4);
+        let maxBucket = 0;
+        for (let b = 0; b + 4 <= bucketsBuf.length; b += 4) {
+          const idx = bucketsBuf.readUInt32LE(b);
+          if (idx > maxBucket) maxBucket = idx;
+        }
+        if (maxBucket >= symoffset) {
+          const chainsVa = bucketsVa + BigInt(nbuckets) * 4n;
+          let idx = maxBucket;
+          let step = 0;
+          while (step < 16384) {
+            const cBuf = await readMem(sid, chainsVa + BigInt(idx - symoffset) * 4n, 256);
+            if (cBuf.length < 4) break;
+            let done = false;
+            for (let off = 0; off + 4 <= cBuf.length; off += 4, idx++, step++) {
+              const w = cBuf.readUInt32LE(off);
+              if (w & 1) { count = idx + 1; done = true; break; }
+            }
+            if (done) break;
+          }
+        } else if (symoffset > 0) {
+          count = symoffset;
+        }
+      }
+    }
+  }
+  if (!count || count > 200000) {
+    count = strVa > symVa ? Math.min(200000, Number((strVa - symVa) / 24n)) : 0;
+  }
+  if (!count) return [];
+  count = Math.min(count, 200000);
+
+  const symBuf = await readMem(sid, symVa, count * 24);
+  const strLen = strsz > 0n ? Math.min(Number(strsz), 16 * 1024 * 1024) : 4 * 1024 * 1024;
+  const strBuf = await readMem(sid, strVa, strLen);
+  if (!symBuf.length || !strBuf.length) return [];
+
+  const SHT: Record<number, 'func' | 'object'> = { 2: 'func', 1: 'object' };
+  const syms: { addr: bigint; size: bigint; name: string; kind: 'func' | 'object' }[] = [];
+  const actualCount = Math.min(count, Math.floor(symBuf.length / 24));
+  for (let i = 0; i < actualCount; i++) {
+    const o = i * 24;
+    const nameOff = symBuf.readUInt32LE(o);
+    const info = symBuf[o + 4];
+    const shndx = symBuf.readUInt16LE(o + 6);
+    const value = symBuf.readBigUInt64LE(o + 8);
+    const size = symBuf.readBigUInt64LE(o + 16);
+    if (!nameOff || shndx === 0 || value === 0n) continue;
+    if (nameOff >= strBuf.length) continue;
+    let end = nameOff;
+    while (end < strBuf.length && strBuf[end] !== 0) end++;
+    if (end === nameOff) continue;
+    const kind = SHT[info & 0xf];
+    if (!kind) continue;
+    syms.push({ addr: value, size, name: strBuf.toString('utf8', nameOff, Math.min(end, nameOff + 200)), kind });
+  }
+  syms.sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
+  return syms;
+}
+
 
 const SO_REASSEMBLY_NOTE = 'reassembled from memory: offsets == vaddrs, section headers dropped, not byte-exact';
 

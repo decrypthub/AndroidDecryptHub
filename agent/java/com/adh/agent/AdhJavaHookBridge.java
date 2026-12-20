@@ -40,6 +40,7 @@ public final class AdhJavaHookBridge {
     public boolean isConstructor;
     public int hookId;
     public int hits;
+    public volatile long firstHitMs;
     public String lastArg;
     public String lastReturn;
     public String lastError;
@@ -224,6 +225,7 @@ public final class AdhJavaHookBridge {
             observe = observing(epoch);
             if (observe) {
                 hits++;
+                if (firstHitMs == 0L) firstHitMs = System.currentTimeMillis();
                 if (silent && cryptoMode == 0 && hits == 1) noteHit();
                 String stack = "";
                 if (captureStack) {
