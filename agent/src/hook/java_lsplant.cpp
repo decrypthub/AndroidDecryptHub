@@ -1175,13 +1175,34 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     if (slot < 0) { env->DeleteLocalRef(target); return fail_hook("too many retained Java hooks (max 64)"); }
     if (retained.used) {
         const JavaHookContext &old = retained;
+        const char *old_owner_str = old.owner == ADH_JAVA_OWNER_CAPTURE ? "capture" : "manual";
+        const uint64_t old_epoch = old.controller_epoch;
+        const bool old_epoch_active = old_epoch == 0 ? (adh_controller_bootstrap_active() != 0) : (adh_controller_epoch_active(old_epoch) != 0);
         if (old.active != 0 || old.owner != owner || !old.bridge) {
             env->DeleteLocalRef(target);
-            return fail_hook("Java method already owned; stop it through its owning controller");
+            char msg[384];
+            if (old_epoch != 0 && runtime_epoch != 0 && old_epoch != runtime_epoch) {
+                snprintf(msg, sizeof(msg),
+                         "Java method already owned by previous controller epoch (hookId=%d, owner=%s, controllerEpoch=%llu, currentEpoch=%llu, epochActive=%s); recover with disposition=cleanup or stop via owning controller",
+                         old.id, old_owner_str, (unsigned long long)old_epoch, (unsigned long long)runtime_epoch,
+                         old_epoch_active ? "true" : "false");
+            } else {
+                snprintf(msg, sizeof(msg),
+                         "Java method already owned (hookId=%d, owner=%s, controllerEpoch=%llu, currentEpoch=%llu, epochActive=%s); stop it through its owning controller",
+                         old.id, old_owner_str, (unsigned long long)old_epoch, (unsigned long long)runtime_epoch,
+                         old_epoch_active ? "true" : "false");
+            }
+            return fail_hook(msg);
         }
         char prior_id[32]; snprintf(prior_id, sizeof(prior_id), "%d", retained.id);
         if (!adh_controller_resource_allowed("java-", prior_id, runtime_epoch)) {
-            env->DeleteLocalRef(target); return fail_hook("Java bridge belongs to unrevoked old controller resource");
+            env->DeleteLocalRef(target);
+            char msg[384];
+            snprintf(msg, sizeof(msg),
+                     "Java bridge belongs to unrevoked old controller resource (hookId=%d, owner=%s, controllerEpoch=%llu, currentEpoch=%llu, epochActive=%s); recover with disposition=cleanup",
+                     old.id, old_owner_str, (unsigned long long)old_epoch, (unsigned long long)runtime_epoch,
+                     old_epoch_active ? "true" : "false");
+            return fail_hook(msg);
         }
         jobject old_bridge = retained.bridge;
         // g_install_lock serializes mutations; g_java_hooks_lock is NOT held across JNI.
@@ -1557,8 +1578,11 @@ extern "C" int adh_javahook_jit_tracking(void) {
 
 extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size) {
     if (!out || !out_size) return 0;
+    const uint64_t current_epoch = adh_controller_current_epoch();
     std::string hooks = "[";
     int active_count = 0;
+    int owned_count = 0;
+    int stale_count = 0;
     int patched_count = 0;
     JavaHookContext snapshots[ADH_JAVA_MAX_HOOKS];
     pthread_mutex_lock(&g_java_hooks_lock);
@@ -1578,9 +1602,18 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
             last_stack = get_string_field(env, hook.bridge, g_bridge_last_stack);
             capture_stack = env->GetBooleanField(hook.bridge, g_bridge_capture_stack) == JNI_TRUE;
         }
+        const uint64_t hook_epoch = hook.controller_epoch;
+        const bool epoch_active = hook_epoch == 0 ? (adh_controller_bootstrap_active() != 0) : (adh_controller_epoch_active(hook_epoch) != 0);
+        const bool owned_by_current = current_epoch == 0 ? (hook_epoch == 0) : (hook_epoch == current_epoch);
+        const bool stale = !owned_by_current || !epoch_active;
+        if (stale) stale_count++; else owned_count++;
         if (active_count) hooks += ",";
         hooks += "{\"id\":" + std::to_string(hook.id) +
                  ",\"owner\":\"" + std::string(hook.owner == ADH_JAVA_OWNER_CAPTURE ? "capture" : "manual") + "\"" +
+                 ",\"controllerEpoch\":\"" + std::to_string((unsigned long long)hook_epoch) + "\"" +
+                 ",\"epochActive\":" + std::string(epoch_active ? "true" : "false") +
+                 ",\"ownedByCurrentController\":" + std::string(owned_by_current ? "true" : "false") +
+                 ",\"stale\":" + std::string(stale ? "true" : "false") +
                  ",\"target\":\"" + json_escape(hook.target_name) + "\"" +
                  ",\"hits\":" + std::to_string(hits) +
                  ",\"lastArg\":\"" + json_escape(last_arg) + "\"" +
@@ -1597,6 +1630,9 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                        ",\"backend\":\"art\",\"version\":\"v6.4\",\"active\":" +
                        std::string(active_count ? "true" : "false") +
                        ",\"count\":" + std::to_string(active_count) +
+                       ",\"ownedCount\":" + std::to_string(owned_count) +
+                       ",\"staleCount\":" + std::to_string(stale_count) +
+                       ",\"currentControllerEpoch\":\"" + std::to_string((unsigned long long)current_epoch) + "\"" +
                        ",\"patched\":" + std::to_string(patched_count) +
                        ",\"hooks\":" + hooks + "}";
     snprintf(out, out_size, "%s", json.c_str());

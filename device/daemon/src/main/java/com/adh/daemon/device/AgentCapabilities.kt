@@ -211,8 +211,10 @@ internal class AgentCapabilities(
             catch (_: Exception) { unavailable.put(JSONObject().put("pid", row.getInt("pid")).put("code", "AGENT_UNAVAILABLE")) }
         }
         val writable = (0 until routes.length()).any { routes.getJSONObject(it).optBoolean("writeSupported") }
+        val processSnapshotComplete = snapshot.getBoolean("complete") && snapshot.getInt("total") <= AgentRuntime.MAX_ROUTES
         return metadata().put("routes", routes).put("unavailable", unavailable).put("package", pkg).put("writeSupported", writable).put("readOnly", !writable)
-            .put("complete", snapshot.getBoolean("complete") && snapshot.getInt("total") <= AgentRuntime.MAX_ROUTES && unavailable.length() == 0)
+            .put("processSnapshotComplete", processSnapshotComplete)
+            .put("complete", processSnapshotComplete && unavailable.length() == 0)
             .put("totalProcesses", snapshot.getInt("total"))
     }
 

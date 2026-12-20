@@ -89,7 +89,7 @@ class AgentCapabilitiesTest {
         val methods = f.operations.capabilities().getJSONObject("methods")
         assertEquals("read", methods.getString("agent.routes")); assertEquals("read", methods.getString("agent.request.read"))
         assertEquals("write", methods.getString("agent.request.write")) // Device broker; each legacy Agent still negotiates safe reads only.
-        val routes = f.routes(); assertEquals(1, routes.getJSONArray("routes").length()); assertTrue(routes.getBoolean("complete")); assertFalse(routes.getBoolean("writeSupported"))
+        val routes = f.routes(); assertEquals(1, routes.getJSONArray("routes").length()); assertTrue(routes.getBoolean("complete")); assertTrue(routes.getBoolean("processSnapshotComplete")); assertFalse(routes.getBoolean("writeSupported"))
         val advertised = routes.getJSONArray("routes").getJSONObject(0).getJSONArray("readOps")
         assertEquals(setOf("ping", "maps", "read", "list_dir", "read_file"), (0 until advertised.length()).map { advertised.getString(it) }.toSet())
         val response = f.operations.read("agent.request.read", f.params())
@@ -189,7 +189,7 @@ class AgentCapabilitiesTest {
         f.fault("UNSUPPORTED_AGENT_PROTOCOL") { f.operations.read("agent.request.read", params) }
         assertEquals(0, f.dispatches)
         f.mutateHello = { it.put("protocol", "adh.runtime/999") }
-        val routes = f.routes(); assertEquals(0, routes.getJSONArray("routes").length()); assertFalse(routes.getBoolean("complete"))
+        val routes = f.routes(); assertEquals(0, routes.getJSONArray("routes").length()); assertFalse(routes.getBoolean("complete")); assertTrue(routes.getBoolean("processSnapshotComplete"))
     }
 
     @Test fun trustedSdkUsesProductionAuthenticationDispatcherAndSameAgentChecks() {
