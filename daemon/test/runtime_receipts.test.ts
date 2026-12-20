@@ -61,3 +61,24 @@ test('unwraps partial runtimeState business errors for java_hook and java_enum w
     return true;
   });
 });
+
+test('enriches bare CONTROLLER_BUSY, RESOURCE_OWNERSHIP, and Java method already owned errors',()=>{
+  assert.throws(()=>checked({state:'failed',code:'CONTROLLER_BUSY',operationId:'dev-20',result:{target,response:{}}},target),(e:any)=>{
+    assert.equal(e.code,'CONTROLLER_BUSY');
+    assert.match(e.message,/capture_controls\(action="recover"/);
+    assert.ok(!e.message.includes('without detail'));
+    return true;
+  });
+  const capOwnership={target,response:{ok:false,operation:{state:'partial',operationId:'rt-50',response:{ok:false,error:'RESOURCE_OWNERSHIP'}}}};
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-21',result:capOwnership},target),(e:any)=>{
+    assert.equal(e.code,'RESOURCE_OWNERSHIP');
+    assert.match(e.message,/disposition="cleanup"/);
+    return true;
+  });
+  const methodOwned={target,response:{ok:false,operation:{state:'partial',operationId:'rt-51',response:{ok:false,error:'Java method already owned; stop it through its owning controller'}}}};
+  assert.throws(()=>checked({state:'failed',code:'DEVICE_OPERATION_FAILED',operationId:'dev-22',result:methodOwned},target),(e:any)=>{
+    assert.equal(e.code,'RESOURCE_OWNERSHIP');
+    assert.match(e.message,/Java method already owned/);
+    return true;
+  });
+});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { classifyError, errorPayload } from '../src/error_codes.ts';
+import { classifyError, errorHint, errorPayload } from '../src/error_codes.ts';
 
 // These messages are copied from real sessions (field reports from the mtgsig/dewu analysis), because
 // the value of this module is exactly that it classifies the failures the tools actually produce.
@@ -34,4 +34,20 @@ test('the payload keeps ok:false and the original prose', () => {
   assert.equal(p.code, 'BAD_ARG');
   assert.match(p.error, /expected 0x/);
   assert.equal(errorPayload(undefined).code, 'UNKNOWN');
+});
+
+test('controller ownership and target-exit codes have actionable hints', () => {
+  assert.equal(classifyError(new Error('CONTROLLER_BUSY: residual resources')), 'CONTROLLER_BUSY');
+  assert.match(errorHint('CONTROLLER_BUSY') ?? '', /disposition="cleanup"/);
+
+  assert.equal(classifyError(new Error('RESOURCE_OWNERSHIP')), 'RESOURCE_OWNERSHIP');
+  assert.match(errorHint('RESOURCE_OWNERSHIP', 'RESOURCE_OWNERSHIP') ?? '', /disposition="cleanup"/);
+
+  const ownedMsg = 'Java method already owned; stop it through its owning controller';
+  assert.equal(classifyError(new Error(ownedMsg)), 'RESOURCE_OWNERSHIP');
+  assert.match(errorHint('RESOURCE_OWNERSHIP', ownedMsg) ?? '', /java_hook\(action="status"/);
+  assert.match(errorHint('RESOURCE_OWNERSHIP', ownedMsg) ?? '', /disposition="cleanup"/);
+
+  assert.equal(classifyError(new Error('Agent process exited before dispatch')), 'TARGET_NOT_FOUND');
+  assert.match(errorHint('TARGET_NOT_FOUND') ?? '', /process_list/);
 });

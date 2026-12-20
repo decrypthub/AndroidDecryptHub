@@ -347,8 +347,14 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
   let hint: string | undefined;
   if (!verdict.ok) {
     if (reply?.ok === false && reply?.error) {
-      code = typeof reply.code === 'string' ? reply.code : 'CAPTURE_START_REJECTED';
-      error = String(reply.error);
+      const rawErr = String(reply.error);
+      code = typeof reply.code === 'string' ? reply.code : (rawErr === 'RESOURCE_OWNERSHIP' ? 'RESOURCE_OWNERSHIP' : 'CAPTURE_START_REJECTED');
+      error = code === 'RESOURCE_OWNERSHIP' && rawErr === 'RESOURCE_OWNERSHIP'
+        ? 'RESOURCE_OWNERSHIP: capture registry is still owned by an unrevoked/retained previous controller epoch; run capture_controls(action="recover", disposition="cleanup") or cold-restart the target app'
+        : rawErr;
+      if (code === 'RESOURCE_OWNERSHIP') {
+        hint = 'Run capture_controls(action="recover", session=..., disposition="cleanup") (or `adh control recover --session <sid> --disposition cleanup`) to release prior-epoch resources, or cold-restart the target app.';
+      }
     } else if (verdict.installed === 0) {
       code = 'NO_HOOKS_INSTALLED';
       const missing = verdict.notInstalled.slice(0, 8).join(', ');
@@ -539,7 +545,7 @@ export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture
   const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
   runtimeEventStore??=new RuntimeEventStore(captureHistory);
   const receiver=new RuntimeEventReceiver<Capture>({target:route.target,store:runtimeEventStore,
-      onClose:()=>{base.rpc.stream.off('close',onBaseClose);if(receiver.health.code==='TARGET_CHANGED'){session.online=false;forgetRuntimeController(sid);}if(runtimeReceivers.get(sid)===receiver){runtimeReceivers.delete(sid);captureDrainers.delete(sid);}},
+      onClose:()=>{base.rpc.stream.off('close',onBaseClose);if(receiver.health.code==='TARGET_CHANGED'||receiver.health.code==='TARGET_NOT_FOUND'){const wasOnline=session.online;session.online=false;forgetRuntimeController(sid);if(wasOnline)broadcast('agent.close',{sessionId:sid,package:session.package,pid:session.pid,reason:receiver.health.code});}if(runtimeReceivers.get(sid)===receiver){runtimeReceivers.delete(sid);captureDrainers.delete(sid);}},
     read:afterSeq=>callDeviceDataCapability('agent.bulk.events',{target:route.target,afterSeq,limit:8},base,15000),
     project:(event,nextId)=>runtimeProject(sid,event,nextId),
     publish:(rows,page)=>{

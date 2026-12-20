@@ -205,9 +205,26 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
     if (a.action === 'stop') return stopRootWatch(a.id);
     throw new Error('root_watch action must be prepare/start/status/read/stop');
   } },
-  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or list known sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
+  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or refresh and list known online sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
     const {refreshRuntimeTarget}=await import("./runtime_discovery.ts"),{withDeviceScope,scopeSessionRows,deviceRequestScope}=await import('./agent_scope.ts');
-    return withDeviceScope({...(a.deviceId?{deviceId:a.deviceId}:{}),...(a.connectionId?{connectionId:a.connectionId}:{}),...(a.package?{package:a.package}:{})},async()=>{const pkg=a.package??deviceRequestScope()?.package;if(pkg)await refreshRuntimeTarget(pkg);return scopeSessionRows([...sessions.values()]);});
+    return withDeviceScope({...(a.deviceId?{deviceId:a.deviceId}:{}),...(a.connectionId?{connectionId:a.connectionId}:{}),...(a.package?{package:a.package}:{})},async()=>{
+      const scope=deviceRequestScope(),pkg=a.package??scope?.package;
+      if(pkg){
+        await refreshRuntimeTarget(pkg);
+      }else{
+        const pkgs=new Set<string>();
+        for(const s of sessions.values()){
+          if(!s.online||s.route?.kind!=='device-runtime'||!s.package)continue;
+          if(scope?.deviceId&&s.route.target.deviceId!==scope.deviceId)continue;
+          if(scope?.connectionId&&s.route.connectionId!==scope.connectionId)continue;
+          pkgs.add(s.package);
+        }
+        for(const p of pkgs){
+          try{await refreshRuntimeTarget(p);}catch{/* best-effort refresh per known package */}
+        }
+      }
+      return scopeSessionRows([...sessions.values()]);
+    });
   } },
   { name: 'backends', description: 'Injection-backend matrix: sessions by entry + device-side Zygisk pointers. Pass session to classify which paths are really loaded (zygisk / self_load). Frida Gadget is not a product backend.', inputSchema: { type: 'object', properties: { session: S } }, handler: async (a) => { const m = backendMatrix(); return a.session ? { ...m, sessionBackends: await classifySession(a.session) } : m; } },
   { name: 'dumps_list', description: 'List captured dump artifacts (dex/so/region)', inputSchema: { type: 'object', properties: {} }, handler: async () => [...dumps.values()] },
@@ -529,6 +546,10 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
     if (!t) return reply(undefined, { code: -32602, message: `unknown tool: ${name}` });
     let args = { ...(msg.params?.arguments ?? {}) };
     if (pin && name === 'process_list') {
+      try {
+        const { refreshRuntimeTarget } = await import('./runtime_discovery.ts');
+        await refreshRuntimeTarget(pin);
+      } catch { /* best-effort liveness refresh for pinned package */ }
       const out = [...sessions.values()].filter(s => s.package === pin);
       return reply({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
     }

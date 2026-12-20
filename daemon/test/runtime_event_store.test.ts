@@ -143,3 +143,8 @@ test('TARGET_CHANGED closes the receiver once, with no zombie polling or cursor 
  const f=fixture();let reads=0,closed=0;const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish(){},onClose(){closed++;},read:async()=>{reads++;throw new DeviceError('TARGET_CHANGED','gone generation');}});
  try{await assert.rejects(receiver.poll(),(e:any)=>e.code==='TARGET_CHANGED');assert.equal(receiver.health.state,'closed');receiver.start();await assert.rejects(receiver.poll(),(e:any)=>e.code==='RECEIVER_CLOSED');assert.equal(reads,1);assert.equal(closed,1);assert.equal(f.store.cursor(target),'0');}finally{receiver.close();f.close();}
 });
+
+test('TARGET_NOT_FOUND closes the receiver once, with no zombie polling or cursor advance',async()=>{
+ const f=fixture();let reads=0,closed=0;const receiver=new RuntimeEventReceiver({target,store:f.store,project,publish(){},onClose(){closed++;},read:async()=>{reads++;throw new DeviceError('TARGET_NOT_FOUND','Agent process exited before dispatch');}});
+ try{await assert.rejects(receiver.poll(),(e:any)=>e.code==='TARGET_NOT_FOUND');assert.equal(receiver.health.state,'closed');receiver.start();await assert.rejects(receiver.poll(),(e:any)=>e.code==='RECEIVER_CLOSED');assert.equal(reads,1);assert.equal(closed,1);assert.equal(f.store.cursor(target),'0');}finally{receiver.close();f.close();}
+});

@@ -20,6 +20,9 @@ export type ErrorCode =
   | 'CAPTURE_LOSS'
   | 'NO_HOOKS_INSTALLED'
   | 'CONTROLLER_EXPIRED'
+  | 'CONTROLLER_BUSY'
+  | 'RESOURCE_OWNERSHIP'
+  | 'TARGET_NOT_FOUND'
   | 'CLASS_NOT_FOUND'
   | 'METHOD_NOT_FOUND'
   | 'AMBIGUOUS_METHOD'
@@ -39,6 +42,9 @@ const RULES: Rule[] = [
   { code: 'AMBIGUOUS_METHOD', re: /ambiguous target|multiple overloads/i },
   { code: 'NO_HOOKS_INSTALLED', re: /0\/\d+ capture hooks installed|0 capture hooks installed|no hooks installed/i },
   { code: 'CONTROLLER_EXPIRED', re: /CONTROLLER_EXPIRED|controller lease expired|expired controller/i },
+  { code: 'CONTROLLER_BUSY', re: /CONTROLLER_BUSY|runtime controller (?:is busy|cannot be claimed)/i },
+  { code: 'RESOURCE_OWNERSHIP', re: /RESOURCE_OWNERSHIP|Java method already owned|Java bridge belongs to unrevoked old controller/i },
+  { code: 'TARGET_NOT_FOUND', re: /TARGET_NOT_FOUND|Agent process exited before dispatch/i },
   { code: 'HELPER_MISSING', re: /build_root_watch|helper|not built|prepare failed|missing helper/i },
   { code: 'UNSUPPORTED_OP', re: /unsupported|unknown (op|operation)|not available|old agent|does not support|not implemented|no such op/i },
   { code: 'NO_SESSION', re: /no session|no online agent|session .*not found|session required|需要.*session|没有在线/i },
@@ -79,6 +85,15 @@ export function errorHint(code: string, message = ''): string | undefined {
       return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
     case 'CONTROLLER_EXPIRED':
       return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh control recover --session <sid>` to observe state and recover cleanly without killing the target process.';
+    case 'CONTROLLER_BUSY':
+      return 'Another controller lease or retained previous-epoch resources occupy this runtime. Run capture_controls(action="recover", session=..., disposition="cleanup") (or `adh control recover --session <sid> --disposition cleanup`) to release stale resources and take control, or use disposition="retain" to keep existing hooks.';
+    case 'RESOURCE_OWNERSHIP':
+      if (/Java method already owned/i.test(message)) {
+        return 'Method is already hooked by an active or retained controller. Call java_hook(action="status", session=...) to inspect active hooks; unhook via java_hook(action="unhook", hookId=...) if owned by this controller, adjust capture_controls if owner="capture", or run capture_controls(action="recover", session=..., disposition="cleanup") if retained from an earlier controller epoch.';
+      }
+      return 'Resource is owned by an unrevoked/retained previous controller epoch. Run capture_controls(action="recover", session=..., disposition="cleanup") (or `adh control recover --session <sid> --disposition cleanup`) to release prior-epoch resources, or cold-restart the target app.';
+    case 'TARGET_NOT_FOUND':
+      return 'Target process exited on the device; session has been marked offline. Call process_list(package=...) after restarting the app to discover the new runtime session.';
     case 'CLASS_NOT_FOUND':
       return 'Class was not found in the app ClassLoader (obfuscated name or not yet loaded). Use dex_index_search or art_dexfiles to verify the exact class name.';
     case 'METHOD_NOT_FOUND':

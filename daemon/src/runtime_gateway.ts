@@ -22,6 +22,7 @@ const dataTickets=new Map<string,{ticket:string;expiresAt:number}>();
 const safeReads=new Set(['ping','maps','read','list_dir','read_file']);
 const reserved=new Set(['t','id','op','target','principalId','controllerId','epoch','leaseToken','operationId','operationSeq','intentFingerprint','command']);
 const targetEqual=(a:RuntimeAgentTarget,b:RuntimeAgentTarget)=>Object.keys(b).every(k=>a?.[k]===b[k]);
+const isTargetGone=(code?:string)=>code==='TARGET_CHANGED'||code==='TARGET_NOT_FOUND';
 function preferredLeaseMs(session:AgentSession):number{
   const advertised=Number((session.controller as any)?.maxLeaseMs);
   return Number.isInteger(advertised)&&advertised>=60000&&advertised<=120000?advertised:60000;
@@ -37,9 +38,11 @@ function scheduleControllerMaintenance(sid:string,current:Controller,busy=false)
   const delay=busy?Math.max(1,Math.min(2000,Math.floor(remaining/2))):Math.max(1,remaining-windowMs);
   current.timer=detached(()=>setTimeout(()=>{current.timer=undefined;void detached(()=>maintainRuntimeController(sid)).then(renewed=>{if(!renewed)scheduleControllerMaintenance(sid,current);}).catch(()=>{/* Maintenance records its own terminal failure or bounded busy retry. */});},delay));current.timer.unref();
 }
-async function runtimeTargetOffline(sid:string){
-  const session=sessions.get(sid);if(session)session.online=false;
+async function runtimeTargetOffline(sid:string,reason?:string){
+  const session=sessions.get(sid),wasOnline=session?.online===true;
+  if(session)session.online=false;
   forgetRuntimeController(sid);(await import('./capture_service.ts')).forgetCaptureSession(sid);
+  if(session&&wasOnline)broadcast('agent.close',{sessionId:session.sessionId,package:session.package,pid:session.pid,...(reason?{reason}:{})});
 }
 export function runtimeControlledRead(session:AgentSession,op:string,args:Record<string,unknown>):boolean{
   const c=session.controller;
@@ -57,7 +60,7 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
     const original=(operation?.state==='failed'||operation?.state==='partial'||operation?.state==='failed-before-dispatch')&&business?.ok===false?business.error:operation?.error!==undefined?operation.error:wrapped?.response?.ok===false?wrapped.response.error:wrapped?.error!==undefined?wrapped.error:undefined;
     const extractMsg=(v)=>typeof v==='string'&&v.trim()?v.trim():typeof v?.message==='string'&&v.message.trim()?v.message.trim():undefined;
     const extractCode=(v)=>typeof v?.code==='string'&&v.code.trim()?v.code.trim():typeof v==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(v)?v:undefined;
-    const inferBusinessCode=(msg)=>{if(!msg)return undefined;if(/target class not (?:found|initialized)|ClassNotFoundException/i.test(msg))return 'CLASS_NOT_FOUND';if(/target (?:method|constructor) not found/i.test(msg))return 'METHOD_NOT_FOUND';if(/ambiguous target|multiple overloads/i.test(msg))return 'AMBIGUOUS_METHOD';return undefined;};
+    const inferBusinessCode=(msg)=>{if(!msg)return undefined;if(/target class not (?:found|initialized)|ClassNotFoundException/i.test(msg))return 'CLASS_NOT_FOUND';if(/target (?:method|constructor) not found/i.test(msg))return 'METHOD_NOT_FOUND';if(/ambiguous target|multiple overloads/i.test(msg))return 'AMBIGUOUS_METHOD';if(/Java method already owned|Java bridge belongs to unrevoked old controller/i.test(msg))return 'RESOURCE_OWNERSHIP';return undefined;};
     const originalMessage=extractMsg(original);
     const originalCode=extractCode(original)??inferBusinessCode(originalMessage);
     const topCode=typeof result.code==='string'&&result.code.trim()?result.code.trim():typeof result.error?.code==='string'&&result.error.code.trim()?result.error.code.trim():undefined;
@@ -65,7 +68,13 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
     const generic=(c)=>!c||c==='DEVICE_OPERATION_FAILED'||c==='AGENT_REJECTED';
     const code=String((!generic(topCode)?topCode:originalCode)??topCode??originalCode??(originalMessage!==undefined?'AGENT_REJECTED':'DEVICE_OPERATION_FAILED'));
     const fallbackDetail=[operation?.state?`runtimeState=${operation.state}`:'',result.operationId?`deviceOp=${result.operationId}`:'',operation?.operationId?`runtimeOp=${operation.operationId}`:''].filter(Boolean).join(', ');
-    const message=String(originalMessage??(topMessage&&topMessage!==code?topMessage:undefined)??(fallbackDetail?`device runtime operation failed without detail (${fallbackDetail})`:'device runtime operation failed without underlying reason'));
+    const bareCodeMsg=originalMessage&&originalMessage===code?undefined:originalMessage;
+    const synthesized=code==='CONTROLLER_BUSY'
+      ?`runtime controller is busy or retains active/residual resources from an earlier controller epoch${fallbackDetail?` (${fallbackDetail})`:''}; recover explicitly via capture_controls(action="recover", disposition="cleanup"|"retain")`
+      :code==='RESOURCE_OWNERSHIP'
+        ?`RESOURCE_OWNERSHIP: target resource is still owned by an unrevoked/retained previous controller epoch${fallbackDetail?` (${fallbackDetail})`:''}; recover with disposition="cleanup" via capture_controls(action="recover", disposition="cleanup") or cold-restart the target app`
+        :undefined;
+    const message=String(bareCodeMsg??(topMessage&&topMessage!==code?topMessage:undefined)??synthesized??(originalMessage!==undefined?originalMessage:undefined)??(fallbackDetail?`device runtime operation failed without detail (${fallbackDetail})`:'device runtime operation failed without underlying reason'));
     throw Object.assign(new DeviceError(code,message,false),
       {deviceOperationId:result.operationId,runtimeOperationId:operation?.operationId,mayHaveExecuted:result.mayHaveExecuted===true});
   }
@@ -73,8 +82,14 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
   const reply=wrapped.response;
   if(!reply||typeof reply.ok!=='boolean')throw new DeviceError('AGENT_INVALID_REPLY','runtime acknowledgement is not a command result',result?.mayHaveExecuted===true);
   if(!reply.ok){
-    const error=reply.error,message=typeof error==='string'?error:typeof error?.message==='string'?error.message:'runtime rejected the command';
-    const code=typeof error?.code==='string'?error.code:typeof error==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error)?error:'AGENT_REJECTED';
+    const error=reply.error,rawMsg=typeof error==='string'?error:typeof error?.message==='string'?error.message:'runtime rejected the command';
+    const inferred=/Java method already owned|Java bridge belongs to unrevoked old controller/i.test(rawMsg)?'RESOURCE_OWNERSHIP':undefined;
+    const code=typeof error?.code==='string'?error.code:typeof error==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error)?error:inferred??'AGENT_REJECTED';
+    const message=code==='RESOURCE_OWNERSHIP'&&rawMsg==='RESOURCE_OWNERSHIP'
+      ?'RESOURCE_OWNERSHIP: target resource is still owned by an unrevoked/retained previous controller epoch; recover with disposition="cleanup" via capture_controls(action="recover", disposition="cleanup") or cold-restart the target app'
+      :code==='CONTROLLER_BUSY'&&rawMsg==='CONTROLLER_BUSY'
+        ?'runtime controller is busy or retains active/residual resources from an earlier controller epoch; recover explicitly via capture_controls(action="recover", disposition="cleanup"|"retain")'
+        :rawMsg;
     throw new DeviceError(code,message,false);
   }
   return reply;
@@ -133,7 +148,7 @@ export async function maintainRuntimeController(sid:string,budgetMs=15000):Promi
       const retryable=!uncertain&&['LEASE_MAINTENANCE_BUSY','OPERATION_RUNNING','STALE_REVISION','DEVICE_OFFLINE','AGENT_TIMEOUT'].includes(code)&&current.expiresAt>Date.now();
       if(retryable)scheduleControllerMaintenance(sid,current,true);
       else{current.maintenanceError=code;if(current.timer)clearTimeout(current.timer);current.timer=undefined;}
-      if(code==='TARGET_CHANGED')await runtimeTargetOffline(sid);
+      if(isTargetGone(code))await runtimeTargetOffline(sid,code);
       throw error;
     }
   })();
@@ -166,7 +181,17 @@ async function ensureController(session:AgentSession,budget:number):Promise<Cont
   const leaseMs=preferredLeaseMs(session);
   const status=checkedResponse(await callDeviceCapability('agent.controller.status',{target:route.target},route.serial,{budgetMs:budget}),route.target).controller;
   if(!canonicalUint64(status?.controllerVersion))throw new DeviceError('AGENT_INVALID_REPLY','controller status lacks canonical observed version');
-  const reply=checkedResponse(await mutate('agent.controller.claim',{target:route.target,leaseMs,expectedControllerVersion:status.controllerVersion},session,budget),route.target),c=reply.controller;
+  let reply:any;
+  try{
+    reply=checkedResponse(await mutate('agent.controller.claim',{target:route.target,leaseMs,expectedControllerVersion:status.controllerVersion},session,budget),route.target);
+  }catch(error){
+    if((error as {code?:string}).code==='CONTROLLER_BUSY'){
+      const detail=`state=${status.state??'unknown'}, epoch=${status.epoch??'?'}, expiresInMs=${status.expiresInMs??0}, inflight=${status.inflight??0}, unknown=${status.unknown===true}${status.resourceVersion!==undefined?`, resourceVersion=${status.resourceVersion}`:''}`;
+      throw Object.assign(new DeviceError('CONTROLLER_BUSY',`runtime controller cannot be claimed (${detail}); active lease or retained residual resources from an earlier controller epoch remain — recover via capture_controls(action="recover", session="${session.sessionId}", disposition="cleanup"|"retain")`,false),{controller:status,deviceOperationId:(error as any).deviceOperationId,runtimeOperationId:(error as any).runtimeOperationId});
+    }
+    throw error;
+  }
+  const c=reply.controller;
   if(!/^[a-f0-9]{64}$/.test(c?.handle??'')||!canonicalUint64(c?.epoch)||!canonicalUint64(c?.controllerVersion)||!canonicalUint64(c?.renewalVersion))throw new DeviceError('AGENT_INVALID_REPLY','controller claim acknowledgement is incomplete',true);
   const role=executionContext.getStore()?.principalRole;
   if(role!=='ai'&&role!=='operator')throw new DeviceError('OPERATION_REQUIRED','controller owner must come from the actual Host execution context',true);
@@ -178,7 +203,7 @@ async function ensureController(session:AgentSession,budget:number):Promise<Cont
 }
 export async function claimRuntimeController(sid:string):Promise<any>{
   const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','select an authenticated Device runtime session');
-  return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{const c=await ensureController(s,15000);return{ok:true,session:sid,controller:{epoch:c.epoch,expiresAt:c.expiresAt,hostEpoch:c.hostEpoch,controlEpoch:c.controlEpoch,heldByThisHost:true}};});
+  return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{const c=await ensureController(s,15000);return{ok:true,session:sid,controller:{epoch:c.epoch,expiresAt:c.expiresAt,hostEpoch:c.hostEpoch,controlEpoch:c.controlEpoch,heldByThisHost:true}};}).catch(async error=>{if(isTargetGone((error as {code?:string}).code))await runtimeTargetOffline(sid,(error as {code?:string}).code);throw error;});
 }
 /** Explicit observe-and-recover path for an expired (non-unknown) controller lease so analysis continues without killing the target. */
 export async function recoverRuntimeController(sid:string,disposition:'retain'|'cleanup'='retain'):Promise<any>{
@@ -208,7 +233,7 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
     controllers.set(sid,next);
     scheduleControllerMaintenance(sid,next);
     return{ok:true,session:sid,recovered:true,disposition,method:needRecover?'agent.controller.recover':'agent.controller.claim',controller:{epoch:next.epoch,expiresAt:next.expiresAt,leaseMs:next.leaseMs,hostEpoch:next.hostEpoch,controlEpoch:next.controlEpoch,heldByThisHost:true}};
-  });
+  }).catch(async error=>{if(isTargetGone((error as {code?:string}).code))await runtimeTargetOffline(sid,(error as {code?:string}).code);throw error;});
 }
 export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true,...(c?.maintenanceError?{maintenanceError:c.maintenanceError}:{})};}
 export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);for(const key of dataTickets.keys())if(JSON.parse(key)[0]===sid)dataTickets.delete(key);}
@@ -310,7 +335,7 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
     const method=pure?'agent.request.controlledRead':'agent.request.write',params={target:route.target,handle:owner!.handle,op,args};
     try{const wrapped=pure?await callDeviceCapability(method,params,route.serial,{budgetMs:budget}):await mutate(method,params,session,budget);return commandResult(checkedResponse(wrapped,route.target),op);}
     catch(error){if((error as {uncertain?:boolean}).uncertain&&!pure){owner!.unknown=true;if(owner!.timer)clearInterval(owner!.timer);}throw error;}
-  }).catch(async error=>{if((error as {code?:string}).code==='TARGET_CHANGED')await runtimeTargetOffline(session.sessionId);throw error;});
+  }).catch(async error=>{if(isTargetGone((error as {code?:string}).code))await runtimeTargetOffline(session.sessionId,(error as {code?:string}).code);throw error;});
   // The independent bulk plane must not sit behind a Host control queue (nor block ping/status
   // behind a slow memory/trace reader). Its own RPC/window budgets provide backpressure.
   if(op==='read'&&session.controller?.protocol==='adh.controller/1'||op==='qbdi_read'&&args.release===false)return run();
@@ -345,13 +370,23 @@ export async function refreshRuntimeSessions(pkg?:string,connection?:DeviceConne
     session.online=true;session.lastSeen=Date.now();session.controller=row.controller;session.bulk=row.bulk;session.caps={ops:[...new Set([...(row.readOps??[]),...(row.controller?.controlledOps??[])])] as string[],limits:row.limits??{}};out.push(session);
     if(created)broadcast('agent.hello',session);else broadcastLive('agent.caps',{sessionId:sid,caps:session.caps});
   }
-  // A bounded route probe can omit a busy process. Only a complete discovery is
-  // authoritative absence; even then an explicitly unavailable generation is not dead.
+  // A bounded route probe can omit a busy process. Only a complete discovery (or a
+  // direct liveness check returning TARGET_NOT_FOUND / TARGET_CHANGED) is authoritative absence.
   const unavailable=Array.isArray(result.unavailable)?result.unavailable:[];
+  const procComplete=result.complete===true||result.processSnapshotComplete===true;
   for(const s of sessions.values())if(s.route?.kind==='device-runtime'&&s.route.connectionId===c.id&&s.package===selected&&!active.has(s.sessionId)){
     const transient=unavailable.some((row:any)=>row?.target?targetEqual(row.target,s.route!.target):row?.pid===s.pid);
-    if(result.complete!==true||transient)continue;
-    await runtimeTargetOffline(s.sessionId);broadcast('agent.close',{sessionId:s.sessionId,package:s.package,pid:s.pid});
+    if(transient)continue;
+    if(!procComplete){
+      if(!s.online||c.peer.capabilities.methods['agent.request.read']!=='read')continue;
+      try{
+        await c.rpc.request('agent.request.read',{target:s.route.target,op:'ping',args:{}},{deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId},undefined,2000);
+        continue;
+      }catch(error){
+        if(!isTargetGone((error as {code?:string}).code))continue;
+      }
+    }
+    await runtimeTargetOffline(s.sessionId,'TARGET_NOT_FOUND');
   }
   return out;
 }
