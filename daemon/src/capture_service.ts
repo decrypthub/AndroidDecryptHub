@@ -292,13 +292,20 @@ export async function setCapture(
     clearInterval(timer);
     captureTimers.delete(sid);
   }
+  // Also pause the runtime event receiver after capture_stop so it does not keep
+  // polling an idle/stopped session (re-armed automatically on the next capture_start/apply).
+  runtimeReceivers.get(sid)?.pause();
   const drainedCount = Number(drained.response?.count ?? 0) || 0;
   const dropped = Number(drained.response?.dropped ?? 0) || 0;
+  const warning = !drained.ok
+    ? `capture hooks stopped, but pre-stop event drain failed (${drained.error ?? 'unknown error'}); buffered events before stop may be incomplete`
+    : undefined;
   return {
     ok: !!reply?.ok, on: false, session: sid,
     installed: 0, attempted: 0, notInstalled: [], partial: false,
     complete: drained.ok && dropped === 0,
     drained: drainedCount, drainedOk: drained.ok, dropped,
+    ...(warning ? { warning, drainError: drained.error } : {}),
     drainLoop: captureTimers.has(sid) ? 'armed' : 'none',
     reply: { ...reply, drainError: drained.error },
   };
@@ -614,14 +621,18 @@ function runtimeProject(sid:string,event:RuntimeEvent,nextId:()=>number):Capture
 }
 
 export function startRuntimeCaptureLoop(sid:string):RuntimeEventReceiver<Capture>{
-  const existing=runtimeReceivers.get(sid);if(existing)return existing;
+  const existing=runtimeReceivers.get(sid);if(existing){existing.resume();return existing;}
   const session=sessions.get(sid),route=session?.route;
   if(!session||route?.kind!=='device-runtime')throw new Error('Authenticated Device runtime session required');
   const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
   runtimeEventStore??=new RuntimeEventStore(captureHistory);
   const receiver=new RuntimeEventReceiver<Capture>({target:route.target,store:runtimeEventStore,
       onClose:()=>{base.rpc.stream.off('close',onBaseClose);if(receiver.health.code==='TARGET_CHANGED'||receiver.health.code==='TARGET_NOT_FOUND'){const wasOnline=session.online;session.online=false;forgetRuntimeController(sid);if(wasOnline)broadcast('agent.close',{sessionId:sid,package:session.package,pid:session.pid,reason:receiver.health.code});}if(runtimeReceivers.get(sid)===receiver){runtimeReceivers.delete(sid);captureDrainers.delete(sid);}},
-    read:afterSeq=>callDeviceDataCapability('agent.bulk.events',{target:route.target,afterSeq,limit:8},base,15000),
+    read:afterSeq=>{
+      const cur=sessions.get(sid)?.route;
+      const liveBase=cur?.kind==='device-runtime'?getDevices().connectionFor({deviceId:cur.target.deviceId,connectionId:cur.connectionId}):base;
+      return callDeviceDataCapability('agent.bulk.events',{target:route.target,afterSeq,limit:8},liveBase,15000);
+    },
     project:(event,nextId)=>runtimeProject(sid,event,nextId),
     publish:(rows,page)=>{
       publishCommittedCaptures(rows);

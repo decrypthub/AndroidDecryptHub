@@ -169,6 +169,11 @@ export class Devices {
     }
     const data=await job;if(data.rpc.stream.destroyed)deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');return data;
   }
+  /** Tear down a wedged read-only data stream (e.g. after DEVICE_RPC_TIMEOUT) so the next read opens a fresh channel without disturbing the control connection. */
+  invalidateDataConnection(base:DeviceConnection,data:DeviceConnection){
+    if(this.dataPeers.get(base)===data){this.dataPeers.delete(base);this.dataChannels.delete(base);}
+    void detached(()=>this.closeData(data)).catch(()=>{});
+  }
   private async openFreshDataConnection(base:DeviceConnection):Promise<DeviceConnection>{
     let data:DeviceConnection;
     if(base.transport==='adb')data=await this.adapter.connect(base.serial!,base.transportId,undefined,base.usbMode??'forward');
