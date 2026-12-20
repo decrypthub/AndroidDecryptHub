@@ -174,6 +174,8 @@ export interface ModuleSymbolsResult {
   counts: { func: number; object: number };
   kind: SymbolKindFilter;
   contains: string | null;
+  /** True when the module is archive-mapped, has an empty/tiny dynsym, or a contains filter matched 0 symbols. */
+  strippedLikely: boolean;
   symbols: ModuleSymbolRow[];
   notes: string[];
 }
@@ -238,22 +240,24 @@ export async function moduleSymbols(
   const symbols = archived ? [] : deps.parseDynSymbols(await deps.reconstructSo(session, String(mod.base)));
   const symbolSource: ModuleSymbolsResult['symbolSource'] = archived ? 'archive-mapped' : 'dynsym';
   if (symbolSource === 'archive-mapped') {
-    notes.push(`${mod.name} is mapped directly out of an archive (${String(mod.path).replace(/^.*\//, '')}), so it has no standalone ELF image in memory: no symbol table is claimed. Unpack the archive first, or hook the module and read native_backtrace frames instead.`);
+    notes.push(`${mod.name} is mapped directly out of an archive (${String(mod.path).replace(/^.*\//, '')}), so it has no standalone ELF image in memory: no symbol table is claimed. Unpack the archive first, use native_analyze / native_xref / memory_search, or hook the module and read native_backtrace frames.`);
   } else if (!symbols.length) {
-    notes.push(`the dynamic symbol table of ${mod.name} parsed as empty: the library is stripped, or the memory dump lost PT_DYNAMIC (retry once before concluding).`);
+    notes.push(`the dynamic symbol table of ${mod.name} parsed as empty: the library is stripped (or hidden exports), or the memory dump lost PT_DYNAMIC. Try native_analyze (strings/imports), native_xref, or memory_search instead.`);
   }
   const page = pageModuleSymbols(symbols, opts);
+  const strippedLikely = symbolSource === 'archive-mapped' || symbols.length === 0 || symbols.length <= 16 || (page.total === 0 && Boolean(page.contains));
   if (page.nextOffset != null) {
     notes.push(`${page.returned} of ${page.total} matching symbols - pass offset:${page.nextOffset} for the next page.`);
   }
   if (page.total === 0 && symbolSource === 'dynsym' && symbols.length) {
-    notes.push(`0 of ${symbols.length} symbols matched kind=${page.kind}${page.contains ? ` contains="${page.contains}"` : ''}; drop a filter to see the table.`);
+    notes.push(`0 of ${symbols.length} dynamic symbols matched kind=${page.kind}${page.contains ? ` contains="${page.contains}"` : ''}. Internal or statically-linked functions (e.g. BoringSSL/app logic) are commonly stripped or hidden from .dynsym even when ${symbols.length} JNI/C++ symbols exist — drop the filter to inspect exported symbols, or use native_analyze (strings/imports), native_xref, or memory_search.`);
   }
   return {
     module: mod.name,
     path: String(mod.path ?? ''),
     base: `0x${String(mod.base).replace(/^0x/, '')}`,
     symbolSource,
+    strippedLikely,
     total: page.total,
     returned: page.returned,
     nextOffset: page.nextOffset,

@@ -210,7 +210,7 @@ export class Operations {
       const op: Operation = { id: randomUUID(), taskId: task.id, name: spec.name, resource, mode: spec.mode, owner: principal.role,
         actorId: principal.id, source: principal.source, host: this.host, state: 'queued', createdAt: Date.now(), updatedAt: Date.now(),
         deadline: Date.now() + timeout, ...expected, key, fingerprint, mayHaveExecuted: false, inFlight: 0,
-        uncertainEffect: false, cancelRequested: false, settled: false,effects:[],effectsDropped:0,connectionOnly:spec.connectionOnly===true,securityOnly:spec.securityOnly===true };
+        uncertainEffect: false, cancelRequested: false, settled: false,effects:[],effectsDropped:0,connectionOnly:spec.connectionOnly===true,securityOnly:spec.securityOnly===true,...(spec.readonlyProbe?{readonlyProbe:true}:{}) };
       data.operations[op.id] = op; return op;
     });
     if (operation.host === this.host && operation.state === 'queued' && !this.completions.has(operation.id)) {
@@ -394,7 +394,8 @@ export class Operations {
         const control = data.controls[op.resource] ??= freshControl();
         if(Object.entries(data.controls).some(([key,c])=>c.active && resourcesConflict(data,op.resource,key)))fail('OPERATION_BUSY','resource is in use by another Host operation');
         if (!op.connectionOnly && !op.securityOnly && Object.entries(data.controls).some(([key,c])=>c.uncertain && resourcesConflict(data,op.resource,key))) fail('UNKNOWN_EXECUTION','resource has unresolved side effects; inspect and resolve first');
-        control.revision++; control.active=op.id; op.appliedRevision=control.revision;
+        if(!op.readonlyProbe)control.revision++;
+        control.active=op.id; op.appliedRevision=control.revision;
       }
       op.state='running'; op.startedAt=Date.now();op.updatedAt=Date.now(); return op;
     });

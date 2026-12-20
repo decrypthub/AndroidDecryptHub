@@ -29,6 +29,7 @@ export interface Operation {
   lateResultFile?: string; partialEffects?: boolean;
   connectionOnly?: boolean;
   securityOnly?: boolean;
+  readonlyProbe?: boolean;
   reconciliations?: {at:number;deviceId:string;file:string}[];
   appliedRevision?: number;
   resolvedAt?: number;

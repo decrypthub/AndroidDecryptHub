@@ -205,7 +205,7 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
     if (a.action === 'stop') return stopRootWatch(a.id);
     throw new Error('root_watch action must be prepare/start/status/read/stop');
   } },
-  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or refresh known and allowlisted (scope.json) packages and list sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S} }, handler: async (a) => {
+  { name: 'process_list', description: 'Discover authenticated Device runtime sessions for an explicit package, or refresh known and allowlisted (scope.json) packages and list active (online) sessions. Pass includeHistory:true to also include offline historical sessions. Specify deviceId/connectionId when ambiguous. Discovery never claims a controller or installs hooks; reselect after a new generation.', inputSchema: { type: 'object', properties: {package:S,deviceId:S,connectionId:S,includeHistory:{type:'boolean',description:'Include offline historical sessions from previous app runs (default false: online sessions only).'}} }, handler: async (a) => {
     const {refreshRuntimeTarget}=await import("./runtime_discovery.ts"),{withDeviceScope,scopeSessionRows,deviceRequestScope}=await import('./agent_scope.ts');
     return withDeviceScope({...(a.deviceId?{deviceId:a.deviceId}:{}),...(a.connectionId?{connectionId:a.connectionId}:{}),...(a.package?{package:a.package}:{})},async()=>{
       const scope=deviceRequestScope(),pkg=a.package??scope?.package;
@@ -234,7 +234,8 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
           try{await refreshRuntimeTarget(p);}catch{/* best-effort refresh per package */}
         }
       }
-      return scopeSessionRows([...sessions.values()]);
+      const rows=scopeSessionRows([...sessions.values()]);
+      return a.includeHistory===true?rows:rows.filter(s=>s.online===true);
     });
   } },
   { name: 'backends', description: 'Injection-backend matrix: sessions by entry + device-side Zygisk pointers. Pass session to classify which paths are really loaded (zygisk / self_load). Frida Gadget is not a product backend.', inputSchema: { type: 'object', properties: { session: S } }, handler: async (a) => { const m = backendMatrix(); return a.session ? { ...m, sessionBackends: await classifySession(a.session) } : m; } },
@@ -417,10 +418,46 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
   { name: 'mem_backend', description: 'Force which route the agent reads target memory by, for the whole session: auto (default) lets it use /proc/self/mem when the target allows that fd and fall back to an in-process direct read otherwise; direct forces the fallback everywhere. The reply states requested vs effective backend, whether it is forced, and the errno of the last /proc/self/mem open attempt. This exists because a target that refuses that fd cannot be produced on demand, so without forcing it the fallback is only ever exercised on the single read command that has a per-call override - search, magic-scan, dump and art_dexfiles would never run on it. Set it back to auto when done: it is a diagnostic, not a mode to leave on.', inputSchema: { type: 'object', properties: { session: S, backend: { type: 'string', enum: ['auto', 'direct', 'proc'] } }, required: ['backend'] }, handler: (a) => agentCmd(a.session, 'mem_backend', { backend: a.backend }) },
   { name: 'memory_read', description: 'Read target memory at hex addr for size bytes (base64 out). The reply carries requested/short, so a truncated read is visible without recomputing it from the base64 length, and via names the route that answered. via:"direct" forces the direct in-process reader for this one read instead of /proc/self/mem - use it to cross-check a target that answers /proc/self/mem with plausible garbage, or to read when the target refuses that fd (a protector that calls prctl(PR_SET_DUMPABLE,0) makes open("/proc/self/mem") fail with EACCES even for the process itself, and the read then falls back to the direct route on its own)', inputSchema: { type: 'object', properties: { session: S, addr: S, size: N, via: { type: 'string', enum: ['auto', 'direct'] } }, required: ['addr', 'size'] }, handler: (a) => agentCmd(a.session, 'read', { addr: a.addr, size: a.size, ...(a.via === 'direct' ? { via: 'direct' } : {}) }) },
   { name: 'memory_disasm', description: 'Disassemble live target memory with host-side Capstone 5 (WASM). addr is an absolute hex address, or pass module plus offset to resolve the module base from live maps. size is bounded to 64 KiB and aligned to AArch64 instructions.', inputSchema: { type: 'object', properties: { session: S, addr: S, size: N, module: S, offset: S } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); return liveDisasm(sid, { addr: a.addr, size: a.size, module: a.module, offset: a.offset }); } },
-  { name: 'memory_search', description: 'Search target memory for hex or text pattern. minAddr/maxAddr bound the scan to [lo, hi) in hex (0 or omitted = unbounded): regions outside are skipped rather than clipped, so the internal scan budget is spent on the range you asked about instead of whatever comes first in address order - on a large app the budget is otherwise exhausted by framework mappings before the scan reaches the app heap. The reply echoes the applied window, and regionClipped says whether a region inside it was still clipped.', inputSchema: { type: 'object', properties: { session: S, hex: S, text: S, limit: N, minAddr: S, maxAddr: S } }, handler: (a) => agentCmd(a.session, 'search', { pat: a.hex ?? Buffer.from(String(a.text ?? ''), 'utf8').toString('hex'), limit: a.limit ?? 256, minAddr: a.minAddr ?? '', maxAddr: a.maxAddr ?? '' }, 90_000) },
+  { name: 'memory_search', description: 'Search target memory for hex or text pattern. minAddr/maxAddr bound the scan to [lo, hi) in hex (0 or omitted = unbounded): regions outside are skipped rather than clipped, so the internal scan budget is spent on the range you asked about instead of whatever comes first in address order - on a large app the budget is otherwise exhausted by framework mappings before the scan reaches the app heap. Pass contextBytes (1..512) to read a surrounding memory window around up to 32 hits and return contextAddr, contextOffset, contextHex, and printable preview in one call. Read-only probe: does not bump Host control revision. The reply echoes the applied window, and regionClipped says whether a region inside it was still clipped.', inputSchema: { type: 'object', properties: { session: S, hex: S, text: S, limit: N, minAddr: S, maxAddr: S, contextBytes: { type: 'number', description: 'Optional bytes to read before and after each hit (0..512, default 0) for up to 32 hits, adding contextAddr, contextOffset, contextHex and printable ASCII preview.' } } }, handler: async (a) => {
+    const patHex = a.hex ?? Buffer.from(String(a.text ?? ''), 'utf8').toString('hex');
+    const res: any = await agentCmd(a.session, 'search', { pat: patHex, limit: a.limit ?? 256, minAddr: a.minAddr ?? '', maxAddr: a.maxAddr ?? '' }, 90_000);
+    const ctx = Math.max(0, Math.min(512, Math.floor(Number(a.contextBytes) || 0)));
+    if (ctx > 0 && res?.ok === true && Array.isArray(res.hits) && res.hits.length > 0) {
+      const patLen = Math.max(1, Math.floor(String(patHex).replace(/^0x/i, '').length / 2));
+      const maxCtxHits = 32;
+      const enriched: any[] = [];
+      for (let i = 0; i < res.hits.length; i++) {
+        const hit = res.hits[i];
+        if (i >= maxCtxHits || !hit?.addr) { enriched.push(hit); continue; }
+        try {
+          const hitAddr = BigInt('0x' + String(hit.addr).replace(/^0x/i, ''));
+          const [regStartHex, regEndHex] = String(hit.region ?? '').split('-');
+          const regStart = regStartHex ? BigInt('0x' + regStartHex.replace(/^0x/i, '')) : 0n;
+          const regEnd = regEndHex ? BigInt('0x' + regEndHex.replace(/^0x/i, '')) : hitAddr + BigInt(patLen + ctx);
+          const winStart = hitAddr > BigInt(ctx) && (hitAddr - BigInt(ctx)) > regStart ? (hitAddr - BigInt(ctx)) : regStart;
+          const rawEnd = hitAddr + BigInt(patLen + ctx);
+          const winEnd = rawEnd < regEnd ? rawEnd : regEnd;
+          const size = Math.max(1, Math.min(2048, Number(winEnd - winStart)));
+          const r: any = await agentCmd(a.session, 'read', { addr: '0x' + winStart.toString(16), size }, 10_000);
+          if (r?.ok !== false && typeof r?.b64 === 'string') {
+            const buf = Buffer.from(r.b64, 'base64');
+            let preview = '';
+            for (let k = 0; k < buf.length; k++) preview += (buf[k] >= 32 && buf[k] < 127) ? String.fromCharCode(buf[k]) : '.';
+            enriched.push({ ...hit, contextAddr: '0x' + winStart.toString(16), contextOffset: Number(hitAddr - winStart), contextBytesRead: buf.length, contextHex: buf.toString('hex'), preview });
+          } else {
+            enriched.push({ ...hit, contextError: String(r?.error ?? 'read failed') });
+          }
+        } catch (err: any) {
+          enriched.push({ ...hit, contextError: err?.message ?? String(err) });
+        }
+      }
+      return { ...res, contextBytes: ctx, contextTruncated: res.hits.length > maxCtxHits, hits: enriched };
+    }
+    return res;
+  } },
   { name: 'memory_scan_magic', description: 'Scan target memory for dex/elf/oat/vdex/zip magics. minAddr/maxAddr bound the scan to [lo, hi) in hex (0 or omitted = unbounded) - see memory_search for why aiming matters on a large app. The reply echoes the applied window, and truncated/regionClipped say whether the hit cap, the total cap or the per-region cap stopped it early, so a short list is never mistaken for a complete one.', inputSchema: { type: 'object', properties: { session: S, minAddr: S, maxAddr: S } }, handler: (a) => agentCmd(a.session, 'scan_magic', { minAddr: a.minAddr ?? '', maxAddr: a.maxAddr ?? '' }, 90_000) },
   { name: 'art_dexfiles', description: 'Enumerate loaded DexFiles via ART ClassLoader structures (no magic scan)', inputSchema: { type: 'object', properties: { session: S } }, handler: (a) => agentCmd(a.session, 'art_dexfiles', {}, 30_000) },
-  { name: 'capture_start', description: "[底层 Native GOT 快捷入口 — 在 device-runtime 上优先使用 capture_controls(action='discover'|'apply') 管理采集；仅需低层 TLS/file/system GOT 探测时使用本工具] 显式启动当前目标的持久 Native TLS/file/system 采集（新 Runtime 经独立 events journal 持久接收，不保留旧 POP/TCP）。ok 是 Host 根据实际安装回执推导的 VERDICT，不是底层控制 ACK；0 Hook 安装时会诚实返回 ok:false, on:false, code:NO_HOOKS_INSTALLED 与可执行 hint。cryptoModule 仅选择 SSL_read/SSL_write 所在模块；Java 加解密按 capture_controls 或 java_hook 管理。", inputSchema: { type: 'object', properties: { session: S, cryptoModule: S, fileModule: S, sysModule: S, force: { type: 'boolean' } } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); const r = await setCapture(sid, true, { cryptoModule: a.cryptoModule, fileModule: a.fileModule, sysModule: a.sysModule, force: a.force === true }); const epoch = captures.length ? captures[captures.length - 1].id : 0; return { ...(r as any), epoch }; } },
+  { name: 'capture_start', description: "[底层 Native GOT 快捷入口 — 在 device-runtime 上优先使用 capture_controls(action='discover'|'apply') 管理采集；仅需低层 TLS/file/system GOT 探测时使用本工具] 显式启动当前目标的持久 Native TLS/file/system 采集（新 Runtime 经独立 events journal 持久接收，不保留旧 POP/TCP）。ok 是 Host 根据实际安装回执推导的 VERDICT，不是底层控制 ACK；0 Hook 安装时会诚实返回 ok:false, on:false, code:NO_HOOKS_INSTALLED 与可执行 hint。传 tls:true 仅启用 TLS（SSL_read/SSL_write）并预检目标模块是否导出 SSL 符号，未导出时直接明说 likely statically linked or stripped；cryptoModule 仅选择模块；Java 加解密按 capture_controls 或 java_hook 管理。", inputSchema: { type: 'object', properties: { session: S, cryptoModule: S, fileModule: S, sysModule: S, tls: { type: 'boolean', description: 'Arm TLS (SSL_read/SSL_write) only and pre-check whether cryptoModule exports SSL symbols.' }, force: { type: 'boolean' } } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); const r = await setCapture(sid, true, { cryptoModule: a.cryptoModule, fileModule: a.fileModule, sysModule: a.sysModule, tls: a.tls === true, force: a.force === true }); const epoch = captures.length ? captures[captures.length - 1].id : 0; return { ...(r as any), epoch }; } },
   { name: 'capture_stop', description: "显式停止当前目标的持久采集，保持现有 setCapture 行为和参数。先通过当前Host接收器完成一次排空，再受控 capture_stop 并读取恢复状态。新 Runtime 的排空来自独立、非POP events journal：只有Host持久COMMIT后的cursor才推进，停止不清除其它消费者的数据。先排空（DRAIN first），不保留旧ring/POP通道。检查 drained、drainedOk、dropped、complete 与恢复回执；零条记录不能证明目标没有活动，也不代表未发生丢失。此工具不自动重放失败的配置apply。", inputSchema: { type: 'object', properties: { session: S } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); return setCapture(sid, false); } },
   { name: 'file_probe', description: 'Recon which loaded module’s GOT holds open/openat/read/write/close pointers (tells you what to pass as capture_start fileModule; the agent never guesses a module)', inputSchema: { type: 'object', properties: { session: S } }, handler: (a) => agentCmd(a.session, 'file_probe', {}, 20_000) },
   { name: 'object_inspect', description: 'Read a live Java object’s fields via reflection (static field path)', inputSchema: { type: 'object', properties: { session: S, className: S, field: S }, required: ['className', 'field'] }, handler: (a) => agentCmd(a.session, 'object_inspect', { className: a.className, field: a.field }) },
@@ -540,7 +577,7 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
   const requestKey=principal.id+':'+JSON.stringify(msg.id);
   const reply = (result?: unknown, error?: unknown) => {
     const body = JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...(error ? { error } : { result }) });
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(body);
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }); res.end(body);
   };
   if (msg.method === 'initialize') return reply({ protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'adhd', version: HOST_VERSION }, instructions: MCP_INSTRUCTIONS });
   if (msg.method === 'notifications/cancelled') {
@@ -561,7 +598,8 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
         const { refreshRuntimeTarget } = await import('./runtime_discovery.ts');
         await refreshRuntimeTarget(pin);
       } catch { /* best-effort liveness refresh for pinned package */ }
-      const out = [...sessions.values()].filter(s => s.package === pin);
+      const all = [...sessions.values()].filter(s => s.package === pin);
+      const out = args.includeHistory === true ? all : all.filter(s => s.online === true);
       return reply({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
     }
     if (pin && args.session == null) {

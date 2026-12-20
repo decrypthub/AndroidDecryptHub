@@ -4,7 +4,7 @@ import {OperationError} from './execution_context.ts';
 import {sessions} from "./session_store.ts";
 import {selectAgentSession} from './agent_scope.ts';
 export type Mode = 'read' | 'analysis' | 'write';
-export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean }
+export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean; readonlyProbe?:boolean }
 const readTools = new Set([
   'quick_triage','analysis_guide','process_list','backends','capabilities','dumps_list','artifact_read','runtime_diagnostics','agent_ping',
   'memory_maps','maps_query','memory_read','memory_disasm','memory_search','memory_scan_magic','got_enum',
@@ -25,6 +25,8 @@ const readActions: Record<string, readonly string[]> = {
   oracle:['list'],stealth:['status'],
 };
 export const runtimeEffectTools=new Set(['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','detect_java','mem_backend','dump_all_dex','trace_digest','jni_field_digest']);
+/** Pure read-only probes that run through the Runtime controller without mutating target state or bumping Host revision. */
+export const readonlyRuntimeProbes=new Set(['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','trace_digest','jni_field_digest']);
 function bindTarget(args:Record<string,any>){
   if(!args.session){const target=selectAgentSession([...sessions.values()],{package:args.package});if(target)args.session=target.sessionId;}
 }
@@ -64,10 +66,12 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   // These old "queries" execute target VM/scan engines. New Runtime conservatively treats
   // them as controller effects; do not let the old read/analysis label bypass Host P1 fencing.
   const runtime=args.session?sessions.get(args.session)?.route?.kind==='device-runtime':false;
+  const readonlyProbe=runtime&&readonlyRuntimeProbes.has(name);
   if(runtime&&runtimeEffectTools.has(name))mode='write';
   return { name, mode, session: args.session,
     global: ['settings','scope_set','analyze_app','unpack_package'].includes(name) || name === 'trace_session' && args.action==='drop' || name === 'root_watch' && ['prepare','stop'].includes(args.action) && !args.session,
-    securityOnly:name==='root_watch'&&args.action==='stop'&&typeof args.id==='string'&&args.id.length>0 };
+    securityOnly:name==='root_watch'&&args.action==='stop'&&typeof args.id==='string'&&args.id.length>0,
+    ...(readonlyProbe?{readonlyProbe:true}:{}) };
 }
 const routeTools: Record<string, string> = {
   '/api/scope':'scope_set','/api/analyze-app':'analyze_app','/api/config':'settings','/api/settings/import':'settings',

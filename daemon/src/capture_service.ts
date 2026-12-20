@@ -238,7 +238,7 @@ export interface CaptureToggle {
 export async function setCapture(
   sid: string,
   on: boolean,
-  modules?: { cryptoModule?: string; fileModule?: string; sysModule?: string; force?: boolean },
+  modules?: { cryptoModule?: string; fileModule?: string; sysModule?: string; force?: boolean; tls?: boolean },
 ): Promise<CaptureToggle> {
   const mods = { ...captureModules() };
   // Omitted keys use the legacy template. An explicit empty string is an intentional
@@ -246,6 +246,10 @@ export async function setCapture(
   for (const k of ['cryptoModule', 'fileModule', 'sysModule'] as const) {
     const v = modules?.[k];
     if (typeof v === 'string') mods[k] = v;
+  }
+  if (on && modules?.tls === true) {
+    if (typeof modules.fileModule !== 'string') mods.fileModule = '';
+    if (typeof modules.sysModule !== 'string') mods.sysModule = '';
   }
   if (on) {
     const pkg = sessions.get(sid)?.package ?? '';
@@ -260,7 +264,7 @@ export async function setCapture(
       } as CaptureToggle;
     }
     if (modules?.force === true && pkg) clearCaptureArmProtect(pkg);
-    const verdict = await armCaptureHooks(sid, mods, typeof modules?.sysModule === 'string');
+    const verdict = await armCaptureHooks(sid, mods, typeof modules?.sysModule === 'string', modules?.tls === true);
     // Start the drain loop without a second arm (hello path arms itself after a short delay).
     startCaptureLoop(sid);
     return verdict;
@@ -328,15 +332,52 @@ export async function resolveSysModuleForArm(
  * Drain → stop → start so GOT install counters are honest. Does not start the drain loop
  * (callers that need streaming must already have called startCaptureLoop / setCapture).
  */
-async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileModule: string; sysModule: string }, exactSystemModule=false): Promise<CaptureToggle> {
+async function inspectTlsExports(sid: string, moduleSelector: string): Promise<{ module: string; hasSslRead: boolean; hasSslWrite: boolean; symbolSource: string; symbolsInModule: number } | null> {
+  try {
+    const { moduleSymbols } = await import('./module_symbols.ts');
+    const sym = await moduleSymbols(sid, { module: moduleSelector, contains: 'SSL_', limit: 500 });
+    const names = new Set(sym.symbols.map((s) => s.name));
+    return {
+      module: sym.module,
+      hasSslRead: names.has('SSL_read'),
+      hasSslWrite: names.has('SSL_write'),
+      symbolSource: sym.symbolSource,
+      symbolsInModule: sym.symbolsInModule,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileModule: string; sysModule: string }, exactSystemModule=false, tlsOnly=false): Promise<CaptureToggle> {
   // RE-ARM FROM A CLEAN SLATE. adh_got_replace matches a GOT slot by VALUE, so an install that
   // runs while our own wrapper already sits in the slot reports 0 for it - indistinguishable
   // from "this symbol is not imported". Measured on the sandbox: a repeat capture_start said
   // 14/27, a stop-then-start said 23/27, and the 4 remaining zeros are genuinely absent from
   // libjavacore.so. So the verdict is only worth printing if the install started from the
   // original pointers: drain (never lose what the ring holds), stop, then install.
+  if (tlsOnly && mods.cryptoModule) {
+    const tlsCheck = await inspectTlsExports(sid, mods.cryptoModule);
+    if (tlsCheck && !tlsCheck.hasSslRead && !tlsCheck.hasSslWrite) {
+      const msg = `SSL_write/SSL_read not exported in ${tlsCheck.module} (likely statically linked or stripped; symbolSource=${tlsCheck.symbolSource}, symbolsInModule=${tlsCheck.symbolsInModule})`;
+      return {
+        ok: false, on: false, session: sid,
+        installed: 0, attempted: 2, notInstalled: ['SSL_write', 'SSL_read'],
+        partial: false, complete: false,
+        drainLoop: captureTimers.has(sid) ? 'armed' : 'none',
+        rearmed: false, drainedBeforeRearm: 0,
+        code: 'NO_HOOKS_INSTALLED',
+        error: msg,
+        hint: 'Target module does not export SSL_write/SSL_read in .dynsym (likely statically linked BoringSSL or stripped). Use native_analyze / native_xref / memory_search to locate static TLS functions, or hook the Java layer via java_hook; for managed capture configuration use capture_controls(action="discover" -> "apply").',
+        reply: { ok: false, error: msg, symbolSource: tlsCheck.symbolSource, symbolsInModule: tlsCheck.symbolsInModule },
+      };
+    }
+  }
   const drained = await drainSession(sid);
   try { await sendCmd(sid, 'capture_stop', {}, 8_000); } catch { /* not armed: nothing to restore */ }
+  if (tlsOnly) {
+    try { await sendCmd(sid, 'capture_policy', { flags: 'd=0,h=0,s=0,a=0,t=1,e=0,y=0' }, 8_000); } catch { /* older agent without capture_policy */ }
+  }
   const sysModule = exactSystemModule ? (policySystemOn(sessions.get(sid)?.policy)?mods.sysModule:'') : await resolveSysModuleForArm(sid, mods.sysModule);
   const armedMods = { ...mods, sysModule };
   const reply = await sendCmd(sid, 'capture_start', armedMods, 15_000);
@@ -358,9 +399,16 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
     } else if (verdict.installed === 0) {
       code = 'NO_HOOKS_INSTALLED';
       const missing = verdict.notInstalled.slice(0, 8).join(', ');
-      error = verdict.attempted > 0
+      let tlsNote = '';
+      if (mods.cryptoModule) {
+        const tlsCheck = await inspectTlsExports(sid, mods.cryptoModule);
+        if (tlsCheck && !tlsCheck.hasSslRead && !tlsCheck.hasSslWrite) {
+          tlsNote = `; SSL_write/SSL_read not exported in ${tlsCheck.module} (likely statically linked or stripped)`;
+        }
+      }
+      error = (verdict.attempted > 0
         ? `0/${verdict.attempted} capture hooks installed (${missing || 'none matched'})`
-        : '0 capture hooks installed (no requested hook families were active or matched loaded modules)';
+        : '0 capture hooks installed (no requested hook families were active or matched loaded modules)') + tlsNote;
       hint = 'On device-runtime, prefer capture_controls(action="discover" -> "apply") for managed capture configuration. Target may also use a private/statically-linked TLS stack or have no matching symbols in the selected module; inspect loaded modules via maps_query / native_symbols or hook the Java layer via java_hook.';
     } else {
       code = 'PARTIAL_HOOK_INSTALL';

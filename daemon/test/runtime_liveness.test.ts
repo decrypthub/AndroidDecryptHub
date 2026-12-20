@@ -93,15 +93,18 @@ test('A.1/A.2/A.3: TARGET_NOT_FOUND evicts dead session on command, sibling-inco
     await refreshRuntimeSessions(target.package,connection);
     assert.equal(session.online,true);
 
-    // A.2: argless process_list() refreshes known online packages and evicts dead session on TARGET_NOT_FOUND
+    // A.2 + P2-8: argless process_list() refreshes known packages, evicts dead session on TARGET_NOT_FOUND,
+    // defaults to online-only, and exposes offline history when includeHistory:true.
     pingError='TARGET_NOT_FOUND';
     const beforeRoutes=routeCalls;
     const processList=MCP_TOOLS.find(t=>t.name==='process_list')!;
     const rows=await processList.handler({});
     assert.ok(routeCalls>beforeRoutes,'argless process_list must refresh known package');
-    const row=rows.find((r:any)=>r.sessionId===sid);
-    assert.equal(row?.online,false);
+    assert.equal(rows.find((r:any)=>r.sessionId===sid),undefined,'default process_list omits offline sessions');
     assert.equal(session.online,false);
+    const historyRows=await processList.handler({includeHistory:true});
+    const row=historyRows.find((r:any)=>r.sessionId===sid);
+    assert.equal(row?.online,false,'includeHistory:true returns offline historical sessions');
 
     // A.2 regression: after previous session is offline, restarting the app into a new PID is
     // rediscovered immediately by argless process_list({}) without passing package.
