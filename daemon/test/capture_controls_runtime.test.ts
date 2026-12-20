@@ -61,5 +61,94 @@ test('real CaptureControls -> shared gateway preserves the original failed selec
   const count=frames.filter(f=>f.method==='agent.request.write').length;const repeated=await invoke('apply',args);assert.equal(repeated._operation.id,failed._operation.id);assert.equal(repeated.code,'INVALID_REQUEST');assert.equal(frames.filter(f=>f.method==='agent.request.write').length,count,'same Host intent returns retained failure; no apply/stop/set replay');
   const observed=await captureControlAction({...scope,action:'get'});assert.ok('lastIntent'in observed);assert.equal(observed.lastIntent.stage,'select');assert.equal(observed.lastIntent.code,'INVALID_REQUEST');assert.equal(native.revision,'2');assert.equal(java.methods[0].active,false);assert.equal(adb,0);
   for(const name of ['capture_start','capture_stop']){const tool=MCP_MAP.get(name)!;assert.match(tool.description,/独立|journal/);assert.doesNotMatch(tool.description,/EVP\/SSL pointer|resets the agent ring/);}
- }finally{forgetCaptureSession(sid);forgetRuntimeController(sid);sessions.delete(sid);await devices.closeAll();devices.close();getOperations().close();rmSync(root,{recursive:true,force:true});}
+ }finally{forgetCaptureSession(sid);forgetRuntimeController(sid);sessions.delete(sid);await devices.closeAll();devices.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('#3: capture_controls get/discover token matches apply even after live connection rotation (A -> B)',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'adh-controls-token-'));let revision=0,connects=0,activeBase='conn-A';
+ const methods={'agent.routes':'read','device.state':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.request.controlledRead':'read','agent.request.write':'write','agent.bulk.events':'read'};
+ const native={ok:true,catalog:'native-capture/3',revision:'2',on:false,methods:[
+  {id:'native.SSL_write',families:16,requested:false,requires:[],ownedSlots:0,changedSlots:0,unreadableSlots:0,state:'not-armed',active:false,authorized:true},
+  {id:'native.SSL_read',families:16,requested:false,requires:[],ownedSlots:0,changedSlots:0,unreadableSlots:0,state:'not-armed',active:false,authorized:true},
+ ]};
+ const java={ok:true,catalog:'java-crypto/1:fixture',revision:'2',on:false,settling:false,discovered:true,truncated:false,methods:[
+  {id:'java.fixture.digest',families:1,requires:[],requested:false,active:false,state:'not-installed'},
+ ]};
+ let policy='d=0,h=0,s=0,a=0,t=0,e=0,y=0';
+ function makeConn(id:string,data:boolean):AdbConnection{
+  let stream:Duplex;
+  stream=new Duplex({read(){},write(bytes,_enc,done){
+   const f=JSON.parse(bytes.subarray(4).toString());done();const reply=(result:any)=>queueMicrotask(()=>stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:f.id,ok:true,result})));
+   const wrapped=(response:any)=>({target,response:{t:'cmdResult',id:f.id,ok:true,...response}});
+   if(data){reply(wrapped({op:'events_read',afterSeq:f.params.afterSeq,nextSeq:f.params.afterSeq,headSeq:f.params.afterSeq,oldestSeq:'0',records:[],gaps:[],more:false,dropped:{busy:'0',overwritten:'0'}}));return;}
+   if(f.method==='agent.routes')reply({routes:[{target,agentAbi:'arm64-v8a',readOps:[],controller:{protocol:'adh.controller/1',controlledOps:['capture_stop','capture_methods','java_capture','capture_policy','capture_start'],controlledReadActions:{capture_methods:['status'],java_capture:['status'],capture_policy:['status']}},bulk:{protocol:'adh.bulk/1'}}]});
+   else if(f.method==='device.state')reply({stateRevision:revision});
+   else if(f.method==='agent.controller.status')reply(wrapped({controller:{controllerVersion:'0',resourceVersion:'0'}}));
+   else if(f.method==='agent.controller.claim')reply({operationId:f.meta.operationId,state:'succeeded',stateRevision:++revision,result:wrapped({controller:{handle:'c'.repeat(64),epoch:'1',controllerVersion:'1',renewalVersion:'0',expiresInMs:60000}})});
+   else if(f.method==='agent.request.controlledRead')reply(wrapped({op:'controller_dispatch',response:f.params.op==='capture_methods'?native:f.params.op==='java_capture'?java:{ok:true,policy}}));
+   else if(f.method==='agent.request.write'){
+    let result:any={ok:true};
+    if(f.params.op==='capture_stop')result={ok:true,on:false,pendingSlots:0,javaPending:0};
+    else if(f.params.op==='capture_methods'){
+     const sel=String(f.params.args.selection||'');
+     native.revision=String(Number(native.revision)+1);
+     native.methods.forEach((m,i)=>{m.requested=sel[i]==='1';});
+     result={...native,ok:true};
+    }else if(f.params.op==='java_capture'&&f.params.args.action==='set'){
+     const sel=String(f.params.args.selection||'');
+     java.revision=String(Number(java.revision)+1);
+     java.methods.forEach((m,i)=>{m.requested=sel[i]==='1';});
+     result={...java,ok:true};
+    }else if(f.params.op==='capture_policy'){
+     const changed=policy!==f.params.args.families;
+     policy=f.params.args.families;
+     if(changed){native.revision=String(Number(native.revision)+1);java.revision=String(Number(java.revision)+1);}
+     result={ok:true,policy};
+    }else if(f.params.op==='capture_start'){
+     native.on=true;
+     native.methods.forEach(m=>{if(m.requested){m.state='installed';m.active=true;m.ownedSlots=1;}});
+     result={ok:true,on:true,sslWrite:1,sslRead:1,sys:{}};
+    }
+    const record=wrapped({op:'controller_dispatch',ok:result.ok,operation:{operationId:f.meta.operationId,state:'succeeded',response:result}});
+    reply({operationId:f.meta.operationId,state:'succeeded',mayHaveExecuted:true,stateRevision:++revision,result:record});
+   }else throw Error('unexpected method '+f.method);
+  }});
+  const rpc=new DeviceRpcClient(stream);
+  return{id,transport:'adb',serial:'fixture-phone',port:0,peer:{protocol:DEVICE_PROTOCOL,...target,daemonInstanceId:'00000000-0000-4000-8000-000000000003',identityFingerprint:'f'.repeat(64),info:{info:{model:'fixture',abi:'arm64-v8a',android:'15',sdk:35,binderProtocol:21}},capabilities:{methods}},rpc,close:async()=>{rpc.close();return{removed:true,confirmed:true};}};
+ }
+ const connA=makeConn('conn-A',false),connB=makeConn('conn-B',false);
+ const adapter=new AdbDeviceTransport(async()=>{throw Error('no ADB');});
+ adapter.connect=async()=>{connects++;if(connects===1)return connA;if(connects===2)return connB;return makeConn(`data-${activeBase}-${connects}`,true);};
+ const devices=new Devices(join(root,'devices.json'),adapter);
+ await devices.connect('fixture-phone');setDevicesForTests(devices);let sidA='',sidB='';
+ try{
+  const [sessionA]=await refreshRuntimeSessions(target.package,connA);sidA=sessionA.sessionId;
+  const invoke=async(sid:string,action:string,mode:'read'|'write',extra:any={})=>{
+   const s=getOperations().snapshot(targetResource(sid));
+   const args={session:sid,action,...extra,...(mode==='write'?{_operation:{expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch}}:{})};
+   return executeManaged({name:'capture_controls',mode,session:sid},args,{role:'ai',id:'token-test',source:'test'},()=>captureControlAction(args));
+  };
+  await invoke(sidA,'claim','write');
+  // 1. Read token via `get` (read path, no explicit deviceId/connectionId) while bound to conn-A
+  const gotOnA=await invoke(sidA,'get','read');
+  assert.equal(gotOnA.ok,true);assert.ok(gotOnA.runtime?.token);
+  // Also verify `get` with explicit deviceId+connectionId produces the exact same token
+  const gotExplicit=await invoke(sidA,'get','read',{deviceId:target.deviceId,connectionId:connA.id});
+  assert.equal(gotExplicit.runtime.token,gotOnA.runtime.token);
+  // 2. Rotate live connection from conn-A -> conn-B (simulating ADB forward rebuild)
+  activeBase='conn-B';
+  await devices.connect('fixture-phone');
+  await devices.disconnect(target.deviceId,connA.id);
+  const [sessionB]=await refreshRuntimeSessions(target.package,connB);sidB=sessionB.sessionId;
+  assert.equal(sessions.get(sidB)?.route?.kind==='device-runtime'&&sessions.get(sidB)?.route?.connectionId,connB.id);
+  await invoke(sidB,'claim','write');
+  const gotOnB=await invoke(sidB,'get','read');
+  assert.equal(gotOnB.runtime.token,gotOnA.runtime.token,'runtimeToken must remain identical across connection rotation for the same process generation');
+  // 3. Apply on conn-B using the token obtained via `get` on conn-A — must NOT hit STALE_CAPTURE_RUNTIME
+  const cfg=emptyCaptureConfig();
+  cfg.features.tls={enabled:true,methods:['native.SSL_write','native.SSL_read']};
+  const applied=await invoke(sidB,'apply','write',{expectedRevision:gotOnA.revision,runtimeToken:gotOnA.runtime.token,config:cfg,confirmRisk:true});
+  assert.equal(applied.ok,true,`expected apply to succeed after reconnect, got: ${JSON.stringify({code:applied.code,error:applied.error,stage:applied.stage})}`);
+  assert.equal(applied.applied,true);
+ }finally{for(const id of [sidA,sidB])if(id){forgetCaptureSession(id);forgetRuntimeController(id);sessions.delete(id);}await devices.closeAll();devices.close();getOperations().close();rmSync(root,{recursive:true,force:true});}
 });

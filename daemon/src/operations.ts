@@ -26,8 +26,25 @@ function canonical(value: any): string {
 }
 const fail = (code: string, message: string): never => { throw new OperationError(code, message); };
 function touchTask(task: Task) { task.revision=(task.revision ?? 0)+1;task.updatedAt=Date.now(); }
+function isValidResource(resource: string) {
+  return resource === 'host' || /^target:[\w:.-]{1,400}$/.test(resource) || !!declaredResourceScope(resource);
+}
+function isLegacyControlKey(resource: string, data: Ledger) {
+  return resource.startsWith('local:') && resource.length <= 420 && Object.prototype.hasOwnProperty.call(data.controls, resource);
+}
 function validResource(resource: string) {
-  if(resource!=='host' && !/^target:[\w:.-]{1,400}$/.test(resource) && !declaredResourceScope(resource))fail('INVALID_RESOURCE','invalid control resource');
+  if (!isValidResource(resource)) fail('INVALID_RESOURCE', 'invalid control resource');
+}
+function blockingControls(data: Ledger, resource: string) {
+  const holders: { resource: string; owner: Role; paused: boolean }[] = [];
+  const uncertainResources: { resource: string; operationId: string }[] = [];
+  for (const [key, c] of Object.entries(data.controls)) {
+    const conflicts = resource === 'host' || key === 'host' || resourcesConflict(data, resource, key);
+    if (!conflicts) continue;
+    if (c.owner === 'operator' || c.paused) holders.push({ resource: key, owner: c.owner, paused: c.paused });
+    if (c.uncertain) uncertainResources.push({ resource: key, operationId: c.uncertain });
+  }
+  return { holders, uncertainResources };
 }
 function resourcesConflict(data:Ledger,a:string,b:string){return scopedConflict(data.controls,a,b);}
 function crossHeld(data:Ledger,resource:string){return resource!=='host'&&Object.entries(data.controls).some(([key,c])=>key!==resource&&key!=='host'&&(c.owner==='operator'||c.paused)&&resourcesConflict(data,resource,key));}
@@ -77,9 +94,16 @@ export class Operations {
     });
   }
   snapshot(resource = 'host') {
-    validResource(resource);
-    const data = this.store.read(), control = data.controls[resource] ?? freshControl();
-    return { resource, ...control, hostEpoch: data.controls.host.epoch,uncertainOperations:Object.values(data.operations).filter(op=>op.resource===resource&&op.mode==='write'&&op.state==='unknown'&&!op.resolvedAt).map(op=>op.id) };
+    const data = this.store.read();
+    if (!isValidResource(resource) && !isLegacyControlKey(resource, data)) fail('INVALID_RESOURCE', 'invalid control resource');
+    const control = data.controls[resource] ?? freshControl();
+    const { holders, uncertainResources } = blockingControls(data, resource);
+    return {
+      resource, ...control, hostEpoch: data.controls.host.epoch,
+      holders,
+      uncertainResources,
+      uncertainOperations: Object.values(data.operations).filter(op=>op.resource===resource&&op.mode==='write'&&op.state==='unknown'&&!op.resolvedAt).map(op=>op.id),
+    };
   }
   resource(spec: OperationSpec) {
     const resource=spec.deviceId?spec.package?applicationResource(spec.deviceId,spec.package):'device:'+spec.deviceId:spec.global || !spec.session?'host':this.targetResource(spec.session);
@@ -120,12 +144,22 @@ export class Operations {
       fail('STALE_CONTROL', 'state/control version changed; reload and re-plan, do not retry the old request');
     }
     if (principal.role !== 'operator' && (control.owner === 'operator' || host.owner === 'operator' || control.paused || host.paused)) {
-      fail('CONTROL_HELD', 'operator holds control; AI writes remain paused until explicit release');
+      const held = [
+        ...(control.owner === 'operator' || control.paused ? [resource] : []),
+        ...(resource !== 'host' && (host.owner === 'operator' || host.paused) ? ['host'] : []),
+      ];
+      fail('CONTROL_HELD', `operator holds control; AI writes remain paused until explicit release [held: ${held.join(', ')}]`);
     }
-    if(resource==='host' && principal.role!=='operator' && Object.values(data.controls).some(c=>c.owner==='operator'||c.paused)) {
-      fail('CONTROL_HELD','a target is operator-held; Host-wide AI mutations are blocked');
+    if(resource==='host' && principal.role!=='operator') {
+      const { holders } = blockingControls(data, 'host');
+      if (holders.length) {
+        fail('CONTROL_HELD', `a target is operator-held; Host-wide AI mutations are blocked [held: ${holders.map(h => h.resource).join(', ')}; action: operator release]`);
+      }
     }
-    if(principal.role!=='operator'&&crossHeld(data,resource))fail('CONTROL_HELD','operator holds this device or APP; unrelated targets remain available');
+    if(principal.role!=='operator'&&crossHeld(data,resource)) {
+      const { holders } = blockingControls(data, resource);
+      fail('CONTROL_HELD', `operator holds this device or APP; unrelated targets remain available [held: ${holders.map(h => h.resource).join(', ')}]`);
+    }
   }
   /** Narrow preflight for renewing an ALREADY owned Runtime lease. Does not
    * grant a write context, claim control, alter a task, or append a business op.
@@ -155,9 +189,10 @@ export class Operations {
     return control;
   }
   control(action: string, resource: string, principal: Principal, meta: OperationMeta, acknowledge = false) {
-    validResource(resource);
-    if (principal.role !== 'operator') fail('OPERATOR_REQUIRED', 'operator credential required for control changes');
+    if (principal.role !== 'operator') { validResource(resource); fail('OPERATOR_REQUIRED', 'operator credential required for control changes'); }
     const out = this.store.update(data => {
+      const legacyCleanup = (action === 'release' || action === 'resolve') && isLegacyControlKey(resource, data);
+      if (!isValidResource(resource) && !legacyCleanup) fail('INVALID_RESOURCE', 'invalid control resource');
       this.assertVersion(data, resource, principal, meta);
       let control = data.controls[resource] ??= freshControl();
       if (action === 'takeover' || action === 'pause') control = this.take(data, resource);
@@ -393,7 +428,12 @@ export class Operations {
         this.assertVersion(data,op.resource,{role:op.owner,id:op.actorId,source:op.source},op);
         const control = data.controls[op.resource] ??= freshControl();
         if(Object.entries(data.controls).some(([key,c])=>c.active && resourcesConflict(data,op.resource,key)))fail('OPERATION_BUSY','resource is in use by another Host operation');
-        if (!op.connectionOnly && !op.securityOnly && Object.entries(data.controls).some(([key,c])=>c.uncertain && resourcesConflict(data,op.resource,key))) fail('UNKNOWN_EXECUTION','resource has unresolved side effects; inspect and resolve first');
+        if (!op.connectionOnly && !op.securityOnly) {
+          const blockingUncertain = Object.entries(data.controls).filter(([key, c]) => c.uncertain && resourcesConflict(data, op.resource, key));
+          if (blockingUncertain.length) {
+            fail('UNKNOWN_EXECUTION', `resource has unresolved side effects; inspect and resolve first [uncertain: ${blockingUncertain.map(([k, c]) => `${k}(${c.uncertain})`).join(', ')}; action: operator resolve]`);
+          }
+        }
         if(!op.readonlyProbe)control.revision++;
         control.active=op.id; op.appliedRevision=control.revision;
       }
