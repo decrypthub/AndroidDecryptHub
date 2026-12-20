@@ -141,7 +141,9 @@ const NESTED_COUNTERS: [string, string[]][] = [
 
 
 /** Flatten an install reply into {name: count} for exactly the symbol sets that were requested. */
-export function captureInstallCounters(reply: any): { name: string; value: number }[] {
+const TLS_COUNTERS = new Set(['sslWrite', 'sslRead']);
+
+export function captureInstallCounters(reply: any, opts: { tlsOnly?: boolean } = {}): { name: string; value: number }[] {
   const out: { name: string; value: number }[] = [];
   if (!reply || typeof reply !== 'object') return out;
   // Groups the per-package hook policy turned off. The agent reports them as -1, which would
@@ -149,9 +151,17 @@ export function captureInstallCounters(reply: any): { name: string; value: numbe
   const skipped = new Set(
     String(reply.skipped ?? '').split(',').map((s: string) => s.trim()).filter(Boolean),
   );
+  const tlsOnly = opts.tlsOnly === true;
+  const nativeCryptoRetired = skipped.has('nativeCryptoRetired');
   const wanted = (name: string) => !skipped.has(name);
-  for (const k of CRYPTO_COUNTERS) if ((k in reply) && wanted(k)) out.push({ name: k, value: Number(reply[k]) || 0 });
+  for (const k of CRYPTO_COUNTERS) {
+    if (!(k in reply) || !wanted(k)) continue;
+    if ((tlsOnly || nativeCryptoRetired) && !TLS_COUNTERS.has(k)) continue;
+    out.push({ name: k, value: Number(reply[k]) || 0 });
+  }
   for (const [group, keys] of NESTED_COUNTERS) {
+    if (tlsOnly) continue;
+    if (nativeCryptoRetired && (group === 'pkey' || group === 'aead' || group === 'digestSignVerify')) continue;
     // The file/sys hook sets are only installed when a module was named for them; when the
     // module is empty the agent does not touch those slots at all and its zeros mean nothing.
     if (group === 'file' && !String(reply.fileModule ?? '')) continue;
@@ -179,10 +189,10 @@ export function captureInstallCounters(reply: any): { name: string; value: numbe
  * the crypto scan failed. It is still a failure when a requested category installs nothing
  * at all, because then the caller's module choice is useless.
  */
-export function captureInstallVerdict(reply: any): {
+export function captureInstallVerdict(reply: any, opts: { tlsOnly?: boolean } = {}): {
   ok: boolean; installed: number; attempted: number; notInstalled: string[]; partial: boolean; complete: boolean;
 } {
-  const counters = captureInstallCounters(reply);
+  const counters = captureInstallCounters(reply, opts);
   const notInstalled = counters.filter((c) => c.value <= 0).map((c) => c.name);
   const installed = counters.length - notInstalled.length;
   const cryptoCounters = counters.filter((c) => !c.name.startsWith('file.') && !c.name.startsWith('sys.'));
@@ -376,13 +386,30 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
   const drained = await drainSession(sid);
   try { await sendCmd(sid, 'capture_stop', {}, 8_000); } catch { /* not armed: nothing to restore */ }
   if (tlsOnly) {
-    try { await sendCmd(sid, 'capture_policy', { flags: 'd=0,h=0,s=0,a=0,t=1,e=0,y=0' }, 8_000); } catch { /* older agent without capture_policy */ }
+    const tlsPolicy = 'd=0,h=0,s=0,a=0,t=1,e=0,y=0';
+    const policyReply = await sendCmd(sid, 'capture_policy', { families: tlsPolicy }, 8_000);
+    if (policyReply?.ok !== true) {
+      const msg = String(policyReply?.error || 'agent refused TLS-only capture_policy');
+      return {
+        ok: false, on: false, session: sid,
+        installed: 0, attempted: 2, notInstalled: ['sslWrite', 'sslRead'],
+        partial: false, complete: false,
+        drainLoop: captureTimers.has(sid) ? 'armed' : 'none',
+        rearmed: false, drainedBeforeRearm: Number(drained.response?.count ?? 0) || 0,
+        code: typeof policyReply?.code === 'string' ? policyReply.code : 'CAPTURE_POLICY_REJECTED',
+        error: msg,
+        hint: 'Check capture_controls(action="get", session=...) or recover residual ownership via capture_controls(action="recover", disposition="cleanup").',
+        reply: policyReply,
+      };
+    }
+    const s = sessions.get(sid);
+    if (s) s.policy = tlsPolicy;
   }
   const sysModule = exactSystemModule ? (policySystemOn(sessions.get(sid)?.policy)?mods.sysModule:'') : await resolveSysModuleForArm(sid, mods.sysModule);
   const armedMods = { ...mods, sysModule };
   const reply = await sendCmd(sid, 'capture_start', armedMods, 15_000);
   recordCaptureHooks(sid, reply);
-  const verdict = captureInstallVerdict(reply);
+  const verdict = captureInstallVerdict(reply, { tlsOnly });
   let code: string | undefined;
   let error: string | undefined;
   let hint: string | undefined;

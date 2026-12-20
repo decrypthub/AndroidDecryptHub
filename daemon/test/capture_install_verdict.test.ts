@@ -51,3 +51,29 @@ test('requesting file hooks in a module that installs none of them is a real fai
   const verdict = captureInstallVerdict(reply);
   assert.equal(verdict.ok, false);
 });
+
+test('TLS-only and nativeCryptoRetired replies count only SSL_write/SSL_read instead of retired -1 crypto hooks', () => {
+  const reply = {
+    op: 'capture_start', ok: true, cryptoModule: '',
+    evp: -1, cipherInit: -1, cipherCtxFree: -1, digest: -1, hmac: -1, digestSign: -1,
+    sslWrite: 2, sslRead: 2,
+    pkey: { sign: -1, verify: -1, encrypt: -1, decrypt: -1 },
+    digestSignVerify: { signInit: -1, verifyInit: -1, signFinal: -1, verifyUpdate: -1, verifyFinal: -1 },
+    fileModule: '', file: { open: -1, openat: -1, read: -1, write: -1, syscall: -1, readChk: -1, writeChk: -1 },
+    sysModule: '', sys: { ptrace: -1, access: -1, faccessat: -1, prop: -1, propread: -1 },
+    skipped: 'nativeCryptoRetired,sys', on: true,
+  };
+  const tlsVerdict = captureInstallVerdict(reply, { tlsOnly: true });
+  assert.equal(tlsVerdict.ok, true);
+  assert.equal(tlsVerdict.installed, 2);
+  assert.equal(tlsVerdict.attempted, 2);
+  assert.deepEqual(tlsVerdict.notInstalled, []);
+  assert.equal(tlsVerdict.partial, false);
+  assert.equal(tlsVerdict.complete, true);
+
+  const retiredVerdict = captureInstallVerdict(reply);
+  assert.equal(retiredVerdict.ok, true);
+  assert.equal(retiredVerdict.installed, 2);
+  assert.equal(retiredVerdict.attempted, 2);
+  assert.equal(retiredVerdict.complete, true);
+});
