@@ -69,6 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     host.add_argument("--host-dir", help="path to extracted Host bundle or AndroidDecryptHub repo")
     host.add_argument("--data-dir", help="override ADH_DATA_DIR")
     host.add_argument("--lan-only", action="store_true", help="start Host with ADH_LAN_ONLY=1")
+    host.add_argument("--force", action="store_true", help="for `host stop`, stop a verified unmanaged ADH Daemon listening on --port")
+    host.add_argument("--reconnect", metavar="SERIAL", help="for `host start`, explicitly reconnect ADB device SERIAL after Host is online")
     host.add_argument("--timeout", type=float, default=15.0)
     host.add_argument("--lines", type=int, default=50, help="log lines for `host logs`")
     host.add_argument("--json", action="store_true")
@@ -293,6 +295,26 @@ def _cmd_host(args: argparse.Namespace) -> int:
             lan_only=args.lan_only,
             timeout=args.timeout,
         )
+        if result.get("ok") and args.reconnect:
+            ep = HostEndpoint.from_url(result["endpoint"])
+            try:
+                client = MCPHTTPClient(ep)
+                resp = client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "adh-host-reconnect",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "devices",
+                            "arguments": {"action": "connect", "transport": "adb", "serial": args.reconnect},
+                        },
+                    }
+                )
+                text = (resp or {}).get("result", {}).get("content", [{}])[0].get("text", "")
+                parsed = json.loads(text) if text else {}
+                result["reconnect"] = parsed if isinstance(parsed, dict) else {"raw": text}
+            except Exception as exc:
+                result["reconnect"] = {"ok": False, "serial": args.reconnect, "error": str(exc)}
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif result.get("ok"):
@@ -305,6 +327,14 @@ def _cmd_host(args: argparse.Namespace) -> int:
                 )
                 print(f"  data {result.get('dataDir')}")
                 print(f"  log  {result.get('logFile')}")
+            if args.reconnect:
+                rc = result.get("reconnect") or {}
+                if rc.get("ok"):
+                    print(f"  device connected: {args.reconnect} (deviceId={rc.get('deviceId') or '?'})")
+                else:
+                    print(f"  device reconnect failed ({args.reconnect}): {rc.get('error') or 'unknown'}", file=sys.stderr)
+            elif not result.get("alreadyRunning"):
+                print("  note devices do not auto-reconnect; pass `--reconnect <serial>` or run `devices(action=\"connect\")`")
         else:
             print(f"adh: {result.get('error')}", file=sys.stderr)
             if result.get("logTail"):
@@ -312,13 +342,14 @@ def _cmd_host(args: argparse.Namespace) -> int:
         return 0 if result.get("ok") else 1
 
     if args.action == "stop":
-        result = stop_host()
+        result = stop_host(port=args.port, force=args.force)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif result.get("stopped"):
-            print(f"adh: stopped managed Host (pid={result.get('pid')})")
+            kind = "unmanaged Host (--force)" if result.get("unmanaged") else "managed Host"
+            print(f"adh: stopped {kind} (pid={result.get('pid')})")
         else:
-            print(f"adh: {result.get('message') or result.get('error')}")
+            print(f"adh: {result.get('message') or result.get('error')}", file=sys.stderr if not result.get("ok") else sys.stdout)
         return 0 if result.get("ok") else 1
 
     if args.action == "logs":

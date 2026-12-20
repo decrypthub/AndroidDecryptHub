@@ -145,3 +145,46 @@ def test_mcp_auto_start_starts_local_host_and_keeps_stdout_clean(tmp_path: Path,
         assert f"started local Host on http://127.0.0.1:{port}" in captured.err
     finally:
         host_manager.stop_host()
+
+
+def test_host_stop_force_stops_verified_unmanaged_host(tmp_path: Path, monkeypatch, capsys) -> None:
+    cfg = tmp_path / "cfg" / "connections.json"
+    monkeypatch.setenv("ADH_CONFIG_PATH", str(cfg))
+    host_root = _write_fake_host_script(tmp_path)
+    port = _free_port()
+
+    fake_layout = host_manager.HostLayout(
+        node_bin=Path(sys.executable),
+        daemon_dir=host_root / "daemon",
+        entry_file=host_root / "daemon" / "src" / "index.ts",
+        source="test-stub",
+    )
+    monkeypatch.setattr(host_manager, "find_host_layout", lambda explicit_dir=None: fake_layout)
+
+    try:
+        rc = cli.main(["host", "start", "--port", str(port), "--data-dir", str(tmp_path / "data"), "--json"])
+        assert rc == 0
+        started = json.loads(capsys.readouterr().out)
+        assert started["ok"] is True
+
+        # Simulate unmanaged Host by clearing CLI state file while process stays alive
+        host_manager._clear_state()
+
+        # Without --force: refuses with clear hint mentioning --force
+        rc_no_force = cli.main(["host", "stop", "--port", str(port), "--json"])
+        assert rc_no_force == 1
+        refused = json.loads(capsys.readouterr().out)
+        assert refused["ok"] is False
+        assert refused["unmanaged"] is True
+        assert "--force" in refused["error"]
+
+        # With --force: verifies /health == adhd and terminates listening PID
+        rc_force = cli.main(["host", "stop", "--port", str(port), "--force", "--json"])
+        assert rc_force == 0
+        forced = json.loads(capsys.readouterr().out)
+        assert forced["ok"] is True
+        assert forced["stopped"] is True
+        assert forced["forced"] is True
+        assert forced["unmanaged"] is True
+    finally:
+        host_manager.stop_host(port=port, force=True)

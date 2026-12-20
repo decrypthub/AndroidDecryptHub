@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import sys
@@ -45,15 +46,29 @@ class TransparentProxy:
 
 
 def configure_stdio_utf8() -> None:
-    """MCP stdio is UTF-8. Windows consoles default to GBK and crash on tool text."""
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if not callable(reconfigure):
+    """MCP stdio and CLI JSON output are UTF-8. Windows consoles/pipes default to GBK."""
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
             continue
-        try:
-            reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("_", "-")
+        if enc != "utf-8":
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                try:
+                    setattr(
+                        sys,
+                        name,
+                        io.TextIOWrapper(buf, encoding="utf-8", errors="replace", line_buffering=(name != "stdin")),
+                    )
+                except Exception:
+                    pass
 
 
 def serve_stdio(

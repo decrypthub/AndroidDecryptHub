@@ -311,15 +311,48 @@ def start_host(
     }
 
 
-def stop_host() -> dict[str, Any]:
-    state = _read_state()
-    if not state or not isinstance(state.get("pid"), int):
-        return {"ok": True, "stopped": False, "message": "No managed Host process recorded"}
-    pid = int(state["pid"])
-    if not _pid_alive(pid):
-        _clear_state()
-        return {"ok": True, "stopped": False, "pid": pid, "message": "Recorded Host process is no longer running"}
+def _find_listening_pid(port: int) -> int | None:
+    """Return the PID listening on TCP `port` on this machine, or None if unavailable."""
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            suffix = f":{port}"
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                    if parts[1].endswith(suffix):
+                        try:
+                            pid = int(parts[4])
+                            if pid > 0:
+                                return pid
+                        except ValueError:
+                            pass
+        except Exception:
+            return None
+        return None
+    for cmd in (
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        ["fuser", f"{port}/tcp"],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            for tok in r.stdout.split():
+                tok = tok.strip().rstrip("m")
+                if tok.isdigit() and int(tok) > 0:
+                    return int(tok)
+        except Exception:
+            continue
+    return None
 
+
+def _terminate_pid(pid: int) -> str | None:
+    """Terminate a process by PID. Returns error string on OS failure, or None."""
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10, check=False)
@@ -332,10 +365,60 @@ def stop_host() -> dict[str, Any]:
             if _pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
     except OSError as exc:
-        return {"ok": False, "pid": pid, "error": str(exc)}
+        return str(exc)
+    return None
 
-    _clear_state()
-    return {"ok": True, "stopped": True, "pid": pid, "port": state.get("port")}
+
+def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any]:
+    state = _read_state()
+    if state and isinstance(state.get("pid"), int):
+        pid = int(state["pid"])
+        if _pid_alive(pid):
+            err = _terminate_pid(pid)
+            if err:
+                return {"ok": False, "pid": pid, "error": err}
+            _clear_state()
+            return {"ok": True, "stopped": True, "pid": pid, "port": state.get("port")}
+        _clear_state()
+
+    # Check whether an unmanaged ADH Daemon is listening on `port`.
+    endpoint = HostEndpoint.from_url(f"127.0.0.1:{port}")
+    probed = probe_endpoint(endpoint, timeout=1.5)
+    service = str(probed.properties.get("service") or "")
+    if probed.properties.get("status") == "online" and service in ("adhd", "ADH Daemon"):
+        detected_pid = _find_listening_pid(port)
+        if not force:
+            pid_hint = f" (pid={detected_pid})" if detected_pid else ""
+            return {
+                "ok": False,
+                "stopped": False,
+                "unmanaged": True,
+                "port": port,
+                "endpoint": endpoint.base_url,
+                "pid": detected_pid,
+                "error": f"Host on :{port} is running outside CLI management{pid_hint}; re-run with `adh host stop --force` to stop it",
+            }
+        if not detected_pid:
+            return {
+                "ok": False,
+                "stopped": False,
+                "unmanaged": True,
+                "port": port,
+                "endpoint": endpoint.base_url,
+                "error": f"Verified ADH Daemon on :{port}, but could not resolve its listening PID to stop it",
+            }
+        err = _terminate_pid(detected_pid)
+        if err:
+            return {"ok": False, "stopped": False, "unmanaged": True, "pid": detected_pid, "port": port, "error": err}
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if probe_endpoint(endpoint, timeout=0.5).properties.get("status") != "online":
+                break
+            time.sleep(0.2)
+        _clear_state()
+        return {"ok": True, "stopped": True, "forced": True, "unmanaged": True, "pid": detected_pid, "port": port}
+
+    return {"ok": True, "stopped": False, "message": "No managed Host process recorded"}
 
 
 def read_host_logs(lines: int = 50) -> dict[str, Any]:
