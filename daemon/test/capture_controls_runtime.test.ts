@@ -135,10 +135,10 @@ test('#3: capture_controls get/discover token matches apply even after live conn
   // Also verify `get` with explicit deviceId+connectionId produces the exact same token
   const gotExplicit=await invoke(sidA,'get','read',{deviceId:target.deviceId,connectionId:connA.id});
   assert.equal(gotExplicit.runtime.token,gotOnA.runtime.token);
-  // 2. Rotate live connection from conn-A -> conn-B (simulating ADB forward rebuild)
+  // 2. Rotate live connection from conn-A -> conn-B (simulating ADB forward drop + reconnect)
   activeBase='conn-B';
-  await devices.connect('fixture-phone');
   await devices.disconnect(target.deviceId,connA.id);
+  await devices.connect('fixture-phone');
   const [sessionB]=await refreshRuntimeSessions(target.package,connB);sidB=sessionB.sessionId;
   assert.equal(sessions.get(sidB)?.route?.kind==='device-runtime'&&sessions.get(sidB)?.route?.connectionId,connB.id);
   await invoke(sidB,'claim','write');

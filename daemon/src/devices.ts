@@ -7,6 +7,7 @@ import {LanDeviceTransport} from './transport/lan_device.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,DEVICE_DATA_METHODS,type DevicePeer} from './device_protocol.ts';
 import {checkpoint,executionContext,detached} from './execution_context.ts';
+import {log} from './host_environment.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;lanEndpoint?:{address:string;port:number}}
 interface BaseHeartbeat {timer?:ReturnType<typeof setInterval>;inFlight:boolean;stopped:boolean}
@@ -24,7 +25,12 @@ export class Devices {
   private diagnostics=new WeakMap<DeviceConnection,ConnectionDiagnostic>();
   private dataPeers=new WeakMap<DeviceConnection,DeviceConnection>();
   private noteClose(base:DeviceConnection,source:NonNullable<ConnectionDiagnostic['closed']>['source'],code:string){
-    const diagnostic=this.diagnostics.get(base);if(diagnostic&&!diagnostic.closed)diagnostic.closed={source,code:/^[A-Z0-9_]{1,48}$/.test(code)?code:'DEVICE_DISCONNECTED',at:Date.now()};
+    const diagnostic=this.diagnostics.get(base);
+    if(diagnostic&&!diagnostic.closed){
+      const reason=/^[A-Z0-9_]{1,48}$/.test(code)?code:'DEVICE_DISCONNECTED';
+      diagnostic.closed={source,code:reason,at:Date.now()};
+      log(`[devices] connection closed id=${base.id} device=${base.peer.deviceId} transport=${base.transport} source=${source} code=${reason}`);
+    }
   }
   private baseClosing=new WeakMap<DeviceConnection,ReturnType<DeviceConnection['close']>>();
   private stopHeartbeat(base:DeviceConnection){const state=this.heartbeats.get(base);if(state){state.stopped=true;if(state.timer)clearInterval(state.timer);this.heartbeats.delete(base);}}
@@ -92,12 +98,26 @@ export class Devices {
   list(){return {adbEnabled:process.env.ADH_LAN_ONLY!=='1',devices:Object.values(this.records).map(record=>({deviceId:record.deviceId,identityFingerprint:record.identityFingerprint,lastSeen:record.lastSeen,lastKnown:record.lastPeer,lanEndpoint:record.lanEndpoint,
     online:[...this.connections.values()].some(c=>c.peer.deviceId===record.deviceId&&!c.rpc.stream.destroyed),connections:[...this.connections.values()].filter(c=>c.peer.deviceId===record.deviceId).map(c=>this.connectionView(c))})),
     legacyAgentAssociation:'unverified; no session is assigned by ADB serial',discoveryIsExplicit:true};}
-  private connectionView(c:DeviceConnection){const data=this.dataPeers.get(c);return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online:!c.rpc.stream.destroyed,diagnostics:{...this.diagnostics.get(c),rpc:c.rpc.closedReason,data:data?{connectionId:data.id,online:!data.rpc.stream.destroyed,rpc:data.rpc.closedReason}:undefined}};}
+  private connectionView(c:DeviceConnection){const data=this.dataPeers.get(c),online=!c.rpc.stream.destroyed;return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online,active:online,diagnostics:{...this.diagnostics.get(c),rpc:c.rpc.closedReason,data:data?{connectionId:data.id,online:!data.rpc.stream.destroyed,rpc:data.rpc.closedReason}:undefined}};}
+  private pruneDeadConnections(deviceId:string,keepClosed=2){
+    const closed=[...this.connections.values()].filter(c=>c.peer.deviceId===deviceId&&c.rpc.stream.destroyed);
+    if(closed.length<=keepClosed)return;
+    closed.sort((a,b)=>(this.diagnostics.get(a)?.closed?.at??0)-(this.diagnostics.get(b)?.closed?.at??0));
+    for(const dead of closed.slice(0,closed.length-keepClosed))this.connections.delete(dead.id);
+  }
   async discover(transport='adb'){
     if(transport==='lan')return {transports:Object.values(this.records).filter(r=>r.lanEndpoint).map(r=>({transport:'lan',deviceId:r.deviceId,...r.lanEndpoint,state:'last-known; not probed'})),...this.list()};
     if(transport!=='adb')deviceFail('UNSUPPORTED_TRANSPORT','only adb and explicit LAN are implemented');return {transports:await this.adapter.discover(),...this.list()};
   }
   async connect(serial:string,transportId?:string,expectedDeviceId?:string,usbMode:'forward'|'stdio'='forward'){
+    const existing=[...this.connections.values()].filter(c=>
+      !c.rpc.stream.destroyed&&!this.baseClosing.has(c)&&c.transport==='adb'&&c.serial===serial&&
+      (c.usbMode||'forward')===usbMode&&(!transportId||!c.transportId||c.transportId===transportId)&&
+      (!expectedDeviceId||c.peer.deviceId===expectedDeviceId));
+    if(existing.length===1){
+      const current=existing[0];
+      return {ok:true,reused:true,...this.connectionView(current),identity:current.peer};
+    }
     const connection=await this.adapter.connect(serial,transportId,undefined,usbMode);
     return this.register(connection,expectedDeviceId);
   }
@@ -119,8 +139,9 @@ export class Devices {
       checkpoint();
       if(previous&&(previous.lastPeer.bootId!==connection.peer.bootId||previous.lastPeer.daemonInstanceId!==connection.peer.daemonInstanceId))this.generationChanged(id);
       const candidate={...this.records,[id]:{...previous,deviceId:id,identityFingerprint:connection.peer.identityFingerprint,lastPeer:connection.peer,lastSeen:Date.now(),...(connection.transport==='lan'?{lanEndpoint:{address:connection.address!,port:connection.port}}:{})}};
-      atomicWriteJson(this.file,{schemaVersion:1,devices:candidate});this.records=candidate;this.connections.set(connection.id,connection);this.startHeartbeat(connection);
-      return {ok:true,...this.connectionView(connection),identity:connection.peer};
+      atomicWriteJson(this.file,{schemaVersion:1,devices:candidate});this.records=candidate;this.connections.set(connection.id,connection);this.startHeartbeat(connection);this.pruneDeadConnections(id);
+      log(`[devices] connection opened id=${connection.id} device=${id} transport=${connection.transport}${connection.serial?` serial=${connection.serial}`:''}`);
+      return {ok:true,reused:false,...this.connectionView(connection),identity:connection.peer};
     }catch(error){try{if(!(await connection.close()).confirmed)throw Error();}catch{throw new DeviceError('FORWARD_CLEANUP_UNCONFIRMED','device registration failed and owned forward cleanup is unconfirmed',true);}throw error;}
   }
   async reconcile(deviceId:string,operationIds:string[],connectionId?:string){
@@ -130,8 +151,12 @@ export class Devices {
   private connection(deviceId:string,connectionId?:string,includeClosed=false){
     if(!uuid(deviceId))deviceFail('DEVICE_REQUIRED','select a verified deviceId, not an ADB serial');
     const matches=[...this.connections.values()].filter(c=>c.peer.deviceId===deviceId&&(includeClosed||!c.rpc.stream.destroyed)&&(!connectionId||c.id===connectionId));
-    if(!matches.length)deviceFail('DEVICE_OFFLINE','device has no verified active connection; no ADB fallback was attempted');
-    if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select connectionId explicitly; writes never fail over or replay');return matches[0];
+    if(!matches.length){
+      const live=connectionId?[...this.connections.values()].filter(c=>c.peer.deviceId===deviceId&&!c.rpc.stream.destroyed):[];
+      if(live.length)deviceFail('DEVICE_OFFLINE',`selected connectionId ${connectionId} is offline/expired (live connectionId: ${live.map(c=>c.id).join(', ')}); refresh process_list or reselect the active connection`);
+      deviceFail('DEVICE_OFFLINE','device has no verified active connection; no ADB fallback was attempted');
+    }
+    if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS',`select connectionId explicitly (${matches.map(c=>`${c.id}:${c.transport}`).join(', ')}); writes never fail over or replay`);return matches[0];
   }
   /** Resolve an already authenticated live handle only. No connect, probing, dispatch or failover. */
   connectionFor(selector:{deviceId?:string;connectionId?:string;serial?:string}={}):DeviceConnection {
@@ -142,8 +167,14 @@ export class Devices {
       (selector.deviceId===undefined||c.peer.deviceId===selector.deviceId)&&
       (selector.connectionId===undefined||c.id===selector.connectionId)&&
       (selector.serial===undefined||c.serial===selector.serial));
-    if(!matches.length)deviceFail('DEVICE_OFFLINE','selected device connection is not live and authenticated; no fallback was attempted');
-    if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS','select one authenticated device connection explicitly; no failover');
+    if(!matches.length){
+      if(selector.connectionId){
+        const live=[...this.connections.values()].filter(c=>!c.rpc.stream.destroyed&&(selector.deviceId===undefined||c.peer.deviceId===selector.deviceId));
+        if(live.length)deviceFail('DEVICE_OFFLINE',`session binding connectionId ${selector.connectionId} is offline/expired (live connectionId: ${live.map(c=>c.id).join(', ')}); refresh process_list to rebind`);
+      }
+      deviceFail('DEVICE_OFFLINE','selected device connection is not live and authenticated; no fallback was attempted');
+    }
+    if(matches.length!==1)deviceFail('CONNECTION_AMBIGUOUS',`select one authenticated device connection explicitly (${matches.map(c=>`${c.id}:${c.transport}`).join(', ')}); no failover`);
     return matches[0];
   }
   /** A later read may not turn a prior authenticated failure into an implicit reconnect. */

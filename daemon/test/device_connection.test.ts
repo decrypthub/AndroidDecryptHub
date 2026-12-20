@@ -33,3 +33,32 @@ test('shared connection resolver selects exact authenticated handles and never p
     assert.equal(await devices.openDataConnection({deviceId,connectionId:'lan'}),data);assert.equal(devices.list().devices[0].connections.length,2);assert.equal(devices.connectionFor({deviceId}),lan);
   }finally{data.rpc.close();devices.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('#9 & #10: repeated adb connect reuses the live same-serial connection, prunes excessive dead connections, and explains expired connectionId bindings',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'adh-connection-reuse-'));let opened=0;
+  function makeUsb(id:string):AdbConnection{
+    const stream=new Duplex({read(){},write(_c,_e,done){done();}}),rpc=new DeviceRpcClient(stream);
+    return{id,transport:'adb',usbMode:'forward',serial:'phoneReuse',port:0,peer:{protocol:DEVICE_PROTOCOL,deviceId,bootId:'00000000-0000-4000-8000-000000000002',daemonInstanceId:'00000000-0000-4000-8000-000000000003',identityFingerprint:'f'.repeat(64),info:{},capabilities:{methods:{}}},rpc,close:async()=>{rpc.close();return{removed:true,confirmed:true};}};
+  }
+  const adapter=new AdbDeviceTransport(async()=>{throw Error('no ADB');});
+  adapter.connect=async()=>makeUsb(`usb-${++opened}`);
+  const devices=new Devices(join(dir,'devices.json'),adapter);
+  try{
+    const first=await devices.connect('phoneReuse');
+    assert.equal(first.connectionId,'usb-1');assert.equal(first.reused,false);assert.equal(first.active,true);
+    // Repeated connect for same serial+transport+online reuses usb-1 instead of stacking duplicates
+    const second=await devices.connect('phoneReuse');
+    assert.equal(second.connectionId,'usb-1');assert.equal(second.reused,true);assert.equal(opened,1);
+    assert.equal(devices.connectionFor({deviceId}).id,'usb-1');
+    // Simulate 5 drop+reconnect cycles: dead connections are bounded (<=2 closed + 1 live = <=3)
+    for(let i=0;i<5;i++){
+      await devices.disconnect(deviceId,`usb-${opened}`);
+      await devices.connect('phoneReuse');
+    }
+    const conns=devices.list().devices[0].connections;
+    assert.ok(conns.length<=3,`expected pruned connection list <=3, got ${conns.length}`);
+    assert.equal(conns.filter(c=>c.active).length,1);
+    // Using an expired connectionId explains the replacement live connectionId
+    assert.throws(()=>devices.connectionFor({deviceId,connectionId:'usb-1'}),(e:any)=>e.code==='DEVICE_OFFLINE'&&String(e.message).includes(`usb-${opened}`));
+  }finally{await devices.closeAll();devices.close();rmSync(dir,{recursive:true,force:true});}
+});
