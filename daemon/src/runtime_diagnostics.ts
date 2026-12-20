@@ -134,5 +134,5 @@ export async function diagnoseRuntime(target:RuntimeTarget,a:Record<string,any>=
     if(!target.starttimeTicks)throw new DeviceError('TARGET_REQUIRED','typed diagnostics requires an observed process generation');
     const raw=await callDeviceCapability('runtime.diagnostics',{target:{package:target.package,process:spec.processName,pid:target.pid,uid:target.uid,starttimeTicks:target.starttimeTicks},afterTid:spec.afterTid,limit:spec.limit},a.serial);
     if(!raw?.before||!raw.after||!Array.isArray(raw.threads)||raw.threads.length>spec.limit||!Array.isArray(raw.freezer)||raw.freezer.length>16||!Array.isArray(raw.errors)||!raw.page)throw new DeviceError('INVALID_REPLY','invalid bounded kernel snapshot');
-    return {session:target.sessionId,via:'device',observedAt:new Date(raw.observedAtMs).toISOString(),...classifyRuntime(target,raw.before,raw.after,raw.threads,raw.freezer),errors:raw.errors,page:raw.page};
+    return {session:target.sessionId,via:'device',observedAt:new Date(raw.observedAtMs).toISOString(),...classifyRuntime(target,raw.before,raw.after,raw.threads,raw.freezer),earlyPlan:(target as any).earlyPlan??null,errors:raw.errors,page:raw.page};
 }

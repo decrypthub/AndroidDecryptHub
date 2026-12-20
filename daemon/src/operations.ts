@@ -49,7 +49,9 @@ function blockingControls(data: Ledger, resource: string) {
 function resourcesConflict(data:Ledger,a:string,b:string){return scopedConflict(data.controls,a,b);}
 function crossHeld(data:Ledger,resource:string){return resource!=='host'&&Object.entries(data.controls).some(([key,c])=>key!==resource&&key!=='host'&&(c.owner==='operator'||c.paused)&&resourcesConflict(data,resource,key));}
 export function operationFailure(error: unknown) {
-  return { ok: false, code: (error as any)?.code || 'OPERATION_FAILED', error: (error as Error)?.message || String(error) };
+  const extra: Record<string, unknown> = {};
+  if (Number.isSafeInteger((error as any)?.currentRevision)) extra.currentRevision = (error as any).currentRevision;
+  return { ok: false, code: (error as any)?.code || 'OPERATION_FAILED', error: (error as Error)?.message || String(error), ...extra };
 }
 
 /** Shared Host execution coordinator. Constructors are explicit; importing it performs no I/O. */

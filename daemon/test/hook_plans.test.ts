@@ -97,3 +97,24 @@ test('uncertain undo and crash-reserved removals become unknown and can never be
   const run=f.plans.run(op.id);run.state='undoing';run.undoReceipts[0].state='dispatched';writeFileSync(join(f.root,'plans','runs',op.id+'.json'),JSON.stringify(run));await assert.rejects(()=>f.plans.undo(op.id,uncertain),(e:any)=>e.code==='UNSUPPORTED_UNDO');assert.equal(f.plans.run(op.id).state,'unknown');assert.equal(removes,1);
  }finally{f.close();}
 });
+
+test('#7 & #8: validateEarlyPlan gives field-level errors and late-loaded warnings; STALE_PLAN_LIBRARY reports currentRevision',async()=>{
+ const {validateEarlyPlan,summarizeEarlyReceipt}=await import('../src/hook_plans.ts');
+ const f=fixture();try{
+  const saved=f.plans.put(plan(),0,lookup);assert.equal(saved.revision,1);
+  assert.throws(()=>f.plans.put(plan(),0,lookup),(e:any)=>e.code==='STALE_PLAN_LIBRARY'&&e.currentRevision===1&&/current revision 1/.test(e.message));
+  const base=():any=>({...plan(),steps:[{id:'cap',tool:'capture_start',arguments:{cryptoModule:'libssl.so',fileModule:'',sysModule:''}}]});
+  const emptyCrypto=base();emptyCrypto.steps[0].arguments.cryptoModule='';
+  assert.throws(()=>validateEarlyPlan(emptyCrypto),(e:any)=>e.code==='UNSUPPORTED_EARLY_PLAN'&&/cryptoModule must be non-empty/.test(e.message));
+  const longSys=base();longSys.steps[0].arguments.sysModule='liba.so,libb.so,libc.so,libd.so,libe.so,libf.so,libg.so,libh.so,libi.so';
+  assert.throws(()=>validateEarlyPlan(longSys),(e:any)=>e.code==='UNSUPPORTED_EARLY_PLAN'&&/63-character/.test(e.message));
+  const inlineStep=base();inlineStep.steps=[{id:'n',tool:'native_hook',arguments:{action:'hook',mode:'inline',module:'libc.so',symbol:'open'}}];
+  assert.throws(()=>validateEarlyPlan(inlineStep),(e:any)=>e.code==='UNSUPPORTED_EARLY_PLAN'&&/mode="got"/.test(e.message));
+  const appLib=base();appLib.steps[0].arguments.sysModule='libDexHelper.so';
+  const checked=validateEarlyPlan(appLib);
+  assert.ok(checked.warnings.some(w=>w.includes('libDexHelper.so')));
+  assert.ok(checked.warnings.some(w=>w.includes('fresh-process GOT')));
+  const receipt=summarizeEarlyReceipt({state:'partial-or-failed',deploymentId:'d1',digest:'h1',attempted:2,confirmed:0,steps:[{step:0,installed:0},{step:1,installed:0}]});
+  assert.deepEqual({state:receipt?.state,attempted:receipt?.attempted,confirmed:receipt?.confirmed,installed:receipt?.installed},{state:'partial-or-failed',attempted:2,confirmed:0,installed:0});
+ }finally{f.close();}
+});

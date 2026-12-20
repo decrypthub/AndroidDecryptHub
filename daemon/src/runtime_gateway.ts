@@ -367,6 +367,7 @@ export async function refreshRuntimeSessions(pkg?:string,connection?:DeviceConne
       Object.defineProperty(session,'deviceBinding',{value:freezeDeviceBinding(binding),enumerable:true});sessions.set(sid,session);created=true;
     }
     session.abi=typeof row.agentAbi==='string'&&row.agentAbi?row.agentAbi:typeof info.abi==='string'?info.abi:'?';session.android=typeof info.android==='string'?info.android:'?';session.sdk=Number.isSafeInteger(info.sdk)&&info.sdk>0?info.sdk:0;
+    if(row.earlyPlan!==undefined)session.earlyPlan=row.earlyPlan;
     session.online=true;session.lastSeen=Date.now();session.controller=row.controller;session.bulk=row.bulk;session.caps={ops:[...new Set([...(row.readOps??[]),...(row.controller?.controlledOps??[])])] as string[],limits:row.limits??{}};out.push(session);
     if(created)broadcast('agent.hello',session);else broadcastLive('agent.caps',{sessionId:sid,caps:session.caps});
   }

@@ -36,6 +36,63 @@ export function validatePlan(value:any,lookup?:Lookup):HookPlan {
     }
   }return structuredClone(value);
 }
+const EARLY_SYSTEM_MODULES=new Set(['libc.so','libssl.so','libcrypto.so','libart.so','libjavacrypto.so','libdl.so','libz.so','liblog.so','libm.so','libandroid_runtime.so','libopenjdk.so']);
+function validateEarlyModule(field:string,stepId:string,value:string,allowEmpty:boolean){
+  if(allowEmpty&&value==='')return;
+  if(!value)fail('UNSUPPORTED_EARLY_PLAN',`step ${stepId}: ${field} must be non-empty for early plans (empty ${field} means all-module scan, which early refuses)`);
+  if(value.length>63)fail('UNSUPPORTED_EARLY_PLAN',`step ${stepId}: ${field} exceeds 63-character early wire limit (got ${value.length} chars)`);
+  const parts=value.split(',');
+  if(parts.length>8)fail('UNSUPPORTED_EARLY_PLAN',`step ${stepId}: ${field} exceeds 8-module early wire limit (got ${parts.length} modules)`);
+  if(!/^[A-Za-z0-9_./+,-]+$/.test(value))fail('UNSUPPORTED_EARLY_PLAN',`step ${stepId}: ${field} contains characters not allowed by early wire`);
+}
+/** Mirror device EarlyPlanWire.kt validation on Host with actionable field-level errors + startup warnings. */
+export function validateEarlyPlan(plan:HookPlan):{warnings:string[]}{
+  if(plan.steps.length<1||plan.steps.length>16)fail('UNSUPPORTED_EARLY_PLAN',`early plan supports 1..16 steps (got ${plan.steps.length})`);
+  const lateLoaded=new Set<string>();
+  const collectModules=(csv:string)=>{
+    for(const raw of csv.split(',').map(s=>s.trim()).filter(Boolean)){
+      const base=raw.split('/').pop()||raw;
+      if(!EARLY_SYSTEM_MODULES.has(base))lateLoaded.add(base);
+    }
+  };
+  for(const step of plan.steps){
+    if(step.waitMs&&step.waitMs!==0)fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: early plan does not support waitMs (got ${step.waitMs})`);
+    const args=step.arguments||{};
+    if(step.tool==='capture_start'){
+      const unknown=Object.keys(args).filter(k=>!['cryptoModule','fileModule','sysModule'].includes(k));
+      if(unknown.length)fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: unsupported capture_start keys for early plan: ${unknown.join(', ')}`);
+      validateEarlyModule('cryptoModule',step.id,String(args.cryptoModule??''),false);
+      validateEarlyModule('fileModule',step.id,String(args.fileModule??''),true);
+      validateEarlyModule('sysModule',step.id,String(args.sysModule??''),true);
+      collectModules(String(args.cryptoModule??''));collectModules(String(args.fileModule??''));collectModules(String(args.sysModule??''));
+    }else if(step.tool==='native_hook'){
+      const unknown=Object.keys(args).filter(k=>!['action','mode','module','symbol','mem'].includes(k));
+      if(unknown.length)fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: unsupported native_hook keys for early plan: ${unknown.join(', ')}`);
+      if(args.action!=='hook'||args.mode!=='got')fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: early native_hook only supports action="hook" and mode="got"`);
+      validateEarlyModule('module',step.id,String(args.module??''),false);
+      if(!/^[A-Za-z_][A-Za-z0-9_.$@]{0,126}$/.test(String(args.symbol??'')))fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: invalid early native_hook symbol "${String(args.symbol??'')}"`);
+      if(!['','auto'].includes(String(args.mem??'')))fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: early native_hook mem must be "" or "auto"`);
+      collectModules(String(args.module??''));
+    }else{
+      fail('UNSUPPORTED_EARLY_PLAN',`step ${step.id}: tool "${step.tool}" is unsupported in early plan (only capture_start and native_hook mode=got)`);
+    }
+  }
+  const warnings:string[]=[];
+  if(lateLoaded.size){
+    warnings.push(`early plans run at post-specialize before Java System.loadLibrary(); app-private modules (${[...lateLoaded].join(', ')}) are typically not yet loaded at that phase and may install 0 GOT hooks`);
+  }
+  warnings.push('fresh-process GOT patching at early startup can trigger integrity checks or self-exit on protected apps; verify live receipts or prefer post-startup capture_controls(confirmRisk=true)');
+  return {warnings};
+}
+export function summarizeEarlyReceipt(earlyPlan:any){
+  if(!earlyPlan||typeof earlyPlan!=='object')return null;
+  const steps=Array.isArray(earlyPlan.steps)?earlyPlan.steps:[];
+  const installed=steps.reduce((acc:number,s:any)=>acc+Math.max(0,Number(s?.installed)||0),0);
+  const attempted=Number(earlyPlan.attempted??steps.length)||0;
+  const confirmed=Number(earlyPlan.confirmed??0)||0;
+  const state=String(earlyPlan.state||'unknown');
+  return {state,deploymentId:earlyPlan.deploymentId??null,digest:earlyPlan.digest??null,attempted,confirmed,installed,error:earlyPlan.error||null,steps};
+}
 export function familyFlags(families:Record<string,boolean>){return SHORT.map((key,n)=>key+'='+(families[FAMILY_KEYS[n]]?'1':'0')).join(',');}
 
 /** Immutable bodies + CAS heads; no import/startup I/O or automatic application. */
@@ -49,7 +106,7 @@ export class HookPlans {
     for(const name of readdirSync(dir)){if(!name.endsWith('.json'))continue;let run:any;try{run=JSON.parse(readFileSync(join(dir,name),'utf8'));}catch{continue;}
       if(run&&run.state!=='undone'&&typeof run.session==='string')held.add(run.session);}return held;}
   get(hash:string){if(!/^[a-f0-9]{64}$/.test(hash||''))fail('PLAN_VERSION_REQUIRED','select an immutable plan digest');const value=JSON.parse(readFileSync(join(this.root,'versions',hash+'.json'),'utf8'));if(digest(value)!==hash)fail('PLAN_LIBRARY_CORRUPT','plan body digest differs');return {ok:true,digest:hash,plan:validatePlan(value)};}
-  put(value:any,expectedRevision:number,lookup?:Lookup){const plan=validatePlan(value,lookup),index=this.index();if(expectedRevision!==index.revision)fail('STALE_PLAN_LIBRARY','library changed; preserve draft and re-plan');
+  put(value:any,expectedRevision:number,lookup?:Lookup){const plan=validatePlan(value,lookup),index=this.index();if(expectedRevision!==index.revision)throw Object.assign(new OperationError('STALE_PLAN_LIBRARY',`library changed (expected revision ${expectedRevision}, current revision ${index.revision}); preserve draft and re-plan`),{currentRevision:index.revision});
     const hash=digest(plan),file=join(this.root,'versions',hash+'.json');
     localEffect(()=>{if(existsSync(file)){if(digest(JSON.parse(readFileSync(file,'utf8')))!==hash)fail('PLAN_LIBRARY_CORRUPT','immutable body differs');}else atomicWriteJson(file,plan);
       index.heads[plan.id]={digest:hash,title:plan.title,package:plan.package,updatedAt:Date.now()};index.revision++;atomicWriteJson(join(this.root,'library.json'),index);},{kind:'host',action:'hook-plan.version.save'});
