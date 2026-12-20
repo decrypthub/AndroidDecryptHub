@@ -1,6 +1,6 @@
 {
-  "version": "v3.2.3",
-  "versionCode": 45,
-  "zipUrl": "https://github.com/decrypthub/AndroidDecryptHub/releases/download/v3.2.3/adh-bundle-v3.2.3.zip",
-  "changelog": "https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/v3.2.3/docs/RELEASE_3.2.3.md"
+  "version": "v3.2.4",
+  "versionCode": 46,
+  "zipUrl": "https://github.com/decrypthub/AndroidDecryptHub/releases/download/v3.2.4/adh-bundle-v3.2.4.zip",
+  "changelog": "https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/v3.2.4/docs/RELEASE_3.2.4.md"
 }
