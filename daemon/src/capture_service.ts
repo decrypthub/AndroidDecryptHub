@@ -23,7 +23,7 @@ import {ingestJavaHookBlobChunk} from "./java_hook_blobs.ts";
 // Remember the agent's per-hook install counters reported by capture_start/capture_stop.
 // Fail-loud visibility: the persistent-hook path used to log only "capture_start <sid>", so a
 // half-installed hook set (e.g. evp=0) looked identical to a healthy one.
-function recordCaptureHooks(sid: string, r: any) {
+export function recordCaptureHooks(sid: string, r: any) {
   if (!r || (r.op !== 'capture_start' && r.op !== 'capture_stop')) return;
   const s = sessions.get(sid);
   if (!s) return;

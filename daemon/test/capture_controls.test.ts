@@ -72,3 +72,53 @@ test('a changed Native authorization invalidates a previously observed apply tok
  test('retired native AEAD selections are projected out without mutating saved config or Java GCM/TLS',()=>{const config=mod.emptyCaptureConfig();config.features.aead={enabled:true,methods:['native.EVP_AEAD_CTX_seal','native.EVP_AEAD_CTX_open','java.javax.crypto.Cipher#doFinal([B)']};config.features.tls={enabled:true,methods:['native.SSL_read']};const before=JSON.stringify(config),next=mod.pruneRetiredNativeMethods(config);assert.deepEqual(next.features.aead.methods,['java.javax.crypto.Cipher#doFinal([B)']);assert.deepEqual(next.features.tls.methods,['native.SSL_read']);assert.equal(JSON.stringify(config),before);});
 
 test('all retired native crypto selections are removed without changing Java, file or TLS selections',()=>{const c=mod.emptyCaptureConfig();for(const k of ['digest','hmac','symmetric','asymmetric'])c.features[k]={enabled:true,methods:['native.EVP_DigestUpdate','native.EVP_CipherInit_ex','native.HMAC_Update','native.ECDSA_sign','native.EVP_DigestSignFinal','java.keep']};c.features.file.methods=['native.open'];c.features.tls.methods=['native.SSL_write'];const before=JSON.stringify(c),next=mod.pruneRetiredNativeMethods(c);for(const k of ['digest','hmac','symmetric','asymmetric'])assert.deepEqual(next.features[k].methods,['java.keep']);assert.deepEqual(next.features.file.methods,['native.open']);assert.deepEqual(next.features.tls.methods,['native.SSL_write']);assert.equal(JSON.stringify(c),before);});
+
+test('#5 & #6: named sysModule degrades unimported not-found symbols to notApplicable, records captureHooks for detect_summary, and reports CAPTURE_PARTIAL_METHODS + pendingReason on real failure',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'adh-control-sys-'));const hooksRecorded:any[]=[];
+ const n:any={supported:true,ok:true,catalog:'native/sys',revision:'1',on:false,authorized:true,methods:[
+  {id:'native.ptrace',symbol:'ptrace',families:64,requested:false,requires:[],ownedSlots:0,active:false,state:'not-armed'},
+  {id:'native.access',symbol:'access',families:64,requested:false,requires:[],ownedSlots:0,active:false,state:'not-armed'},
+  {id:'native.faccessat',symbol:'faccessat',families:64,requested:false,requires:[],ownedSlots:0,active:false,state:'not-armed'},
+ ]};
+ const j:any={supported:true,ok:true,catalog:'java/sys',revision:'1',on:false,settling:false,discovered:true,truncated:false,methods:[]};
+ let policy='d=0,h=0,s=0,a=0,t=0,e=0,y=0',failAll=false;
+ const target:any={sessionId:scope.session,package:pkg,process:pkg,online:true,pid:2,uid:10001,starttimeTicks:'2',deviceBinding:{serial:scope.serial,package:pkg,process:{pid:2,uid:10001,starttimeTicks:'2',name:pkg}},caps:{ops:['capture_methods','java_capture','capture_policy','capture_stop','capture_start']}};
+ const command=async(_sid:string,op:string,args:any={})=>{
+  if(op==='capture_methods'){
+   if(args.action==='set'){const bits=String(args.selection||'');n.methods.forEach((m:any,i:number)=>{m.requested=bits[i]==='1';});n.revision=String(Number(n.revision)+1);}
+   return structuredClone(n);
+  }
+  if(op==='java_capture')return structuredClone(j);
+  if(op==='capture_policy'){if(args.action!=='status'&&policy!==args.families){policy=args.families;n.revision=String(Number(n.revision)+1);j.revision=String(Number(j.revision)+1);}return {ok:true,policy};}
+  if(op==='capture_stop'){n.on=false;n.methods.forEach((m:any)=>{m.ownedSlots=0;m.active=false;m.state='not-armed';});return {op:'capture_stop',ok:true,on:false,pendingSlots:0,javaPending:0};}
+  if(op==='capture_start'){
+   n.on=true;
+   n.methods.forEach((m:any)=>{
+    if(!m.requested){m.ownedSlots=0;m.active=false;m.state='not-armed';return;}
+    if(failAll||m.id==='native.faccessat'){m.ownedSlots=0;m.active=false;m.state='not-found';}
+    else{m.ownedSlots=1;m.active=true;m.state='installed';}
+   });
+   return {op:'capture_start',ok:true,on:true,sysModule:args.sysModule,sys:{ptrace:failAll?0:1,access:failAll?0:1,faccessat:0}};
+  }
+  throw Error('unexpected '+op);
+ };
+ const c=new mod.CaptureControls(dir,{target:()=>target,command,verify:async()=>{},held:()=>false,drain:async()=>({ok:true}),pause:()=>{},resume:()=>{},ensureDrain:()=>{},recordHooks:(_sid:string,r:any)=>hooksRecorded.push(r)});
+ try{
+  const {sysHooksArmed}=await import(new URL('daemon/src/detect.ts',root).href);
+  const v0=await c.status(scope);assert.equal(v0.pending,true);assert.equal(v0.pendingReason,'draft-unapplied');
+  const cfg=mod.emptyCaptureConfig();
+  cfg.modules.system='libtarget.so';
+  cfg.features.system={enabled:true,methods:['native.ptrace','native.access','native.faccessat']};
+  // 1. Named module with 2 active + 1 unimported (not-found) -> ok:true, notApplicable:['native.faccessat'], detect_summary sees armed:true
+  const okRes=await c.change({...scope,expectedRevision:v0.revision,runtimeToken:v0.runtime.token,config:cfg,confirmRisk:true},true);
+  assert.equal(okRes.ok,true);assert.equal(okRes.state,'applied');assert.deepEqual(okRes.notApplicable,['native.faccessat']);
+  assert.equal(hooksRecorded.at(-1)?.op,'capture_start');
+  assert.equal(sysHooksArmed(hooksRecorded.at(-1)),true);
+  const v1=await c.status(scope);assert.equal(v1.pending,false);assert.equal(v1.pendingReason,null);
+  // 2. When ALL requested system methods return not-found -> ok:false, code:'CAPTURE_PARTIAL_METHODS', pendingReason:'partial-apply'
+  failAll=true;
+  const badRes=await c.change({...scope,expectedRevision:v1.revision,runtimeToken:v1.runtime.token,config:cfg,confirmRisk:true},true);
+  assert.equal(badRes.ok,false);assert.equal(badRes.state,'partial');assert.equal(badRes.code,'CAPTURE_PARTIAL_METHODS');
+  const v2=await c.status(scope);assert.equal(v2.pending,true);assert.equal(v2.pendingReason,'partial-apply');
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
