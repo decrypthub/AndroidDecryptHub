@@ -4,6 +4,12 @@ import { HOST_VERSION } from './version.ts';
 
 export const UPDATE_MANIFEST_URL =
   'https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/main/injector/zygisk/update.json';
+export const UPDATE_MANIFEST_MIRRORS = [
+  'https://cdn.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json',
+  'https://fastly.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json',
+  'https://gcore.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json',
+] as const;
+export const UPDATE_MANIFEST_URLS = [UPDATE_MANIFEST_URL, ...UPDATE_MANIFEST_MIRRORS] as const;
 const RELEASE_DOWNLOAD_RE = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/download\/([^/]+)\/.+$/;
 
 export type UpdateManifest = {
@@ -97,33 +103,42 @@ export function updateCheckDisabled(env: NodeJS.ProcessEnv = process.env): boole
 
 export async function checkHostUpdate(options: {
   url?: string;
+  urls?: readonly string[];
   currentVersion?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 } = {}): Promise<HostUpdateStatus | null> {
-  const url = options.url ?? process.env.ADH_UPDATE_URL ?? UPDATE_MANIFEST_URL;
+  const explicitUrl = options.url ?? process.env.ADH_UPDATE_URL;
+  const candidates = options.urls
+    ? options.urls.filter(Boolean)
+    : explicitUrl
+      ? [explicitUrl]
+      : [...UPDATE_MANIFEST_URLS];
   const currentVersion = options.currentVersion ?? HOST_VERSION;
   const timeoutMs = options.timeoutMs ?? 4000;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchFn !== 'function') return null;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  timer.unref?.();
-  try {
-    const res = await fetchFn(url, {
-      method: 'GET',
-      headers: { accept: 'application/json', 'user-agent': `adhd/${currentVersion}` },
-      signal: ac.signal,
-    });
-    if (!res.ok) return null;
-    const manifest = parseUpdateManifest(await res.text());
-    if (!manifest) return null;
-    return evaluateHostUpdate(currentVersion, manifest);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  if (typeof fetchFn !== 'function' || candidates.length === 0) return null;
+  for (const url of candidates) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const res = await fetchFn(url, {
+        method: 'GET',
+        headers: { accept: 'application/json', 'user-agent': `adhd/${currentVersion}` },
+        signal: ac.signal,
+      });
+      if (!res.ok) continue;
+      const manifest = parseUpdateManifest(await res.text());
+      if (!manifest) continue;
+      return evaluateHostUpdate(currentVersion, manifest);
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return null;
 }
 
 export function scheduleHostUpdateCheck(logFn: (...args: unknown[]) => void): void {

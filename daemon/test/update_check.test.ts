@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  UPDATE_MANIFEST_MIRRORS,
+  UPDATE_MANIFEST_URL,
   checkHostUpdate,
   compareSemver,
   evaluateHostUpdate,
@@ -71,4 +73,43 @@ test('checkHostUpdate degrades silently on network failure and honors env disabl
   });
   assert.equal(ok?.available, true);
   assert.equal(ok?.latest, '3.2.0');
+});
+
+test('checkHostUpdate falls back to jsDelivr mirrors when raw GitHub fails or returns invalid JSON', async () => {
+  const seen: string[] = [];
+  const res = await checkHostUpdate({
+    currentVersion: '3.2.0',
+    fetchImpl: (async (url: string) => {
+      seen.push(url);
+      if (url === UPDATE_MANIFEST_URL) throw new Error('ETIMEDOUT');
+      if (url === UPDATE_MANIFEST_MIRRORS[0]) return { ok: true, text: async () => '<html>blocked</html>' };
+      if (url === UPDATE_MANIFEST_MIRRORS[1]) {
+        return {
+          ok: true,
+          text: async () => JSON.stringify({
+            version: 'v3.2.4',
+            versionCode: 46,
+            zipUrl: 'https://github.com/decrypthub/AndroidDecryptHub/releases/download/v3.2.4/adh-bundle-v3.2.4.zip',
+            changelog: '',
+          }),
+        };
+      }
+      return { ok: false, text: async () => '' };
+    }) as any,
+  });
+  assert.equal(res?.available, true);
+  assert.equal(res?.latest, '3.2.4');
+  assert.deepEqual(seen, [UPDATE_MANIFEST_URL, UPDATE_MANIFEST_MIRRORS[0], UPDATE_MANIFEST_MIRRORS[1]]);
+
+  const customSeen: string[] = [];
+  const custom = await checkHostUpdate({
+    url: 'https://custom.invalid/update.json',
+    currentVersion: '3.2.0',
+    fetchImpl: (async (url: string) => {
+      customSeen.push(url);
+      throw new Error('fail');
+    }) as any,
+  });
+  assert.equal(custom, null);
+  assert.deepEqual(customSeen, ['https://custom.invalid/update.json']);
 });

@@ -232,6 +232,11 @@ fun HomeScreen(
                         isMono = hasNewerUpdate,
                         link = updateLink,
                         isUpToDate = isUpToDate,
+                        onClick = if (updateChecked && published == null) {
+                            { manualRefreshVersion++ }
+                        } else {
+                            null
+                        },
                     ),
                 ),
             )
@@ -771,6 +776,7 @@ private data class SpecRow(
     val isMono: Boolean = false,
     val link: String? = null,
     val isUpToDate: Boolean = false,
+    val onClick: (() -> Unit)? = null,
 )
 
 @Composable
@@ -783,14 +789,14 @@ private fun EnvironmentSpecCard(rows: List<SpecRow>) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
-                        if (row.link != null) {
-                            Modifier.clickable {
+                        when {
+                            row.link != null -> Modifier.clickable {
                                 runCatching {
                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(row.link)))
                                 }
                             }
-                        } else {
-                            Modifier
+                            row.onClick != null -> Modifier.clickable(onClick = row.onClick)
+                            else -> Modifier
                         },
                     )
                     .padding(horizontal = 16.dp, vertical = 14.dp),

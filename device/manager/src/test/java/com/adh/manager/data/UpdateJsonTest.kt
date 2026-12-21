@@ -39,4 +39,47 @@ class UpdateJsonTest {
         assertFalse(UpdateJson.isNewer(24, remote))
         assertFalse(UpdateJson.isNewer(25, remote))
     }
+
+    @Test
+    fun fallsBackToMirrorWhenPrimaryFailsOrReturnsInvalidJson() {
+        UpdateJson.clearCache()
+        val seen = mutableListOf<String>()
+        val valid = """{"version":"v3.2.4","versionCode":46,"zipUrl":"https://github.com/decrypthub/AndroidDecryptHub/releases/download/v3.2.4/adh-bundle-v3.2.4.zip","changelog":""}"""
+        val first = UpdateJson.fetch(force = true) { url, _ ->
+            seen += url
+            when (url) {
+                UpdateJson.URL -> null
+                UpdateJson.MIRROR_URLS[0] -> "<html>captive portal</html>"
+                UpdateJson.MIRROR_URLS[1] -> valid
+                else -> null
+            }
+        }
+        assertEquals("3.2.4", first?.version)
+        assertEquals(46, first?.versionCode)
+        assertEquals(
+            listOf(UpdateJson.URL, UpdateJson.MIRROR_URLS[0], UpdateJson.MIRROR_URLS[1]),
+            seen,
+        )
+
+        // Remembers the last working mirror first on subsequent forced checks.
+        seen.clear()
+        val second = UpdateJson.fetch(force = true) { url, _ ->
+            seen += url
+            if (url == UpdateJson.MIRROR_URLS[1]) valid else null
+        }
+        assertEquals("3.2.4", second?.version)
+        assertEquals(listOf(UpdateJson.MIRROR_URLS[1]), seen)
+    }
+
+    @Test
+    fun explicitCustomUrlDoesNotHitDefaultMirrors() {
+        UpdateJson.clearCache()
+        val seen = mutableListOf<String>()
+        val result = UpdateJson.fetch(url = "https://example.invalid/update.json", force = true) { url, _ ->
+            seen += url
+            null
+        }
+        assertNull(result)
+        assertEquals(listOf("https://example.invalid/update.json"), seen)
+    }
 }

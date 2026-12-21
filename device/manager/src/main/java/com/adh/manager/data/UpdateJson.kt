@@ -31,14 +31,22 @@ data class RemoteUpdate(
 
 object UpdateJson {
     const val URL = "https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/main/injector/zygisk/update.json"
+    val MIRROR_URLS: List<String> = listOf(
+        "https://cdn.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+        "https://fastly.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+        "https://gcore.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+    )
+    val CANDIDATE_URLS: List<String> = listOf(URL) + MIRROR_URLS
     private const val CACHE_TTL_MS = 5 * 60 * 1000L
 
     @Volatile
-    private var cachedUrl: String? = null
+    private var cachedKey: String? = null
     @Volatile
     private var cachedAtMs: Long = 0L
     @Volatile
     private var cachedResult: RemoteUpdate? = null
+    @Volatile
+    private var lastWorkingUrl: String? = null
 
     fun parse(raw: String): RemoteUpdate? {
         val obj = try {
@@ -61,34 +69,61 @@ object UpdateJson {
     fun isNewer(localVersionCode: Int, remote: RemoteUpdate): Boolean = remote.versionCode > localVersionCode
 
     fun clearCache() {
-        cachedUrl = null
+        cachedKey = null
         cachedAtMs = 0L
         cachedResult = null
+        lastWorkingUrl = null
     }
 
-    fun fetch(url: String = URL, timeoutMs: Int = 8000, force: Boolean = false): RemoteUpdate? {
+    private fun fetchRaw(url: String, timeoutMs: Int): String? = runCatching {
+        val conn = java.net.URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("User-Agent", "ADH-Manager")
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    fun fetch(
+        url: String = URL,
+        timeoutMs: Int = 4500,
+        force: Boolean = false,
+        urls: List<String>? = null,
+        fetcher: ((String, Int) -> String?)? = null,
+    ): RemoteUpdate? {
+        val baseCandidates = when {
+            urls != null -> urls.filter { it.isNotBlank() }.distinct()
+            url != URL -> listOf(url)
+            else -> CANDIDATE_URLS
+        }
+        if (baseCandidates.isEmpty()) return null
+        val cacheKey = baseCandidates.joinToString("|")
         val now = System.currentTimeMillis()
-        if (!force && cachedUrl == url && cachedResult != null && (now - cachedAtMs) < CACHE_TTL_MS) {
+        if (!force && cachedKey == cacheKey && cachedResult != null && (now - cachedAtMs) < CACHE_TTL_MS) {
             return cachedResult
         }
-        val body = runCatching {
-            val conn = java.net.URL(url).openConnection() as HttpURLConnection
-            try {
-                conn.connectTimeout = timeoutMs
-                conn.readTimeout = timeoutMs
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("Accept", "application/json")
-                conn.setRequestProperty("User-Agent", "ADH-Manager")
-                if (conn.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrNull() ?: return null
-        val parsed = parse(body) ?: return null
-        cachedUrl = url
-        cachedAtMs = now
-        cachedResult = parsed
-        return parsed
+        val preferred = lastWorkingUrl?.takeIf { it in baseCandidates }
+        val ordered = if (preferred != null) {
+            listOf(preferred) + baseCandidates.filterNot { it == preferred }
+        } else {
+            baseCandidates
+        }
+        val load = fetcher ?: ::fetchRaw
+        for (candidate in ordered) {
+            val body = load(candidate, timeoutMs) ?: continue
+            val parsed = parse(body) ?: continue
+            cachedKey = cacheKey
+            cachedAtMs = now
+            cachedResult = parsed
+            lastWorkingUrl = candidate
+            return parsed
+        }
+        return null
     }
 }
