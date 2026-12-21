@@ -58,6 +58,9 @@ int adh_javahook_unhook_id(JNIEnv *env, int hook_id, char *error, size_t error_s
 // Mark one installed hook as a Java algorithm probe. The bridge still calls the original,
 // then records algorithm/op/key/iv/input/output into the rich-capture buffer.
 int adh_javahook_set_crypto_mode(JNIEnv *env, int hook_id, int mode);
+// Configure hit-time observation controls on an installed hook (filter substring on
+// this/arg/ret/error, maxEvents cap, throttleMs window). Safe to call right after install.
+int adh_javahook_configure_filter(JNIEnv *env, int hook_id, const char *filter, int max_events, int throttle_ms);
 #define ADH_JAVA_OWNER_MANUAL 0
 #define ADH_JAVA_OWNER_CAPTURE 1
 // Capture owners retain their id while soft-disabled; generic unhook cannot hijack them.

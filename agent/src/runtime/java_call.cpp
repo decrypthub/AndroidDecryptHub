@@ -187,21 +187,11 @@ static std::vector<std::string> split_call_params(const std::string &params) {
 }
 
 static jclass load_class_by_name(JNIEnv *env, const std::string &class_name, std::string &error) {
-    jobject loader = adh_jni_app_class_loader(env);
-    if (!loader) {
-        error = "no app ClassLoader available";
-        return nullptr;
-    }
-    jclass class_loader_class = env->FindClass("java/lang/ClassLoader");
-    jmethodID load_class = env->GetMethodID(class_loader_class, "loadClass",
-                                            "(Ljava/lang/String;)Ljava/lang/Class;");
-    std::string dot_name = class_name;
-    for (char &c : dot_name) if (c == '/') c = '.';
-    jstring name = env->NewStringUTF(dot_name.c_str());
-    jclass target = load_class ? (jclass)env->CallObjectMethod(loader, load_class, name) : nullptr;
+    char find_error[512] = "";
+    jclass target = adh_jni_find_class(env, class_name.c_str(), 1, nullptr, nullptr, 0,
+                                       find_error, sizeof(find_error));
     if (!target) {
-        error = "target class not found: " + dot_name;
-        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        error = find_error[0] ? find_error : ("target class not found: " + class_name);
         return nullptr;
     }
     return target;

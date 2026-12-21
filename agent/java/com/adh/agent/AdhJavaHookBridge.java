@@ -41,6 +41,7 @@ public final class AdhJavaHookBridge {
     public int hookId;
     public int hits;
     public volatile long firstHitMs;
+    public String lastThis;
     public String lastArg;
     public String lastReturn;
     public String lastError;
@@ -51,6 +52,17 @@ public final class AdhJavaHookBridge {
     // Native-owned installations always publish their nonzero controller epoch
     // before activation. Zero preserves the standalone/bootstrap bridge ABI.
     public volatile long controllerEpoch;
+
+    // Hit-time observation controls: filter (substring on this/arg/ret/error),
+    // maxEvents (0 = unlimited), throttleMs (0 = off). Never alters original execution.
+    public String eventFilter;
+    public int maxEvents;
+    public int throttleMs;
+    public int emittedEvents;
+    public int filteredEvents;
+    public int limitedEvents;
+    public int throttledEvents;
+    public long lastEmitMs;
 
     // active is volatile; the short monitor serializes epoch changes with observations.
     // Native controllers MUST NOT hold the native hook-registry lock when entering Java.
@@ -105,7 +117,7 @@ public final class AdhJavaHookBridge {
         }
     }
 
-    private static native void nativeReport(int hookId, String target, String arg, String ret, String error, String stack);
+    private static native void nativeReport(int hookId, String target, String self, String arg, String ret, String error, String stack);
     private static native void nativeBlob(int hookId, String blobId, byte[] data, int totalLength);
     private static native boolean nativeControllerActive(long controllerEpoch);
     private static native void nativeCrypto(int hookId, String target, String algo, String op, byte[] key, byte[] iv, byte[] in, byte[] out);
@@ -134,8 +146,33 @@ public final class AdhJavaHookBridge {
         }
     }
 
-    private void report(long epoch, String arg, String ret, String error, String stack, List<BlobRef> blobs) {
+    private static boolean containsText(String haystack, String needle) {
+        return haystack != null && !haystack.isEmpty() && haystack.contains(needle);
+    }
+
+    private void report(long epoch, String self, String arg, String ret, String error, String stack, List<BlobRef> blobs) {
         if (!observing(epoch)) return;
+        String filter = eventFilter;
+        if (filter != null && !filter.isEmpty()) {
+            if (!containsText(self, filter) && !containsText(arg, filter) &&
+                !containsText(ret, filter) && !containsText(error, filter)) {
+                filteredEvents++;
+                return;
+            }
+        }
+        if (maxEvents > 0 && emittedEvents >= maxEvents) {
+            limitedEvents++;
+            return;
+        }
+        if (throttleMs > 0) {
+            long now = System.currentTimeMillis();
+            if (lastEmitMs > 0L && (now - lastEmitMs) < (long) throttleMs) {
+                throttledEvents++;
+                return;
+            }
+            lastEmitMs = now;
+        }
+        emittedEvents++;
         if (silent) return;
         if (blobs != null && !blobs.isEmpty()) {
             for (int i = 0; i < blobs.size(); i++) {
@@ -146,7 +183,7 @@ public final class AdhJavaHookBridge {
             }
         }
         if (!observing(epoch)) return;
-        nativeReport(hookId, target, arg, ret, error, stack);
+        nativeReport(hookId, target, self == null ? "" : self, arg, ret, error, stack);
     }
 
     /** Escaped managers retain the original trust policy, not an unconditional trust-all. */
@@ -218,7 +255,7 @@ public final class AdhJavaHookBridge {
     public Object callback(Object[] args) throws Throwable {
         final long epoch;
         final boolean observe;
-        String argText = "", stackText = "";
+        String thisText = "", argText = "", stackText = "";
         List<BlobRef> blobs = null;
         synchronized (this) {
             epoch = observationEpoch;
@@ -231,13 +268,19 @@ public final class AdhJavaHookBridge {
                 if (captureStack) {
                     try { stack = stackTrace(); } catch (Throwable t) { stack = "<stack capture failed>"; }
                 }
-                List<BlobRef> collector = silent ? null : new ArrayList<BlobRef>(2);
+                boolean capped = maxEvents > 0 && emittedEvents >= maxEvents;
+                List<BlobRef> collector = (silent || capped) ? null : new ArrayList<BlobRef>(2);
+                String self = "";
+                if (!isStatic && args != null && args.length > 0 && args[0] != null) {
+                    try { self = bounded(args[0], 0, new IdentityHashMap<Object[], Boolean>(), hookId, collector); }
+                    catch (Throwable t) { self = "<toString failed>"; }
+                }
                 String arg;
                 try { arg = renderArgs(args, isStatic ? 0 : 1, hookId, collector); } catch (Throwable t) { arg = "<toString failed>"; }
                 // toString/getEncoded can themselves call a controller on this same thread.
-                argText = arg; stackText = stack;
+                thisText = self; argText = arg; stackText = stack;
                 if (collector != null && !collector.isEmpty()) blobs = collector;
-                if (observing(epoch)) { lastStack = stackText; lastArg = argText; }
+                if (observing(epoch)) { lastThis = thisText; lastStack = stackText; lastArg = argText; }
             }
         }
         if (!observe) return originalUnobserved(args);
@@ -246,7 +289,7 @@ public final class AdhJavaHookBridge {
             while (!ready && System.nanoTime() < deadline) Thread.yield();
         }
         if (!ready || backup == null) {
-            observedError(epoch, argText, stackText, "hook backup not ready", blobs);
+            observedError(epoch, thisText, argText, stackText, "hook backup not ready", blobs);
             throw new IllegalStateException("hook backup not ready");
         }
         Object receiver = isStatic ? null : (args != null && args.length > 0 ? args[0] : null);
@@ -262,28 +305,28 @@ public final class AdhJavaHookBridge {
                     String rendered = rewritten == null ? "null" : String.valueOf(rewritten);
                     if (observing(epoch)) { params[argIndex] = rewritten; argText = "@trust".equals(argValue) ? "trust-all" : rendered; lastArg = argText; }
                 } catch (Throwable t) {
-                    observedError(epoch, argText, stackText, "argument rewrite failed: " + bounded(t), blobs); throw t;
+                    observedError(epoch, thisText, argText, stackText, "argument rewrite failed: " + bounded(t), blobs); throw t;
                 }
             }
         }
         if (isConstructor) {
             try {
                 backup.invoke(receiver, params);
-                observedReturn(epoch, argText, stackText, receiver, params, receiver, false, blobs);
+                observedReturn(epoch, thisText, argText, stackText, receiver, params, receiver, false, blobs);
                 return receiver;
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
-                observedError(epoch, argText, stackText, cause, blobs); throw cause;
-            } catch (Throwable t) { observedError(epoch, argText, stackText, t, blobs); throw t; }
+                observedError(epoch, thisText, argText, stackText, cause, blobs); throw cause;
+            } catch (Throwable t) { observedError(epoch, thisText, argText, stackText, t, blobs); throw t; }
         }
         synchronized (this) {
             // TrustManagerFactory must run its original to retain its policy after revocation.
             if (observing(epoch) && skipOriginal && !"@trust".equals(overrideReturn)) {
                 try {
                     Object replaced = skippedReturn(params);
-                    observedReturn(epoch, argText, stackText, receiver, params, replaced, false, blobs);
+                    observedReturn(epoch, thisText, argText, stackText, receiver, params, replaced, false, blobs);
                     return replaced;
-                } catch (Throwable t) { observedError(epoch, argText, stackText, "return override failed: " + bounded(t), blobs); throw t; }
+                } catch (Throwable t) { observedError(epoch, thisText, argText, stackText, "return override failed: " + bounded(t), blobs); throw t; }
             }
         }
         CryptoInputCapture.Call jcaCall=null;
@@ -300,33 +343,34 @@ public final class AdhJavaHookBridge {
                 } catch (Throwable ignored) { /* Retain the original trust policy on wrapper failure. */ }
             }
             if (jcaCall!=null) finishJca(epoch,jcaCall,receiver,params,result);
-            observedReturn(epoch, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode), blobs);
+            observedReturn(epoch, thisText, argText, stackText, receiver, params, result, !CryptoInputCapture.mode(cryptoMode), blobs);
             return result;
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            observedError(epoch, argText, stackText, cause, blobs); throw cause;
-        } catch (Throwable t) { observedError(epoch, argText, stackText, t, blobs); throw t; }
+            observedError(epoch, thisText, argText, stackText, cause, blobs); throw cause;
+        } catch (Throwable t) { observedError(epoch, thisText, argText, stackText, t, blobs); throw t; }
         finally { try { CryptoInputCapture.close(jcaCall); } catch (Throwable ignored) {} }
     }
 
-    private synchronized void observedReturn(long epoch, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto, List<BlobRef> blobs) {
+    private synchronized void observedReturn(long epoch, String self, String arg, String stack, Object receiver, Object[] params, Object result, boolean crypto, List<BlobRef> blobs) {
         try {
         if (!observing(epoch)) return;
-        List<BlobRef> collector = blobs != null ? blobs : (silent ? null : new ArrayList<BlobRef>(1));
+        boolean capped = maxEvents > 0 && emittedEvents >= maxEvents;
+        List<BlobRef> collector = blobs != null ? blobs : ((silent || capped) ? null : new ArrayList<BlobRef>(1));
         String rendered = bounded(result, 0, new IdentityHashMap<Object[], Boolean>(), hookId, collector);
         if (!observing(epoch)) return;
-        lastArg = arg; lastStack = stack; lastReturn = rendered; lastError = "";
-        report(epoch, arg, lastReturn, lastError, stack, collector);
+        lastThis = self; lastArg = arg; lastStack = stack; lastReturn = rendered; lastError = "";
+        report(epoch, self, arg, lastReturn, lastError, stack, collector);
         if (crypto && cryptoMode != 0 && observing(epoch)) recordCrypto(epoch, receiver, params, result);
         } catch (Throwable ignored) { /* Observation must never replace the original return. */ }
     }
-    private synchronized void observedError(long epoch, String arg, String stack, Object error, List<BlobRef> blobs) {
+    private synchronized void observedError(long epoch, String self, String arg, String stack, Object error, List<BlobRef> blobs) {
         try {
         if (!observing(epoch)) return;
         String rendered = bounded(error);
         if (!observing(epoch)) return;
-        lastArg = arg; lastStack = stack; lastError = rendered;
-        report(epoch, arg, "", lastError, stack, blobs);
+        lastThis = self; lastArg = arg; lastStack = stack; lastError = rendered;
+        report(epoch, self, arg, "", lastError, stack, blobs);
         } catch (Throwable ignored) { /* Preserve the original exception and its identity. */ }
     }
 

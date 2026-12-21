@@ -46,6 +46,7 @@ public final class HookBridgeLifecycleFixture {
         String name;
         public int add(int n) { value += n; return value; }
         public void construct(String n) { name = n; }
+        @Override public String toString() { return "Box(" + value + ")"; }
     }
     static void require(boolean value, String message) { if (!value) throw new AssertionError(message); }
     static Map<?, ?> memo(String name) throws Exception {
@@ -185,6 +186,35 @@ public final class HookBridgeLifecycleFixture {
             b.callback(new Object[] {1}); b.active = true;
             require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "reactivated original changed");
             require(b.hits == 1 && calls == 2, "reactivation lost original or counted disabled call");
+        } else if (test.equals("receiver-this-observation")) {
+            Box box = new Box();
+            AdhJavaHookBridge b = bridge(Box.class.getMethod("add", int.class), false);
+            b.active = true;
+            require(Integer.valueOf(42).equals(b.callback(new Object[] {box, 2})), "instance call changed");
+            require(b.lastThis != null && b.lastThis.contains("Box(40)"), "receiver this not rendered: " + b.lastThis);
+            AdhJavaHookBridge sb = bridge(method("plus", int.class), true);
+            sb.active = true;
+            sb.callback(new Object[] {1});
+            require("".equals(sb.lastThis), "static call should have empty lastThis: " + sb.lastThis);
+        } else if (test.equals("event-filter-and-limits")) {
+            AdhJavaHookBridge b = bridge(method("plus", int.class), true);
+            b.active = true;
+            b.eventFilter = "42";
+            b.maxEvents = 2;
+            // Value 2 -> ret 43 (filtered out); value 1 -> ret 42 (matches, emitted 1 & 2); third match limited.
+            require(Integer.valueOf(43).equals(b.callback(new Object[] {2})), "filtered call altered original");
+            require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "matched call 1 altered original");
+            require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "matched call 2 altered original");
+            require(Integer.valueOf(42).equals(b.callback(new Object[] {1})), "limited call altered original");
+            require(b.hits == 4 && b.filteredEvents == 1 && b.emittedEvents == 2 && b.limitedEvents == 1,
+                "unexpected counters hits=" + b.hits + " filtered=" + b.filteredEvents + " emitted=" + b.emittedEvents + " limited=" + b.limitedEvents);
+            AdhJavaHookBridge tb = bridge(method("plus", int.class), true);
+            tb.active = true;
+            tb.throttleMs = 5000;
+            tb.callback(new Object[] {1});
+            tb.callback(new Object[] {1});
+            require(tb.emittedEvents == 1 && tb.throttledEvents == 1,
+                "throttle failed emitted=" + tb.emittedEvents + " throttled=" + tb.throttledEvents);
         } else throw new AssertionError("unknown fixture case " + test);
         System.out.println("PASS " + test);
     }

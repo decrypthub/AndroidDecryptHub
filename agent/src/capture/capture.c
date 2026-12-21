@@ -1,4 +1,7 @@
 // Runtime capture policy, wrappers, bounded buffers, and focused probe commands.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include "capture.h"
 #include "../bootstrap/runtime_control.h"
@@ -10,6 +13,7 @@
 #include "../runtime/jni_env_hooks.h"
 #include "../hook/java_crypto.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -1240,6 +1244,24 @@ static void capture_native_restore(int *results) {
     sys_restore();
 }
 
+static int tls_module_name_eq(const char *path, const char *wanted) {
+    if (!path || !wanted || !wanted[0]) return 0;
+    if (strchr(wanted, '/')) return strcmp(path, wanted) == 0;
+    const char *bn = strrchr(path, '/');
+    bn = bn ? bn + 1 : path;
+    return strcmp(bn, wanted) == 0;
+}
+
+static int tls_module_is_provider(const char *module, void *sym_addr) {
+    if (!module || !module[0] || !sym_addr) return 0;
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr(sym_addr, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+        return tls_module_name_eq(dli.dli_fname, module);
+    }
+    return 0;
+}
+
 void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, const char *fileModule, const char *sysModule) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
     if(!adh_controller_install_permitted(adh_controller_current_epoch())) {
@@ -1275,9 +1297,28 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     // libssl.so. Value-match only sees the system address, so the slot looks missing.
     // Name-match and call the pointer that was already in that slot.
     int rw = -1, rr = -1;
+    int tls_from_provider = 0;
     if (on_tls && g_crypto_mod[0]) {
-        rw = capture_method_wanted(ADH_CM_SSL_WRITE) ? capture_tls_named(g_crypto_mod,"SSL_write",(void *)my_SSL_write,&g_orig_ssl_write) : -1;
-        rr = capture_method_wanted(ADH_CM_SSL_READ) ? capture_tls_named(g_crypto_mod,"SSL_read",(void *)my_SSL_read,&g_orig_ssl_read) : -1;
+        // When the caller names the library that DEFINES/EXPORTS SSL_write/SSL_read (such as
+        // "libssl.so"), patching its own internal GOT slot installs a hook that external callers
+        // like libjavacrypto.so never enter. Detect exporter modules and hook all caller GOT
+        // slots importing those exported symbols instead of silently producing a 0-hit hook.
+        void *mod_ow = adh_resolve_sym(g_crypto_mod, "SSL_write");
+        void *mod_orr = adh_resolve_sym(g_crypto_mod, "SSL_read");
+        int is_provider = tls_module_is_provider(g_crypto_mod, mod_ow) ||
+                          tls_module_is_provider(g_crypto_mod, mod_orr);
+        if (is_provider) {
+            void *use_ow = mod_ow ? mod_ow : ow;
+            void *use_orr = mod_orr ? mod_orr : orr;
+            tls_from_provider = 1;
+            rw = (capture_method_wanted(ADH_CM_SSL_WRITE) && capture_tls_original(&g_orig_ssl_write, use_ow))
+                ? adh_capture_got_replace("", use_ow, (void *)my_SSL_write) : -1;
+            rr = (capture_method_wanted(ADH_CM_SSL_READ) && capture_tls_original(&g_orig_ssl_read, use_orr))
+                ? adh_capture_got_replace("", use_orr, (void *)my_SSL_read) : -1;
+        } else {
+            rw = capture_method_wanted(ADH_CM_SSL_WRITE) ? capture_tls_named(g_crypto_mod,"SSL_write",(void *)my_SSL_write,&g_orig_ssl_write) : -1;
+            rr = capture_method_wanted(ADH_CM_SSL_READ) ? capture_tls_named(g_crypto_mod,"SSL_read",(void *)my_SSL_read,&g_orig_ssl_read) : -1;
+        }
     } else {
         rw = (capture_method_wanted(ADH_CM_SSL_WRITE) && capture_tls_original(&g_orig_ssl_write,ow)) ? adh_capture_got_replace(g_crypto_mod, ow, (void *)my_SSL_write) : -1;
         rr = (capture_method_wanted(ADH_CM_SSL_READ) && capture_tls_original(&g_orig_ssl_read,orr)) ? adh_capture_got_replace(g_crypto_mod, orr, (void *)my_SSL_read) : -1;
@@ -1358,13 +1399,13 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     json_escape(sys_mod_use, smj, sizeof(smj));
     char out[4096];
     snprintf(out, sizeof(out),
-        "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":true,\"cryptoModule\":\"%s\",\"evp\":%d,\"cipherInit\":%d,\"cipherCtxFree\":%d,\"digest\":%d,\"hmac\":%d,\"digestSign\":%d,\"sslWrite\":%d,\"sslRead\":%d,"
+        "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"capture_start\",\"ok\":true,\"cryptoModule\":\"%s\",\"tlsResolvedFromProvider\":%s,\"evp\":%d,\"cipherInit\":%d,\"cipherCtxFree\":%d,\"digest\":%d,\"hmac\":%d,\"digestSign\":%d,\"sslWrite\":%d,\"sslRead\":%d,"
         "\"pkey\":{\"sign\":%d,\"verify\":%d,\"encrypt\":%d,\"decrypt\":%d},"
         "\"digestSignVerify\":{\"signInit\":%d,\"verifyInit\":%d,\"signFinal\":%d,\"verifyUpdate\":%d,\"verifyFinal\":%d},"
         "\"fileModule\":\"%s\",\"file\":{\"open\":%d,\"openat\":%d,\"read\":%d,\"write\":%d,\"syscall\":%d,\"readChk\":%d,\"writeChk\":%d},"
         "\"sysModule\":\"%s\",\"sysModules\":%d,\"sysTruncated\":%s,\"sys\":{\"ptrace\":%d,\"access\":%d,\"faccessat\":%d,\"prop\":%d,\"propread\":%d},"
         "\"skipped\":\"%s\",\"on\":true}\n",
-        idj, cmj, re, rci, rcf, rd, rh, rs, rw, rr,
+        idj, cmj, tls_from_provider ? "true" : "false", re, rci, rcf, rd, rh, rs, rw, rr,
         rpks, rpkv, rpke, rpkd,
         rdsi, rdvi, rdsf, rdvu, rdvf,
         fmj, fo, foa, frd, fwr, fsc, frc, fwc, smj, g_sys_nmods, sys_truncated ? "true" : "false", sp, sa, sf, sg, sr, skipped);

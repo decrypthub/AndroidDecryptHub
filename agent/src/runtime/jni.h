@@ -18,6 +18,15 @@ JNIEnv *adh_jni_attach(int *did_attach);
 void adh_jni_detach(int did_attach);
 jclass adh_jni_load_app_class(JNIEnv *env, const char *dotname);
 jobject adh_jni_app_class_loader(JNIEnv *env);
+// Resolve a Java class across the primary app ClassLoader first, then fall back across all live
+// ClassLoaders in the process (ActivityThread LoadedApks, WebView provider, Thread context
+// ClassLoaders, and live heap ClassLoader instances via VMDebug).
+// initialize=1 uses Class.forName(dotName, true, loader) (required before LSPlant.Hook);
+// initialize=0 uses loader.loadClass(dotName) (read-only reflection / java_enum).
+// Returns a local jclass ref on success, or NULL on failure with details in error_out.
+jclass adh_jni_find_class(JNIEnv *env, const char *class_name, int initialize,
+                          int *loaders_searched_out, char *loader_desc_out, size_t loader_desc_size,
+                          char *error_out, size_t error_size);
 // Resolve a jclass to its dotted name through reflection (Class.getName()). Used
 // to make member-ID hook events self-describing; returns "" and clears pending
 // exceptions on failure.

@@ -186,7 +186,8 @@ static int cmd_hw_watch_tid(const char *line, int *tid) {
 static void cmd_java_hook(int fd, const char *id, const char *action, const char *class_name,
                           const char *method_name, const char *params, int skip_original,
                           const char *override_return, long long arg_index, const char *arg_value,
-                          long long requested_hook_id, int capture_stack_flag, long long max_hooks) {
+                          long long requested_hook_id, int capture_stack_flag, long long max_hooks,
+                          const char *filter, long long max_events, long long throttle_ms) {
     char idj[64];
     json_escape(id, idj, sizeof(idj));
 #ifdef ADH_HAVE_LSPLANT
@@ -245,6 +246,9 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
             ok = adh_javahook_hook_method(env, class_name, method_name, params, skip_original,
                                              override_return, (int)arg_index, arg_value, capture_stack_flag, 0,
                                              &new_hook_id, error, sizeof(error));
+            if (ok && new_hook_id > 0 && ((filter && filter[0]) || max_events > 0 || throttle_ms > 0)) {
+                adh_javahook_configure_filter(env, new_hook_id, filter, (int)max_events, (int)throttle_ms);
+            }
         }
     } else if (strcmp(action, "hook_all") == 0) {
         if (!class_name[0]) {
@@ -257,6 +261,11 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
                                        &collect_capped, error, sizeof(error));
             hook_id_count = ok > 0 ? ok : 0;
             new_hook_id = hook_id_count > 0 ? hook_ids[0] : 0;
+            if (hook_id_count > 0 && ((filter && filter[0]) || max_events > 0 || throttle_ms > 0)) {
+                for (int hi = 0; hi < hook_id_count; hi++) {
+                    adh_javahook_configure_filter(env, hook_ids[hi], filter, (int)max_events, (int)throttle_ms);
+                }
+            }
             // A batch that installed fewer hooks than it matched is either truncated by the slot
             // limit or partially failed - both must be visible, not inferred from the numbers.
             if (ok > 0 && hook_id_count < matched_count) batch_partial = 1;
@@ -640,6 +649,7 @@ static int dispatch_unlocked(int fd, const char *line) {
         } else if (strcmp(op, "java_hook") == 0) {
             char jaction[16] = "", jcls[256] = "", jmethod[128] = "", jparams[512] = "";
             char jskip[8] = "", jreturn[512] = "", jargvalue[512] = "", jstack[8] = "";
+            char jfilter[256] = "";
             json_get_str(line, "action", jaction, sizeof(jaction));
             long long jmax_hooks = json_get_num(line, "limit");
             json_get_str(line, "className", jcls, sizeof(jcls));
@@ -649,13 +659,16 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "returnValue", jreturn, sizeof(jreturn));
             json_get_str(line, "argValue", jargvalue, sizeof(jargvalue));
             json_get_str(line, "stack", jstack, sizeof(jstack));
+            json_get_str(line, "filter", jfilter, sizeof(jfilter));
             long long jhook_id = json_get_num(line, "hookId");
+            long long jmax_events = json_get_num(line, "maxEvents");
+            long long jthrottle_ms = json_get_num(line, "throttleMs");
             int skip_original = (strcmp(jskip, "true") == 0 || strcmp(jskip, "1") == 0);
             long long jarg_index = json_get_num(line, "argIndex");
             // Opt-in per-hook caller chain (the Java analogue of the native backtrace).
             int jcapture_stack = (strcmp(jstack, "true") == 0 || strcmp(jstack, "1") == 0) ? 1 : 0;
             if (strstr(line, "\"stack\":true") != NULL) jcapture_stack = 1;
-            cmd_java_hook(fd, id, jaction, jcls, jmethod, jparams, skip_original, jreturn, jarg_index, jargvalue, jhook_id, jcapture_stack, jmax_hooks);
+            cmd_java_hook(fd, id, jaction, jcls, jmethod, jparams, skip_original, jreturn, jarg_index, jargvalue, jhook_id, jcapture_stack, jmax_hooks, jfilter, jmax_events, jthrottle_ms);
         } else if (strcmp(op, "java_enum") == 0) {
             char jcls[256] = "";
             json_get_str(line, "className", jcls, sizeof(jcls));

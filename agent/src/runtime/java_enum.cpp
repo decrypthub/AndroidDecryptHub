@@ -141,31 +141,14 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
         return 0;
     }
 
-    jobject loader = adh_jni_app_class_loader(env);
-    if (!loader) {
-        set_error(error, error_size, "no app ClassLoader available");
-        return 0;
-    }
-    jclass class_loader_class = env->FindClass("java/lang/ClassLoader");
-    jmethodID load_class = env->GetMethodID(class_loader_class, "loadClass",
-                                            "(Ljava/lang/String;)Ljava/lang/Class;");
     std::string dot_name = class_name;
     for (char &c : dot_name) if (c == '/') c = '.';
-    jstring requested = env->NewStringUTF(dot_name.c_str());
-    jclass target = load_class ? (jclass)env->CallObjectMethod(loader, load_class, requested) : nullptr;
-    if (!target || adh_jni_exception_check(env)) {
-        std::string exc = pending_exception_text(env);
-        std::string loader_name;
-        jclass loader_cls = env->GetObjectClass(loader);
-        jclass cls_cls = env->FindClass("java/lang/Class");
-        jmethodID cls_get_name = (loader_cls && cls_cls) ? env->GetMethodID(cls_cls, "getName", "()Ljava/lang/String;") : nullptr;
-        if (cls_get_name) loader_name = class_name_of(env, loader_cls, cls_get_name);
-        if (loader_cls) env->DeleteLocalRef(loader_cls);
-        if (cls_cls) env->DeleteLocalRef(cls_cls);
-        std::string msg = "target class not found: " + dot_name;
-        if (!loader_name.empty()) msg += " (classLoader=" + loader_name + ")";
-        if (!exc.empty()) msg += ": " + exc;
-        set_error(error, error_size, "%s", msg.c_str());
+    int loaders_searched = 0;
+    char find_error[512] = "";
+    jclass target = adh_jni_find_class(env, dot_name.c_str(), 0, &loaders_searched, nullptr, 0,
+                                       find_error, sizeof(find_error));
+    if (!target) {
+        set_error(error, error_size, "%s", find_error[0] ? find_error : "target class not found");
         return 0;
     }
 
