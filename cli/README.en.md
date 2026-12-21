@@ -18,7 +18,7 @@ Full connection authentication and TLS are not implemented. P1 operator credenti
 
 ## P1 durable operations and control
 
-This branch pairs with AndroidDecryptHub 3.2.2 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.5.2. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.2.4 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.5.2. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
 
 ```bash
 adh tasks create --title "Request analysis" --endpoint 127.0.0.1:18088 --json
@@ -134,11 +134,9 @@ Keep the upload token in `~/.config/pypi/token` on the release machine. Do not c
 
 [MIT](./LICENSE)
 
-## DecryptHub desktop plugin
+## Component bundle build (maintainers / host integration)
 
-Install the official gateway from DecryptHub → Plugins, then configure your device service address. The component contains the PC CLI and a standard-library launcher and requires Python 3.10+. Device plugins and Host services are deployed separately.
-
-Maintainers: run `python scripts/build_component.py` to build `dist/adh-<version>-any.zip`, including an API 1 manifest, source revision and per-file SHA-256 checksums. GitHub Releases tags `decrypthub-v<version>` distribute desktop components independently of PyPI releases.
+In addition to PyPI releases, maintainers can run `python scripts/build_component.py` to build a standalone verified component archive `dist/adh-<version>-any.zip` containing the PC CLI, a Python 3.10+ standard-library launcher, an API 1 `component.json` manifest, source revision metadata, and per-file SHA-256 checksums. Device plugins and Host services are deployed separately per the main repository instructions.
 
 ## Desktop Agent status and discovery
 

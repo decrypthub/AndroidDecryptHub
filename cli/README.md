@@ -18,7 +18,7 @@ Host ADH Daemon 的完整连接认证与 TLS 尚未实现，P1 的 operator 凭�
 
 ## P1 持久任务与接管
 
-本分支与 AndroidDecryptHub 3.2.2（Agent-First 架构，已移除浏览器工作台）配套，发布到 PyPI 为 0.5.2；新增 `adh control recover --session <sid> [--disposition retain|cleanup]` 一键显式恢复已过期或存在残留资源的 Runtime 控制器租约（无需杀死目标进程），并延续 `adh host start|stop|status|logs`、`adh doctor` 与 `adh mcp --auto-start`。当 Host `/health` 报告新版本时，`adh connect`、`adh doctor` 与 `adh mcp`（通过 stderr，不污染 JSON-RPC stdout）会提示升级链接。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
+本分支与 AndroidDecryptHub 3.2.4（Agent-First 架构，已移除浏览器工作台）配套，发布到 PyPI 为 0.5.2；新增 `adh control recover --session <sid> [--disposition retain|cleanup]` 一键显式恢复已过期或存在残留资源的 Runtime 控制器租约（无需杀死目标进程），并延续 `adh host start|stop|status|logs`、`adh doctor` 与 `adh mcp --auto-start`。当 Host `/health` 报告新版本时，`adh connect`、`adh doctor` 与 `adh mcp`（通过 stderr，不污染 JSON-RPC stdout）会提示升级链接。新 Host 的写入要求 `_operation` 中的 expectedRevision/controlEpoch/hostEpoch，旧无版本写调用会返回 CONTROL_REQUIRED。普通读取与 stdio 透传仍兼容；AI 需要明确观察版本后提交。统一执行层与状态定义见产品仓库 `docs/P1_OPERATIONS.md`。
 
 ```bash
 adh tasks create --title "请求分析" --endpoint 127.0.0.1:18088 --json
@@ -169,11 +169,9 @@ python -m twine upload --repository pypi dist/android_decrypt_hub-<version>*
 
 [MIT](./LICENSE)
 
-## DecryptHub 桌面插件
+## 组件包构建（维护者 / 宿主集成）
 
-在 DecryptHub 的「插件」入口安装官方网关，配置设备服务地址后即可启用 MCP。安装包只包含电脑端 CLI 和标准库启动器，要求 Python 3.10+；设备插件及 Host 服务仍按各自项目说明准备。
-
-维护者构建组件：`python scripts/build_component.py`。输出 `dist/adh-<version>-any.zip`，包含 API 1 清单、源代码版本及逐文件 SHA-256，可独立通过 GitHub Releases 更新。`decrypthub-v<version>` 标签用于桌面组件分发，与 PyPI 发版独立。
+除 PyPI 分发外，维护者可运行 `python scripts/build_component.py` 构建独立组件归档 `dist/adh-<version>-any.zip`（包含电脑端 CLI、Python 3.10+ 标准库启动器、API 1 `component.json` 清单、源码提交信息及逐文件 SHA-256），供配套宿主以离线校验方式安装与更新；设备插件及 Host 服务仍按主仓说明部署。
 
 ## 桌面 Agent 与状态查询
 
