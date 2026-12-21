@@ -46,7 +46,7 @@ AI / MCP client / adh CLI      machine clients    observe · search · drive
 - **Shared** (`shared/`): pure view contracts (`capture_boards.ts`, `capture_snapshot.ts`,
   `crypto_view.ts`, package `@adh/shared`) consumed by Host and machine-facing projections.
 - **CLI**: `adh`（`daemon/src/cli.ts`，`npm run adh`）是 adhd 的客户端与目标 agent 解析的唯一实现。
-  AI/MCP 接入用**已发布的** `adh` CLI（PyPI `android-decrypt-hub`，repo `decrypthub/adh-cli`）：
+  AI/MCP 接入用**已发布的** `adh` CLI（PyPI `android-decrypt-hub`，本仓 `cli/` 目录）：
   `adh connect <host:8088>` 然后 `adh mcp`（stdio）。AI 客户端不直接配置 HTTP `/mcp`。
 
 Do **not** confuse **Host ADH Daemon** (`daemon/` on PC) with **Device Daemon** (`device/:daemon` on phone).

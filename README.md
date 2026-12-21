@@ -102,7 +102,7 @@ node test/fixtures/upgrade_quick_start.ts
 
 ## MCP 客户端
 
-用我们已开源的 `adh` CLI 接 AI 客户端（PyPI 包 `android-decrypt-hub`，源码 [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli)）：
+用我们已开源的 `adh` CLI 接 AI 客户端（PyPI 包 `android-decrypt-hub`，源码在本仓 [`cli/`](cli/README.md)）：
 
 ```bash
 pip install android-decrypt-hub

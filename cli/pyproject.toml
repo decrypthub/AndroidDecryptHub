@@ -27,8 +27,8 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/decrypthub/AndroidDecryptHub"
-Repository = "https://github.com/decrypthub/adh-cli"
-Issues = "https://github.com/decrypthub/adh-cli/issues"
+Repository = "https://github.com/decrypthub/AndroidDecryptHub"
+Issues = "https://github.com/decrypthub/AndroidDecryptHub/issues"
 
 [project.scripts]
 adh = "adh.cli:main"

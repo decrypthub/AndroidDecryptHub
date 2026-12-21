@@ -115,7 +115,7 @@ node --watch src/index.ts          # dev; or: npm run dev
 node test/smoke.ts                 # smoke; or: npm run smoke
 node src/cli.ts --help             # `adh` CLI (npm run adh): doctor | target | unpack — the client of adhd,
                                    # and the one implementation of "resolve the target agent" (see docs/PROGRESS.md)
-# MCP client onboarding is the PUBLISHED `adh` CLI (PyPI android-decrypt-hub, repo decrypthub/adh-cli):
+# MCP client onboarding is the PUBLISHED `adh` CLI (PyPI android-decrypt-hub, in-repo `cli/`):
 # `adh connect <host:8088>` then `adh mcp` (stdio). Clients never get the HTTP /mcp directly.
 
 # --- sandbox app (Kotlin, AGP 8.7.3 / Gradle 8.9 / compileSdk 36) — from sandbox-app/

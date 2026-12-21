@@ -12,7 +12,7 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [decrypthub/adh-cli](https://github.com/decrypthub/adh-cli). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.5.2**.
+Source: [AndroidDecryptHub/cli](https://github.com/decrypthub/AndroidDecryptHub/tree/main/cli) (consolidated from `decrypthub/adh-cli`). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.5.2**.
 
 Full connection authentication and TLS are not implemented. P1 operator credentials coordinate human control only. Use the Host on a trusted LAN, and do not point an MCP client at the HTTP `/mcp` endpoint directly.
 
@@ -128,7 +128,7 @@ python -m twine check dist/*
 python -m twine upload --repository pypi dist/android_decrypt_hub-<version>*
 ```
 
-Keep the upload token in `~/.config/pypi/token` on the release machine. Do not commit it. Push the same commit to `decrypthub/adh-cli` after the upload succeeds.
+Keep the upload token in `~/.config/pypi/token` on the release machine. Do not commit it. Push the same commit to `decrypthub/AndroidDecryptHub` after the upload succeeds.
 
 ## License
 
