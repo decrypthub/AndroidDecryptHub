@@ -67,3 +67,35 @@ test('customize.sh, service.sh, action.sh, and build_zygisk.sh enforce install, 
   assert.match(action, /sha256sum -c -s manager\.apk\.sha256/);
   assert.match(action, /pm install --user 0 -r -S "\$apk_size"/);
 });
+
+test('build_bundle.sh, build_zygisk.sh, and release.yml enforce release strictness, manifest emission, and red-line parity', () => {
+  const buildBundle = read('tools/build_bundle.sh');
+  const buildZygisk = read('tools/build_zygisk.sh');
+  const releaseYml = read('.github/workflows/release.yml');
+  const managerGradle = read('device/manager/build.gradle.kts');
+
+  assert.ok(!buildBundle.includes('\r'), 'build_bundle.sh must use LF endings');
+  assert.ok(!buildZygisk.includes('\r'), 'build_zygisk.sh must use LF endings');
+
+  // Bridge DEX source-hash check + strict keystore/QBDI guards in build_zygisk.sh
+  assert.match(buildZygisk, /AdhJavaHookBridge\.java changed without regenerating DEX\/header/);
+  assert.match(buildZygisk, /ADH_RELEASE_STRICT=1 requires ADH_KEYSTORE_FILE/);
+  assert.match(buildZygisk, /ADH_RELEASE_STRICT=1 refuses bundle without libQBDI\.so/);
+  assert.match(buildZygisk, /:manager:clean :manager:assembleRelease/);
+
+  // Strict release flag, checksum, and manifest generation in build_bundle.sh
+  assert.match(buildBundle, /--release\)/);
+  assert.match(buildBundle, /--allow-debug-sign\)/);
+  assert.match(buildBundle, /--prune-dist\)/);
+  assert.match(buildBundle, /adh-bundle-\$VERSION\.manifest\.json/);
+  assert.match(buildBundle, /managerCertSha256/);
+
+  // Release workflow runs the same red-line operability gate as host.yml and supports CI bundle/PyPI automation
+  assert.match(releaseYml, /bash tools\/verify_v87_mcp_operability\.sh/);
+  assert.match(releaseYml, /build-bundle:/);
+  assert.match(releaseYml, /publish-pypi:/);
+
+  // Manager release build enables R8 code & resource shrinking
+  assert.match(managerGradle, /isMinifyEnabled\s*=\s*true/);
+  assert.match(managerGradle, /isShrinkResources\s*=\s*true/);
+});

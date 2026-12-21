@@ -41,7 +41,12 @@ android {
     buildTypes {
         debug { isDebuggable = true }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             // Use explicit release keystore when provided (CI/managed release); otherwise preserve the
             // local signing identity so published users can upgrade in place without signature mismatch.
             signingConfig = if (hasExplicitReleaseKeystore) {

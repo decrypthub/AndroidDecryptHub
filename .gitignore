@@ -69,6 +69,7 @@ agent/build-*/
 injector/zygisk/libs/
 injector/zygisk/obj/
 injector/zygisk/.stage/
+injector/zygisk/.stage_meta.env
 
 # harness/session state
 .claude/

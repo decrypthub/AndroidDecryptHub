@@ -10,6 +10,11 @@ on:
         description: 'Optional CLI version override (defaults to cli/pyproject.toml)'
         required: false
         default: ''
+      build_bundle_debug:
+        description: 'Run Android bundle CI dry-run with debug signing (never uploaded to Release)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -43,6 +48,8 @@ jobs:
         working-directory: daemon
         env:
           ADH_NO_UPDATE_CHECK: '1'
+      - name: Operability + red line
+        run: bash tools/verify_v87_mcp_operability.sh
 
   build-host:
     needs: verify
@@ -118,9 +125,76 @@ jobs:
             _release_out/adh-host-*.zip
             _release_out/adh-host-*.zip.sha256
 
+  build-bundle:
+    needs: verify
+    # Run automatically on tag push when release keystore secrets are configured,
+    # or on manual workflow_dispatch with build_bundle_debug=true for CI dry-runs.
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') && secrets.ADH_KEYSTORE_B64 != '') || (github.event_name == 'workflow_dispatch' && inputs.build_bundle_debug) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android NDK 28.2.13676358 and CMake 3.22.1
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1" \
+            "platforms;android-36" \
+            "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Cache native third-party dependencies (Dobby, LSPlant, QBDI)
+        uses: actions/cache@v4
+        with:
+          path: agent/third_party
+          key: adh-agent-tp-${{ hashFiles('tools/fetch_dobby.sh', 'tools/fetch_lsplant.sh', 'tools/fetch_qbdi.sh', 'tools/patch_vendor_signatures.sh') }}
+      - name: Fetch pinned native dependencies
+        shell: bash
+        run: |
+          bash tools/fetch_dobby.sh
+          bash tools/fetch_lsplant.sh
+          bash tools/fetch_qbdi.sh
+      - name: Build Android Zygisk + Manager bundle
+        shell: bash
+        env:
+          ADH_KEYSTORE_B64: ${{ secrets.ADH_KEYSTORE_B64 }}
+          ADH_KEYSTORE_PASSWORD: ${{ secrets.ADH_KEYSTORE_PASSWORD }}
+          ADH_KEY_ALIAS: ${{ secrets.ADH_KEY_ALIAS }}
+          ADH_KEY_PASSWORD: ${{ secrets.ADH_KEY_PASSWORD }}
+        run: |
+          FLAGS=(--release)
+          if [ -n "$ADH_KEYSTORE_B64" ]; then
+            printf '%s' "$ADH_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/adh-release.jks"
+            chmod 600 "$RUNNER_TEMP/adh-release.jks"
+            export ADH_KEYSTORE_FILE="$RUNNER_TEMP/adh-release.jks"
+          else
+            FLAGS+=(--allow-debug-sign)
+          fi
+          bash tools/build_bundle.sh "${FLAGS[@]}"
+      - name: Run Android Manager and Core unit tests
+        working-directory: device
+        run: bash ./gradlew :manager:testDebugUnitTest :core:testDebugUnitTest --console=plain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adh-bundle
+          path: |
+            injector/zygisk/dist/adh-bundle-*.zip
+            injector/zygisk/dist/adh-bundle-*.zip.sha256
+            injector/zygisk/dist/adh-bundle-*.manifest.json
+
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify, build-host]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.verify.result == 'success' && needs.build-host.result == 'success' && (needs.build-bundle.result == 'success' || needs.build-bundle.result == 'skipped') }}
+    needs: [verify, build-host, build-bundle]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -128,19 +202,42 @@ jobs:
         with:
           path: _artifacts
           merge-multiple: true
-      - name: Upload cross-platform Host packages to GitHub Release
+      - name: Upload release assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           VER="${TAG#v}"
           NOTES="docs/RELEASE_${VER}.md"
+          shopt -s nullglob
+          FILES=(_artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256 _artifacts/adh-bundle-*.zip _artifacts/adh-bundle-*.zip.sha256 _artifacts/adh-bundle-*.manifest.json)
+          [ "${#FILES[@]}" -gt 0 ] || { echo "!! no release artifacts found" >&2; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256 --clobber
+            gh release upload "$TAG" "${FILES[@]}" --clobber
           else
             if [ -f "$NOTES" ]; then
-              gh release create "$TAG" --title "ADH $TAG" --notes-file "$NOTES" _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256
+              gh release create "$TAG" --title "ADH $TAG" --notes-file "$NOTES" "${FILES[@]}"
             else
-              gh release create "$TAG" --title "ADH $TAG" --generate-notes _artifacts/adh-host-*.zip _artifacts/adh-host-*.zip.sha256
+              gh release create "$TAG" --title "ADH $TAG" --generate-notes "${FILES[@]}"
             fi
           fi
+
+  publish-pypi:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.PYPI_API_TOKEN != '' }}
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and publish android-decrypt-hub CLI to PyPI
+        working-directory: cli
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+          python -m twine upload --skip-existing dist/*

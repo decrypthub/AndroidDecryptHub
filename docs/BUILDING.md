@@ -26,12 +26,22 @@ bash tools/build_detect.sh
 ## Device bundle
 
 ```bash
-bash tools/build_bundle.sh
+# Strict release build (requires ADH_KEYSTORE_FILE + libQBDI.so, runs clean Manager R8 build,
+# emits .zip + .sha256 + .manifest.json):
+bash tools/build_bundle.sh --release
+
+# Local dev/in-place debug-identity build (explicitly opt into local debug signing):
+bash tools/build_bundle.sh --release --allow-debug-sign --prune-dist
 ```
 
-The bundle builder compiles the Agent, fixed collector, Zygisk companion, Manager and Device Daemon. It uses **non-debuggable release APKs** signed with the existing local Manager signing identity so published users can upgrade in place. Do not regenerate or replace that key. The actual Manager certificate SHA-256 is compiled into the Daemon; the collector hash is pinned separately. Gradle tests must run before the final bundle build so they cannot leave an empty development pin in the deployed APK.
+The bundle builder compiles the Agent, fixed collector, Zygisk companion, R8-shrunk Manager (`isMinifyEnabled = true`, `isShrinkResources = true`), and Device Daemon. Before compiling, it verifies that `AdhJavaHookBridge.java` matches the embedded DEX header SHA-256 and that all version files agree. The actual Manager certificate SHA-256 is compiled into the Daemon; the collector hash is pinned separately.
 
-Output: `injector/zygisk/dist/adh-bundle-v3.1.0.zip`. Install in KernelSU/SukiSU or Magisk, then reboot. A successful module install alone does not prove that Manager updated: inspect its installed version, signing certificate and Device Binder availability. The installer preserves `/data/adb/adh/`; back it up privately before upgrading. **Managed release signing**: set `ADH_KEYSTORE_FILE`, `ADH_KEYSTORE_PASSWORD`, `ADH_KEY_ALIAS`, and `ADH_KEY_PASSWORD` (or `-PadhKeystoreFile=...`) to sign both Manager and Device Daemon with your dedicated release keystore; keep it backed up privately so existing users can upgrade in place.
+Outputs in `injector/zygisk/dist/`:
+- `adh-bundle-vX.Y.Z.zip` (installable in KernelSU / SukiSU / Magisk)
+- `adh-bundle-vX.Y.Z.zip.sha256`
+- `adh-bundle-vX.Y.Z.manifest.json` (git commit, signing mode, Manager signer cert SHA-256, `hasQbdi`, and per-file SHA-256 inventory)
+
+**Managed release signing & single-tag CI release**: set `ADH_KEYSTORE_FILE`, `ADH_KEYSTORE_PASSWORD`, `ADH_KEY_ALIAS`, and `ADH_KEY_PASSWORD` locally, or configure repository secrets `ADH_KEYSTORE_B64` (base64-encoded keystore), `ADH_KEYSTORE_PASSWORD`, `ADH_KEY_ALIAS`, `ADH_KEY_PASSWORD` (and optionally `PYPI_API_TOKEN`) in GitHub Actions so `.github/workflows/release.yml` builds and publishes the Android bundle, all three Host packages, and the PyPI CLI atomically from one `v*.*.*` tag. Keep your release keystore backed up privately so existing users can upgrade in place.
 
 The published update manifest must not point at a missing release. Build and test locally, commit and push the version tag without advancing `main`, upload/publish the assets and verify public downloads, then push `main` with the new update manifest. Keep the Markdown changelog reachable from the version tag. Only a real manager online update, a changed boot ID and mapped-ELF/own-Sandbox behavior close the physical release gate.
 

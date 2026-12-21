@@ -14,6 +14,40 @@ AGENT_SO="$ROOT/agent/build/libadh_agent.so"
 MANAGER_APK="$ROOT/device/manager/build/outputs/apk/release/manager-release.apk"
 DAEMON_APK="$ROOT/device/daemon/build/outputs/apk/release/daemon-release.apk"
 ROOT_WATCH="$ROOT/agent/build/adh-root-watch"
+RELEASE_STRICT="${ADH_RELEASE_STRICT:-0}"
+ALLOW_DEBUG_SIGN="${ADH_ALLOW_DEBUG_SIGN:-0}"
+CLEAN_GRADLE="${ADH_CLEAN_GRADLE:-$RELEASE_STRICT}"
+
+# Verify embedded Java bridge DEX/header match AdhJavaHookBridge.java BEFORE compiling the agent.
+node - "$ROOT/agent/java/com/adh/agent/AdhJavaHookBridge.java" \
+       "$ROOT/agent/src/hook/adh_java_hook_bridge_dex.h" \
+       "$ROOT/agent/src/hook/adh_java_hook_bridge.dex" <<'NODE'
+const fs = require('fs');
+const crypto = require('crypto');
+const [src, hdr, dex] = process.argv.slice(2);
+const expected = crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+const hdrText = fs.readFileSync(hdr, 'utf8');
+const declared = hdrText.match(/^\/\/ Source SHA-256: ([a-f0-9]{64})$/m)?.[1];
+if (declared !== expected) {
+  console.error(`!! AdhJavaHookBridge.java changed without regenerating DEX/header (run tools/build_java_hook_bridge.sh)`);
+  process.exit(1);
+}
+const embedded = Buffer.from([...hdrText.matchAll(/0x([a-f\d]{2})\b/gi)].map((m) => parseInt(m[1], 16)));
+if (!embedded.equals(fs.readFileSync(dex))) {
+  console.error('!! adh_java_hook_bridge_dex.h bytes differ from adh_java_hook_bridge.dex');
+  process.exit(1);
+}
+NODE
+
+SIGNING_MODE="debug"
+if [ -n "${ADH_KEYSTORE_FILE:-}" ]; then
+  [ -f "$ADH_KEYSTORE_FILE" ] || { echo "!! ADH_KEYSTORE_FILE not found: $ADH_KEYSTORE_FILE" >&2; exit 1; }
+  SIGNING_MODE="release"
+elif [ "$RELEASE_STRICT" = "1" ] && [ "$ALLOW_DEBUG_SIGN" != "1" ]; then
+  echo "!! ADH_RELEASE_STRICT=1 requires ADH_KEYSTORE_FILE (or explicit --allow-debug-sign / ADH_ALLOW_DEBUG_SIGN=1)" >&2
+  exit 1
+fi
+echo ">> Android signing mode: $SIGNING_MODE"
 
 echo ">> checking incremental libadh_agent.so build and explicit transport configuration"
 bash "$ROOT/tools/build_agent.sh"
@@ -40,7 +74,11 @@ echo ">> version pairing ok: $MOD_VER"
 echo ">> building ADH Manager for daemon caller authentication"
 (
   cd "$ROOT/device"
-  bash ./gradlew :manager:assembleRelease --console=plain
+  if [ "$CLEAN_GRADLE" = "1" ]; then
+    bash ./gradlew :manager:clean :manager:assembleRelease --console=plain
+  else
+    bash ./gradlew :manager:assembleRelease --console=plain
+  fi
 )
 [ -f "$MANAGER_APK" ] || { echo "!! Manager APK missing: $MANAGER_APK"; exit 1; }
 
@@ -113,12 +151,25 @@ fi
 # carry it). The companion hands an fd to allowlisted processes only when /data/adb/adh/qbdi.enabled
 # exists, so the default injection carries no QBDI code, mapping or string at runtime.
 QBDI_SO="$ROOT/agent/third_party/qbdi/lib/libQBDI.so"
+HAS_QBDI="false"
 if [ -f "$QBDI_SO" ]; then
   cp "$QBDI_SO" "$STAGE/libQBDI.so"
+  HAS_QBDI="true"
+elif [ "$RELEASE_STRICT" = "1" ]; then
+  echo "!! ADH_RELEASE_STRICT=1 refuses bundle without libQBDI.so (run tools/fetch_qbdi.sh first)" >&2
+  exit 1
 else
   echo "!! libQBDI.so absent - the module will ship without the optional tracer (run tools/fetch_qbdi.sh)"
 fi
 cp "$DAEMON_APK" "$STAGE/daemon.apk"
+
+# Record verified build metadata next to $STAGE (never inside $STAGE, so never zipped) for build_bundle.sh manifest.
+cat > "$ZY/.stage_meta.env" <<META
+SIGNING_MODE=$SIGNING_MODE
+MANAGER_CERT_SHA256=$MANAGER_CERT_SHA256
+ROOT_WATCH_SHA256=$ROOT_WATCH_SHA256
+HAS_QBDI=$HAS_QBDI
+META
 
 mkdir -p "$DIST"
 ZIP="$DIST/adh-zygisk.zip"
