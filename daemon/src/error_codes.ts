@@ -26,6 +26,7 @@ export type ErrorCode =
   | 'CLASS_NOT_FOUND'
   | 'METHOD_NOT_FOUND'
   | 'AMBIGUOUS_METHOD'
+  | 'ABSTRACT_METHOD'
   | 'HELPER_MISSING'
   | 'DEVICE_UNAVAILABLE'
   | 'UNKNOWN';
@@ -40,6 +41,7 @@ const RULES: Rule[] = [
   { code: 'CLASS_NOT_FOUND', re: /target class not (?:found|initialized)|ClassNotFoundException/i },
   { code: 'METHOD_NOT_FOUND', re: /target (?:method|constructor) not found/i },
   { code: 'AMBIGUOUS_METHOD', re: /ambiguous target|multiple overloads/i },
+  { code: 'ABSTRACT_METHOD', re: /ABSTRACT_METHOD|cannot hook abstract or interface method/i },
   { code: 'NO_HOOKS_INSTALLED', re: /0\/\d+ capture hooks installed|0 capture hooks installed|no hooks installed/i },
   { code: 'CONTROLLER_EXPIRED', re: /CONTROLLER_EXPIRED|controller lease expired|expired controller/i },
   { code: 'CONTROLLER_BUSY', re: /CONTROLLER_BUSY|runtime controller (?:is busy|cannot be claimed)/i },
@@ -95,11 +97,13 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'TARGET_NOT_FOUND':
       return 'Target process exited on the device; session has been marked offline. Call process_list(package=...) after restarting the app to discover the new runtime session.';
     case 'CLASS_NOT_FOUND':
-      return 'Class was not found in the app ClassLoader (obfuscated name or not yet loaded). Use dex_index_search or art_dexfiles to verify the exact class name.';
+      return 'Class was not found across searched ClassLoaders (obfuscated name or dynamic dex not yet loaded). Use dex_index_search or art_dexfiles to verify the exact class name, or hook a boot-class sink (e.g. org.json.JSONObject.put with stack:true) to observe dynamic callers.';
     case 'METHOD_NOT_FOUND':
       return 'Method or parameter signature did not match. Inspect the available overloads listed in the error, call java_enum on the class, or use java_hook(action="hookAll", params="*").';
     case 'AMBIGUOUS_METHOD':
       return 'Multiple overloads matched; pass the exact comma-separated params list from java_enum, or use java_hook(action="hookAll").';
+    case 'ABSTRACT_METHOD':
+      return 'Abstract and interface methods have no executable body to hook. Inspect and hook the concrete implementing subclass instead (e.g. WebView provider CookieManagerAdapter instead of android.webkit.CookieManager).';
     case 'NO_HOOKS_INSTALLED':
       return '0 native capture hooks matched loaded modules (target may use private/static TLS). For managed capture configuration use capture_controls(action="discover"|"apply"); for private TLS/app logic inspect modules with maps_query/native_symbols or hook Java via java_hook.';
     case 'STALE_CAPTURE_RUNTIME':

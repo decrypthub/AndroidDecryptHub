@@ -50,4 +50,7 @@ test('controller ownership and target-exit codes have actionable hints', () => {
 
   assert.equal(classifyError(new Error('Agent process exited before dispatch')), 'TARGET_NOT_FOUND');
   assert.match(errorHint('TARGET_NOT_FOUND') ?? '', /process_list/);
+
+  assert.equal(classifyError(new Error('ABSTRACT_METHOD: cannot hook abstract or interface method android.webkit.CookieManager.getCookie(java.lang.String)')), 'ABSTRACT_METHOD');
+  assert.match(errorHint('ABSTRACT_METHOD') ?? '', /concrete/i);
 });

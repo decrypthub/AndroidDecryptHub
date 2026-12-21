@@ -223,6 +223,8 @@ export interface CaptureToggle {
   installed: number; attempted: number; notInstalled: string[]; partial: boolean;
   /** true when the result can be trusted as complete (nothing dropped, nothing unknown). */
   complete: boolean;
+  tlsResolvedFromProvider?: boolean;
+  tlsNote?: string;
   /** capture_start re-arms from a clean slate (drain → stop → start) so the per-symbol counters
    *  are authoritative; drainedBeforeRearm is what that drain pulled out of the ring first. */
   rearmed?: boolean; drainedBeforeRearm?: number;
@@ -451,6 +453,10 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
       hint = 'Specify an explicit cryptoModule/fileModule/sysModule or inspect active methods via capture_controls(action="get").';
     }
   }
+  const tlsResolvedFromProvider = reply?.tlsResolvedFromProvider === true;
+  const tlsNote = tlsResolvedFromProvider
+    ? `${mods.cryptoModule} exports SSL_write/SSL_read; hooked caller importer GOT slots (e.g. libjavacrypto.so) instead of provider self-slots`
+    : undefined;
   return {
     ok: verdict.ok, on: verdict.ok, session: sid,
     installed: verdict.installed, attempted: verdict.attempted, notInstalled: verdict.notInstalled,
@@ -458,6 +464,7 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
     complete: verdict.complete,
     drainLoop: captureTimers.has(sid) ? 'armed' : 'started',
     rearmed: true, drainedBeforeRearm: Number(drained.response?.count ?? 0) || 0,
+    ...(tlsResolvedFromProvider ? { tlsResolvedFromProvider: true, tlsNote } : {}),
     ...(code ? { code } : {}),
     ...(error ? { error } : {}),
     ...(hint ? { hint } : {}),

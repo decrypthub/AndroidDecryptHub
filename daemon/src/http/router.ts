@@ -28,7 +28,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
   }
   let buffered=false;
   let output:{httpStatus:number;body:any;contentType:string}|undefined;
-  const send = (code: number, body: unknown, contentType = 'application/json') => {
+  const send = (code: number, body: unknown, contentType = 'application/json; charset=utf-8') => {
     if(buffered) {output={httpStatus:code,body,contentType};return;}
     const payload = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
     res.writeHead(code, { 'content-type': contentType, 'access-control-allow-origin': '*' });
@@ -71,7 +71,7 @@ export async function handleHttp(req: http.IncomingMessage, res: http.ServerResp
         res.setHeader('x-adh-control',JSON.stringify(snapshot));
         if(spec.mode==='read' && !args._operation?.taskId)return await executeManaged(spec,args,principal,async()=>route.handler());
         buffered=true;
-        const invoke=async()=>{await route.handler();return output||{httpStatus:204,body:null,contentType:'application/json'};};
+        const invoke=async()=>{await route.handler();return output||{httpStatus:204,body:null,contentType:'application/json; charset=utf-8'};};
         const result:any=await executeManaged(spec,args,principal,invoke,'http');
         buffered=false;
         res.setHeader('x-adh-control',JSON.stringify(engine.snapshot(resource)));

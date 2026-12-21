@@ -34,6 +34,10 @@ def host_state_path() -> Path:
     return _state_dir() / "host-state.json"
 
 
+def host_prefs_path() -> Path:
+    return _state_dir() / "host.json"
+
+
 def host_log_path() -> Path:
     return _state_dir() / "host.log"
 
@@ -105,6 +109,15 @@ def find_host_layout(explicit_dir: str | None = None) -> HostLayout | None:
     candidates.append((cwd / "AndroidDecryptHub", "cwd-subdir"))
     candidates.append((cwd.parent / "AndroidDecryptHub", "sibling-repo"))
 
+    # Reuse previously saved hostDir/daemonDir from ~/.config/adh/host.json (and active host-state.json)
+    # so `adh host start` works from any working directory after an initial `--host-dir`.
+    for saved_path, src in (
+        (_read_saved_host_dir(host_prefs_path()), "saved:host.json"),
+        (_read_saved_host_dir(host_state_path()), "saved:host-state.json"),
+    ):
+        if saved_path:
+            candidates.append((Path(saved_path), src))
+
     seen: set[str] = set()
     for path, src in candidates:
         key = str(path)
@@ -115,6 +128,48 @@ def find_host_layout(explicit_dir: str | None = None) -> HostLayout | None:
         if layout:
             return layout
     return None
+
+
+def _read_saved_host_dir(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        for key in ("hostDir", "host_dir", "daemonDir", "daemon_dir"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_host_prefs(layout: HostLayout, data_dir: Path, port: int) -> None:
+    p = host_prefs_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, json.JSONDecodeError):
+                existing = {}
+        existing.update(
+            {
+                "hostDir": str(layout.daemon_dir.parent),
+                "daemonDir": str(layout.daemon_dir),
+                "dataDir": str(data_dir),
+                "port": port,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        p.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _read_state() -> dict[str, Any] | None:
@@ -280,6 +335,7 @@ def start_host(
                 {
                     "pid": proc.pid,
                     "port": port,
+                    "hostDir": str(layout.daemon_dir.parent),
                     "daemonDir": str(layout.daemon_dir),
                     "nodeBin": str(layout.node_bin),
                     "dataDir": str(resolved_data),
@@ -287,6 +343,7 @@ def start_host(
                     "startedAt": datetime.now(timezone.utc).isoformat(),
                 }
             )
+            _save_host_prefs(layout, resolved_data, port)
             return {
                 "ok": True,
                 "started": True,

@@ -15,7 +15,7 @@ export async function sendHttpError(req:IncomingMessage,res:ServerResponse,error
   if(res.writableEnded)return;
   try{
     if(status===413){res.setHeader('connection','close');if(!req.readableEnded)res.once('finish',()=>req.destroy());}
-    res.writeHead(status,{'content-type':'application/json','access-control-allow-origin':'*'});
+    res.writeHead(status,{'content-type':'application/json; charset=utf-8','access-control-allow-origin':'*'});
     res.end(JSON.stringify({error:error?.message??'internal error'}));
   }catch{req.destroy();}
 }

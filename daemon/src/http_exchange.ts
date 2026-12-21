@@ -239,8 +239,39 @@ function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string |
   return { messages };
 }
 
-function decodeBody(body: Buffer, encoding: string): { body: Buffer; decoded: boolean; note?: string } {
+function decodeBody(body: Buffer, encoding: string, complete = true): { body: Buffer; decoded: boolean; note?: string } {
   const steps = encoding.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && s !== 'identity');
+  if (!steps.length) return { body, decoded: false };
+  if (!complete) {
+    if (!body.length) return { body, decoded: false, note: '正文还不完整，先不解压' };
+    // Best-effort streaming prefix decompression for truncated gzip/deflate/br responses so
+    // an SSL_read capture cap does not turn an entire compressed JSON response into empty bodyText.
+    let cur = body;
+    let anyDecoded = false;
+    for (const step of steps) {
+      try {
+        if (step === 'gzip' || step === 'x-gzip') {
+          cur = zlib.gunzipSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+          anyDecoded = true;
+        } else if (step === 'deflate') {
+          try { cur = zlib.inflateSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH }); }
+          catch { cur = zlib.inflateRawSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH }); }
+          anyDecoded = true;
+        } else if (step === 'br') {
+          cur = zlib.brotliDecompressSync(cur, { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH });
+          anyDecoded = true;
+        } else {
+          return { body: cur, decoded: anyDecoded, note: '正文还不完整，先不解压' };
+        }
+      } catch {
+        return { body: cur, decoded: anyDecoded, note: anyDecoded ? '正文还不完整，已流式解压可用前缀' : '正文还不完整，先不解压' };
+      }
+    }
+    if (anyDecoded && cur.length > 0) {
+      return { body: cur, decoded: true, note: '正文还不完整，已流式解压可用前缀' };
+    }
+    return { body, decoded: false, note: '正文还不完整，先不解压' };
+  }
   let cur = body;
   for (const step of steps) {
     try {
@@ -270,9 +301,9 @@ function asText(body: Buffer): { text: string; binary: boolean; textTruncated: b
 
 function toPart(msg: RawMsg): HttpPart {
   const encoding = headerValue(msg.headers, 'content-encoding');
-  const decoded = encoding && msg.complete
-    ? decodeBody(msg.body, encoding)
-    : { body: msg.body, decoded: false, note: encoding && !msg.complete ? '正文还不完整，先不解压' : undefined };
+  const decoded = encoding
+    ? decodeBody(msg.body, encoding, msg.complete)
+    : { body: msg.body, decoded: false };
   const text = asText(decoded.body);
   const hexCap = 4096;
   const bodyHex = text.binary && decoded.body.length ? decoded.body.subarray(0, hexCap).toString('hex') : '';
@@ -492,6 +523,8 @@ export function assembleHttpExchanges(records: TlsChunk[]): HttpAssembly {
       const req = requests.messages[i];
       const res = responses.messages[i];
       const notes = [
+        !req && res ? '未捕获到配对请求（挂钩晚于请求发送或写侧截断）' : '',
+        req && !res ? '未捕获到配对响应（连接尚未返回或读侧截断）' : '',
         i === n - 1 ? hole : '',
         i === n - 1 ? requests.note : '',
         i === n - 1 ? responses.note : '',
@@ -511,7 +544,7 @@ export function assembleHttpExchanges(records: TlsChunk[]): HttpAssembly {
         seq: anchor?.id ?? 0,
         sessionId,
         conn,
-        label: req ? requestLabel(req.startLine, req.headerText) : (res?.startLine ?? 'HTTP'),
+        label: req ? requestLabel(req.startLine, req.headerText) : (res ? `(unmatched response) ${res.startLine}` : 'HTTP'),
         status: res?.status != null ? String(res.status) : '',
         ts: (anchor && anchor.ts) || write.ts || read.ts,
         tsNs: (anchor && anchor.tsNs) || write.tsNs || read.tsNs,

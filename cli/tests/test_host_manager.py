@@ -147,6 +147,32 @@ def test_mcp_auto_start_starts_local_host_and_keeps_stdout_clean(tmp_path: Path,
         host_manager.stop_host()
 
 
+def test_find_host_layout_reuses_saved_host_json(tmp_path: Path, monkeypatch) -> None:
+    cfg = tmp_path / "cfg" / "connections.json"
+    monkeypatch.setenv("ADH_CONFIG_PATH", str(cfg))
+    monkeypatch.delenv("ADH_HOST_DIR", raising=False)
+    host_root = tmp_path / "saved-adh"
+    (host_root / "daemon" / "src").mkdir(parents=True)
+    (host_root / "daemon" / "src" / "index.ts").write_text("// stub\n", encoding="utf-8")
+    (host_root / "runtime").mkdir(parents=True)
+    node_name = "node.exe" if sys.platform == "win32" else "node"
+    (host_root / "runtime" / node_name).write_text("stub", encoding="utf-8")
+
+    # Persist host.json as start_host does, then switch cwd to an unrelated empty folder.
+    host_manager.host_prefs_path().parent.mkdir(parents=True, exist_ok=True)
+    host_manager.host_prefs_path().write_text(
+        json.dumps({"hostDir": str(host_root)}), encoding="utf-8"
+    )
+    unrelated = tmp_path / "elsewhere"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+
+    layout = host_manager.find_host_layout()
+    assert layout is not None
+    assert layout.daemon_dir == (host_root / "daemon").resolve()
+    assert layout.source == "saved:host.json"
+
+
 def test_host_stop_force_stops_verified_unmanaged_host(tmp_path: Path, monkeypatch, capsys) -> None:
     cfg = tmp_path / "cfg" / "connections.json"
     monkeypatch.setenv("ADH_CONFIG_PATH", str(cfg))

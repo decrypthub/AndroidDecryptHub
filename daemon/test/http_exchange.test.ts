@@ -333,3 +333,38 @@ test('deflate response body is inflated', () => {
   assert.equal(out.exchanges[0].response?.bodyText, 'hello-deflate');
   assert.equal(out.exchanges[0].response?.decoded, true);
 });
+
+test('#7: truncated gzip response performs best-effort streaming decompression instead of empty bodyText', () => {
+  seq = 1;
+  const fullJson = JSON.stringify({ ok: true, items: Array.from({ length: 80 }, (_, i) => `item-${i}-payload`) });
+  const gz = zlib.gzipSync(Buffer.from(fullJson));
+  // Simulate an SSL_read capture truncation cutting off the tail of the gzip stream.
+  const partialGz = gz.subarray(0, Math.max(40, Math.floor(gz.length * 0.65)));
+  const resp = Buffer.concat([
+    Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.length}\r\n\r\n`),
+    partialGz,
+  ]);
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'GET /api/list HTTP/1.1\r\nHost: api.example.com\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', resp, { inl: resp.length + 512, tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  const res = out.exchanges[0].response!;
+  assert.equal(res.complete, false);
+  assert.equal(res.decoded, true);
+  assert.equal(res.binary, false);
+  assert.match(res.bodyText, /\{"ok":true,"items":\["item-0-payload"/);
+  assert.match(res.note ?? '', /流式解压/);
+});
+
+test('#7: unmatched SSL_read response is explicitly labeled instead of posing as a request startLine', () => {
+  seq = 1;
+  const out = assembleHttpExchanges([
+    chunk('SSL_read', 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK', { tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  assert.equal(out.exchanges[0].request, null);
+  assert.equal(out.exchanges[0].label, '(unmatched response) HTTP/1.1 200 OK');
+  assert.equal(out.exchanges[0].status, '200');
+  assert.match(out.exchanges[0].note ?? '', /未捕获到配对请求/);
+});
