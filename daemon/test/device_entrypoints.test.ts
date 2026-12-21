@@ -41,7 +41,7 @@ test('MCP, REST and published CLI use the same device resource, CAS and operator
     assert.equal((await rpc('devices',{...args,_operation:old})).code,'STALE_CONTROL');
     assert.equal((await rpc('devices',{...args,_operation:meta(resource)})).code,'CONTROL_HELD');
     await rpc('operations',{action:'release',resource,_operation:meta(resource)},true);
-    const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');
+    const cliSource=process.env.ADH_CLI_SOURCE||resolve('..','cli','src');
     if(!existsSync(join(cliSource,'adh','__init__.py'))){t.diagnostic('CLI source unavailable; MCP/REST assertions passed, set ADH_CLI_SOURCE for CLI path');return;}
     try{await promisify(cp.execFile)('python',['--version'],{windowsHide:true,timeout:5000});}catch(e){if((e as any).code==='ENOENT'){t.diagnostic('Python unavailable; CLI portion not run');return;}throw e;}
     const execute=promisify(cp.execFile),env={...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'device-cli-fixture.json'),ADH_OPERATOR_TOKEN:key,PYTHONIOENCODING:'utf-8'};

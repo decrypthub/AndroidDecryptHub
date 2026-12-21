@@ -60,7 +60,7 @@ service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。�
 ## 验证
 
 daemon 内运行 npm run typecheck、npm test。architecture_boundaries.test.ts 检查源码边界和静态循环；执行测试另行覆盖协议、授权、数据与持久化，静态门禁不替代执行。
-真实 CLI 互通设置 ADH_CLI_SOURCE 为 adh-cli/src；Kotlin 夹具用 device 的 :daemon:writeDeviceRpcFixtureClasspath 构建。本机可用的验证前提应补齐，不把 SKIP 当 PASS。
+真实 CLI 互通默认指向本仓 `cli/src`（可用 `ADH_CLI_SOURCE` 覆盖）；Kotlin 夹具用 device 的 :daemon:writeDeviceRpcFixtureClasspath 构建。本机可用的验证前提应补齐，不把 SKIP 当 PASS。
 
 Cross-layer native fixtures: `capture_methods.test.ts` uses unique-slot/prepared-CAS relocation
 adapters; `runtime_capture_authorization_native.test.ts` checks bootstrap-to-controller fencing

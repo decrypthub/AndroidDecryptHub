@@ -22,7 +22,7 @@ test('MCP, REST and published CLI share immutable plans, CAS and durable write i
     const repeated=await(await fetch(base+'/api/hook-plans',{method:'POST',headers:{'Content-Type':'application/json','X-Adh-Operation':JSON.stringify(intent)},body:JSON.stringify(args)})).json() as any;assert.equal(repeated._operation.id,saved._operation.id);assert.equal(repeated.revision,1);
     for(const path of ['/hook-plans-panel.js','/workbench.js','/workbench'])assert.equal((await fetch(base+path,{redirect:'manual'})).status,404);
     const stale=await rpc('hook_plans',{...args,expectedLibraryRevision:0,_operation:meta()});assert.equal(stale.code,'STALE_PLAN_LIBRARY');
-    const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');if(!existsSync(join(cliSource,'adh','__init__.py'))){t.diagnostic('CLI source absent; set ADH_CLI_SOURCE for public CLI check');return;}
+    const cliSource=process.env.ADH_CLI_SOURCE||resolve('..','cli','src');if(!existsSync(join(cliSource,'adh','__init__.py'))){t.diagnostic('CLI source absent; set ADH_CLI_SOURCE for public CLI check');return;}
     const execute=promisify(execFile),env={...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'p5-cli.json'),ADH_OPERATOR_TOKEN:key,PYTHONIOENCODING:'utf-8'};
     try{await execute('python',['--version'],{windowsHide:true,timeout:5000});}catch(error){if((error as any).code==='ENOENT'){t.diagnostic('Python unavailable');return;}throw error;}
     const output=await execute('python',['-m','adh','run','hook_plans','--arguments',JSON.stringify({...args,plan:{...plan,title:'CLI edited'},expectedLibraryRevision:1}),'--endpoint',base,'--json'],{env,windowsHide:true,timeout:15000});const submitted=JSON.parse(output.stdout).operation;

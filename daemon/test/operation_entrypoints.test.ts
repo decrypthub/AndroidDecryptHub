@@ -111,8 +111,8 @@ test('MCP cancellation notification binds to the client request and reports a ru
 });
 
 test('public Python CLI submits to this same Host, reads durable results and never upgrades AI using an inherited operator key',async t=>{
-  const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');
-  if(!existsSync(join(cliSource,'adh','__init__.py'))){t.skip('adjacent adh-cli source unavailable; set ADH_CLI_SOURCE in isolated worktrees');return;}
+  const cliSource=process.env.ADH_CLI_SOURCE||resolve('..','cli','src');
+  if(!existsSync(join(cliSource,'adh','__init__.py'))){t.skip('in-repo cli/src unavailable; set ADH_CLI_SOURCE in isolated worktrees');return;}
   try{await executeChild('python',['--version'],{timeout:5000,windowsHide:true});}catch(error){if((error as any).code==='ENOENT'){t.skip('Python unavailable');return;}throw error;}
   const session='entry-cli',fake=fakeSession(session);
   const env={...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'cli-fixture.json'),PYTHONIOENCODING:'utf-8',ADH_OPERATOR_TOKEN:key};

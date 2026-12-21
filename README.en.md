@@ -2,9 +2,9 @@
 
 [中文](README.md) | English
 
-AndroidDecryptHub (**ADH**) is an **Agent-first Android runtime forensics and reverse-analysis toolkit**. A minimal native agent (`libadh_agent.so`) inside the target process handles hooks, capture, tracing, and memory/DEX dumps. The Host ADH Daemon (`adhd`) handles indexing, disassembly, evidence verification, persistent operations, and **96 MCP tools** (starting with read-only `quick_triage`) — putting every reverse-engineering and analysis capability directly into the hands of AI agents via MCP, the `adh` CLI, and machine-facing APIs. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
+AndroidDecryptHub (**ADH**) is an **Agent-first Android runtime forensics and reverse-analysis toolkit**. A minimal native agent (`libadh_agent.so`) inside the target process handles hooks, capture, tracing, and memory/DEX dumps. The Host ADH Daemon (`adhd`) handles indexing, disassembly, evidence verification, persistent operations, and **97 MCP tools** (starting with read-only `quick_triage`) — putting every reverse-engineering and analysis capability directly into the hands of AI agents via MCP, the in-repo `adh` CLI ([`cli/`](cli/README.en.md)), and machine-facing APIs. Its iOS counterpart is [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub).
 
-A flashable Zygisk bundle (`adh-bundle-v3.1.2.zip`) and portable Host packages (`adh-host-v3.1.2-{windows-x64,darwin-arm64,linux-x64}.zip`) are published in [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest). Zygisk is the only official injection path. The shipped architecture is `arm64-v8a` only. ART structure resolution is validated on Android SDK 35 (primary) and SDK 36 (secondary).
+A flashable Zygisk bundle (`adh-bundle-v3.2.4.zip`) and portable Host packages (`adh-host-v3.2.4-{windows-x64,darwin-arm64,linux-x64}.zip`) are published in [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest). Zygisk is the only official injection path. The shipped architecture is `arm64-v8a` only. ART structure resolution is validated on Android SDK 35 (primary) and SDK 36 (secondary).
 
 ## Capabilities
 
@@ -12,7 +12,7 @@ A flashable Zygisk bundle (`adh-bundle-v3.1.2.zip`) and portable Host packages (
 - **Structured runtime capture**: JCA lifecycle input chains (`MessageDigest` / `Mac` / `Cipher`), TLS plaintext (`SSL_read` / `SSL_write`), file I/O, and system behavior with explicit loss, truncation, and gap reporting.
 - **Memory, DEX, and ELF analysis**: Memory search/dump, ART DEX enumeration, SO reconstruction, DEX repair and method-body recovery, persistent SQLite DEX index, xrefs, Capstone disassembly, and crypto-variant recognition.
 - **Hardware watchpoints & tracing**: Kernel-assisted `root_watch` (SHA-pinned collector), QBDI instruction tracing (opt-in), and trace session slicing.
-- **Agent-first control plane**: 96 MCP tools, `adh` stdio MCP gateway (`pip install android-decrypt-hub`), persistent operations, CAS, controller fencing, and unknown-no-replay safety.
+- **Agent-first control plane**: 97 MCP tools, in-repo `adh` stdio MCP gateway (`cli/`, PyPI `android-decrypt-hub`), persistent operations, CAS, controller fencing, and unknown-no-replay safety.
 
 See [the MCP tool list](docs/mcp-tools.md) and [docs/INDEX.md](docs/INDEX.md).
 
@@ -30,7 +30,7 @@ The browser workbench was removed in **v3.0.0**. The agent never runs HTTP, a da
 
 ## Build and run
 
-On a dedicated rooted `arm64-v8a` device with Zygisk enabled, flash `adh-bundle-v3.0.0.zip` in KernelSU/SukiSU or Magisk, then reboot. The installer automatically upgrades the bundled Manager APK (`manager.apk`). If auto-install fails, tap the module Action button to verify checksums and install/upgrade `manager.apk`. Keep the Manager signing certificate consistent across releases so OTA in-place upgrades succeed. See the [build guide](docs/BUILDING.md).
+On a dedicated rooted `arm64-v8a` device with Zygisk enabled, flash `adh-bundle-v3.2.4.zip` in KernelSU/SukiSU or Magisk, then reboot. The installer automatically upgrades the bundled Manager APK (`manager.apk`). If auto-install fails, tap the module Action button to verify checksums and install/upgrade `manager.apk`. Keep the Manager signing certificate consistent across releases so OTA in-place upgrades succeed. See the [build guide](docs/BUILDING.md).
 
 From source, you need Android SDK (compileSdk 36), NDK `28.2.13676358`, CMake, JDK 17, and Node.js 24:
 

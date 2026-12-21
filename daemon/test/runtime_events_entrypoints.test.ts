@@ -78,7 +78,7 @@ test('M1E dedicated cursor reads cross production Kotlin RPC, Host HTTP and unch
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     await t.test('original Python CLI clients reread independently, persist pages and return nonzero for future cursors',async cliTest=>{
-      const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');
+      const cliSource=process.env.ADH_CLI_SOURCE||resolve('..','cli','src');
       if(!existsSync(join(cliSource,'adh','__init__.py'))){cliTest.skip('set ADH_CLI_SOURCE to test the actual unchanged CLI');return;}
       const execute=promisify(cp.execFile),env={...process.env,PYTHONPATH:cliSource,PYTHONIOENCODING:'utf-8'};
       try{await execute('python',['--version'],{windowsHide:true,timeout:5000});}catch(error){if((error as any).code==='ENOENT'){cliTest.skip('Python unavailable');return;}throw error;}

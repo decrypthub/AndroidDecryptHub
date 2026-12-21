@@ -72,7 +72,7 @@ test('M1 runtime reads are reachable through production Kotlin codec, Host MCP/R
       assert.equal(adb.commands.length,adbAfterConnect);
     });
     await t.test('published CLI call, persistent run and stdio MCP proxy consume the same runtime result',async cliTest=>{
-      const cliSource=process.env.ADH_CLI_SOURCE||resolve('../..','adh-cli','src');
+      const cliSource=process.env.ADH_CLI_SOURCE||resolve('..','cli','src');
       if(!existsSync(join(cliSource,'adh','__init__.py'))){cliTest.skip('Python CLI source unavailable; set ADH_CLI_SOURCE for the real proxy path');return;}
       const execute=promisify(cp.execFile),env={...process.env,PYTHONPATH:cliSource,ADH_CONFIG_PATH:join(DATA_DIR,'runtime-cli.json'),PYTHONIOENCODING:'utf-8'};
       try{await execute('python',['--version'],{windowsHide:true,timeout:5000});}catch(error){if((error as any).code==='ENOENT'){cliTest.skip('Python unavailable');return;}throw error;}

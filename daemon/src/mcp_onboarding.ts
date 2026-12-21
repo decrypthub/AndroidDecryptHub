@@ -1,7 +1,7 @@
 // MCP onboarding — the text behind "how do I connect an AI client?".
 //
-// The product's MCP entry point is the published `adh` CLI (PyPI `android-decrypt-hub`, source
-// `decrypthub/adh-cli`), not the HTTP endpoint: `adh connect <host>` saves this daemon, `adh mcp`
+// The product's MCP entry point is the published `adh` CLI (PyPI `android-decrypt-hub`, in-repo
+// `cli/`), not the HTTP endpoint: `adh connect <host>` saves this daemon, `adh mcp`
 // turns `POST /mcp` into stdio, which is what the clients speak. Its README says plainly not to put
 // the HTTP `/mcp` into a client.
 //
@@ -25,7 +25,7 @@ export interface McpOnboarding {
   config: string;
 }
 
-/** `adh connect` takes `host[:port][/package]` (scheme optional); `adh-cli` turns the path into
+/** `adh connect` takes `host[:port][/package]` (scheme optional); the `adh` CLI turns the path into
  *  `/<package>/mcp`, so pinning is a property of the saved connection, not of the command. */
 export function adhConnectTarget(base: string, pkg?: string): string {
   const hostPort = base.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
