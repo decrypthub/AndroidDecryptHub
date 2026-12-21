@@ -455,7 +455,7 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
   }
   const tlsResolvedFromProvider = reply?.tlsResolvedFromProvider === true;
   const tlsNote = tlsResolvedFromProvider
-    ? `${mods.cryptoModule} exports SSL_write/SSL_read; hooked caller importer GOT slots (e.g. libjavacrypto.so) instead of provider self-slots`
+    ? `${mods.cryptoModule} exports SSL_write/SSL_read; hooked caller importer GOT slots instead of provider self-slots`
     : undefined;
   return {
     ok: verdict.ok, on: verdict.ok, session: sid,

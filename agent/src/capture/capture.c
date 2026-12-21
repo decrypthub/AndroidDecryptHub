@@ -1300,9 +1300,9 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
     int tls_from_provider = 0;
     if (on_tls && g_crypto_mod[0]) {
         // When the caller names the library that DEFINES/EXPORTS SSL_write/SSL_read (such as
-        // "libssl.so"), patching its own internal GOT slot installs a hook that external callers
-        // like libjavacrypto.so never enter. Detect exporter modules and hook all caller GOT
-        // slots importing those exported symbols instead of silently producing a 0-hit hook.
+        // "libssl.so"), patching its own internal GOT slot installs a hook that external TLS
+        // caller modules never enter. Detect exporter modules and hook all caller GOT slots
+        // importing those exported symbols instead of silently producing a 0-hit hook.
         void *mod_ow = adh_resolve_sym(g_crypto_mod, "SSL_write");
         void *mod_orr = adh_resolve_sym(g_crypto_mod, "SSL_read");
         int is_provider = tls_module_is_provider(g_crypto_mod, mod_ow) ||
