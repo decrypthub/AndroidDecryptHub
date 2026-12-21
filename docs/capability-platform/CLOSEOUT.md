@@ -24,9 +24,9 @@
 | 责任 | 工作区 | 首项动作 | 后续实现 |
 |---|---|---|---|
 | root | AndroidDecryptHub主目录 | 冻结契约、保留基线与四角色 | 集成、迁移矩阵、风险裁决、构建部署、独立验收与统一收尾 |
-| Runtime负责人 | .worktrees/adh-runtime-closeout-20261128 | 审查全部dispatcher副作用和资源生命周期，给owner／data通道最小可执行设计 | Agent controller／旧通道fence、幂等执行、capture与sender分离、bulk／消费者 |
-| Device负责人 | .worktrees/adh-device-closeout-20261128 | 审查认证principal、DeviceOperations／Binder／RPC、Manager边界 | 本地／USB／LAN同授权控制与bulk、SDK、Manager迁移及Android验收 |
-| Host负责人 | .worktrees/adh-host-closeout-20261128 | 梳理session／agentCmd／存储／面板与CLI全部调用 | 单一网关、持久接收／恢复、产品功能迁移、去兜底与面板体验 |
+| Runtime负责人 | <isolated-worktree>/adh-runtime-closeout-20261128 | 审查全部dispatcher副作用和资源生命周期，给owner／data通道最小可执行设计 | Agent controller／旧通道fence、幂等执行、capture与sender分离、bulk／消费者 |
+| Device负责人 | <isolated-worktree>/adh-device-closeout-20261128 | 审查认证principal、DeviceOperations／Binder／RPC、Manager边界 | 本地／USB／LAN同授权控制与bulk、SDK、Manager迁移及Android验收 |
+| Host负责人 | <isolated-worktree>/adh-host-closeout-20261128 | 梳理session／agentCmd／存储／面板与CLI全部调用 | 单一网关、持久接收／恢复、产品功能迁移、去兜底与面板体验 |
 | 新独立验收者 | 最终候选、只读验收空间 | 只给产品入口和验收任务，不继承开发对话 | 冷体验、反例、问题分级、修后复验 |
 
 各开发工作树从1f450bf创建且开工status为空；提交前后均需记录status，源码范围不交叉。三方协议必须root冻结后实现。已有第一阶段三个干净树和两个旧脏树暂不删除；统一收尾逐一对账。

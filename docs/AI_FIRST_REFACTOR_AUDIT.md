@@ -192,7 +192,7 @@ CA 安装/删除、挂载状态、待重启与重启操作由设备域服务执�
 | `adh-cli/src/adh/{cli,status,endpoint,http_mcp,stdio}.py` | 统一公共 CLI；hosts/device/tasks/hook/cert；JSON、任务/事件查询 | 保持零第三方运行依赖；新传输的 TLS 在 Host，CLI 仍 stdio→Host；旧连接配置显式迁移 |
 | `daemon/src/cli.ts` | 开发命令薄兼容/逐步退役 | doctor/target/unpack 迁入公共 CLI；不增加第二个 mcp 子命令 |
 
-桌面端消费边界已经只读核对：`DecryptHub-DSH/packages/mcp/decrypthub-components/src/inventory.ts` 只解析 schemaVersion=1，`index.ts` 调用 status --json，并把旧 devices 配置当 Host endpoints。新增设备/任务字段需同步 parser/types/测试；不能直接输出 v2 导致桌面卡片失败，也不能假设未声明字段会保留。先提供显式 v2 协商、默认保留 v1，消费者迁移后再切默认。公共 devices 语义同样需要兼容期：先增加 hosts 与 device list，不能静默改旧 JSON 含义。此轮没有修改跨仓契约。
+桌面端消费边界已经只读核对：`<desktop-host>/components/inventory.ts` 只解析 schemaVersion=1，`index.ts` 调用 status --json，并把旧 devices 配置当 Host endpoints。新增设备/任务字段需同步 parser/types/测试；不能直接输出 v2 导致桌面卡片失败，也不能假设未声明字段会保留。先提供显式 v2 协商、默认保留 v1，消费者迁移后再切默认。公共 devices 语义同样需要兼容期：先增加 hosts 与 device list，不能静默改旧 JSON 含义。此轮没有修改跨仓契约。
 
 ## 7. 实施顺序与验收条件
 

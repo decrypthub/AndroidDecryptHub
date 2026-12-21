@@ -11,7 +11,7 @@
 
 ## 本机交付清单
 
-本次外部交付目录：`C:/Users/diiho/.orca/bots/bot/reports/2026-11-30-adh-lan-candidate-f64b4c3/`。
+本次外部交付目录：`<local-delivery>/2026-11-30-adh-lan-candidate-f64b4c3/`。
 
 | 文件 | 用途 |
 |---|---|
@@ -50,6 +50,6 @@ adh run devices --arguments "{\"action\":\"connect\",\"transport\":\"lan\",\"add
 
 离线实测还包括包内 Node＋CLI 可执行文件、README 的 Windows cmd 命令、生产 Host 路由与生产 Kotlin 夹具：全新 LAN-only Host 无 USB/登记文件，run 后查询原任务至 succeeded，transport=lan、TLS1.3，device.info 对上同一夹具身份。该检查不以 health 或空列表冒充调试通过；并未连接真实 Android 或验证目标 maps。命令与退出码在 `PACKAGED-CLI-PROOF.json` 和原始 `commands/`。首轮 JVM 142 项含 2 个 SKIP，原生库构建后 ABI 补测 2/2；符号链接夹具 SKIP 不算通过。
 
-原手机包：`X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/injector/zygisk/dist/adh-bundle-v2.1.1.zip`。原电脑包：`X:/Project/github/DecryptHub-all/ADH/_live/release-2.1.0-desktop-20261129/publish/adh-host-v2.1.1-windows-x64.zip`。回退资产的实际字节、SHA256 与提取 Manager 位置在本轮清单重新核对；旧包恢复旧配对协议，**不满足新 LAN 首连需求**，也不能与 Binder24 混用。降级可能需要 root 管理器/Android 既有流程，不保证普通 APK 覆盖降级成功，不通过卸载清数据绕过签名或版本保护。
+原手机包：`injector/zygisk/dist/adh-bundle-v2.1.1.zip`。原电脑包：`<local-artifacts>/release-2.1.0-desktop-20261129/publish/adh-host-v2.1.1-windows-x64.zip`。回退资产的实际字节、SHA256 与提取 Manager 位置在本轮清单重新核对；旧包恢复旧配对协议，**不满足新 LAN 首连需求**，也不能与 Binder24 混用。降级可能需要 root 管理器/Android 既有流程，不保证普通 APK 覆盖降级成功，不通过卸载清数据绕过签名或版本保护。
 
 本轮仅自动化/离线协议、构建、签名与内容核验；不连接手机、不安装/启停/重启设备、不读取用户数据、不更新公共 feed/latest、不打公开标签、不上传 Release/PyPI、不合并或推主线。新候选的真实 LAN → 已运行授权目标非空 maps_query 验收留待另行授权。

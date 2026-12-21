@@ -4165,10 +4165,7 @@
     "device/daemon/src/main/java/com/adh/daemon/CallerAuthorizer.kt": "c902d1ec65546fa43bdb5f7a006d6781fe8c4f7bd112be509d0bcc2680092286",
     "device/manager/src/main/java/com/adh/manager/data/DaemonScopeRepository.kt": "dc91f0199edeed0290b5d11f9660f774b8eb1eb99bd73d20d75beabb2e84722b",
     "device/manager/src/main/java/com/adh/manager/ui/scope/HookConfigScreen.kt": "674c771d83280c3066fb0f4a290727e29640c3fe1a954ac2d35ca133fefbb188",
-    "../adh-cli/src/adh/endpoint.py": "67d3e3e13580a64aa3807e9f3ee586e0576194a38623c5f8c64e2a8664608d5f",
-    "../DecryptHub-DSH/packages/mcp/decrypthub-components/src/inventory.ts": "31224a5c9ec1084f1251d96fd7e9e975bef5b25dada83a1e6a64631b9d92bc50",
-    "../DecryptHub-DSH/packages/mcp/decrypthub-components/src/index.ts": "ddd7b31777648c76370d719bbeca9fddc9540c4b1f72eacfc44fa36a52076881",
-    "../DecryptHub-DSH/packages/mcp/decrypthub-components/src/types.ts": "ba1aae44b14ea9942588fa83ceb381bfbbbc5a61a7defccc5da584ed9acaf0ab"
+    "../adh-cli/src/adh/endpoint.py": "67d3e3e13580a64aa3807e9f3ee586e0576194a38623c5f8c64e2a8664608d5f"
   },
   "capabilityGroups": {
     "guidance": [

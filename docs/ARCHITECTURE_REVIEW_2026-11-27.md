@@ -45,7 +45,7 @@ Host ADH Daemon：路由、任务协调、作用域、分析、文件通道、�
 | C3 | P1 | A的归属验证探测B时，B在“枚举→探测”间拔掉，B的异常直接使A失败 | 有界重读名册。B仍在线却读不了就继续拒绝；B换代后映射到A监听仍拒绝，不能用吞异常破坏归属安全 |
 | C4 | P1 | RPC池的旧连接关闭回调直接按serial删条目，能误删正在建立的新连接；并发connect重复建通道 | 共享同一次连接任务，旧回调只能删除自己持有的缓存条目；实际生产代码夹具复现旧连接迟到关闭／并发连接 |
 
-对应源码：[设备选择与RPC池](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/device_bridge.ts)、[Agent路由生命周期](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/usb_agent_routes.ts)、[插拔事件入口](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/index.ts)、[文件错误说明](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/sandbox_fs.ts)。
+对应源码：[设备选择与RPC池](../daemon/src/device_bridge.ts)、[Agent路由生命周期](../daemon/src/usb_agent_routes.ts)、[插拔事件入口](../daemon/src/index.ts)、[文件错误说明](../daemon/src/sandbox_fs.ts)。
 
 ### 当前现场结果
 
@@ -58,14 +58,14 @@ Host ADH Daemon：路由、任务协调、作用域、分析、文件通道、�
 
 | 编号 | 类型／优先级 | 证据与影响 | 建议下一步 |
 |---|---|---|---|
-| D1 | **已确认缺陷 / P1** | [restoreHostState](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/state.ts) 对 `events.jsonl` 整文件读入再取末5000行。当前文件约981MB；本轮启动日志实际报Node字符串上限，旧事件回放从空起步 | 先做有界尾读／流式恢复，再加轮转；保留旧文件，不以清数据解决。事件回放与SQLite捕获归档要分开说明 |
+| D1 | **已确认缺陷 / P1** | [restoreHostState](../daemon/src/state.ts) 对 `events.jsonl` 整文件读入再取末5000行。当前文件约981MB；本轮启动日志实际报Node字符串上限，旧事件回放从空起步 | 先做有界尾读／流式恢复，再加轮转；保留旧文件，不以清数据解决。事件回放与SQLite捕获归档要分开说明 |
 | D2 | **已观察的数据完整性缺口 / P1** | 本轮Agent重连后的首批健康日志出现累计 `dropped=329585, seq=536027, complete:false`。这是该Agent累计计数，不能说这些都是本轮新丢的。内存有界但没有完整的断线持久化保障 | 明确采集连续性／丢失区间；分离控制与大量数据的调度，量化断线缓冲预算。若要求长时间离线不丢，需独立设计手机端有界落盘与确认游标，不能只无限加内存 |
-| D3 | **代码层性能风险 / P2，未做新压力测** | [CaptureHistory.page](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/capture_history.ts) 同步SQLite每页COUNT、LIKE包含搜索、读取完整body JSON再解析；[旧JSONL](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/capture_persist.ts) 与事件/RAM/SQLite多份数据共存。当前SQLite约1.46GB | 用同一数据样本量化P50/P95、事件循环阻塞与积压；优先元数据／正文拆读、增量计数、批量落盘和索引，必要时Worker。不要先上微服务或消息队列 |
-| D4 | **状态与生命周期未完全收敛 / P2** | [device_bridge](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/device_bridge.ts) 与 [Devices](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/devices.ts) 分别维护连接池／注册表；`deviceRpcLive` 把连接中也计为live，ADB在线与Agent在线又是两回事 | 一个生命周期协调入口，状态明确为发现／连接中／设备域就绪／APP未运行／采集中／离线；保持USB进程证明与设备密钥认证的信任级别差异 |
-| D5 | **能力边界不齐 / P2** | [设备能力声明](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) 明确fs、Agent路由、bulk等未迁移；[scope RPC兼容逻辑](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/scope_list.ts) 仍在RPC不可用时走ADB。[文件路由](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/http/routes_runtime.ts) 的Agent／root选择也是另一条策略 | 做实际能力矩阵，声明来源和不可用原因；不能承诺USB/LAN全能力等价，更不能把所有失败都偷偷提权／自动重试 |
-| D6 | **产品行为待收敛 / P2** | [refreshDevices](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/panel/src/store.ts) 在当前设备从列表消失时可能自动选另一台；当前异步列表与文件组件有目标／请求代际隔离，这是正确的，但自动切目标是否符合用户预期仍需产品裁定 | 倾向保留“已断开”的选中上下文，明确提示重连，别悄悄换分析对象；此项本轮未改，不能与首次启动自动选择混为一谈 |
+| D3 | **代码层性能风险 / P2，未做新压力测** | [CaptureHistory.page](../daemon/src/capture_history.ts) 同步SQLite每页COUNT、LIKE包含搜索、读取完整body JSON再解析；[旧JSONL](../daemon/src/capture_persist.ts) 与事件/RAM/SQLite多份数据共存。当前SQLite约1.46GB | 用同一数据样本量化P50/P95、事件循环阻塞与积压；优先元数据／正文拆读、增量计数、批量落盘和索引，必要时Worker。不要先上微服务或消息队列 |
+| D4 | **状态与生命周期未完全收敛 / P2** | [device_bridge](../daemon/src/device_bridge.ts) 与 [Devices](../daemon/src/devices.ts) 分别维护连接池／注册表；`deviceRpcLive` 把连接中也计为live，ADB在线与Agent在线又是两回事 | 一个生命周期协调入口，状态明确为发现／连接中／设备域就绪／APP未运行／采集中／离线；保持USB进程证明与设备密钥认证的信任级别差异 |
+| D5 | **能力边界不齐 / P2** | [设备能力声明](../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) 明确fs、Agent路由、bulk等未迁移；[scope RPC兼容逻辑](../daemon/src/scope_list.ts) 仍在RPC不可用时走ADB。[文件路由](../daemon/src/http/routes_runtime.ts) 的Agent／root选择也是另一条策略 | 做实际能力矩阵，声明来源和不可用原因；不能承诺USB/LAN全能力等价，更不能把所有失败都偷偷提权／自动重试 |
+| D6 | **产品行为待收敛 / P2** | [refreshDevices](../panel/src/store.ts) 在当前设备从列表消失时可能自动选另一台；当前异步列表与文件组件有目标／请求代际隔离，这是正确的，但自动切目标是否符合用户预期仍需产品裁定 | 倾向保留“已断开”的选中上下文，明确提示重连，别悄悄换分析对象；此项本轮未改，不能与首次启动自动选择混为一谈 |
 | D7 | **遗留代码／文档／门禁 / P2–P3** | 仍有两个脏worktree。入口index保留已搬走处理器的未用import；FEATURE_STATUS旧版本／日期／计数与现行native-capture/3不一致；旧网络复制命名断言在改动前也失败 | 逐文件／逐hunk对账后收敛，不整仓合并、reset或清目录。同步“当前能力真相表”与实际UI断言，别降低语义测试标准 |
-| D8 | **明确未完成能力 / P3，可不新增** | [FLOW_CAVEAT](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/flow.ts) 只有线程＋时间窗口共现，不是内容哈希证明；[MCP说明](X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/daemon/src/mcp.ts) 仍提旧EVP抓取路径 | 更新描述，保持限制可见；按用户“简单、宁缺毋滥”的方向，先把采集／检索／导出做稳，不为了完整清单继续加冷门Hook |
+| D8 | **明确未完成能力 / P3，可不新增** | [FLOW_CAVEAT](../daemon/src/flow.ts) 只有线程＋时间窗口共现，不是内容哈希证明；[MCP说明](../daemon/src/mcp.ts) 仍提旧EVP抓取路径 | 更新描述，保持限制可见；按用户“简单、宁缺毋滥”的方向，先把采集／检索／导出做稳，不为了完整清单继续加冷门Hook |
 
 ### 旧代码哪些保留、哪些该收掉
 
@@ -78,7 +78,7 @@ Host ADH Daemon：路由、任务协调、作用域、分析、文件通道、�
 
 本轮现场快照仅用于这次审查，后续必须重查：
 
-- `X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/.tmp/daemon-main`：HEAD为main祖先=True，未提交6项。
+- `.tmp/daemon-main`：HEAD为main祖先=True，未提交6项。
   - `daemon/public/index.html`：工作文件与当前main不同，不能认定已合入。
   - `daemon/src/http/routes_runtime.ts`：工作文件与当前main不同，不能认定已合入。
   - `daemon/src/service.ts`：工作文件与当前main不同，不能认定已合入。
@@ -86,7 +86,7 @@ Host ADH Daemon：路由、任务协调、作用域、分析、文件通道、�
   - `daemon/src/maps_view.ts`：工作文件与当前main相同（仍需核对索引／用途，不能直接删）。
   - `daemon/test/maps_view.test.ts`：工作文件与当前main相同（仍需核对索引／用途，不能直接删）。
 
-- `X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub/.tmp/fix-copy-buttons`：HEAD为main祖先=True，未提交3项。
+- `.tmp/fix-copy-buttons`：HEAD为main祖先=True，未提交3项。
   - `panel/src/components/CapDetail.vue`：工作文件与当前main不同，不能认定已合入。
   - `panel/src/components/ExchangeDetail.vue`：工作文件与当前main不同，不能认定已合入。
   - `panel/src/style.css`：工作文件与当前main不同，不能认定已合入。

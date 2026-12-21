@@ -7,7 +7,7 @@ import {
 // The onboarding payload remains a stdio command (`adh mcp`) and takes its connection target
 // from the Host request. Operators use the published CLI outside the analysis page.
 
-const BASE = 'http://192.168.200.108:8088';
+const BASE = 'http://192.168.1.100:8088';
 const PKG = 'com.jingdong.app.mall';
 
 test('the guide is three blocks: install, connect, config (and one footer line)', () => {
@@ -15,7 +15,7 @@ test('the guide is three blocks: install, connect, config (and one footer line)'
   assert.deepEqual(Object.keys(cfg).sort(), ['config', 'connect', 'install', 'note']);
   assert.equal(cfg.note, '仅限可信网络');
   assert.equal(cfg.install, 'pip install android-decrypt-hub');
-  assert.equal(cfg.connect, 'adh connect 192.168.200.108:8088');
+  assert.equal(cfg.connect, 'adh connect 192.168.1.100:8088');
 });
 
 test('the client config is a stdio server, parseable, and carries no HTTP endpoint', () => {
@@ -31,7 +31,7 @@ test('the client config is a stdio server, parseable, and carries no HTTP endpoi
 test('a pinned package changes the connect target, and nothing else', () => {
   const plain = mcpOnboarding(BASE);
   const pinned = mcpOnboarding(BASE, { package: PKG });
-  assert.equal(pinned.connect, `adh connect 192.168.200.108:8088/${PKG}`);
+  assert.equal(pinned.connect, `adh connect 192.168.1.100:8088/${PKG}`);
   assert.equal(pinned.install, plain.install);
   // `adh mcp` reads the saved address, so the client config cannot depend on the pin.
   assert.equal(pinned.config, plain.config);
@@ -39,13 +39,13 @@ test('a pinned package changes the connect target, and nothing else', () => {
 
 test('an empty or whitespace package means "unpinned"', () => {
   for (const pkg of ['', '   ']) {
-    assert.equal(mcpOnboarding(BASE, { package: pkg }).connect, 'adh connect 192.168.200.108:8088');
+    assert.equal(mcpOnboarding(BASE, { package: pkg }).connect, 'adh connect 192.168.1.100:8088');
   }
 });
 
 test('the connect target drops the scheme and any trailing slash', () => {
-  assert.equal(adhConnectTarget(`${BASE}/`), '192.168.200.108:8088');
-  assert.equal(adhConnectTarget(`${BASE}//`, PKG), `192.168.200.108:8088/${PKG}`);
+  assert.equal(adhConnectTarget(`${BASE}/`), '192.168.1.100:8088');
+  assert.equal(adhConnectTarget(`${BASE}//`, PKG), `192.168.1.100:8088/${PKG}`);
   assert.equal(adhConnectTarget('http://[::1]:8088'), '[::1]:8088');
 });
 
@@ -58,7 +58,7 @@ test('package names are validated before they reach a URL path', () => {
 
 test('the Host header is the base only when it is a bare host[:port]', () => {
   assert.equal(baseFromHost('127.0.0.1:8088'), 'http://127.0.0.1:8088');
-  assert.equal(baseFromHost('192.168.200.108:8088'), 'http://192.168.200.108:8088');
+  assert.equal(baseFromHost('192.168.1.100:8088'), 'http://192.168.1.100:8088');
   assert.equal(baseFromHost('adb.local:8088'), 'http://adb.local:8088');
   assert.equal(baseFromHost('[::1]:8088'), 'http://[::1]:8088');
   // Anything that could smuggle a path, a scheme or a credential is refused, not "cleaned".

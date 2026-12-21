@@ -24,7 +24,7 @@
 ## 工作规则
 
 - 三个工作树均从1e133d0建立，开工git status --porcelain为空；依赖node_modules仅共享同仓安装，源码不共享写入。根主目录原有生成页改动保留。
-- 工作树位于聚合工作区 `.worktrees/adh-{runtime-core,device-capabilities,host-capabilities}-20261128`；既有 `.tmp` 两个脏工作树不是本团队产物，禁止清理。
+- 工作树位于聚合工作区 `<isolated-worktree>/adh-{runtime-core,device-capabilities,host-capabilities}-20261128`；既有 `.tmp` 两个脏工作树不是本团队产物，禁止清理。
 - 每位负责人提交前后各报告git status；只改自己的文件范围。跨层契约先发消息给root，三方同步冻结后再实施。
 - 不部署手机、不碰8088、不跑ADB/全量设备脚本；真实部署只有root执行，先检查归属与授权。
 - 交付必须包含提交SHA、文件、实际命令、字面stdout/stderr/退出状态、已验证和未完成项。测试缺前置必须明确skip/阻塞，不编造通过。

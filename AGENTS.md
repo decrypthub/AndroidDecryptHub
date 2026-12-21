@@ -197,4 +197,4 @@ M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Run
 
 ## 本仓记忆（开工先读）
 
-在本工作区（`X:/Project/github/DecryptHub-all`）开发时，开工前先读仓根 `MEMORY.md`（本机指针，指向工作区记忆仓库 `memory/repos/android/MEMORY.md`）；本仓可复用结论写回该账本，不写进本文件。记忆读写规则见工作区 `.cursor/rules/agent-learning.mdc`。
+在本工作区（聚合工作区根目录）开发时，开工前先读仓根 `MEMORY.md`（本机指针，指向工作区记忆仓库 `memory/repos/android/MEMORY.md`）；本仓可复用结论写回该账本，不写进本文件。记忆读写规则见工作区 `.cursor/rules/agent-learning.mdc`。

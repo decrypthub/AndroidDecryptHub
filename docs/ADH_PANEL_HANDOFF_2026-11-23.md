@@ -4,8 +4,8 @@
 
 ## 1. 从哪里接手
 
-- 聚合目录：`X:\Project\github\DecryptHub-all`，本身不是 Git 仓库。先运行根目录的 `status.cmd`。
-- 本次工作只在 `X:\Project\github\DecryptHub-all\.worktrees\adh-idh-desktop-alignment-20261122`。分支 `codex/adh-idh-desktop-alignment-20261122`，交接时 HEAD `6263d2086abf11053fec67c1c1c3632cf681ae2f`。**HEAD 不含全部现场改动**：本交接文件写入前有 24 条 Git 状态记录（含未跟踪目录）。不要只检出这个提交就当成接手了新版，也不要 reset、stash、clean 或覆盖主仓。
+- 聚合目录：`<umbrella-workspace>`，本身不是 Git 仓库。先运行根目录的 `status.cmd`。
+- 本次工作只在 `<isolated-worktree>/adh-idh-desktop-alignment-20261122`。分支 `codex/adh-idh-desktop-alignment-20261122`，交接时 HEAD `6263d2086abf11053fec67c1c1c3632cf681ae2f`。**HEAD 不含全部现场改动**：本交接文件写入前有 24 条 Git 状态记录（含未跟踪目录）。不要只检出这个提交就当成接手了新版，也不要 reset、stash、clean 或覆盖主仓。
 - 阅读顺序：主仓 `AndroidDecryptHub/BASELINE.md`（历史基线）→ 工作树 `AGENTS.md` → [面板产品约定](archive/PANEL_PRODUCT.md) → [开发进度](PROGRESS.md)。旧文档里的设备、版本和会话快照不代表现在。
 - 源码入口（相对上述工作树）：`daemon/public/index.html` 负责设备、APP、设置和文件视图；`daemon/src/http/routes_system.ts` 提供 APP 列表；`daemon/src/local_usb_status.ts` 区分 USB 状态并读取当前 Android 用户的已安装包；`daemon/src/http/routes_devices.ts` 和 `daemon/src/owned_app_files.ts` 处理本地 Demo 的授权目录；`daemon/src/demo_api_observer.ts` 为自有 Demo 的固定 API 采集点提供配置。不要改错到 IDH、桌面 DecryptHub 或社区站。
 
@@ -55,7 +55,7 @@
 
 上述结论已整理在本文件；原始机器日志、补丁和回滚副本在本机临时目录，可能被系统清理，不能作为唯一项目记忆。不要把原始手机文件、完整应用清单、采集内容或凭据提交到仓库。
 
-临时证据根：`C:\Users\diiho\AppData\Local\Temp\adh-owned-file-browser-c14436c64`。相对该根：
+临时证据根：`<temp-dir>/adh-owned-file-browser`。相对该根：
 
 - 应用清单：`gateway-transport-status-20261123/app-inventory/`。面板快照 `after/daemon/public/index.html`；完整改动 `GATEWAY-STATUS.patch`；验证 `VERIFICATION.txt`；仅供独立副本的回滚 `ROLLBACK.sh`。补丁沿用历史文件名，不要直接往共享工作树再用一次。
 - USB 与 APP 会话区分：`gateway-transport-status-20261123/VERIFICATION.txt`。

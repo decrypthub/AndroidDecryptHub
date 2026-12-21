@@ -98,7 +98,7 @@
   Windows symlink-privilege assumption is explicitly reported as SKIP, not PASS.
 - The four requested scratch directories were removed from the repositories by preserving them in
   the external local evidence folder. Transaction roles, exact command stdout/stderr, hashes and
-  baseline/modified/rollback results: `X:/CodexArtifacts/adh-integration-20261211-230844/`.
+  baseline/modified/rollback results: `<local-artifacts>/adh-integration-20261211-230844/`.
   This is local verification only, not acceptance of test phone `aa165071` or a new Release.
 
 ## 2026-12-08 — 浏览器工作台移除（源码与 Host 验收）
@@ -276,7 +276,7 @@
 - `DumpPanel.run/restartAndRun` 与 `api.unpackRun` 现保留失败回执/真实原因，显示执行中与部分失败状态；控制不可用时提供需要确认、绑定原设备/连接/APP 的“重启此 APP 并脱壳”。取消确认不发请求，unknown 不自动重放，其他目标的通知不再提前结束当前请求。后端/Agent/控制围栏未修改。
 - 同输入 10 项回归：原版 1 过/9 失败→修改后 10 过；独立副本执行同一 `ROLLBACK.sh --unpack-feedback` 后再现 1/9，原始 SHA 一致，重新施加后 10/10。完整面板 238/238、生产构建通过；没有为小 UI 修改重跑全部 Host/设备测试或重刷手机。
 - Root 实际操作自有沙盒：显式重启后约 14.5 秒导出 4 个 DEX、0 失败；随后普通一键脱壳复用同一在线进程约 6.5 秒再次成功，不再重启。浏览器下载与回执 SHA/大小一致，ZIP CRC、清单及 4 个 DEX 的 SHA、文件大小、头签名与校验和均通过。
-- 当前面板留有可下载记录；证据与 ZIP 位于 `X:/Project/github/DecryptHub-all/ADH/_live/decoupling-closeout-20261128/unpack-feedback/`，延续原四角色交付与回滚。此为自有沙盒路径实测，不扩大为任意加固/方法体恢复或所有 ROM 保证。
+- 当前面板留有可下载记录；证据与 ZIP 位于 `<local-artifacts>/decoupling-closeout-20261128/unpack-feedback/`，延续原四角色交付与回滚。此为自有沙盒路径实测，不扩大为任意加固/方法体恢复或所有 ROM 保证。
 
 ## 2026-11-28 接手收尾：真实冷体验状态修复与漏集成补丁承接
 
@@ -413,7 +413,7 @@
 - Web 设置收敛四个顶部分类，真实功能/方法两级开关、固定目录、搜索、草稿及应用栏；父级关保留子项，停用观测与隐藏记录分清。普通 Host 的双机库存和请求目标冲突拒绝已接通，原 DeviceDialog 布局未改。
 - 实际界面发现第二 Java 重载安装崩溃；移除跨 JNI 的信号 longjmp，并为 ART 单独使用完整 Dobby 跳转，保护进程全局 near 选项。修正版在两台同 SDK35 手机验证，A 机双重载三轮启停、B 机持续独立采集；不宣称所有 ROM 或所有算法已验证。
 - 修正版双机非浏览器实测 9/9 严格现场不变；真实 Web 再验重载独立性、父闸/子项、跨功能搜索、完整签名详情、390px 无横向溢出。浏览器预览的 9 个功能检查通过，但原采集 session ID 重连，PID/starttime 和模块/范围/端点/原 reverse 未变，故该报告严格现场检查保留 FAIL。
-- 证据目录：X:/Project/github/DecryptHub-all/ADH/_live/overnight-20261127/hook-ui-transaction。Host/面板最终回归与四角色回滚数字以本轮 GATES/RESULT 为准。本阶段不是全部功能矩阵、Manager 设备域、真实注入、最终独立冷体验或最终项目收尾，这些继续执行。
+- 证据目录：<local-artifacts>/overnight-20261127/hook-ui-transaction。Host/面板最终回归与四角色回滚数字以本轮 GATES/RESULT 为准。本阶段不是全部功能矩阵、Manager 设备域、真实注入、最终独立冷体验或最终项目收尾，这些继续执行。
 
 ## 2026-11-27 通宵优化进行中：独立手机 Agent/ART/GOT 基础实测
 
@@ -421,7 +421,7 @@
 - **9/9 实测通过**：反射出实际 31 个 JCA 重载且 discovery 不安装；拒绝错误目录/陈旧 revision/活动态修改；只开 byte-array digest 重载，捕获输入及 SHA-256 输出逐字节匹配；拒绝手动抢占及通用 unhook；全局停止后仍执行正常算法但不再产生 Java 记录；六轮重新启用始终同一 ID、一个已补丁槽。五种自有算法探针的原功能结果也逐项为 true，但本次仅验证 digest 的完整采集内容，不能据此称其他算法采集已全验。
 - Native 单选 `access` 也经真实 GOT 安装/触发/停止验证：仅该方法 ownedSlots=1，收到指定路径与原返回值，安装后及恢复后 RELRO 权限相同，停止后槽指针逐字节值与原始一致，原方法仍返回 -1 且不再有该记录。
 - 完成后卸载本次新装测试包、删除自己的上传和 reverse；原服务在线会话、设备 scope/endpoint/module 哈希及原 reverse 前后完全一致。首次普通 `adb install` 超时的失败记录保留；改为显式 root 安装已核 SHA 的自有 APK 后通过，不把环境安装超时当成产品失败。
-- 证据：`X:/Project/github/DecryptHub-all/ADH/_live/overnight-20261127/java-art-physical/REPORT.json`。本次是单机 self-load 基础验证，**不是 Zygisk、双机同 Host、Web/Manager、94 工具全量或最终无上下文体验验收**；这些仍须继续完成。
+- 证据：`<local-artifacts>/overnight-20261127/java-art-physical/REPORT.json`。本次是单机 self-load 基础验证，**不是 Zygisk、双机同 Host、Web/Manager、94 工具全量或最终无上下文体验验收**；这些仍须继续完成。
 
 ## 2026-11-27 通宵优化进行中：Java 精确重载、稳定开关与统一停止
 
@@ -460,7 +460,7 @@
 - 用户要求先保存现有代码；已将原有五个未提交面板文件保存为恢复点 `260b57f` 并推送 main，另保留原始字节与 SHA-256。该恢复点不等于对旧功能的正确性认证。
 - 修复独立体验 C01：暂停现在冻结当前 APP 的输入快照而非已筛选结果，继续允许搜索、分类、大小和页大小重算；空快照也保持暂停。网络请求/响应快照同样冻结；显式删除从快照移除；同包切设备时清除旧快照和选择。新增计数按真实新增 ID，不因更改筛选或保留窗口替换而失真。
 - 修复 C02：列表、事件信息与内容区共用已验证的上报/已捕获长度模型；区分未记录、零字节、截断与矛盾长度。事件信息不再把已有输出写成未记录，内容区按实际捕获字节显示；输入/输出复制控件补精确可访问名称。
-- 新增 15 项实际 Vue setup/模板 SSR 回归，原始源码 **1 pass / 14 fail**，修改后 **15 pass / 0 fail**，在独立副本执行真实 ROLLBACK 后恢复 **1 pass / 14 fail**，原始三个源文件哈希完全一致；新增测试与旧 UI 回归共 **31/31**，Vite 构建通过。补丁已实际重建候选源码；证据与可执行回退在 `X:/Project/github/DecryptHub-all/ADH/_live/overnight-20261127/analysis-view-transaction/`。
+- 新增 15 项实际 Vue setup/模板 SSR 回归，原始源码 **1 pass / 14 fail**，修改后 **15 pass / 0 fail**，在独立副本执行真实 ROLLBACK 后恢复 **1 pass / 14 fail**，原始三个源文件哈希完全一致；新增测试与旧 UI 回归共 **31/31**，Vite 构建通过。补丁已实际重建候选源码；证据与可执行回退在 `<local-artifacts>/overnight-20261127/analysis-view-transaction/`。
 - 全任务仍在进行：真实两级 Hook 管理需要补 Agent catalog/policy/status、Java 停用语义与会话设备绑定；只读架构核对已用真实 Java 源码编译出 inactive callback 仍记账的反例。尚未完成候选版部署、双机全功能矩阵、最终无上下文体验或项目收尾，不能把本节当整体验收结论。
 
 ## 2026-11-27 应用窗口交互审计与修复
@@ -470,7 +470,7 @@
 - 「已注入」改为「注入范围」，开关只表示允许下次启动注入；「采集在线」仅取所选设备的在线 session，不把其他设备/仅获授权的应用当作运行中。
 - api() 保留非 2xx 响应中的 error，失败耗时只记一次；错误用 alert，成功用 status（NAlert 内置 role=alert，不能通过 role 属性覆盖）。
 - 设置的记录显示/显示页移除偏好存储规则复述及桌面空白页头，移动端分类选择器保留。
-- 验证：node --test panel/test/ui-regressions.test.mjs **16/16**；相同输入的 BASELINE / MODIFIED / ROLLBACK 为 **1/16 / 16/16 / 1/16**，回滚后四个原文件 SHA-256 与原始副本一致；独立 Vite 构建通过，隔离浏览器 **23/23**（包含六板块入口、拒绝/成功/等待、四档宽度、深色主题）。证据目录：X:/Project/artifacts/adh-ui-20261127-01/。
+- 验证：node --test panel/test/ui-regressions.test.mjs **16/16**；相同输入的 BASELINE / MODIFIED / ROLLBACK 为 **1/16 / 16/16 / 1/16**，回滚后四个原文件 SHA-256 与原始副本一致；独立 Vite 构建通过，隔离浏览器 **23/23**（包含六板块入口、拒绝/成功/等待、四档宽度、深色主题）。证据目录：<local-artifacts>/adh-ui-20261127-01/。
 - 部署边界：只更新源码并走 main 提交流程；未更改 daemon/public/index.html 等原有 5 个脏文件，未热更或重启 8088/18761 daemon，未改变真机注入范围或启停任何 App。构建均在隔离副本完成，需部署责任人加载新构建后再做真机验收。
 
 ## 2026-11-27 记录页筛选按钮收进右侧操作组，筛选项改成标准弹窗
@@ -3674,11 +3674,11 @@ Dump 页已保存列表分成左右两列：左边 DEX（含 cdex），右边 SO
 
 ## 2026-10-17 —— 勾选范围并打开应用后，网页仍显示未连接目标
 
-网页能用局域网打开，但注入进目标的进程一直只拨手机自己的 `127.0.0.1:8761`。没做 `adb reverse` 时它连不回电脑，网页上没有进程、没有日志，只写「未连接目标」。现在：Manager 从 `/health` 拿到电脑地址后，经 Device Daemon 记到 `/data/adb/adh/host.endpoint`（协议 v17，Daemon 自己不扫网）；Zygisk 在启动 agent 前把这个地址交进去。agent 仍先试回环，失败再拨记住的地址。`:core:test` 与 `:manager:testDebugUnitTest` 通过。`aa165071` 已刷入并重启：Manager 把电脑记成 `192.168.200.108:8761`，冷启动已勾选的应用后 Host 上出现在线会话（`entry=start`）。模块打包会在 agent 源码比 `.so` 新时重编，导出表包含 `adh_agent_set_endpoint`。
+网页能用局域网打开，但注入进目标的进程一直只拨手机自己的 `127.0.0.1:8761`。没做 `adb reverse` 时它连不回电脑，网页上没有进程、没有日志，只写「未连接目标」。现在：Manager 从 `/health` 拿到电脑地址后，经 Device Daemon 记到 `/data/adb/adh/host.endpoint`（协议 v17，Daemon 自己不扫网）；Zygisk 在启动 agent 前把这个地址交进去。agent 仍先试回环，失败再拨记住的地址。`:core:test` 与 `:manager:testDebugUnitTest` 通过。`aa165071` 已刷入并重启：Manager 把电脑记成 `192.168.1.100:8761`，冷启动已勾选的应用后 Host 上出现在线会话（`entry=start`）。模块打包会在 agent 源码比 `.so` 新时重编，导出表包含 `adh_agent_set_endpoint`。
 
 ## 2026-10-16 —— Manager 首页 Web UI 显示局域网地址
 
-手机和电脑在同一 Wi-Fi（`192.168.200.178` / `192.168.200.108`）时，浏览器能直接打开 `http://192.168.200.108:8088`。首页之前只探 `127.0.0.1:8088`；没做 `adb reverse` 就判未连接，卡片退回本机回环地址，手机浏览器打不开电脑。现在：同一网段的地址优先于 VMware / 虚拟网卡；回环探不到时，在手机所在的 Wi-Fi `/24` 上找 `service=adhd` 的 `/health`，找到就显示那条局域网地址。Daemon 上报的 LAN 列表也丢掉 APIPA 和 VMware / vEthernet（正在跑的进程要重启后才换列表）。`:manager:testDebugUnitTest` 与 `daemon/test/lan_address.test.ts` 通过。`aa165071` 装上 debug Manager 后首页为「Web UI 在线 / http://192.168.200.108:8088」。
+手机和电脑在同一 Wi-Fi（`192.168.1.101` / `192.168.1.100`）时，浏览器能直接打开 `http://192.168.1.100:8088`。首页之前只探 `127.0.0.1:8088`；没做 `adb reverse` 就判未连接，卡片退回本机回环地址，手机浏览器打不开电脑。现在：同一网段的地址优先于 VMware / 虚拟网卡；回环探不到时，在手机所在的 Wi-Fi `/24` 上找 `service=adhd` 的 `/health`，找到就显示那条局域网地址。Daemon 上报的 LAN 列表也丢掉 APIPA 和 VMware / vEthernet（正在跑的进程要重启后才换列表）。`:manager:testDebugUnitTest` 与 `daemon/test/lan_address.test.ts` 通过。`aa165071` 装上 debug Manager 后首页为「Web UI 在线 / http://192.168.1.100:8088」。
 
 ## 2026-10-16 —— v0.3.14：KernelSU / Magisk 模块更新
 
@@ -3947,8 +3947,8 @@ native 的 EVP 钩子看不到 `Cipher.getAlgorithm()`、密钥和 `doFinal` 的
   - **门禁**：`verify_v102_policy.sh:device` 已登记，115 → **116（36 host + 80 device）**，`CLAUDE.md`/`AGENTS.md`/
     `FEATURE_STATUS.md`/`HANDOVER.md` 的 live 计数同步。
   - **host 半段**：**35 PASS / 1 FAIL**。唯一 FAIL 是 `v19_settings`，且是**环境**不是产品：本机 daemon 起在
-    `ADH_DATA_DIR=C:/Users/diiho/adh-data`（这棵树在 SMB 上，SQLite 索引不能放那儿，见 `state.ts` 那段注释），而脚本读的是
-    `$ROOT/adhd-data/settings.json`；`ADH_DATA="C:/Users/diiho/adh-data" bash tools/verify_v19_settings.sh` → 全 PASS。
+    `ADH_DATA_DIR=<local-data-dir>/adh-data`（这棵树在 SMB 上，SQLite 索引不能放那儿，见 `state.ts` 那段注释），而脚本读的是
+    `$ROOT/adhd-data/settings.json`；`ADH_DATA="<local-data-dir>/adh-data" bash tools/verify_v19_settings.sh` → 全 PASS。
     另：`v10_webui`/`v10_export`/`v26_footprint` 三条只打 `✅ … PASS` 不打 `RESULT:` sentinel（既有约定，不是失败）。
 - **设备状态**：验收脚本自带的还原已把 `scope.json` 写回
   `{"version":2,"mode":"allowlist","packages":["com.chaoxing.mobile","com.uxin.kilaaudio"]}`（**无 policy 段**＝全开，
@@ -3970,7 +3970,7 @@ native 的 EVP 钩子看不到 `Cipher.getAlgorithm()`、密钥和 `doFinal` 的
 - **dex 索引库自愈**（`daemon/src/dex_index.ts`）：SMB 双写导致 `dex-index.sqlite` 出现过 `SQLITE_CORRUPT`，之后**每一次**
   `dex_index`/`dex_index_search` 都答"没有"，而 dex 明明躺在 `captures/` 里（陈旧答案比没有答案更糟）。现在建库/查询
   统一走 `withIndex()` 包壳：识别 corruption 错误 → 丢弃坏库 → 重建 schema → 重试一次，四个 `*Inner` 是真正的实现体。
-  配套决定：**这台机器的 daemon 数据目录指向本地盘 `C:/Users/diiho/adh-data`**（`ADH_DATA_DIR`），因为本仓工作树在
+  配套决定：**这台机器的 daemon 数据目录指向本地盘 `<local-data-dir>/adh-data`**（`ADH_DATA_DIR`），因为本仓工作树在
   SMB 上，索引库放那儿就是反复坏。
 - **对称加密的 key/IV 抓取**（`agent/src/capture/capture.c`）：`EVP_CipherInit_ex` 拿 key、`EVP_CipherUpdate` 拿数据，
   两个入口**必须成对挂**才能给一条本地 AES 记录配上它的密钥；`EVP_CIPHER_CTX_free` 负责让槽位回收。加了
@@ -4171,7 +4171,7 @@ v22 在门禁里第三次挂、单跑却过。查下去发现：**设备上跑�
 
 - **本机是 Linux，不是 Windows，且没有构建链**：无 `cmake`/`ninja`/`clang`/`gradle`/`sdkmanager`；
   `/usr/lib/android-sdk` 只有 `platform-tools`。`sandbox-app/local.properties` 与
-  `agent/build/CMakeCache.txt` 记的都是 **Windows 路径**（`C:\Users\diiho\…\ndk\28.2.13676358`）。
+  `agent/build/CMakeCache.txt` 记的都是 **Windows 路径**（`<USER_HOME>\...\ndk\28.2.13676358`）。
   → **`agent/build/`、`device/*/build/` 是 Windows 侧构建后经 SMB 落到共享树里的产物。**
   （只跑门禁不需要构建；要重建就得回 Windows 侧，或在本机装齐 NDK 28.2.13676358 + SDK + cmake 3.22.1。）
 - 工作树挂在 **SMB2**（`//Russell.lan/X`）：daemon 冷启动 **~33s**（从磁盘恢复 290 个工件 / 1304 MiB），
@@ -5396,7 +5396,7 @@ RESULT:SKIP module APK stale and not rebuildable
 - [x] **浏览器 / WebView 真机操控 + changed 语义修正（2026-09-17，真机 PASS）**：把「用浏览器搜 android automation 并读结果」当验收任务，第一次跑通全链路：打开 `com.heytap.browser` → 点搜索框 → `set_text "android automation"` → 点搜索 → 等待稳定 → `mode=text` **读到百度结果页的 WebView 文本**（GitHub android-automation、魔搭 MCP server、腾讯云「常用的7种Android手机自动化测试工具」等标题+摘要），截图核对一致。
 - [x] **配方多状态恢复：wait_any / onlyIf + WebView 实测（2026-09-17，真机 PASS）**：把「浏览器搜索并读结果」沉淀成参数化配方时撞到真问题 —— 应用会从**不同状态**恢复（浏览器停在首页或结果页、设置停在首页或搜索页），而 `phone_wait` 只能表达一种预期；另外配方无法表达「这个控件在就点」。补两个原语：
 - [x] **IME 动作键：给「应用不理自己的提交按钮」补一条路（2026-09-17，真机 PASS）**：追查「浏览器搜索按钮点了不提交」时确认：无障碍点击与 root 注入点击都会返回 `changed:true` 但页面不跳转（该浏览器只认键盘动作键/回车）。新增 `phone_act {action:"ime", key:"search|done|go|send|next|previous"}`：对当前聚焦的可编辑控件执行 `ACTION_IME_ENTER.id`，无焦点时回退到第一个可见可编辑控件；Android 11 以下或找不到输入框时 fail-loud（`ime_action_unsupported` / `no_focused_field`）。
-- [x] **桥接免 adb reverse：host 广播 LAN 地址 + 客户端端点轮换（2026-09-17，部分验证：端到端被跨网段阻塞）**：此前自动化桥只能靠 `adb reverse` 把 tcp:8763 转发到 host，拔掉数据线就彻底失联。现在：① host 在 `helloAck` 里带上自己所有 LAN 地址（实测返回 `["192.168.200.108","192.168.150.1","192.168.159.1"]`）；② 客户端维护端点列表 —— 配置地址（默认 loopback）优先，其后是 host 广播过的地址，去重并最多保留 4 个；③ **TCP 连通不等于对面是 host**（同网段别的设备也会 accept），因此连上后必须在 3s 内收到 `helloAck`，否则轮换到下一个端点；④ 成功用过的地址写进 SharedPreferences，服务重启后自动带上，所以**只要成功连过一次**，之后拔线也能自己直连；⑤ 桥默认仍只监听 loopback（`ADH_AUTOMATION_HOST` 可改），网络暴露面不变。
+- [x] **桥接免 adb reverse：host 广播 LAN 地址 + 客户端端点轮换（2026-09-17，部分验证：端到端被跨网段阻塞）**：此前自动化桥只能靠 `adb reverse` 把 tcp:8763 转发到 host，拔掉数据线就彻底失联。现在：① host 在 `helloAck` 里带上自己所有 LAN 地址（实测返回 `["192.168.1.100","192.168.56.1","192.168.57.1"]`）；② 客户端维护端点列表 —— 配置地址（默认 loopback）优先，其后是 host 广播过的地址，去重并最多保留 4 个；③ **TCP 连通不等于对面是 host**（同网段别的设备也会 accept），因此连上后必须在 3s 内收到 `helloAck`，否则轮换到下一个端点；④ 成功用过的地址写进 SharedPreferences，服务重启后自动带上，所以**只要成功连过一次**，之后拔线也能自己直连；⑤ 桥默认仍只监听 loopback（`ADH_AUTOMATION_HOST` 可改），网络暴露面不变。
 - [x] **Manager 首页显示真实桥接状态（2026-09-17，真机 PASS）**：重装 Manager 后截图发现首页卡片写着「手机自动化 已关闭」并隐藏桥接行，而系统里无障碍服务是启用的、bridge 也在线 —— 典型的「UI 说谎」。修三处：① `AutomationBridgeClient` 把 `connecting:/connected:/error:` 状态回传，服务写进 `AutomationStatus.bridgeState`；② 首页每 2 秒轮询该状态并在 `ON_RESUME` 重读开关（之前只在首次组合或手动刷新时读），所以从系统设置返回后立刻是真值；③ 重装/重启瞬间无障碍列表可能还没稳定，读取改为短暂重试（3 次 ×400ms），并且**只要桥接实际连着就显示桥接行**，过期开关不再能掩盖真相。展示文案区分传输：`已连接（USB/adb reverse）` / `已连接（局域网 <ip>）`。
 - [x] **v0.3.9 包内容刷新到今天的 manager/daemon（2026-09-17，真机一致）**：v0.3.9 最初打的包不含今天的 Manager 修复（桥接状态显示、防说谎、LAN 记忆），且模块目录里的 manager 也比当前构建旧。现在：① 设备模块目录的 `manager.apk`（`537339ae…f417ef`）与 `daemon.apk`（`81246690…f8ae0fb`）更新为当前构建；② 重新执行 `tools/build_bundle.sh`，包内 `manager.apk`/`daemon.apk` 与模块目录**逐一哈希一致**；③ 重新推送 `/sdcard/adh-bundle-v0.3.9.zip`，本机与设备 SHA-256 均为 `08b33e2c4a7948fd4b94e5b9e7c3e035eb84a8d15202a79fc6fc49c4cf519ddd`（旧 v0.3.8 已删）。
 - [x] **onlyIf 在真实任务里落地（2026-09-17，真机 PASS）**：设置从「搜索结果页」恢复时，直接点「搜索编辑框」会失败（首页才有那个控件）。实测用一条带守卫的任务绕过：`tap 搜索编辑框 {onlyIf: 搜索编辑框}` → `set_text 电池健康` → 等结果 → 点进电池健康。真机结果：守卫步返回 `skipped:true`，后续步骤继续，7 步全过，最终停在 `com.oplus.battery` 的电池健康页（智能充电保护/充电上限保护可见）。这条把「配方必须写死起始状态」的限制真正解除了一半 —— 起始状态不同也能一条任务走通。
@@ -5431,9 +5431,9 @@ RESULT:SKIP module APK stale and not rebuildable
       · 结论：跨应用连续操控本身稳定（含两次设置深链、一次 root open、状态切换），失败集中在浏览器首页的输入框可达性 —— 配方已记录该缺陷，后续需要「先点搜索栏再等可编辑节点」的步骤（或在首页用坐标点搜索栏）。
       · 预算视角：设置深链单次约 15s，主要开销在 `wait stable` 的稳定判定（每次 ~1.2s）与跨包页面加载；对交互式对话够用，对批量任务可考虑降低 `stableMs`。
       · 重启设备守护进程后复验：`ready=1`、bridge online、`phone_app open` / `phone_observe` / `phone_act global home` 全部正常。
-      · 免线（LAN）路径仍为环境阻塞：临时在 host 上监听 `0.0.0.0:9876`，手机 `nc 192.168.200.108 9876` 实测 BLOCKED —— 与防火墙无关（三个 profile 全关），确认是**跨网段不可路由**，不是代码问题。
+      · 免线（LAN）路径仍为环境阻塞：临时在 host 上监听 `0.0.0.0:9876`，手机 `nc 192.168.1.100 9876` 实测 BLOCKED —— 与防火墙无关（三个 profile 全关），确认是**跨网段不可路由**，不是代码问题。
       · 真机验收：连续三次「安装 → force-stop → 启动」后截图，卡片稳定显示「已开启」+「桥接：已连接（USB/adb reverse）」，与 `automation_status` 一致；期间 bridge 全程 online。
-      · 验证：`helloAck` 实测携带三个 LAN 地址；设备经 loopback 正常连接、`phone_app`/`phone_observe`/`phone_act` 均正常。**免线路径本身在当前环境无法端到端验证**：测试机在 `192.168.1.0/24`，host 在 `192.168.200.0/24`，手机 `nc 192.168.200.108 8763` 实测 CLOSED —— 记为「环境阻塞（跨网段）」，不记为通过。
+      · 验证：`helloAck` 实测携带三个 LAN 地址；设备经 loopback 正常连接、`phone_app`/`phone_observe`/`phone_act` 均正常。**免线路径本身在当前环境无法端到端验证**：测试机在 `192.168.1.0/24`，host 在 `192.168.1.0/24`，手机 `nc 192.168.1.100 8763` 实测 CLOSED —— 记为「环境阻塞（跨网段）」，不记为通过。
       · 真机验收：沙盒输入框 `ime/search` 成功返回 `{action:"ime",key:"search"}`；在桌面执行时明确报 `no_focused_field` 并附带当前屏幕。
       · 说明：`browser-search` 配方的提交环节仍未完全收口（该 ROM 浏览器偶发不提交，无论按钮点击、root 注入还是 IME 动作），配方不作为可靠技能；浏览器读结果的能力已用直接工具调用验证过。
       · `phone_wait_any` / `phone_task` 的 `wait_any` 步骤：多个条件任一命中即成功并回报 `condition` 下标；全部不命中时 fail-loud（`wait_any_timeout` + 最后失败原因）。实现时抓到一个真 bug：`waitPhone` 用 `{timedOut:true, matched:false}` 表达未命中而不是抛错，早先的循环会把「没命中」当成命中直接返回 —— 现在检查 `matched===true && timedOut!==true`。

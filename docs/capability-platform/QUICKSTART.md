@@ -54,8 +54,8 @@ TrustedLocalDeviceClient.connect().use { client ->
 Windows 必须显式用 Git Bash，PATH 上的 `bash` 可能是 WSL。下列命令不安装、不重启手机；设备夹具是生产 Kotlin 协议实现的隔离 JVM 测试，不等于真机验收。
 
 ```powershell
-$Repo = 'X:/Project/github/DecryptHub-all/ADH/AndroidDecryptHub'
-$env:ANDROID_HOME = 'C:/Users/diiho/AppData/Local/Android/Sdk'
+$Repo = (Get-Location).Path
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 & 'C:/Program Files/Git/bin/bash.exe' "$Repo/device/gradlew" -p "$Repo/device" :core:testDebugUnitTest :daemon:testDebugUnitTest :daemon:writeDeviceRpcFixtureClasspath --offline --console=plain
 if ($LASTEXITCODE -ne 0) { throw 'Kotlin verification failed' }
 $env:ADH_DEVICE_JVM_FIXTURE = "$Repo/device/daemon/build/device-rpc-fixture-classpath.json"
