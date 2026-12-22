@@ -34,6 +34,7 @@ set(AGENT_SOURCES
     src/runtime/actions.c
     src/runtime/fp_call.S
     src/runtime/art.c
+    src/runtime/art_classloaders.cpp
     src/runtime/inspection.c
     src/runtime/jni.c
     src/runtime/jni_hooks.c

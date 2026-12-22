@@ -19,6 +19,7 @@ export interface JavaTraceSample {
   /** Agent-side event time in ns; the drain timestamp is identical for a whole batch. */
   tsNs: number;
   tid: number;
+  this?: string;
   arg: string;
   ret: string;
   error: string;
@@ -31,6 +32,7 @@ export interface JavaTraceMethod {
   firstTs: number;
   lastTs: number;
   tids: number[];
+  lastThis?: string;
   lastArg: string;
   lastReturn: string;
   errorCount: number;
@@ -42,7 +44,7 @@ export interface JavaTraceDigest {
   empty: boolean;
   complete: boolean;
   methods: JavaTraceMethod[];
-  timeline: { ts: number; tid: number; target: string; arg: string; ret: string }[];
+  timeline: { ts: number; tid: number; target: string; this?: string; arg: string; ret: string }[];
   callers: { caller: string; count: number }[];
   observedFrom: number | null;
   observedTo: number | null;
@@ -91,12 +93,14 @@ export function digestJavaTrace(samples: JavaTraceSample[], opts: { maxTimeline?
       if (s.ts < m.firstTs) m.firstTs = s.ts;
       if (s.ts > m.lastTs) m.lastTs = s.ts;
       if (m.tids.length < maxTids && !m.tids.includes(s.tid)) m.tids.push(s.tid);
+      if (s.this) m.lastThis = s.this;
       m.lastArg = s.arg ?? m.lastArg;
       m.lastReturn = s.ret ?? m.lastReturn;
       if (s.error) { m.errorCount++; m.lastError = s.error; }
     } else {
       methodMap.set(key, {
         target: key, count: 1, firstTs: s.ts, lastTs: s.ts, tids: [s.tid],
+        ...(s.this ? { lastThis: s.this } : {}),
         lastArg: s.arg ?? '', lastReturn: s.ret ?? '', errorCount: s.error ? 1 : 0, lastError: s.error ?? '',
       });
     }
@@ -106,7 +110,7 @@ export function digestJavaTrace(samples: JavaTraceSample[], opts: { maxTimeline?
     if (observedTo === null || s.ts > observedTo) observedTo = s.ts;
   }
 
-  const timelineAll = list.map((s) => ({ ts: s.ts, tid: s.tid, target: s.target, arg: s.arg ?? '', ret: s.ret ?? '' }));
+  const timelineAll = list.map((s) => ({ ts: s.ts, tid: s.tid, target: s.target, ...(s.this ? { this: s.this } : {}), arg: s.arg ?? '', ret: s.ret ?? '' }));
   const timeline = timelineAll.slice(-maxTimeline);   // newest window first: that is what an analyst reads
   if (timelineAll.length > timeline.length) notes.push(`timeline shows the newest ${timeline.length} of ${timelineAll.length} events`);
   if (methodMap.size > maxMethods) notes.push(`methods: showing the top ${maxMethods} of ${methodMap.size} by hit count`);
@@ -219,6 +223,7 @@ export async function javaTraceDigest(session: string, opts: { hookIds: number[]
       ts: Number(cap.ts ?? 0),
       tsNs: Number(cap.tsNs ?? 0),
       tid: Number(cap.tid ?? 0),
+      ...(event.this ? { this: String(event.this) } : {}),
       arg: String(event.arg ?? ''),
       ret: String(event.ret ?? ''),
       error: String(event.error ?? ''),

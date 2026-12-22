@@ -112,6 +112,7 @@ test('#5 & #6: named sysModule degrades unimported not-found symbols to notAppli
   // 1. Named module with 2 active + 1 unimported (not-found) -> ok:true, notApplicable:['native.faccessat'], detect_summary sees armed:true
   const okRes=await c.change({...scope,expectedRevision:v0.revision,runtimeToken:v0.runtime.token,config:cfg,confirmRisk:true},true);
   assert.equal(okRes.ok,true);assert.equal(okRes.state,'applied');assert.deepEqual(okRes.notApplicable,['native.faccessat']);
+  assert.equal(typeof okRes.timingsMs?.total,'number');assert.equal(typeof okRes.timingsMs?.start,'number');assert.equal(typeof okRes.timingsMs?.readback,'number');
   assert.equal(hooksRecorded.at(-1)?.op,'capture_start');
   assert.equal(sysHooksArmed(hooksRecorded.at(-1)),true);
   const v1=await c.status(scope);assert.equal(v1.pending,false);assert.equal(v1.pendingReason,null);
@@ -120,5 +121,17 @@ test('#5 & #6: named sysModule degrades unimported not-found symbols to notAppli
   const badRes=await c.change({...scope,expectedRevision:v1.revision,runtimeToken:v1.runtime.token,config:cfg,confirmRisk:true},true);
   assert.equal(badRes.ok,false);assert.equal(badRes.state,'partial');assert.equal(badRes.code,'CAPTURE_PARTIAL_METHODS');
   const v2=await c.status(scope);assert.equal(v2.pending,true);assert.equal(v2.pendingReason,'partial-apply');
+  // 3. Stale revision and stale runtimeToken surface currentRevision / currentRuntimeToken for single-round retry
+  const {operationFailure}=await import(new URL('daemon/src/operations.ts',root).href);
+  let staleCfgErr:any=null;
+  try{await c.change({...scope,expectedRevision:999,runtimeToken:v2.runtime.token,config:cfg,confirmRisk:true},true);}catch(e){staleCfgErr=e;}
+  assert.equal(staleCfgErr?.code,'STALE_CAPTURE_CONFIG');
+  assert.equal(operationFailure(staleCfgErr).currentRevision,v2.revision);
+  let staleRtErr:any=null;
+  try{await c.change({...scope,expectedRevision:v2.revision,runtimeToken:'bad-token',config:cfg,confirmRisk:true},true);}catch(e){staleRtErr=e;}
+  assert.equal(staleRtErr?.code,'STALE_CAPTURE_RUNTIME');
+  const rtFailure=operationFailure(staleRtErr);
+  assert.equal(rtFailure.currentRevision,v2.revision);
+  assert.equal(rtFailure.currentRuntimeToken,v2.runtime.token);
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

@@ -27,11 +27,13 @@ static char reply[32768];
 static int send_line(int fd,const char *s) { snprintf(reply,sizeof(reply),"%s",s); return 0; }
 static void json_escape(const char *s,char*out,size_t cap) { snprintf(out,cap,"%s",s); }
 static void *adh_resolve_sym(const char*,const char*);
+static int adh_resolve_sym_all(const char*,const char*,void**,int);
 static int adh_got_replace(const char*,void*,void*);
 static int adh_got_replace_by_name(const char*,const char*,void*);
 static int adh_got_replace_by_name_ex(const char*,const char*,void*,void**,void**,char*,size_t);
 #if ADH_HAS_SLOTS
 static int adh_capture_got_replace(const char*,void*,void*);
+static int adh_capture_got_replace_excluding(const char*,const char*,void*,void*);
 static int adh_capture_got_replace_by_name(const char*,const char*,void*);
 static int adh_capture_got_replace_by_name_ex(const char*,const char*,void*,void**,void**,char*,size_t);
 static int adh_capture_got_restore(void*);
@@ -47,6 +49,7 @@ static char originals[ADH_CM_COUNT];
 static void *slots[2][ADH_CM_COUNT];
 static int index_of(const char *s) { for(int i=0;i<ADH_CM_COUNT;i++)if(!strcmp(s,symbols[i]))return i;return -1; }
 static void *adh_resolve_sym(const char *m,const char*s) { int i=index_of(s);return i<0?NULL:&originals[i]; }
+static int adh_resolve_sym_all(const char *m,const char *s,void **out,int cap) { void *p=adh_resolve_sym(m,s);if(!p||!out||cap<=0)return 0;out[0]=p;return 1; }
 static int belongs(const char *m,int bank,int i) {
  if(!m||!m[0])return i<2;
  const char *expected = i<2?(bank?"cryptoB":"cryptoA"):i<9?(bank?"fileB":"fileA"):(bank?"sysB":"sysA");
@@ -72,6 +75,9 @@ static int slot_swap(void **slot,void *expected,void *value) {
 static int adh_capture_got_replace(const char*m,void*orig,void*w) {
  int n=0;for(int b=0;b<2;b++)for(int i=0;i<ADH_CM_COUNT;i++)if(belongs(m,b,i)&&slots[b][i]==orig)
  if(adh_capture_slot_publish(&ledger,&slots[b][i],orig,w,0,slot_read,slot_swap)==1)n++;return n;
+}
+static int adh_capture_got_replace_excluding(const char*m,const char*ex,void*orig,void*w) {
+ (void)ex;return adh_capture_got_replace(m,orig,w);
 }
 static int adh_capture_got_replace_by_name_ex(const char*m,const char*s,void*w,void**slot,void**old,char*p,size_t cap) {
  int i=index_of(s),n=0;if(i<0)return 0;

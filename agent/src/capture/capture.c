@@ -1262,6 +1262,21 @@ static int tls_module_is_provider(const char *module, void *sym_addr) {
     return 0;
 }
 
+static int capture_tls_from_provider(const char *provider_mod, const char *symbol, void *wrapper, SSL_rw_t *orig_slot) {
+    void *cands[8];
+    int n = adh_resolve_sym_all(provider_mod, symbol, cands, 8);
+    if (n <= 0) {
+        void *fallback = adh_resolve_sym("libssl.so", symbol);
+        if (fallback) { cands[0] = fallback; n = 1; }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!capture_tls_original(orig_slot, cands[i])) continue;
+        int r = adh_capture_got_replace_excluding("", provider_mod, cands[i], wrapper);
+        if (r > 0) return r;
+    }
+    return 0;
+}
+
 void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, const char *fileModule, const char *sysModule) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
     if(!adh_controller_install_permitted(adh_controller_current_epoch())) {
@@ -1308,13 +1323,11 @@ void adh_cmd_capture_start(int fd, const char *id, const char *cryptoModule, con
         int is_provider = tls_module_is_provider(g_crypto_mod, mod_ow) ||
                           tls_module_is_provider(g_crypto_mod, mod_orr);
         if (is_provider) {
-            void *use_ow = mod_ow ? mod_ow : ow;
-            void *use_orr = mod_orr ? mod_orr : orr;
             tls_from_provider = 1;
-            rw = (capture_method_wanted(ADH_CM_SSL_WRITE) && capture_tls_original(&g_orig_ssl_write, use_ow))
-                ? adh_capture_got_replace("", use_ow, (void *)my_SSL_write) : -1;
-            rr = (capture_method_wanted(ADH_CM_SSL_READ) && capture_tls_original(&g_orig_ssl_read, use_orr))
-                ? adh_capture_got_replace("", use_orr, (void *)my_SSL_read) : -1;
+            rw = capture_method_wanted(ADH_CM_SSL_WRITE)
+                ? capture_tls_from_provider(g_crypto_mod, "SSL_write", (void *)my_SSL_write, &g_orig_ssl_write) : -1;
+            rr = capture_method_wanted(ADH_CM_SSL_READ)
+                ? capture_tls_from_provider(g_crypto_mod, "SSL_read", (void *)my_SSL_read, &g_orig_ssl_read) : -1;
         } else {
             rw = capture_method_wanted(ADH_CM_SSL_WRITE) ? capture_tls_named(g_crypto_mod,"SSL_write",(void *)my_SSL_write,&g_orig_ssl_write) : -1;
             rr = capture_method_wanted(ADH_CM_SSL_READ) ? capture_tls_named(g_crypto_mod,"SSL_read",(void *)my_SSL_read,&g_orig_ssl_read) : -1;

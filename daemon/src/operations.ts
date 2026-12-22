@@ -51,6 +51,9 @@ function crossHeld(data:Ledger,resource:string){return resource!=='host'&&Object
 export function operationFailure(error: unknown) {
   const extra: Record<string, unknown> = {};
   if (Number.isSafeInteger((error as any)?.currentRevision)) extra.currentRevision = (error as any).currentRevision;
+  if (typeof (error as any)?.currentRuntimeToken === 'string' && (error as any).currentRuntimeToken) {
+    extra.currentRuntimeToken = (error as any).currentRuntimeToken;
+  }
   return { ok: false, code: (error as any)?.code || 'OPERATION_FAILED', error: (error as Error)?.message || String(error), ...extra };
 }
 

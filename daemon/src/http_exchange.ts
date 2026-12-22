@@ -152,26 +152,33 @@ function parseHeaderBlock(buf: Buffer, at: number):
   return { startLine: lines[0], headerText: lines.slice(1).join('\n'), headers, next: end + 4 };
 }
 
-function readChunked(buf: Buffer, at: number): { body: Buffer; end: number } | 'need' | 'bad' {
+function readChunked(buf: Buffer, at: number): { body: Buffer; end: number; complete: boolean; note?: string } {
   const parts: Buffer[] = [];
   let i = at;
   for (;;) {
     const lineEnd = buf.indexOf('\r\n', i);
-    if (lineEnd < 0) return 'need';
+    if (lineEnd < 0) return { body: Buffer.concat(parts), end: buf.length, complete: false, note: '正文还不完整' };
     const sizeHex = buf.subarray(i, lineEnd).toString('latin1').split(';')[0].trim();
-    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) return 'bad';
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      return { body: Buffer.concat(parts), end: buf.length, complete: false, note: '正文分块格式不对' };
+    }
     const size = Number.parseInt(sizeHex, 16);
     const dataAt = lineEnd + 2;
     if (size === 0) {
-      if (buf.length < dataAt + 2) return 'need';
-      if (buf[dataAt] === 0x0d && buf[dataAt + 1] === 0x0a) return { body: Buffer.concat(parts), end: dataAt + 2 };
+      if (buf.length < dataAt + 2) return { body: Buffer.concat(parts), end: buf.length, complete: true };
+      if (buf[dataAt] === 0x0d && buf[dataAt + 1] === 0x0a) return { body: Buffer.concat(parts), end: dataAt + 2, complete: true };
       const trailer = buf.indexOf('\r\n\r\n', dataAt);
-      if (trailer < 0) return 'need';
-      return { body: Buffer.concat(parts), end: trailer + 4 };
+      if (trailer < 0) return { body: Buffer.concat(parts), end: buf.length, complete: true };
+      return { body: Buffer.concat(parts), end: trailer + 4, complete: true };
     }
     const dataEnd = dataAt + size;
-    if (buf.length < dataEnd + 2) return 'need';
-    if (buf[dataEnd] !== 0x0d || buf[dataEnd + 1] !== 0x0a) return 'bad';
+    if (buf.length < dataEnd + 2) {
+      if (buf.length > dataAt) parts.push(buf.subarray(dataAt, Math.min(buf.length, dataEnd)));
+      return { body: Buffer.concat(parts), end: buf.length, complete: false, note: '正文还不完整' };
+    }
+    if (buf[dataEnd] !== 0x0d || buf[dataEnd + 1] !== 0x0a) {
+      return { body: Buffer.concat(parts), end: buf.length, complete: false, note: '正文分块格式不对' };
+    }
     parts.push(buf.subarray(dataAt, dataEnd));
     i = dataEnd + 2;
   }
@@ -185,9 +192,7 @@ function takeBody(buf: Buffer, at: number, headers: Map<string, string>, kind: '
   if (kind === 'response' && method === 'HEAD') return { body: Buffer.alloc(0), end: at, complete: true };
   const te = headerValue(headers, 'transfer-encoding').toLowerCase();
   if (te.split(',').some((part) => part.trim() === 'chunked')) {
-    const chunked = readChunked(buf, at);
-    if (chunked === 'need' || chunked === 'bad') return chunked;
-    return { body: chunked.body, end: chunked.end, complete: true };
+    return readChunked(buf, at);
   }
   const cl = headerValue(headers, 'content-length').split(',')[0].trim();
   if (cl) {
@@ -241,9 +246,8 @@ function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string |
 
 function decodeBody(body: Buffer, encoding: string, complete = true): { body: Buffer; decoded: boolean; note?: string } {
   const steps = encoding.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && s !== 'identity');
-  if (!steps.length) return { body, decoded: false };
+  if (!steps.length || !body.length) return { body, decoded: false };
   if (!complete) {
-    if (!body.length) return { body, decoded: false, note: '正文还不完整，先不解压' };
     // Best-effort streaming prefix decompression for truncated gzip/deflate/br responses so
     // an SSL_read capture cap does not turn an entire compressed JSON response into empty bodyText.
     let cur = body;
@@ -288,14 +292,41 @@ function decodeBody(body: Buffer, encoding: string, complete = true): { body: Bu
   return { body: cur, decoded: steps.length > 0 };
 }
 
-function asText(body: Buffer): { text: string; binary: boolean; textTruncated: boolean } {
+function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
+  // Trim 1..3 trailing bytes only when they form an incomplete multi-byte UTF-8 sequence
+  // (common when streaming gzip decompression or TEXT_CAP slices inside a CJK character).
+  const len = buf.length;
+  for (let back = 1; back <= 3 && back <= len; back++) {
+    const b = buf[len - back];
+    if ((b & 0xc0) === 0x80) continue; // continuation byte
+    let need = 0;
+    if ((b & 0xe0) === 0xc0) need = 2;
+    else if ((b & 0xf0) === 0xe0) need = 3;
+    else if ((b & 0xf8) === 0xf0) need = 4;
+    if (need > back) return buf.subarray(0, len - back);
+    break;
+  }
+  return buf;
+}
+
+function asText(body: Buffer, allowTrailingPartialUtf8 = false): { text: string; binary: boolean; textTruncated: boolean } {
+  const truncatedByCap = body.length > TEXT_CAP;
   const cut = body.subarray(0, TEXT_CAP);
-  if (cut.includes(0)) return { text: '', binary: true, textTruncated: body.length > TEXT_CAP };
+  if (cut.includes(0)) return { text: '', binary: true, textTruncated: truncatedByCap };
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(cut);
-    return { text, binary: false, textTruncated: body.length > TEXT_CAP };
+    return { text, binary: false, textTruncated: truncatedByCap };
   } catch {
-    return { text: '', binary: true, textTruncated: body.length > TEXT_CAP };
+    if (allowTrailingPartialUtf8 || truncatedByCap) {
+      const trimmed = trimTrailingIncompleteUtf8(cut);
+      if (trimmed.length > 0 && trimmed.length < cut.length) {
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(trimmed);
+          return { text, binary: false, textTruncated: true };
+        } catch { /* fall through to binary */ }
+      }
+    }
+    return { text: '', binary: true, textTruncated: truncatedByCap };
   }
 }
 
@@ -304,7 +335,7 @@ function toPart(msg: RawMsg): HttpPart {
   const decoded = encoding
     ? decodeBody(msg.body, encoding, msg.complete)
     : { body: msg.body, decoded: false };
-  const text = asText(decoded.body);
+  const text = asText(decoded.body, !msg.complete);
   const hexCap = 4096;
   const bodyHex = text.binary && decoded.body.length ? decoded.body.subarray(0, hexCap).toString('hex') : '';
   const notes = [

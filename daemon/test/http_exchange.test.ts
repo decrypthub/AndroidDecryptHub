@@ -368,3 +368,63 @@ test('#7: unmatched SSL_read response is explicitly labeled instead of posing as
   assert.equal(out.exchanges[0].status, '200');
   assert.match(out.exchanges[0].note ?? '', /未捕获到配对请求/);
 });
+
+test('truncated chunked + gzip CJK response strips chunk framing and trims partial UTF-8 tail', () => {
+  seq = 1;
+  const fullJson = JSON.stringify({ code: 2000, msg: '茅台社区动态列表', items: Array.from({ length: 40 }, (_, i) => `社区内容第${i}条测试数据`) });
+  const gz = zlib.gzipSync(Buffer.from(fullJson, 'utf8'));
+  const chunk1 = gz.subarray(0, 60);
+  const chunk2 = gz.subarray(60);
+  // Build valid chunked framing, then truncate mid-way inside chunk2 so both framing and UTF-8 tail are cut.
+  const chunked = Buffer.concat([
+    Buffer.from(`${chunk1.length.toString(16)}\r\n`),
+    chunk1,
+    Buffer.from('\r\n'),
+    Buffer.from(`${chunk2.length.toString(16)}\r\n`),
+    chunk2.subarray(0, Math.max(20, Math.floor(chunk2.length * 0.5))),
+  ]);
+  const resp = Buffer.concat([
+    Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n'),
+    chunked,
+  ]);
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'POST /xhr/front/user/community/index HTTP/1.1\r\nHost: app.example.com\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', resp, { inl: resp.length + 512, tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  const res = out.exchanges[0].response!;
+  assert.equal(out.exchanges[0].status, '200');
+  assert.equal(res.complete, false);
+  assert.equal(res.decoded, true);
+  assert.equal(res.binary, false);
+  assert.match(res.bodyText, /茅台社区动态列表/);
+});
+
+test('empty 0-byte chunked gzip response does not emit bogus gzip decode failure', () => {
+  seq = 1;
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'GET /popup HTTP/1.1\r\nHost: app.example.com\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n0\r\n\r\n', { tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  const res = out.exchanges[0].response!;
+  assert.equal(res.complete, true);
+  assert.equal(res.bodyBytes, 0);
+  assert.equal(res.binary, false);
+  assert.equal(res.note, undefined);
+});
+
+test('bad chunked tail after a valid chunk preserves response status, headers, and earlier chunk bytes', () => {
+  seq = 1;
+  const resp = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Req: abc\r\n\r\n5\r\nhello\r\nZZZZ\r\n';
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'POST /floating HTTP/1.1\r\nHost: app.example.com\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', resp, { tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  assert.equal(out.exchanges[0].status, '200');
+  const res = out.exchanges[0].response!;
+  assert.equal(res.complete, false);
+  assert.equal(res.bodyText, 'hello');
+  assert.match(res.note ?? '', /分块格式不对/);
+});

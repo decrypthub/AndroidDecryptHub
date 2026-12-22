@@ -315,7 +315,15 @@ static unsigned long long mapped_image_base(unsigned long long address) {
 // module's other data segments would corrupt that module's own call path and deadlock
 // the trampoline. Returns total slots replaced. Generalizes over multiple callers; for
 // a filter that matches a single module it reduces to hooking that one slot.
-static int got_replace_impl(const char *module_substr, void *orig, void *wrapper, int capture_owned) {
+static int got_path_matches_module(const char *path, const char *wanted) {
+    if (!path || !wanted || !wanted[0]) return 0;
+    if (strchr(wanted, '/')) return strcmp(path, wanted) == 0;
+    const char *bn = strrchr(path, '/');
+    bn = bn ? bn + 1 : path;
+    return strcmp(bn, wanted) == 0;
+}
+
+static int got_replace_impl(const char *module_substr, const char *exclude_module, void *orig, void *wrapper, int capture_owned) {
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) return -1;
     char line[512];
@@ -338,6 +346,7 @@ static int got_replace_impl(const char *module_substr, void *orig, void *wrapper
         // linker image. Never fall back to scanning arbitrary file or anonymous data.
         if (pp[0] != '/') continue;
         if (!strstr(pp, module_substr)) continue;
+        if (exclude_module && exclude_module[0] && got_path_matches_module(pp, exclude_module)) continue;
         unsigned long long start = strtoull(sa, NULL, 16), end = strtoull(ea, NULL, 16);
         if (end <= start) continue;
         unsigned long long mb = mapped_image_base(start);
@@ -398,8 +407,9 @@ static int got_replace_impl(const char *module_substr, void *orig, void *wrapper
     return replaced;
 }
 
-int adh_got_replace(const char *module, void *orig, void *wrapper) { return got_replace_impl(module, orig, wrapper, 0); }
-int adh_capture_got_replace(const char *module, void *orig, void *wrapper) { return got_replace_impl(module, orig, wrapper, 1); }
+int adh_got_replace(const char *module, void *orig, void *wrapper) { return got_replace_impl(module, NULL, orig, wrapper, 0); }
+int adh_capture_got_replace(const char *module, void *orig, void *wrapper) { return got_replace_impl(module, NULL, orig, wrapper, 1); }
+int adh_capture_got_replace_excluding(const char *module, const char *exclude_module, void *orig, void *wrapper) { return got_replace_impl(module, exclude_module, orig, wrapper, 1); }
 
 // got_replace matches a reloc slot by its CURRENTLY-BOUND VALUE (slot == orig). That only
 // works once the dynamic linker has lazily bound the slot, i.e. after the app has already
@@ -1089,6 +1099,42 @@ static void *resolve_sym_ex(const char *mod_substr, const char *symbol, int pref
 // mangled spelling varies across ROM/ABI versions.
 void *adh_resolve_sym(const char *mod, const char *sym) { return resolve_sym_ex(mod, sym, 0); }
 void *adh_resolve_sym_prefix(const char *mod, const char *pre) { return resolve_sym_ex(mod, pre, 1); }
+
+int adh_resolve_sym_all(const char *mod_substr, const char *symbol, void **out, int cap) {
+    if (!mod_substr || !mod_substr[0] || !symbol || !symbol[0] || !out || cap <= 0) return 0;
+    unsigned long long cands[16];
+    int ncand = 0;
+    struct phdr_cand_query pq = { mod_substr, cands, &ncand, (int)(sizeof(cands) / sizeof(cands[0])) };
+    dl_iterate_phdr(phdr_cand_cb, &pq);
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (m) {
+        char line[512];
+        while (fgets(line, sizeof(line), m)) {
+            char sa[32], ea[32], perms[8], off[32], dev[16], path[400] = "";
+            unsigned long long inode = 0;
+            if (sscanf(line, "%31[0-9a-f]-%31[0-9a-f] %7s %31s %15s %llu %399[^\n]",
+                       sa, ea, perms, off, dev, &inode, path) < 6) continue;
+            char *pp = path; while (*pp == ' ') pp++;
+            const char *bn = strrchr(pp, '/'); bn = bn ? bn + 1 : pp;
+            if (strcmp(bn, mod_substr) != 0) continue;
+            if (strcmp(off, "0") && strcmp(off, "00000000")) continue;
+            unsigned long long s = strtoull(sa, NULL, 16);
+            int dup = 0;
+            for (int i = 0; i < ncand; i++) if (cands[i] == s) { dup = 1; break; }
+            if (!dup && ncand < (int)(sizeof(cands) / sizeof(cands[0]))) cands[ncand++] = s;
+        }
+        fclose(m);
+    }
+    int found = 0;
+    for (int i = 0; i < ncand && found < cap; i++) {
+        void *f = resolve_in_image(cands[i], symbol, 0);
+        if (!f || !adh_addr_is_executable(f)) continue;
+        int dup = 0;
+        for (int j = 0; j < found; j++) if (out[j] == f) { dup = 1; break; }
+        if (!dup) out[found++] = f;
+    }
+    return found;
+}
 
 int adh_addr_is_executable(void *addr) {
     if (!addr) return 0;

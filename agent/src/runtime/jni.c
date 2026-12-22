@@ -324,137 +324,169 @@ static int collect_secondary_loaders(JNIEnv *env, jobject primary, jobject *out_
     int all_count = 0;
     if (primary) add_unique_local_loader(env, all, &all_count, ADH_MAX_CACHED_LOADERS, primary);
 
-    // 1. WebView provider ClassLoader (catches CookieManagerAdapter / Chromium classes).
-    jclass wvf_cls = (*env)->FindClass(env, "android/webkit/WebViewFactory");
-    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); wvf_cls = NULL; }
-    if (wvf_cls) {
-        jmethodID get_prov_cl = (*env)->GetStaticMethodID(env, wvf_cls, "getProviderClassLoader", "()Ljava/lang/ClassLoader;");
-        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); get_prov_cl = NULL; }
-        if (get_prov_cl) {
-            jobject wv_cl = (*env)->CallStaticObjectMethod(env, wvf_cls, get_prov_cl);
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); wv_cl = NULL; }
-            if (wv_cl) {
-                add_loader_chain(env, all, &all_count, ADH_MAX_CACHED_LOADERS, wv_cl, get_parent);
-                (*env)->DeleteLocalRef(env, wv_cl);
-            }
-        }
-        (*env)->DeleteLocalRef(env, wvf_cls);
-    }
-
-    // 2. ActivityThread.mPackages / mResourcePackages LoadedApk ClassLoaders.
-    jclass at_cls = (*env)->FindClass(env, "android/app/ActivityThread");
-    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); at_cls = NULL; }
-    if (at_cls) {
-        jmethodID cur_at = (*env)->GetStaticMethodID(env, at_cls, "currentActivityThread", "()Landroid/app/ActivityThread;");
-        jobject at_obj = cur_at ? (*env)->CallStaticObjectMethod(env, at_cls, cur_at) : NULL;
-        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); at_obj = NULL; }
-        if (at_obj) {
-            jfieldID f_pkgs = (*env)->GetFieldID(env, at_cls, "mPackages", "Landroid/util/ArrayMap;");
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); f_pkgs = NULL; }
-            if (f_pkgs) {
-                jobject pkgs = (*env)->GetObjectField(env, at_obj, f_pkgs);
-                if (pkgs) {
-                    collect_map_loaded_apk_loaders(env, pkgs, all, &all_count, ADH_MAX_CACHED_LOADERS, get_parent);
-                    (*env)->DeleteLocalRef(env, pkgs);
-                }
-            }
-            jfieldID f_rpkgs = (*env)->GetFieldID(env, at_cls, "mResourcePackages", "Landroid/util/ArrayMap;");
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); f_rpkgs = NULL; }
-            if (f_rpkgs) {
-                jobject rpkgs = (*env)->GetObjectField(env, at_obj, f_rpkgs);
-                if (rpkgs) {
-                    collect_map_loaded_apk_loaders(env, rpkgs, all, &all_count, ADH_MAX_CACHED_LOADERS, get_parent);
-                    (*env)->DeleteLocalRef(env, rpkgs);
-                }
-            }
-            (*env)->DeleteLocalRef(env, at_obj);
-        }
-        (*env)->DeleteLocalRef(env, at_cls);
-    }
-
-    // 3. All live Thread contextClassLoaders.
-    jclass thread_cls = (*env)->FindClass(env, "java/lang/Thread");
-    jclass map_cls = (*env)->FindClass(env, "java/util/Map");
-    jclass set_cls = (*env)->FindClass(env, "java/util/Set");
-    jclass it_cls = (*env)->FindClass(env, "java/util/Iterator");
-    if (thread_cls && map_cls && set_cls && it_cls) {
-        jmethodID get_all = (*env)->GetStaticMethodID(env, thread_cls, "getAllStackTraces", "()Ljava/util/Map;");
-        jmethodID key_set = (*env)->GetMethodID(env, map_cls, "keySet", "()Ljava/util/Set;");
-        jmethodID iter_m = (*env)->GetMethodID(env, set_cls, "iterator", "()Ljava/util/Iterator;");
-        jmethodID has_next = (*env)->GetMethodID(env, it_cls, "hasNext", "()Z");
-        jmethodID next_m = (*env)->GetMethodID(env, it_cls, "next", "()Ljava/lang/Object;");
-        jmethodID get_ccl = (*env)->GetMethodID(env, thread_cls, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
-        if (!adh_jni_exception_check(env) && get_all && key_set && iter_m && has_next && next_m && get_ccl) {
-            jobject map = (*env)->CallStaticObjectMethod(env, thread_cls, get_all);
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); map = NULL; }
-            jobject set = map ? (*env)->CallObjectMethod(env, map, key_set) : NULL;
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); set = NULL; }
-            jobject it = set ? (*env)->CallObjectMethod(env, set, iter_m) : NULL;
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); it = NULL; }
-            while (it && all_count < ADH_MAX_CACHED_LOADERS && (*env)->CallBooleanMethod(env, it, has_next)) {
-                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
-                jobject th = (*env)->CallObjectMethod(env, it, next_m);
-                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
-                if (!th) continue;
-                jobject ccl = (*env)->CallObjectMethod(env, th, get_ccl);
-                (*env)->DeleteLocalRef(env, th);
-                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); ccl = NULL; }
-                if (ccl) {
-                    add_loader_chain(env, all, &all_count, ADH_MAX_CACHED_LOADERS, ccl, get_parent);
-                    (*env)->DeleteLocalRef(env, ccl);
-                }
-            }
-            if (it) (*env)->DeleteLocalRef(env, it);
-            if (set) (*env)->DeleteLocalRef(env, set);
-            if (map) (*env)->DeleteLocalRef(env, map);
-        } else {
-            adh_jni_exception_clear(env);
-        }
-    }
-    if (thread_cls) (*env)->DeleteLocalRef(env, thread_cls);
-    if (map_cls) (*env)->DeleteLocalRef(env, map_cls);
-    if (set_cls) (*env)->DeleteLocalRef(env, set_cls);
-    if (it_cls) (*env)->DeleteLocalRef(env, it_cls);
-
-    // 4. Live BaseDexClassLoader / ClassLoader instances on the ART heap via VMDebug.
-    //    Catches dynamic DexClassLoader / InMemoryDexClassLoader (plugins, risk SDK dexes)
-    //    never attached to Thread.contextClassLoader or ActivityThread.mPackages.
+    // 1. Fast path: enumerate all live ClassLoader instances registered in ART's ClassLinker.
+    //    Covers dynamic DexClassLoader / InMemoryDexClassLoader, plugins, WebView, ActivityThread,
+    //    and thread context loaders without the stop-the-world stack-trace cost of Thread.getAllStackTraces().
+    int art_found = 0;
     if (all_count < ADH_MAX_CACHED_LOADERS) {
-        jclass vmd_cls = (*env)->FindClass(env, "dalvik/system/VMDebug");
-        jclass bdc_cls = (*env)->FindClass(env, "dalvik/system/BaseDexClassLoader");
-        jclass cls_cls = (*env)->FindClass(env, "java/lang/Class");
-        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
-        if (vmd_cls && (bdc_cls || cl_cls) && cls_cls) {
-            jmethodID get_inst = (*env)->GetStaticMethodID(
-                env, vmd_cls, "getInstancesOfClasses", "([Ljava/lang/Class;Z)[[Ljava/lang/Object;");
-            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); get_inst = NULL; }
-            if (get_inst) {
-                jobjectArray query = (*env)->NewObjectArray(env, 1, cls_cls, bdc_cls ? bdc_cls : cl_cls);
-                jobjectArray outer = query ? (jobjectArray)(*env)->CallStaticObjectMethod(env, vmd_cls, get_inst, query, JNI_TRUE) : NULL;
-                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); outer = NULL; }
-                if (outer && (*env)->GetArrayLength(env, outer) > 0) {
-                    jobjectArray inner = (jobjectArray)(*env)->GetObjectArrayElement(env, outer, 0);
-                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); inner = NULL; }
-                    if (inner) {
-                        jsize n = (*env)->GetArrayLength(env, inner);
-                        for (jsize i = 0; i < n && all_count < ADH_MAX_CACHED_LOADERS; i++) {
-                            jobject item = (*env)->GetObjectArrayElement(env, inner, i);
-                            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
-                            if (item) {
-                                add_unique_local_loader(env, all, &all_count, ADH_MAX_CACHED_LOADERS, item);
-                                (*env)->DeleteLocalRef(env, item);
-                            }
-                        }
-                        (*env)->DeleteLocalRef(env, inner);
+        jobject art_loaders[ADH_MAX_CACHED_LOADERS];
+        int art_n = adh_art_visit_class_loaders(env, art_loaders, ADH_MAX_CACHED_LOADERS - all_count);
+        for (int i = 0; i < art_n; i++) {
+            if (!art_loaders[i]) continue;
+            if (all_count < ADH_MAX_CACHED_LOADERS && (!cl_cls || (*env)->IsInstanceOf(env, art_loaders[i], cl_cls))) {
+                add_unique_local_loader(env, all, &all_count, ADH_MAX_CACHED_LOADERS, art_loaders[i]);
+                art_found++;
+            }
+            if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+            (*env)->DeleteLocalRef(env, art_loaders[i]);
+        }
+    }
+
+    // 2. WebView provider ClassLoader (also triggers/reads provider loader if initialized lazily).
+    if (all_count < ADH_MAX_CACHED_LOADERS) {
+        jclass wvf_cls = (*env)->FindClass(env, "android/webkit/WebViewFactory");
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); wvf_cls = NULL; }
+        if (wvf_cls) {
+            jmethodID get_prov_cl = (*env)->GetStaticMethodID(env, wvf_cls, "getProviderClassLoader", "()Ljava/lang/ClassLoader;");
+            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); get_prov_cl = NULL; }
+            if (get_prov_cl) {
+                jobject wv_cl = (*env)->CallStaticObjectMethod(env, wvf_cls, get_prov_cl);
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); wv_cl = NULL; }
+                if (wv_cl) {
+                    add_loader_chain(env, all, &all_count, ADH_MAX_CACHED_LOADERS, wv_cl, get_parent);
+                    (*env)->DeleteLocalRef(env, wv_cl);
+                }
+            }
+            (*env)->DeleteLocalRef(env, wvf_cls);
+        }
+    }
+
+    // 3. Java-side fallbacks only when ART ClassLinker walk is unavailable (older/custom ART).
+    if (art_found == 0 && all_count < ADH_MAX_CACHED_LOADERS) {
+        // 3a. ActivityThread.mPackages / mResourcePackages LoadedApk ClassLoaders.
+        jclass at_cls = (*env)->FindClass(env, "android/app/ActivityThread");
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); at_cls = NULL; }
+        if (at_cls) {
+            jmethodID cur_at = (*env)->GetStaticMethodID(env, at_cls, "currentActivityThread", "()Landroid/app/ActivityThread;");
+            jobject at_obj = cur_at ? (*env)->CallStaticObjectMethod(env, at_cls, cur_at) : NULL;
+            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); at_obj = NULL; }
+            if (at_obj) {
+                jfieldID f_pkgs = (*env)->GetFieldID(env, at_cls, "mPackages", "Landroid/util/ArrayMap;");
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); f_pkgs = NULL; }
+                if (f_pkgs) {
+                    jobject pkgs = (*env)->GetObjectField(env, at_obj, f_pkgs);
+                    if (pkgs) {
+                        collect_map_loaded_apk_loaders(env, pkgs, all, &all_count, ADH_MAX_CACHED_LOADERS, get_parent);
+                        (*env)->DeleteLocalRef(env, pkgs);
                     }
                 }
-                if (outer) (*env)->DeleteLocalRef(env, outer);
-                if (query) (*env)->DeleteLocalRef(env, query);
+                jfieldID f_rpkgs = (*env)->GetFieldID(env, at_cls, "mResourcePackages", "Landroid/util/ArrayMap;");
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); f_rpkgs = NULL; }
+                if (f_rpkgs) {
+                    jobject rpkgs = (*env)->GetObjectField(env, at_obj, f_rpkgs);
+                    if (rpkgs) {
+                        collect_map_loaded_apk_loaders(env, rpkgs, all, &all_count, ADH_MAX_CACHED_LOADERS, get_parent);
+                        (*env)->DeleteLocalRef(env, rpkgs);
+                    }
+                }
+                (*env)->DeleteLocalRef(env, at_obj);
+            }
+            (*env)->DeleteLocalRef(env, at_cls);
+        }
+
+        // 3b. android.app.ApplicationLoaders.getDefault().mLoaders.
+        if (all_count < ADH_MAX_CACHED_LOADERS) {
+            jclass al_cls = (*env)->FindClass(env, "android/app/ApplicationLoaders");
+            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); al_cls = NULL; }
+            if (al_cls) {
+                jmethodID get_def = (*env)->GetStaticMethodID(env, al_cls, "getDefault", "()Landroid/app/ApplicationLoaders;");
+                jfieldID f_loaders = (*env)->GetFieldID(env, al_cls, "mLoaders", "Landroid/util/ArrayMap;");
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); get_def = NULL; f_loaders = NULL; }
+                jobject al_obj = get_def ? (*env)->CallStaticObjectMethod(env, al_cls, get_def) : NULL;
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); al_obj = NULL; }
+                jobject loaders_map = (al_obj && f_loaders) ? (*env)->GetObjectField(env, al_obj, f_loaders) : NULL;
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); loaders_map = NULL; }
+                if (loaders_map) {
+                    jclass m_cls = (*env)->FindClass(env, "java/util/Map");
+                    jclass c_cls = (*env)->FindClass(env, "java/util/Collection");
+                    jclass i_cls = (*env)->FindClass(env, "java/util/Iterator");
+                    jmethodID vals_m = m_cls ? (*env)->GetMethodID(env, m_cls, "values", "()Ljava/util/Collection;") : NULL;
+                    jmethodID iter_m = c_cls ? (*env)->GetMethodID(env, c_cls, "iterator", "()Ljava/util/Iterator;") : NULL;
+                    jmethodID has_n = i_cls ? (*env)->GetMethodID(env, i_cls, "hasNext", "()Z") : NULL;
+                    jmethodID next_m = i_cls ? (*env)->GetMethodID(env, i_cls, "next", "()Ljava/lang/Object;") : NULL;
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); vals_m = NULL; }
+                    jobject vals = vals_m ? (*env)->CallObjectMethod(env, loaders_map, vals_m) : NULL;
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); vals = NULL; }
+                    jobject it = (vals && iter_m) ? (*env)->CallObjectMethod(env, vals, iter_m) : NULL;
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); it = NULL; }
+                    while (it && all_count < ADH_MAX_CACHED_LOADERS && (*env)->CallBooleanMethod(env, it, has_n)) {
+                        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
+                        jobject ldr = (*env)->CallObjectMethod(env, it, next_m);
+                        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
+                        if (ldr) {
+                            if (!cl_cls || (*env)->IsInstanceOf(env, ldr, cl_cls)) {
+                                add_loader_chain(env, all, &all_count, ADH_MAX_CACHED_LOADERS, ldr, get_parent);
+                            }
+                            (*env)->DeleteLocalRef(env, ldr);
+                        }
+                    }
+                    if (it) (*env)->DeleteLocalRef(env, it);
+                    if (vals) (*env)->DeleteLocalRef(env, vals);
+                    if (m_cls) (*env)->DeleteLocalRef(env, m_cls);
+                    if (c_cls) (*env)->DeleteLocalRef(env, c_cls);
+                    if (i_cls) (*env)->DeleteLocalRef(env, i_cls);
+                    (*env)->DeleteLocalRef(env, loaders_map);
+                }
+                if (al_obj) (*env)->DeleteLocalRef(env, al_obj);
+                (*env)->DeleteLocalRef(env, al_cls);
             }
         }
-        if (vmd_cls) (*env)->DeleteLocalRef(env, vmd_cls);
-        if (bdc_cls) (*env)->DeleteLocalRef(env, bdc_cls);
-        if (cls_cls) (*env)->DeleteLocalRef(env, cls_cls);
+
+        // 3c. All live Thread contextClassLoaders.
+        if (all_count < ADH_MAX_CACHED_LOADERS) {
+            jclass thread_cls = (*env)->FindClass(env, "java/lang/Thread");
+            jclass map_cls = (*env)->FindClass(env, "java/util/Map");
+            jclass set_cls = (*env)->FindClass(env, "java/util/Set");
+            jclass it_cls = (*env)->FindClass(env, "java/util/Iterator");
+            if (thread_cls && map_cls && set_cls && it_cls) {
+                jmethodID get_all = (*env)->GetStaticMethodID(env, thread_cls, "getAllStackTraces", "()Ljava/util/Map;");
+                jmethodID key_set = (*env)->GetMethodID(env, map_cls, "keySet", "()Ljava/util/Set;");
+                jmethodID iter_m = (*env)->GetMethodID(env, set_cls, "iterator", "()Ljava/util/Iterator;");
+                jmethodID has_next = (*env)->GetMethodID(env, it_cls, "hasNext", "()Z");
+                jmethodID next_m = (*env)->GetMethodID(env, it_cls, "next", "()Ljava/lang/Object;");
+                jmethodID get_ccl = (*env)->GetMethodID(env, thread_cls, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+                if (!adh_jni_exception_check(env) && get_all && key_set && iter_m && has_next && next_m && get_ccl) {
+                    jobject map = (*env)->CallStaticObjectMethod(env, thread_cls, get_all);
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); map = NULL; }
+                    jobject set = map ? (*env)->CallObjectMethod(env, map, key_set) : NULL;
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); set = NULL; }
+                    jobject it = set ? (*env)->CallObjectMethod(env, set, iter_m) : NULL;
+                    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); it = NULL; }
+                    while (it && all_count < ADH_MAX_CACHED_LOADERS && (*env)->CallBooleanMethod(env, it, has_next)) {
+                        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
+                        jobject th = (*env)->CallObjectMethod(env, it, next_m);
+                        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); break; }
+                        if (!th) continue;
+                        jobject ccl = (*env)->CallObjectMethod(env, th, get_ccl);
+                        (*env)->DeleteLocalRef(env, th);
+                        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); ccl = NULL; }
+                        if (ccl) {
+                            add_loader_chain(env, all, &all_count, ADH_MAX_CACHED_LOADERS, ccl, get_parent);
+                            (*env)->DeleteLocalRef(env, ccl);
+                        }
+                    }
+                    if (it) (*env)->DeleteLocalRef(env, it);
+                    if (set) (*env)->DeleteLocalRef(env, set);
+                    if (map) (*env)->DeleteLocalRef(env, map);
+                } else {
+                    adh_jni_exception_clear(env);
+                }
+            }
+            if (thread_cls) (*env)->DeleteLocalRef(env, thread_cls);
+            if (map_cls) (*env)->DeleteLocalRef(env, map_cls);
+            if (set_cls) (*env)->DeleteLocalRef(env, set_cls);
+            if (it_cls) (*env)->DeleteLocalRef(env, it_cls);
+        }
     }
     if (cl_cls) (*env)->DeleteLocalRef(env, cl_cls);
 

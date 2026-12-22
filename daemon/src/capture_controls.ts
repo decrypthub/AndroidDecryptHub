@@ -16,7 +16,7 @@ import {getHookPlans} from './hook_plan_host.ts';
 export const CAPTURE_FEATURES=[['digest','摘要',1],['hmac','HMAC',2],['symmetric','对称加密',4],['asymmetric','非对称签名',8],['tls','TLS 明文',16],['aead','AEAD',32],['system','系统检测',64],['file','文件访问',128]] as const;
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 const canonical=(x:any):string=>Array.isArray(x)?'['+x.map(canonical).join(',')+']':x&&typeof x==='object'?'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}':JSON.stringify(x);
-function fail(code:string,message:string):never{throw new OperationError(code,message);}
+function fail(code:string,message:string,extra?:Record<string,unknown>):never{throw Object.assign(new OperationError(code,message),extra);}
 // Explicitly retired native methods; All crypto is Java-only; native TLS/system/file remain supported.
 const RETIRED_NATIVE_METHODS=new Set(["native.EVP_AEAD_CTX_seal", "native.EVP_AEAD_CTX_open", "native.EVP_CipherUpdate", "native.EVP_DigestUpdate", "native.HMAC_Update", "native.EVP_DigestSignUpdate", "native.EVP_CipherInit_ex", "native.EVP_CIPHER_CTX_free", "native.ECDSA_sign", "native.ECDSA_verify", "native.EVP_PKEY_encrypt", "native.EVP_PKEY_decrypt", "native.EVP_DigestSignInit", "native.EVP_DigestVerifyInit", "native.EVP_DigestSignFinal", "native.EVP_DigestVerifyUpdate", "native.EVP_DigestVerifyFinal"]);
 export function pruneRetiredNativeMethods(config:any){return {...config,features:Object.fromEntries(Object.entries(config.features).map(([key,value]:[string,any])=>[key,{...value,methods:value.methods.filter((id:string)=>!RETIRED_NATIVE_METHODS.has(id))}]))};}
@@ -115,11 +115,14 @@ export class CaptureControls {
  async change(a:any,apply:boolean,board?:CaptureBoard){
   const id=this.identity(a),key=id.deviceKey+'\n'+id.package;if(this.jobs.has(key))fail('CAPTURE_CONTROL_BUSY','此应用正在应用配置，请勿重复提交');this.jobs.add(key);
   let record:any,target:any,stage='preflight',paused=false,wrote=false;const receipts:any[]=[];
+  const startedAt=Date.now();let stageStart=startedAt;const timingsMs:Record<string,number>={};
+  const enterStage=(next:string)=>{const now=Date.now();timingsMs[stage]=(timingsMs[stage]??0)+(now-stageStart);stage=next;stageStart=now;};
+  const finishTimings=()=>{const now=Date.now();timingsMs[stage]=(timingsMs[stage]??0)+(now-stageStart);timingsMs.total=now-startedAt;return timingsMs;};
   const command=async(op:string,args?:any)=>{await this.deps.verify(target);let r:any;
    try{r=await this.deps.command(a.session,op,args);}catch(error){const e=error as any;receipts.push({op,args,error:e.message,code:e.code,uncertain:e.uncertain===true,deviceOperationId:e.deviceOperationId,runtimeOperationId:e.runtimeOperationId,...(typeof e.mayHaveExecuted==='boolean'?{mayHaveExecuted:e.mayHaveExecuted}:{})});throw error;}
    receipts.push({op,args,result:r});if(r.ok!==true)fail('CAPTURE_APPLY_FAILED',`${op}: ${r.error??'目标拒绝操作'}`);return r;};
   try{
-   record=this.read(a);if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG','配置已被其他页面修改，请保留草稿后刷新');target=this.target(a);
+   record=this.read(a);if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG','配置已被其他页面修改，请保留草稿后刷新',{currentRevision:record.revision});target=this.target(a);
    if(apply&&!target)fail('TARGET_REQUIRED','应用配置必须选择明确的在线进程');
    const before=await this.runtime(a,target),catalogs=before?{native:before.native,java:before.java,methods:before.methods,historical:false}:record.catalogs;
    const rawConfig=a.config!==undefined?a.config:a.patch!==undefined?mergeCaptureConfigPatch(record.config,a.patch):apply?record.config:undefined;
@@ -136,8 +139,8 @@ export class CaptureControls {
    const previousFlags=new Map<string,string>(String(before?.policy??'').split(',').map((p:string)=>p.split('=') as [string,string]));const flags=CAPTURE_FEATURES.slice(0,7).map(([key],i)=>{const flag='dhsatey'[i];if(board&&featureBoard(key)!==board){const value=previousFlags.get(flag);if(value!=='0'&&value!=='1')fail('CAPTURE_POLICY_UNCONFIRMED','其他板块策略未确认');return flag+'='+value;}return flag+'='+(featureCaptureEnabled(config,key)?'1':'0');}).join(',');
 
    if(apply){
-    if(!before||!a.runtimeToken)fail('STALE_CAPTURE_RUNTIME','缺少 runtimeToken；请先调用 capture_controls(action="discover"|"get", session=...) 读取最新的 revision 与 runtime.token，再在 apply 中传入 expectedRevision 与 runtimeToken');
-    if(a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME','进程或运行时版本已改变，未执行；请重新调用 capture_controls(action="discover"|"get", session=...) 获取最新 revision 与 runtime.token 后再 apply');
+    if(!before||!a.runtimeToken)fail('STALE_CAPTURE_RUNTIME','缺少 runtimeToken；请先调用 capture_controls(action="discover"|"get", session=...) 读取最新的 revision 与 runtime.token，再在 apply 中传入 expectedRevision 与 runtimeToken',{currentRevision:record.revision,...(before?.token?{currentRuntimeToken:before.token}:{})});
+    if(a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME','进程或运行时版本已改变，未执行；请重新调用 capture_controls(action="discover"|"get", session=...) 获取最新 revision 与 runtime.token 后再 apply',{currentRevision:record.revision,currentRuntimeToken:before.token});
     if(this.deps.held(a.session))fail('CAPTURE_OWNER_CONFLICT','此进程由已有 Hook 计划持有，不能覆盖其他计划');
     if(!before.native.supported||!(target.caps?.ops??[]).includes('capture_stop')||!(target.caps?.ops??[]).includes('capture_policy'))fail('UNSUPPORTED_CAPTURE_CONTROL','Agent 缺少安全停止/方法配置能力，请升级后重试');
     if([...desired.chosen].some(x=>x.startsWith('java.'))&&(!before.java.supported||!before.java.discovered||before.java.truncated))fail('JAVA_CATALOG_REQUIRED','请先读取完整 Java 方法目录');
@@ -145,19 +148,19 @@ export class CaptureControls {
    }
    record={...record,revision:record.revision+1,config,catalogs,pending:true,history:record.revision?[{revision:record.revision,config:record.config,at:Date.now()},...(record.history??[])].slice(0,10):[],intent:apply?{id:randomUUID(),session:a.session,state:'applying',at:Date.now()}:null};this.write(a,record);wrote=true;
    if(!apply)return {ok:true,state:'saved-pending',persisted:true,applied:false,revision:record.revision,automaticApply:false};
-   this.deps.ensureDrain(a.session);this.deps.pause(a.session);paused=true;stage='drain';const drain=await this.deps.drain(a.session);if(!drain?.ok)fail('CAPTURE_DRAIN_FAILED',drain?.error??'未能确认旧记录已排空');receipts.push({op:'host-drain',result:drain});
-   stage='stop';const stopReply=await command('capture_stop');this.deps.recordHooks?.(a.session,stopReply);this.deps.clearMemo?.(a.session);if(before.java.supported&&(before.java.on||before.java.settling))await this.waitSettled(a);
-   const stopped=await this.runtime(a,target,{includePolicy:false});for(const name of ['native','java']as const)if(before[name].supported&&(stopped![name].catalog!==before[name].catalog||stopped![name].revision!==before[name].revision))fail('STALE_CAPTURE_RUNTIME','停止期间方法目录或选项被其他控制方修改，未继续覆盖');
-   stage='select';const selected=(methods:any[])=>methods.map((m:any)=>desired.chosen.has(m.id)?'1':'0').join('');
+   this.deps.ensureDrain(a.session);this.deps.pause(a.session);paused=true;enterStage('drain');const drain=await this.deps.drain(a.session);if(!drain?.ok)fail('CAPTURE_DRAIN_FAILED',drain?.error??'未能确认旧记录已排空');receipts.push({op:'host-drain',result:drain});
+   enterStage('stop');const stopReply=await command('capture_stop');this.deps.recordHooks?.(a.session,stopReply);this.deps.clearMemo?.(a.session);if(before.java.supported&&(before.java.on||before.java.settling))await this.waitSettled(a);
+   const stopped=await this.runtime(a,target,{includePolicy:false});for(const name of ['native','java']as const)if(before[name].supported&&(stopped![name].catalog!==before[name].catalog||stopped![name].revision!==before[name].revision))fail('STALE_CAPTURE_RUNTIME','停止期间方法目录或选项被其他控制方修改，未继续覆盖',{currentRevision:record.revision,...(stopped?.token?{currentRuntimeToken:stopped.token}:{})});
+   enterStage('select');const selected=(methods:any[])=>methods.map((m:any)=>desired.chosen.has(m.id)?'1':'0').join('');
    const ns=await command('capture_methods',{action:'set',catalog:before.native.catalog,revision:before.native.revision,selection:selected(before.native.methods)});
    const js=before.java.supported&&before.java.discovered?await command('java_capture',{action:'set',catalog:before.java.catalog,revision:before.java.revision,selection:selected(before.java.methods)}):null;
-   stage='policy';const changed=before.policy!==flags?1:0;
+   enterStage('policy');const changed=before.policy!==flags?1:0;
    if(changed)await command('capture_policy',{families:flags});
    const policyState=await this.runtime(a,target,{includePolicy:Boolean(changed)});const observedPolicy=changed?policyState!.policy:before.policy;
    if(observedPolicy!==flags||String(Number(ns.revision)+changed)!==policyState!.native.revision||(js&&String(Number(js.revision)+changed)!==policyState!.java.revision))fail('CAPTURE_READBACK_CONFLICT','策略或版本读回不一致，未继续启动');
-   stage='start';let startReply:any=null;if([...desired.effective].some(id=>id.startsWith('native.'))){startReply=await command('capture_start',{cryptoModule:modules.crypto,fileModule:[...desired.effective].some(id=>before.methods.some((m:any)=>m.id===id&&(m.families&128)))?modules.file:'',sysModule:[...desired.effective].some(id=>before.methods.some((m:any)=>m.id===id&&(m.families&64)))?modules.system:''});this.deps.recordHooks?.(a.session,startReply);}
+   enterStage('start');let startReply:any=null;if([...desired.effective].some(id=>id.startsWith('native.'))){startReply=await command('capture_start',{cryptoModule:modules.crypto,fileModule:[...desired.effective].some(id=>before.methods.some((m:any)=>m.id===id&&(m.families&128)))?modules.file:'',sysModule:[...desired.effective].some(id=>before.methods.some((m:any)=>m.id===id&&(m.families&64)))?modules.system:''});this.deps.recordHooks?.(a.session,startReply);}
    if([...desired.effective].some(id=>id.startsWith('java.'))){await command('java_capture',{action:'start'});await this.waitSettled(a);}
-   stage='readback';const after=await this.runtime(a,target);if(after!.native.revision!==policyState!.native.revision||after!.java.revision!==policyState!.java.revision)fail('CAPTURE_READBACK_CONFLICT','启动期间运行时选项改变，请只读核查');
+   enterStage('readback');const after=await this.runtime(a,target);if(after!.native.revision!==policyState!.native.revision||after!.java.revision!==policyState!.java.revision)fail('CAPTURE_READBACK_CONFLICT','启动期间运行时选项改变，请只读核查');
    // For named native system/file modules, a symbol the module simply does not import (state=not-found,
    // zero slots, no conflict) is marked not-applicable whenever at least one requested method in that
    // family installed cleanly. If zero methods in that family installed, it remains a partial failure.
@@ -176,10 +179,11 @@ export class CaptureControls {
    const tlsResolvedFromProvider=startReply?.tlsResolvedFromProvider===true;
    const tlsNote=tlsResolvedFromProvider?`${modules.crypto} exports SSL_write/SSL_read; hooked caller importer GOT slots instead of provider self-slots`:undefined;
    const armedSummary={activeCount:activeMethods.length,activeMethods,totalOwnedSlots,tlsActive:activeMethods.some(id=>id==='native.SSL_write'||id==='native.SSL_read'),javaActive:activeMethods.some(id=>id.startsWith('java.'))};
-   const complete=results.every(r=>r.ok);record.pending=!complete||[...configured.effective].some(id=>!desired.effective.has(id))||[...desired.effective].some(id=>!configured.effective.has(id));record.intent={...record.intent,state:complete?'applied':'partial',stage,results,receipts,armedSummary,...(notApplicable.length?{notApplicable}:{}),...(tlsResolvedFromProvider?{tlsResolvedFromProvider:true,tlsNote}:{}),at:Date.now()};
+   const finalTimings=finishTimings();
+   const complete=results.every(r=>r.ok);record.pending=!complete||[...configured.effective].some(id=>!desired.effective.has(id))||[...desired.effective].some(id=>!configured.effective.has(id));record.intent={...record.intent,state:complete?'applied':'partial',stage,results,receipts,armedSummary,timingsMs:finalTimings,...(notApplicable.length?{notApplicable}:{}),...(tlsResolvedFromProvider?{tlsResolvedFromProvider:true,tlsNote}:{}),at:Date.now()};
    if(complete){const appliedIdentity={...after!.identity,...(target.route?.kind==='device-runtime'&&target.route.target?.agentInstanceId?{agentInstanceId:target.route.target.agentInstanceId}:{})};record.lastApplied={session:a.session,identity:appliedIdentity,config,modules,revision:record.revision,runtimeToken:after!.token,at:Date.now()};record.appliedBySession=Object.fromEntries(Object.entries({...record.appliedBySession,[a.session]:record.lastApplied}).sort(([,x]:any,[,y]:any)=>y.at-x.at).slice(0,32));}this.write(a,record);
-   return {ok:complete,state:complete?'applied':'partial',persisted:true,applied:complete,revision:record.revision,results,receipts,runtime:after,armedSummary,automaticApply:false,...(notApplicable.length?{notApplicable}:{}),...(tlsResolvedFromProvider?{tlsResolvedFromProvider:true,tlsNote}:{}),...(!complete?{code:'CAPTURE_PARTIAL_METHODS',error:'some capture methods did not return a confirmed active receipt; inspect per-method results (not auto-retried)'}:{})};
-  }catch(e){if(!wrote)throw e;const error=e as any,unknown=error.uncertain===true||['COMMAND_TIMEOUT','TARGET_OFFLINE','DEVICE_ROUTE_EXPIRED'].includes(error.code);record.pending=true;record.intent={...record.intent,state:unknown?'unknown':'failed',stage,receipts,error:error.message,code:error.code,at:Date.now()};this.write(a,record);return {ok:false,state:record.intent.state,persisted:true,applied:false,revision:record.revision,stage,receipts,error:error.message,code:error.code,automaticRetry:false};}
+   return {ok:complete,state:complete?'applied':'partial',persisted:true,applied:complete,revision:record.revision,results,receipts,runtime:after,armedSummary,timingsMs:finalTimings,automaticApply:false,...(notApplicable.length?{notApplicable}:{}),...(tlsResolvedFromProvider?{tlsResolvedFromProvider:true,tlsNote}:{}),...(!complete?{code:'CAPTURE_PARTIAL_METHODS',error:'some capture methods did not return a confirmed active receipt; inspect per-method results (not auto-retried)'}:{})};
+  }catch(e){if(!wrote)throw e;const error=e as any,unknown=error.uncertain===true||['COMMAND_TIMEOUT','TARGET_OFFLINE','DEVICE_ROUTE_EXPIRED'].includes(error.code);const finalTimings=finishTimings();record.pending=true;record.intent={...record.intent,state:unknown?'unknown':'failed',stage,receipts,timingsMs:finalTimings,error:error.message,code:error.code,at:Date.now()};this.write(a,record);return {ok:false,state:record.intent.state,persisted:true,applied:false,revision:record.revision,stage,receipts,timingsMs:finalTimings,error:error.message,code:error.code,automaticRetry:false};}
   finally{if(paused)this.deps.resume(a.session);this.jobs.delete(key);}
  }
  has(serial:string,pkg:string){return existsSync(this.file({serial,package:pkg}));}

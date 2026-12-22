@@ -10,6 +10,7 @@ extern "C" {
 
 // Dedicated persistent-capture ownership; generic native_hook remains independent.
 int adh_capture_got_replace(const char *module, void *original, void *wrapper);
+int adh_capture_got_replace_excluding(const char *module, const char *exclude_module, void *original, void *wrapper);
 int adh_capture_got_replace_by_name(const char *module, const char *symbol, void *wrapper);
 int adh_capture_got_replace_by_name_ex(const char *module, const char *symbol, void *wrapper,
     void **slot, void **previous, char *perms, size_t perms_size);
@@ -49,6 +50,7 @@ int adh_got_replace_by_name_ex(const char *module_name, const char *symbol, void
                                char *perms_before_out, size_t perms_before_size);
 void *adh_resolve_sym(const char *module, const char *symbol);
 void *adh_resolve_sym_prefix(const char *module, const char *prefix);
+int adh_resolve_sym_all(const char *module, const char *symbol, void **out, int cap);
 // Find one relocation slot by symbol name and return both the slot address and its current
 // resolved value. This works for imported symbols (e.g. open) even when the symbol is not
 // defined by the module itself.

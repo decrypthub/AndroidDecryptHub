@@ -109,7 +109,9 @@ export function captureDisplayFields(c: {category:string;func:string;path?:strin
     }catch{/* Unknown/binary/truncated shapes retain the original preview and raw detail. */}
   }
   const text=(v:unknown)=>typeof v==='string'||typeof v==='number'?String(v):'';
-  const object=c.path||text(fields.path)||text(fields.arg)||(text(fields.name)?text(fields.name)+(text(fields.value)?' = '+text(fields.value):''):'');
+  const thisText=text(fields.this), argText=text(fields.arg);
+  const callObj=thisText&&argText?`${thisText} · ${argText}`:(argText||thisText);
+  const object=c.path||text(fields.path)||callObj||(text(fields.name)?text(fields.name)+(text(fields.value)?' = '+text(fields.value):''):'');
   const result=text(fields.error)?'异常：'+text(fields.error):fields.ret!==undefined?'返回 '+text(fields.ret):fields.result!==undefined?'结果 '+text(fields.result):'';
   if(!object&&!result&&!text(fields.target))return {};
   return {activity:{method:(text(fields.target)||c.func).slice(0,240),object:object.slice(0,400),result:result.slice(0,160)}};

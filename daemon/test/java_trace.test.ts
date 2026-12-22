@@ -159,3 +159,16 @@ test('out-of-order input is sorted before grouping', () => {
   assert.equal(d.observedFrom, 100);
   assert.deepEqual(d.timeline.map((t) => t.arg), ['a', 'b', 'c']);
 });
+
+test('receiver this propagates into java_trace digest and captureDisplayFields', async () => {
+  const d = digestJavaTrace([
+    sample(1, 'java.net.URL#openConnection()', 100, 1, '', 'HttpURLConnection', { this: 'https://api.example.com/v1' }),
+  ]);
+  assert.equal(d.methods[0].lastThis, 'https://api.example.com/v1');
+  assert.equal(d.timeline[0].this, 'https://api.example.com/v1');
+
+  const { captureDisplayFields } = await import('../src/capture_model.ts');
+  const payload = JSON.stringify({ hookId: 1, target: 'java.net.URL.openConnection()', this: 'https://api.example.com/v1', arg: '', ret: 'conn', error: '' });
+  const disp = captureDisplayFields({ category: 'system', func: 'JAVA_HOOK', hex: Buffer.from(payload, 'utf8').toString('hex') });
+  assert.equal(disp.activity?.object, 'https://api.example.com/v1');
+});

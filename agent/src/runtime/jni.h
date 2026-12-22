@@ -27,6 +27,9 @@ jobject adh_jni_app_class_loader(JNIEnv *env);
 jclass adh_jni_find_class(JNIEnv *env, const char *class_name, int initialize,
                           int *loaders_searched_out, char *loader_desc_out, size_t loader_desc_size,
                           char *error_out, size_t error_size);
+// Enumerate all live ClassLoader instances registered in ART's ClassLinker
+// (dynamic DexClassLoader, InMemoryDexClassLoader, plugins, WebView, etc.).
+int adh_art_visit_class_loaders(JNIEnv *env, jobject *out, int cap);
 // Resolve a jclass to its dotted name through reflection (Class.getName()). Used
 // to make member-ID hook events self-describing; returns "" and clears pending
 // exceptions on failure.
