@@ -94,6 +94,8 @@ test('build_bundle.sh, build_zygisk.sh, and release.yml enforce release strictne
   assert.match(releaseYml, /bash tools\/verify_v87_mcp_operability\.sh/);
   assert.match(releaseYml, /build-bundle:/);
   assert.match(releaseYml, /publish-pypi:/);
+  // GitHub Actions rejects `secrets.*` in job-level `if:` expressions with a 0s workflow parse failure
+  assert.doesNotMatch(releaseYml, /^\s{4}if:.*secrets\./m);
 
   // Manager release build enables R8 code & resource shrinking
   assert.match(managerGradle, /isMinifyEnabled\s*=\s*true/);
