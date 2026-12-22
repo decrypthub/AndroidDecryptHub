@@ -122,7 +122,8 @@ test('#5 & #6: named sysModule degrades unimported not-found symbols to notAppli
   assert.equal(badRes.ok,false);assert.equal(badRes.state,'partial');assert.equal(badRes.code,'CAPTURE_PARTIAL_METHODS');
   const v2=await c.status(scope);assert.equal(v2.pending,true);assert.equal(v2.pendingReason,'partial-apply');
   // 3. Stale revision and stale runtimeToken surface currentRevision / currentRuntimeToken for single-round retry
-  const {operationFailure}=await import(new URL('daemon/src/operations.ts',root).href);
+  const {Operations,operationFailure}=await import(new URL('daemon/src/operations.ts',root).href);
+  const {responseForOperation}=await import(new URL('daemon/src/operation_host.ts',root).href);
   let staleCfgErr:any=null;
   try{await c.change({...scope,expectedRevision:999,runtimeToken:v2.runtime.token,config:cfg,confirmRisk:true},true);}catch(e){staleCfgErr=e;}
   assert.equal(staleCfgErr?.code,'STALE_CAPTURE_CONFIG');
@@ -133,5 +134,25 @@ test('#5 & #6: named sysModule degrades unimported not-found symbols to notAppli
   const rtFailure=operationFailure(staleRtErr);
   assert.equal(rtFailure.currentRevision,v2.revision);
   assert.equal(rtFailure.currentRuntimeToken,v2.runtime.token);
+  // 4. Managed Operations.execute + responseForOperation preserves currentRevision / currentRuntimeToken through MCP/HTTP
+  const opsDir=path.join(dir,'ops');
+  const ops=new Operations(opsDir,s=>`target:${s}`);
+  try{
+   const snap=ops.snapshot('target:s1');
+   const opCfg=await ops.execute({name:'capture_controls',mode:'write',session:'s1'},{action:'apply'},{role:'ai',id:'test',source:'mcp'},
+    {expectedRevision:snap.revision,controlEpoch:snap.epoch,hostEpoch:snap.hostEpoch},
+    ()=>c.change({...scope,expectedRevision:999,runtimeToken:v2.runtime.token,config:cfg,confirmRisk:true},true));
+   const mcpCfg=responseForOperation(opCfg);
+   assert.equal(mcpCfg.code,'STALE_CAPTURE_CONFIG');
+   assert.equal((mcpCfg as any).currentRevision,v2.revision);
+   const snap2=ops.snapshot('target:s1');
+   const opRt=await ops.execute({name:'capture_controls',mode:'write',session:'s1'},{action:'apply'},{role:'ai',id:'test',source:'mcp'},
+    {expectedRevision:snap2.revision,controlEpoch:snap2.epoch,hostEpoch:snap2.hostEpoch},
+    ()=>c.change({...scope,expectedRevision:v2.revision,runtimeToken:'bad-token',config:cfg,confirmRisk:true},true));
+   const mcpRt=responseForOperation(opRt);
+   assert.equal(mcpRt.code,'STALE_CAPTURE_RUNTIME');
+   assert.equal((mcpRt as any).currentRevision,v2.revision);
+   assert.equal((mcpRt as any).currentRuntimeToken,v2.runtime.token);
+  }finally{ops.close();}
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

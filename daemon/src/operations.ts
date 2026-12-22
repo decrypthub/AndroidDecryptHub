@@ -382,7 +382,7 @@ export class Operations {
     return file;
   }
   private notify(id: string) { this.waiters.get(id)?.(undefined); this.waiters.delete(id); }
-  private finish(id: string, state: Operation['state'], result?: any, error?: { code: string; message: string }) {
+  private finish(id: string, state: Operation['state'], result?: any, error?: Operation['error']) {
     let file: string | undefined;
     try { if (result !== undefined) file = this.saveResult(id,result); }
     catch (failure) { state = 'unknown'; error = { code: 'RESULT_PERSIST_FAILED', message: (failure as Error).message }; }
@@ -502,8 +502,13 @@ export class Operations {
     } catch(error) {
       if(!this.closed && !terminal.has(this.getOperation(op.id).state)) {
         const current=this.getOperation(op.id);
-        this.finish(op.id,current.uncertainEffect || current.inFlight?'unknown':current.cancelRequested?'cancelled':'failed',undefined,
-          {code:(error as any).code || 'OPERATION_FAILED',message:(error as Error).message});
+        const errObj: Operation['error'] = {
+          code: (error as any).code || 'OPERATION_FAILED',
+          message: (error as Error).message,
+          ...(Number.isSafeInteger((error as any)?.currentRevision) ? { currentRevision: (error as any).currentRevision } : {}),
+          ...(typeof (error as any)?.currentRuntimeToken === 'string' && (error as any).currentRuntimeToken ? { currentRuntimeToken: (error as any).currentRuntimeToken } : {}),
+        };
+        this.finish(op.id,current.uncertainEffect || current.inFlight?'unknown':current.cancelRequested?'cancelled':'failed',undefined,errObj);
       } else if (!this.closed) {
         const file=this.saveResult(op.id,operationFailure(error),true);
         this.store.update(data => { data.operations[op.id].lateResultFile=file; });

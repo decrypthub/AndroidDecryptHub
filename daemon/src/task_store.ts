@@ -25,7 +25,7 @@ export interface Operation {
   actorId: string; source: string; host: string; state: OperationState; createdAt: number; updatedAt: number;
   deadline: number; expectedRevision?: number; controlEpoch?: number; hostEpoch?: number;
   key: string; fingerprint: string; mayHaveExecuted: boolean; inFlight: number; uncertainEffect: boolean;
-  cancelRequested: boolean; settled: boolean; error?: { code: string; message: string }; resultFile?: string;
+  cancelRequested: boolean; settled: boolean; error?: { code: string; message: string; currentRevision?: number; currentRuntimeToken?: string }; resultFile?: string;
   lateResultFile?: string; partialEffects?: boolean;
   connectionOnly?: boolean;
   securityOnly?: boolean;

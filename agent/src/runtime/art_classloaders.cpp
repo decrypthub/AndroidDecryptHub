@@ -105,7 +105,10 @@ static void *locate_class_linker_via_vtable(void) {
                 continue;
             }
             if ((expected1 && vptr == expected1) || (expected2 && vptr == expected2)) {
-                return (void *)untagged;
+                // MUST return the original tagged pointer (cand), NOT untagged: on ARM64 with
+                // Scudo TBI (0xb4...), std::list sentinel comparisons inside VisitClassLoaders
+                // compare node->__next_ (tagged) against &class_loaders_ (derived from this).
+                return (void *)cand;
             }
         }
     }

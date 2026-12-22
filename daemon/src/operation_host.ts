@@ -70,8 +70,11 @@ export function responseForOperation(op: any,transport:'mcp'|'http'='mcp') {
     return result && typeof result==='object' && !Array.isArray(result) ? {...result,...failure,_operation:metadata}
       : {ok:op.state==='succeeded',value:result,_operation:metadata};
   }
+  const errExtra: Record<string, unknown> = {};
+  if (Number.isSafeInteger(op.error?.currentRevision)) errExtra.currentRevision = op.error.currentRevision;
+  if (typeof op.error?.currentRuntimeToken === 'string' && op.error.currentRuntimeToken) errExtra.currentRuntimeToken = op.error.currentRuntimeToken;
   return {ok:false,code:op.error?.code || (op.state==='unknown'?'UNKNOWN_EXECUTION':'OPERATION_PENDING'),
-    error:op.error?.message || 'operation has not completed',_operation:metadata};
+    error:op.error?.message || 'operation has not completed',...errExtra,_operation:metadata};
 }
 export async function executeManaged(spec: OperationSpec,args:any,principal:Principal,fn:()=>Promise<any>,transport:'mcp'|'http'='mcp') {
   spec=resolveSpec(spec,args);
