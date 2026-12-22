@@ -15,7 +15,7 @@
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
 | 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
 | 改 `adh` CLI / stdio MCP 网关与桌面组件打包 | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`、`cli/scripts/build_component.py`；`pytest` in `cli/` |
-| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.2.5 发布说明](RELEASE_3.2.5.md) |
+| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.2.6 发布说明](RELEASE_3.2.6.md) |
 
 精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
 它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
@@ -37,7 +37,7 @@
 
 ## 3. 已知缺口：不能用文档掩盖
 
-- **当前版本为 v3.2.5（Agent-First）**：提供 97 项 MCP 工具（新增全进程多 ClassLoader Java 查找、实例方法 `this` 渲染、`java_hook` 命中期 `filter`/`maxEvents`/`throttleMs`、`ABSTRACT_METHOD` 拦截、TLS 提供方 `libssl.so` 自动解析调用方、`http_exchanges` 未完结 gzip 流式解压与孤立响应标注、HTTP UTF-8 响应头、Manager/Host 更新检查 jsDelivr 镜像兜底，以及 `adh host start` 历史目录复用），配套仓内 `cli/`（`android-decrypt-hub 0.5.3`），发布与升级说明见 [v3.2.5 说明](RELEASE_3.2.5.md)。
+- **当前版本为 v3.2.6（Agent-First）**：提供 97 项 MCP 工具（在 v3.2.5 基础上将动态多 ClassLoader 枚举改为真实 ART `ClassLinker::VisitClassLoaders` 零偏移遍历并加速热路径，补齐 `chunked + gzip` 截断流式解压与中文 UTF-8 尾字节裁剪、`this` 在 `java_trace`/投影中的透出、TLS 提供方排除自身 GOT 槽与多映射解析、以及 `capture_controls` 分步 `timingsMs` 和过期凭据自回传），配套仓内 `cli/`（`android-decrypt-hub 0.5.4`），发布与升级说明见 [v3.2.6 说明](RELEASE_3.2.6.md)。
 - 手机纯 LAN 直连默认关闭；开启后仅 IP＋端口连接，无配对码/电脑审批/USB/ADB，完整路径与风险边界见 [连接专题](implementation/CONNECTIONS.md)。
 - 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
 - 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。

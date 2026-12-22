@@ -4,7 +4,7 @@
 
 Android DecryptHub（ADH）是一套**专为 AI Agent 设计的 Android 运行时取证与逆向分析工具**。它把一个轻量原生 Agent（`libadh_agent.so`）注入到勾选的应用中执行 Hook、采集、追踪与内存/DEX 转储，由电脑上的 Host ADH Daemon（`adhd`）完成索引、反汇编、证据核验与编排，并通过 **MCP / 仓内 [`adh` CLI](cli/README.md) / 机器 API** 将全部逆向与分析能力直接交给 AI Agent。同家族项目：[IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)。
 
-**v3.2.5 Agent-First 架构**：浏览器工作台已全面移除。Agent 专注采集与执行，Device 服务负责本机认证、路由与有界账本，电脑 Host 负责编排、存储、分析与 **97 项 MCP 工具**（含 `quick_triage` 一键只读全局入口与错误自愈提示）；手机 ADH Manager 仅负责注入范围、系统 CA 证书、局域网调试开关与模块维护。入口见[文档库索引](docs/INDEX.md)、[v3.2.5 发布说明](docs/RELEASE_3.2.5.md)、[当前迁移表](docs/capability-platform/MIGRATION.md)和[调用示例](docs/capability-platform/QUICKSTART.md)。
+**v3.2.6 Agent-First 架构**：浏览器工作台已全面移除。Agent 专注采集与执行，Device 服务负责本机认证、路由与有界账本，电脑 Host 负责编排、存储、分析与 **97 项 MCP 工具**（含 `quick_triage` 一键只读全局入口与错误自愈提示）；手机 ADH Manager 仅负责注入范围、系统 CA 证书、局域网调试开关与模块维护。入口见[文档库索引](docs/INDEX.md)、[v3.2.6 发布说明](docs/RELEASE_3.2.6.md)、[当前迁移表](docs/capability-platform/MIGRATION.md)和[调用示例](docs/capability-platform/QUICKSTART.md)。
 
 Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `adh run`）驱动，全部写操作共用共享操作层、代际校验与回执账本。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md) 为历史切片，不代替当前 3.2.x 验收。
 
@@ -52,7 +52,7 @@ Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `
 
 ## 正式安装包
 
-在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套手机模块 `adh-bundle-v3.2.5.zip` 和对应系统电脑包 `adh-host-v3.2.5-{windows-x64,darwin-arm64,linux-x64}.zip`，并核对随附 SHA-256。电脑包内置 Node 24 与配套 `adh` CLI（`0.5.3`）；解压后直接执行 `adh host start` → `adh connect 127.0.0.1:8088` → `adh doctor`（一步体检并输出 MCP 配置 JSON），无需手工装 Node 或 Python。手机连接信息统一在 ADH Manager“连接”页查看，首页不放电脑回环地址或 CLI 命令。
+在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载配套手机模块 `adh-bundle-v3.2.6.zip` 和对应系统电脑包 `adh-host-v3.2.6-{windows-x64,darwin-arm64,linux-x64}.zip`，并核对随附 SHA-256。电脑包内置 Node 24 与配套 `adh` CLI（`0.5.4`）；解压后直接执行 `adh host start` → `adh connect 127.0.0.1:8088` → `adh doctor`（一步体检并输出 MCP 配置 JSON），无需手工装 Node 或 Python。手机连接信息统一在 ADH Manager“连接”页查看，首页不放电脑回环地址或 CLI 命令。
 
 ## 快速开始
 
@@ -76,7 +76,7 @@ adh run devices --arguments '{"action":"connect","transport":"lan","address":"PH
 adh tasks get OPERATION_ID --include-result --json
 ```
 
-当前正式版为 **v3.2.5**（Binder24、`adh.device/1` `lan-open`），Host 与手机模块/Manager/Device Daemon 须成对更新，不保留旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
+当前正式版为 **v3.2.6**（Binder24、`adh.device/1` `lan-open`），Host 与手机模块/Manager/Device Daemon 须成对更新，不保留旧配对协议兼容。TLS 保留加密，首次 IP 端点不是独立可信认证；开启后可达该端口的客户端都可调试，仅在可信网络使用。关闭开关即结束所有局域网连接。
 
 USB 是可选适配器，不是 LAN 首连前提；连接失败不降级、不重放写入。详细的 USB 显式连接、三种地址和写入保护见连接专题。
 

@@ -11,8 +11,8 @@ android {
         applicationId = "com.adh.daemon"
         minSdk = 26
         targetSdk = 34
-        versionCode = 47
-        versionName = "3.2.5"
+        versionCode = 48
+        versionName = "3.2.6"
         buildConfigField(
             "String",
             "MANAGER_CERT_SHA256",
