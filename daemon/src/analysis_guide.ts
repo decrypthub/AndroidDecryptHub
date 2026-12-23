@@ -5,6 +5,7 @@ export type AnalysisGuideTopic = typeof ANALYSIS_GUIDE_TOPICS[number];
 
 export const MCP_INSTRUCTIONS = 'ADH is an Agent-first Android runtime forensics and reverse-analysis toolkit (no browser console). ' +
   'START WITH quick_triage() for a single read-only snapshot of Host, connected devices, live Runtime sessions, retained captures, dumps and exact next tool calls. ' +
+  'Use memory_read_chain() for multi-hop pointer dereferencing (absolute addr or module+offset + offsets[]) with automatic hex/ASCII/u32/u64/cString decoding, batch_ops() to run 1..16 sequential tools in one round-trip, and script_eval() for bounded in-process JavaScript loops/conditional struct walks (adh.mem/mod/ptr/java/emit) without leaving ADH. ' +
   'To connect a phone, use devices(action="connect", transport="adb", serial=...) or transport="lan" with phone IP + port (never transport="usb"). ' +
   'For structured reversing workflows, call analysis_guide(topic="start"), then process_list and capabilities for one explicit session; sessions change after reconnect. ' +
   'When context is missing, call analysis_guide(action="assess",topic="stuck",session=theSelectedId,hookId=theActualIdIfKnown). ' +

@@ -108,4 +108,47 @@ class DeviceLedgerCapacityTest {
             assertEquals("LEDGER_FULL", error.code)
         } finally { dir.deleteRecursively() }
     }
+
+    @Test fun archivesTerminalEntriesEvenWhenUnresolvedCountExceeds512() {
+        val dir = Files.createTempDirectory("adh-ledger-mixed-").toFile()
+        try {
+            val files = DeviceFiles(dir)
+            val identity = DeviceIdentity(files, "00000000-0000-4000-8000-000000000001")
+            val opsJson = JSONObject()
+            for (i in 0 until 600) {
+                opsJson.put("unk-$i", JSONObject()
+                    .put("operationId", "unk-$i")
+                    .put("method", "certificates.put")
+                    .put("state", "unknown")
+                    .put("principalId", TEST_OPERATOR.id)
+                    .put("startedAt", 1000L + i))
+            }
+            for (i in 0 until 424) {
+                opsJson.put("done-$i", JSONObject()
+                    .put("operationId", "done-$i")
+                    .put("method", "certificates.put")
+                    .put("state", "succeeded")
+                    .put("principalId", TEST_WRITER.id)
+                    .put("startedAt", 2000L + i)
+                    .put("finishedAt", 3000L + i))
+            }
+            files.write(File(dir, "operations.json"), JSONObject().put("schemaVersion", 1).put("revision", 1024L).put("operations", opsJson).toString())
+            val operations = DeviceOperations(identity, files, DeviceBackend { _, _ -> JSONObject().put("ok", true) })
+            // Resolving an unknown under quarantine must still succeed by archiving settled terminal entries.
+            val res = operations.write(
+                "operations.resolve",
+                JSONObject().put("operationId", "unk-0").put("acknowledge", true),
+                "resolve-mixed-0",
+                1024L,
+                TEST_OPERATOR,
+                10_000,
+            )
+            assertEquals("succeeded", res.getString("state"))
+            // Remaining unresolved records must stay intact in the active ledger.
+            assertEquals("unknown", operations.read("operations.get", JSONObject().put("operationId", "unk-599"), principal = TEST_OPERATOR).getString("state"))
+            val archiveFiles = File(dir, "archive").listFiles()?.filter { it.name.startsWith("operations-auto-") } ?: emptyList()
+            assertEquals(1, archiveFiles.size)
+            assertTrue(JSONObject(archiveFiles.first().readText()).getInt("count") >= 64)
+        } finally { dir.deleteRecursively() }
+    }
 }

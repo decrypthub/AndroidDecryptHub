@@ -100,9 +100,9 @@ adh call <tool_name> --arguments '{"limit":3}' --json
 | `adh devices` | List saved Host addresses and their online status |
 | `adh status` | Read-only Host and target inventory (`--json`) |
 | `adh tools` | List live MCP tools and argument schemas from the Host |
-| `adh mcp` | Bridge Host `POST /mcp` to concurrent stdio MCP (with dedicated cancellation workers; optional `--auto-start`) |
+| `adh mcp` | Bridge Host `POST /mcp` to concurrent stdio MCP (with dedicated cancellation workers; optional `--auto-start`, `--focused` curated core tool profile + `adh_find_tools`, and safe single-agent auto-control enabled by default, disable with `--no-auto-control`) |
 | `adh host <action>` | Manage a local Host ADH Daemon (`start/stop/status/logs`) |
-| `adh doctor` | Inspect CLI/Host readiness and emit ready-to-paste MCP client config (`--mcp-config`) |
+| `adh doctor` | Inspect CLI/Host readiness and emit ready-to-paste MCP client config (`--mcp-config`, optional `--auto-start` / `--focused`) |
 | `adh call <tool>` | Call a single Host MCP tool synchronously |
 | `adh run <tool>` | Observe current control version once and submit a durable operation |
 | `adh tasks <action>` | Manage durable tasks/operations (`create/list/get/pause/resume/cancel/complete`) |

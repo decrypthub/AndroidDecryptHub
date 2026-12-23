@@ -7,7 +7,7 @@ export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean; readonlyProbe?:boolean }
 const readTools = new Set([
   'quick_triage','analysis_guide','process_list','backends','capabilities','dumps_list','artifact_read','runtime_diagnostics','agent_ping',
-  'memory_maps','maps_query','memory_read','memory_disasm','memory_search','memory_scan_magic','got_enum',
+  'memory_maps','maps_query','memory_read','memory_read_chain','memory_disasm','memory_search','memory_scan_magic','got_enum',
   'java_enum','java_call_result','art_dexfiles','object_inspect','live_captures','capture_detail','http_exchanges','file_probe',
   'flow_correlate','crypto_identify','detect_summary','detect_modules','scope_list','fs_list','fs_read',
 ]);
@@ -31,6 +31,25 @@ function bindTarget(args:Record<string,any>){
   if(!args.session){const target=selectAgentSession([...sessions.values()],{package:args.package});if(target)args.session=target.sessionId;}
 }
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
+  if (name === 'batch_ops') {
+    const steps = Array.isArray(args.steps) ? args.steps : [];
+    let mode: Mode = steps.length > 0 ? 'read' : 'write';
+    let global = false;
+    let session = typeof args.session === 'string' && args.session ? args.session : undefined;
+    for (const step of steps) {
+      if (!step || typeof step !== 'object' || typeof step.tool !== 'string' || step.tool === 'batch_ops' || step.tool === 'operations') {
+        mode = 'write';
+        continue;
+      }
+      const stepArgs = { ...(step.arguments && typeof step.arguments === 'object' ? step.arguments : {}) };
+      if (!stepArgs.session && session) stepArgs.session = session;
+      const sub = describeTool(step.tool, stepArgs);
+      if (sub.mode !== 'read') mode = 'write';
+      if (sub.global) global = true;
+      if (!session && sub.session) session = sub.session;
+    }
+    return { name, mode, session, global };
+  }
   // Resolve exactly as the command handler would before assigning its execution class.
   if(runtimeEffectTools.has(name))bindTarget(args);
   if(name==='fs_read'&&args.mode==='artifact')return{name,mode:'write',session:args.session};

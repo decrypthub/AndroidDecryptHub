@@ -216,3 +216,190 @@ export async function liveDisasm(sid: string, opts: LiveDisasmOptions): Promise<
   }
   return out;
 }
+
+export interface MemoryReadChainOptions {
+  addr?: string | number;
+  module?: string;
+  offset?: string | number;
+  offsets?: Array<string | number>;
+  size?: number;
+  via?: 'auto' | 'direct';
+  stripTbi?: boolean;
+}
+
+function parseSignedOffset(value: string | number, label: string): bigint {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new Error(`${label} must be an integer`);
+    return BigInt(value);
+  }
+  const text = String(value ?? '').trim();
+  if (!text) throw new Error(`${label} cannot be empty`);
+  const neg = text.startsWith('-');
+  const body = neg || text.startsWith('+') ? text.slice(1).trim() : text;
+  const parsed = /^0x[0-9a-f]+$/i.test(body) ? BigInt(body) : /^[0-9]+$/.test(body) ? BigInt(body) : null;
+  if (parsed === null) throw new Error(`${label} must be an integer or hex offset: ${value}`);
+  return neg ? -parsed : parsed;
+}
+
+/**
+ * Follow an ARM64 64-bit pointer dereference chain (up to 8 hops) starting from an absolute
+ * address or `module+offset` (resolved from live /proc/self/maps), then read and decode the
+ * final window into hex, ASCII preview, u32/u64, and optional C string.
+ */
+export async function readMemoryChain(
+  sid: string,
+  opts: MemoryReadChainOptions,
+  cmd: (op: string, args?: Record<string, unknown>, timeoutMs?: number) => Promise<any> = (op, args, timeoutMs) => sendCmd(sid, op, args, timeoutMs),
+): Promise<any> {
+  const rawSize = opts.size === undefined ? 64 : Number(opts.size);
+  if (!Number.isSafeInteger(rawSize) || rawSize < 1 || rawSize > 4096) {
+    throw new Error('size must be an integer between 1 and 4096');
+  }
+  const rawOffsets = Array.isArray(opts.offsets) ? opts.offsets : [];
+  if (rawOffsets.length > 8) throw new Error('offsets supports at most 8 pointer hops');
+  const parsedOffsets = rawOffsets.map((v, i) => parseSignedOffset(v, `offsets[${i}]`));
+  const via = opts.via === 'direct' ? 'direct' : undefined;
+  const stripTbi = opts.stripTbi !== false;
+
+  let current: bigint | null = null;
+  let moduleResolution: Record<string, unknown> | undefined;
+  const addrText = opts.addr === undefined || opts.addr === null ? '' : String(opts.addr).trim();
+  const plusMatch = addrText ? /^([^+\s]+)\s*\+\s*([+-]?(?:0x[0-9a-f]+|[0-9]+))$/i.exec(addrText) : null;
+
+  if (plusMatch || (opts.module && opts.offset !== undefined && opts.offset !== null)) {
+    const modName = plusMatch ? plusMatch[1] : String(opts.module);
+    const relOff = parseSignedOffset(plusMatch ? plusMatch[2] : opts.offset!, 'offset');
+    const maps = await cmd('maps', {}, 15_000);
+    if (!maps?.ok) throw new Error(maps?.error ?? 'maps command failed');
+    const mod = findModule(modulesFromMaps(maps.regions ?? []), modName);
+    if (!mod) throw new Error(`module not found: ${modName}`);
+    const base = BigInt(`0x${String(mod.base).replace(/^0x/i, '')}`);
+    const resolved = base + relOff;
+    if (resolved <= 0n) throw new Error(`resolved address out of range: ${resolved}`);
+    current = resolved;
+    moduleResolution = {
+      module: mod.name,
+      path: mod.path,
+      base: hexAddress(base),
+      offset: relOff < 0n ? `-0x${(-relOff).toString(16)}` : hexAddress(relOff),
+      resolvedAddress: hexAddress(resolved),
+    };
+  } else if (addrText) {
+    current = parseAddress(addrText, true);
+    if (current <= 0n) throw new Error(`address must be positive: ${addrText}`);
+  } else {
+    throw new Error('memory_read_chain requires addr (hex or module+offset) or module+offset');
+  }
+
+  const hops: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < parsedOffsets.length; i++) {
+    const off = parsedOffsets[i];
+    const hopAddr = current + off;
+    if (hopAddr <= 0n) {
+      return {
+        ok: false,
+        code: 'INVALID_POINTER',
+        error: `hop ${i} computed non-positive address`,
+        stoppedAtHop: i,
+        ...(moduleResolution ? { moduleResolution } : {}),
+        hops,
+      };
+    }
+    const r = await cmd('read', { addr: hexAddress(hopAddr), size: 8, ...(via ? { via } : {}) }, 10_000);
+    if (!r || r.ok === false || typeof r.b64 !== 'string') {
+      return {
+        ok: false,
+        code: 'READ_FAILED',
+        error: `hop ${i} read failed at ${hexAddress(hopAddr)}: ${r?.error ?? 'unreadable'}`,
+        stoppedAtHop: i,
+        ...(moduleResolution ? { moduleResolution } : {}),
+        hops,
+      };
+    }
+    const ptrBuf = Buffer.from(r.b64, 'base64');
+    if (ptrBuf.length < 8) {
+      return {
+        ok: false,
+        code: 'SHORT_POINTER_READ',
+        error: `hop ${i} at ${hexAddress(hopAddr)} returned only ${ptrBuf.length} bytes`,
+        stoppedAtHop: i,
+        ...(moduleResolution ? { moduleResolution } : {}),
+        hops,
+      };
+    }
+    const rawPtr = ptrBuf.readBigUInt64LE(0);
+    let resolvedPtr = rawPtr;
+    let tbiStripped = false;
+    // Android arm64 TBI / MTE places pointer tags in bits 56..63 while valid user addresses sit in low 48 bits.
+    const topByte = rawPtr >> 56n;
+    if (stripTbi && rawPtr !== 0n && topByte !== 0n && topByte !== 0xffn) {
+      const low = rawPtr & 0x00ffffffffffffffn;
+      if (low !== 0n && (low >> 48n) === 0n) {
+        resolvedPtr = low;
+        tbiStripped = true;
+      }
+    }
+    hops.push({
+      hop: i,
+      offset: off < 0n ? `-0x${(-off).toString(16)}` : hexAddress(off),
+      readAddress: hexAddress(hopAddr),
+      rawPtr: hexAddress(rawPtr),
+      resolvedPtr: hexAddress(resolvedPtr),
+      tbiStripped,
+    });
+    if (resolvedPtr === 0n) {
+      return {
+        ok: false,
+        code: 'NULL_POINTER',
+        error: `hop ${i} at ${hexAddress(hopAddr)} dereferenced NULL pointer`,
+        stoppedAtHop: i,
+        ...(moduleResolution ? { moduleResolution } : {}),
+        hops,
+      };
+    }
+    current = resolvedPtr;
+  }
+
+  const finalRes = await cmd('read', { addr: hexAddress(current), size: rawSize, ...(via ? { via } : {}) }, 15_000);
+  if (!finalRes || finalRes.ok === false || typeof finalRes.b64 !== 'string') {
+    return {
+      ok: false,
+      code: 'READ_FAILED',
+      error: `final read failed at ${hexAddress(current)}: ${finalRes?.error ?? 'unreadable'}`,
+      finalAddress: hexAddress(current),
+      ...(moduleResolution ? { moduleResolution } : {}),
+      hops,
+    };
+  }
+  const finalBuf = Buffer.from(finalRes.b64, 'base64');
+  let asciiPreview = '';
+  for (let k = 0; k < finalBuf.length; k++) {
+    const b = finalBuf[k];
+    asciiPreview += b >= 32 && b < 127 ? String.fromCharCode(b) : '.';
+  }
+  const nul = finalBuf.indexOf(0);
+  const head = finalBuf.subarray(0, Math.min(128, nul === -1 ? finalBuf.length : nul));
+  const isPrintableCString = head.length > 0 && [...head].every((b) => b >= 32 && b < 127);
+  const decoded: Record<string, unknown> = {};
+  if (finalBuf.length >= 4) decoded.u32 = finalBuf.readUInt32LE(0);
+  if (finalBuf.length >= 8) {
+    const v64 = finalBuf.readBigUInt64LE(0);
+    decoded.u64 = v64.toString(10);
+    decoded.u64Hex = hexAddress(v64);
+  }
+  if (isPrintableCString) decoded.cString = head.toString('ascii');
+
+  return {
+    ok: true,
+    ...(moduleResolution ? { moduleResolution } : {}),
+    hops,
+    finalAddress: hexAddress(current),
+    requestedSize: rawSize,
+    bytesRead: finalBuf.length,
+    shortRead: finalBuf.length < rawSize || finalRes.short === true,
+    ...(finalRes.via ? { via: finalRes.via } : {}),
+    hex: finalBuf.toString('hex'),
+    asciiPreview,
+    decoded,
+  };
+}

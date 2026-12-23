@@ -68,9 +68,15 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
                 terminal.add(id to ts)
             }
         }
-        if (terminal.size <= retainTerminalEntries) return 0
+        val activeCount = ops.length() - terminal.size
+        // Keep up to retainTerminalEntries when active records allow; when many unresolved
+        // records occupy the ledger, still archive enough oldest terminal entries to free space
+        // instead of stalling at LEDGER_FULL while settled records remain archivable.
+        val maxRetainForCapacity = maxOf(0, maxLedgerEntries - activeCount - 64)
+        val effectiveRetain = minOf(retainTerminalEntries, maxRetainForCapacity)
+        if (terminal.size <= effectiveRetain) return 0
         terminal.sortWith(compareBy<Pair<String, Long>>({ it.second }, { it.first }))
-        val toArchiveCount = terminal.size - retainTerminalEntries
+        val toArchiveCount = terminal.size - effectiveRetain
         val archivedOps = JSONObject()
         val toRemove = mutableListOf<String>()
         for (i in 0 until toArchiveCount) {

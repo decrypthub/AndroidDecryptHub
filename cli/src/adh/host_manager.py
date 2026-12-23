@@ -487,12 +487,19 @@ def read_host_logs(lines: int = 50) -> dict[str, Any]:
     }
 
 
-def mcp_client_config(endpoint_url: str | None = None, *, auto_start: bool = False) -> dict[str, Any]:
+def mcp_client_config(
+    endpoint_url: str | None = None,
+    *,
+    auto_start: bool = False,
+    focused: bool = False,
+) -> dict[str, Any]:
     args = ["mcp"]
     if endpoint_url:
         args.extend(["--endpoint", endpoint_url])
     if auto_start:
         args.append("--auto-start")
+    if focused:
+        args.append("--focused")
     return {
         "mcpServers": {
             "adh": {

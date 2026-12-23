@@ -32,7 +32,7 @@ import {extractBlobIds, readArtifactOrBlobSlice, resolveJavaHookBlob} from "./ja
 import {runUnpackBundle} from "./unpack_service.ts";
 import {setCapture} from "./capture_service.ts";
 import {writeMem, restoreMem, listWriteUndo} from "./memory_service.ts";
-import { liveDisasm, assertCallableAddress, classifyAddress } from './memory.ts';
+import { liveDisasm, readMemoryChain, assertCallableAddress, classifyAddress } from './memory.ts';
 import { watchSyscalls, attributeSite, syscallName } from './syscall_watch.ts';
 import { nativeBacktrace } from './backtrace.ts';
 import { moduleSymbols } from './module_symbols.ts';
@@ -418,6 +418,68 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
   { name: 'maps_query', description: 'Filtered view of the target maps plus address resolution: the answer to "which segment is this address in", "where is the decrypted copy", "which anonymous regions are executable". Defaults to limit:100 (max 500) with offset/nextOffset pagination and optional summary:true (group by module path) so a 3000-region map never floods context. addr resolves the containing region and its module-relative file offset.', inputSchema: { type: 'object', properties: { session: S, path: S, perm: S, exec: { type: 'boolean' }, anon: { type: 'boolean' }, minSize: N, maxSize: N, limit: N, offset: N, summary: { type: 'boolean' }, addr: S } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); const mapArgs: Record<string, unknown> = {}; if (a.path) mapArgs.path = String(a.path); if (a.perm) mapArgs.perm = String(a.perm); if (a.addr) mapArgs.addr = String(a.addr); const maps = await agentCmd(sid, 'maps', mapArgs); const regions = Array.isArray(maps?.regions) ? maps.regions : (Array.isArray(maps) ? maps : []); const query = { path: a.path ? String(a.path) : undefined, perm: a.perm ? String(a.perm) : undefined, exec: typeof a.exec === 'boolean' ? a.exec : undefined, anon: typeof a.anon === 'boolean' ? a.anon : undefined, minSize: Number(a.minSize) > 0 ? Number(a.minSize) : undefined, maxSize: Number(a.maxSize) > 0 ? Number(a.maxSize) : undefined, limit: Number(a.limit) > 0 ? Number(a.limit) : 100, offset: Number(a.offset) > 0 ? Number(a.offset) : 0, addr: a.addr ? String(a.addr) : undefined }; return a.summary === true ? summarizeMaps(regions, query) : queryMaps(regions, query); } },
   { name: 'mem_backend', description: 'Force which route the agent reads target memory by, for the whole session: auto (default) lets it use /proc/self/mem when the target allows that fd and fall back to an in-process direct read otherwise; direct forces the fallback everywhere. The reply states requested vs effective backend, whether it is forced, and the errno of the last /proc/self/mem open attempt. This exists because a target that refuses that fd cannot be produced on demand, so without forcing it the fallback is only ever exercised on the single read command that has a per-call override - search, magic-scan, dump and art_dexfiles would never run on it. Set it back to auto when done: it is a diagnostic, not a mode to leave on.', inputSchema: { type: 'object', properties: { session: S, backend: { type: 'string', enum: ['auto', 'direct', 'proc'] } }, required: ['backend'] }, handler: (a) => agentCmd(a.session, 'mem_backend', { backend: a.backend }) },
   { name: 'memory_read', description: 'Read target memory at hex addr for size bytes (base64 out). The reply carries requested/short, so a truncated read is visible without recomputing it from the base64 length, and via names the route that answered. via:"direct" forces the direct in-process reader for this one read instead of /proc/self/mem - use it to cross-check a target that answers /proc/self/mem with plausible garbage, or to read when the target refuses that fd (a protector that calls prctl(PR_SET_DUMPABLE,0) makes open("/proc/self/mem") fail with EACCES even for the process itself, and the read then falls back to the direct route on its own)', inputSchema: { type: 'object', properties: { session: S, addr: S, size: N, via: { type: 'string', enum: ['auto', 'direct'] } }, required: ['addr', 'size'] }, handler: (a) => agentCmd(a.session, 'read', { addr: a.addr, size: a.size, ...(a.via === 'direct' ? { via: 'direct' } : {}) }) },
+  { name: 'memory_read_chain', description: 'Follow an ARM64 64-bit pointer dereference chain (up to 8 hops) starting from an absolute hex address OR ASLR-safe module+offset (e.g. "libfoo.so+0x12340" or module+offset args), optionally stripping TBI/MTE tag bytes, and return every hop plus decoded hex, ASCII preview, u32, u64 and cString at the final address. Replaces multi-turn memory_read loops and Frida pointer-walk scripts.', inputSchema: { type: 'object', properties: { session: S, addr: S, module: S, offset: S, offsets: { type: 'array', maxItems: 8, items: { oneOf: [{ type: 'integer' }, { type: 'string' }] } }, size: N, via: { type: 'string', enum: ['auto', 'direct'] }, stripTbi: { type: 'boolean' } } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); return readMemoryChain(sid, { addr: a.addr, module: a.module, offset: a.offset, offsets: a.offsets, size: a.size, via: a.via, stripTbi: a.stripTbi }); } },
+  { name: 'script_eval', description: 'Run a short, bounded JavaScript snippet directly inside the target process using the embedded ephemeral QuickJS-ng sandbox (fresh runtime per call, zero resident threads, enforced memory/stack/wall-clock limits, no os/filesystem access). Exposes global `adh`: `adh.mem.{readHex,readUtf8,readU32,readU64,readPtr,region,writeHex}`, `adh.mod.{base,findExport}`, `adh.ptr.{add,sub,untag}`, `adh.java.{classExists,getStaticField}`, `adh.args`, `adh.emit(...)` and `console.log(...)`. Use when fixed primitives cannot express custom struct/linked-list walks, conditional probes, or in-process data decoding. Memory writes are disabled unless allowWrite:true AND confirm:true.', inputSchema: { type: 'object', properties: { session: S, code: { ...S, description: 'JavaScript expression or statements to execute inside the target process (<= 64 KiB).' }, args: { type: 'object', description: 'Optional JSON object exposed as global adh.args / ARGS inside the script.' }, timeoutMs: { ...N, description: 'Wall-clock execution timeout in ms (50..10000, default 2000).' }, memLimitKb: { ...N, description: 'JS heap cap in KiB (1024..32768, default 8192).' }, allowWrite: { type: 'boolean', description: 'Allow adh.mem.writeHex inside writable mappings (requires confirm:true).' }, confirm: { type: 'boolean', description: 'Explicit confirmation required when allowWrite:true.' } }, required: ['code'] }, handler: async (a) => {
+    const code = typeof a.code === 'string' ? a.code : '';
+    if (!code.trim()) throw new Error('script_eval requires non-empty code');
+    const codeBuf = Buffer.from(code, 'utf8');
+    if (codeBuf.length > 65536) throw new Error('script_eval code exceeds 64 KiB limit');
+    const allowWrite = a.allowWrite === true;
+    if (allowWrite && a.confirm !== true) throw new Error('script_eval with allowWrite:true requires confirm:true');
+    const argsJson = a.args !== undefined ? JSON.stringify(a.args) : '';
+    const argsBuf = argsJson ? Buffer.from(argsJson, 'utf8') : Buffer.alloc(0);
+    if (argsBuf.length > 32768) throw new Error('script_eval args exceeds 32 KiB limit');
+    const timeoutMs = a.timeoutMs !== undefined ? Math.max(50, Math.min(10000, Math.trunc(Number(a.timeoutMs) || 2000))) : 2000;
+    const memLimitKb = a.memLimitKb !== undefined ? Math.max(1024, Math.min(32768, Math.trunc(Number(a.memLimitKb) || 8192))) : 8192;
+    return agentCmd(a.session, 'script_eval', {
+      codeB64: codeBuf.toString('base64'),
+      ...(argsBuf.length ? { argsB64: argsBuf.toString('base64') } : {}),
+      timeoutMs,
+      memLimitKb,
+      allowWrite: allowWrite ? 1 : 0,
+    }, timeoutMs + 10_000);
+  } },
+  { name: 'batch_ops', description: 'Execute 1..16 sequential ADH tools in one round-trip, optionally sharing one session across steps. Pure read-only batches execute without write CAS locks; batches containing any mutating/analysis step enforce standard P1 write control. Recursive batch_ops or operations calls are refused.', inputSchema: { type: 'object', properties: { session: S, stopOnError: { type: 'boolean' }, steps: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object', properties: { tool: S, arguments: { type: 'object' } }, required: ['tool'] } } }, required: ['steps'] }, handler: async (a) => {
+    const steps = Array.isArray(a.steps) ? a.steps : [];
+    if (steps.length < 1 || steps.length > 16) throw new Error('steps must contain 1..16 items');
+    const stopOnError = a.stopOnError !== false;
+    const sharedSession = typeof a.session === 'string' && a.session ? a.session : undefined;
+    const results: Array<Record<string, unknown>> = [];
+    let succeeded = 0, failed = 0, stoppedEarly = false;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const toolName = typeof step?.tool === 'string' ? step.tool.trim() : '';
+      if (!toolName) throw new Error(`steps[${i}].tool must be a non-empty string`);
+      if (toolName === 'batch_ops' || toolName === 'operations') throw new Error(`steps[${i}]: cannot invoke ${toolName} inside batch_ops`);
+      const toolDef = MCP_MAP.get(toolName);
+      if (!toolDef) {
+        failed++;
+        results.push({ index: i, tool: toolName, ok: false, error: `unknown tool: ${toolName}`, code: 'UNKNOWN_TOOL' });
+        if (stopOnError) { stoppedEarly = i < steps.length - 1; break; }
+        continue;
+      }
+      const stepArgs: Record<string, any> = { ...(step.arguments && typeof step.arguments === 'object' ? step.arguments : {}) };
+      delete stepArgs._operation;
+      if (sharedSession && stepArgs.session === undefined) stepArgs.session = sharedSession;
+      try {
+        const res = await toolDef.handler(stepArgs);
+        if (res && typeof res === 'object' && (res as any).ok === false) {
+          failed++;
+          results.push({ index: i, tool: toolName, ok: false, result: res });
+          if (stopOnError) { stoppedEarly = i < steps.length - 1; break; }
+        } else {
+          succeeded++;
+          results.push({ index: i, tool: toolName, ok: true, result: res });
+        }
+      } catch (err: any) {
+        failed++;
+        const payload = { ...errorPayload(err), ...operationFailure(err) };
+        results.push({ index: i, tool: toolName, ok: false, error: payload.error ?? String(err?.message ?? err), code: payload.code ?? 'OPERATION_FAILED' });
+        if (stopOnError) { stoppedEarly = i < steps.length - 1; break; }
+      }
+    }
+    return { ok: failed === 0, total: steps.length, executed: results.length, succeeded, failed, stoppedEarly, results };
+  } },
   { name: 'memory_disasm', description: 'Disassemble live target memory with host-side Capstone 5 (WASM). addr is an absolute hex address, or pass module plus offset to resolve the module base from live maps. size is bounded to 64 KiB and aligned to AArch64 instructions.', inputSchema: { type: 'object', properties: { session: S, addr: S, size: N, module: S, offset: S } }, handler: async (a) => { const sid = pickSid(a.session); if (!sid) throw new Error('no session'); return liveDisasm(sid, { addr: a.addr, size: a.size, module: a.module, offset: a.offset }); } },
   { name: 'memory_search', description: 'Search target memory for hex or text pattern. minAddr/maxAddr bound the scan to [lo, hi) in hex (0 or omitted = unbounded): regions outside are skipped rather than clipped, so the internal scan budget is spent on the range you asked about instead of whatever comes first in address order - on a large app the budget is otherwise exhausted by framework mappings before the scan reaches the app heap. Pass contextBytes (1..512) to read a surrounding memory window around up to 32 hits and return contextAddr, contextOffset, contextHex, and printable preview in one call. Read-only probe: does not bump Host control revision. The reply echoes the applied window, and regionClipped says whether a region inside it was still clipped.', inputSchema: { type: 'object', properties: { session: S, hex: S, text: S, limit: N, minAddr: S, maxAddr: S, contextBytes: { type: 'number', description: 'Optional bytes to read before and after each hit (0..512, default 0) for up to 32 hits, adding contextAddr, contextOffset, contextHex and printable ASCII preview.' } } }, handler: async (a) => {
     const patHex = a.hex ?? Buffer.from(String(a.text ?? ''), 'utf8').toString('hex');
@@ -592,7 +654,27 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
   if (msg.method === 'tools/call') {
     const name = msg.params?.name;
     const t = MCP_MAP.get(name);
-    if (!t) return reply(undefined, { code: -32602, message: `unknown tool: ${name}` });
+    if (!t) {
+      const needle = String(name ?? '').toLowerCase();
+      const tokens = needle.split(/[^a-z0-9]+/).filter(Boolean);
+      const similar = MCP_TOOLS
+        .map((cand) => {
+          const lower = cand.name.toLowerCase();
+          let score = 0;
+          if (needle && (lower.includes(needle) || needle.includes(lower))) score += 10;
+          for (const tok of tokens) if (lower.includes(tok)) score += 2;
+          return { name: cand.name, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+        .slice(0, 8)
+        .map((x) => x.name);
+      return reply(undefined, {
+        code: -32602,
+        message: similar.length ? `unknown tool: ${name} (similar: ${similar.join(', ')})` : `unknown tool: ${name}`,
+        ...(similar.length ? { data: { similarTools: similar } } : {}),
+      });
+    }
     let args = { ...(msg.params?.arguments ?? {}) };
     if (pin && name === 'process_list') {
       try {

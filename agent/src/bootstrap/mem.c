@@ -92,7 +92,7 @@ char *build_maps_json_paged(int offset, int limit, const char *path_filter,
         char *endp = NULL;
         unsigned long long v = strtoull(s, &endp, 16);
         if (endp && endp != s && *endp == '\0') {
-            target_addr = v;
+            target_addr = adh_untag(v);
             has_addr = 1;
         }
     }
@@ -148,11 +148,11 @@ char *build_maps_json_paged(int offset, int limit, const char *path_filter,
         if (has_more) continue;
 
         char epath[640]; json_escape(effective_path, epath, sizeof(epath));
-        char rec[900];
+        char rec[1024];
         int w = snprintf(rec, sizeof(rec),
             "%s{\"start\":\"%s\",\"end\":\"%s\",\"perms\":\"%s\",\"offset\":\"%s\",\"dev\":\"%s\",\"inode\":%llu,\"path\":\"%s\"}",
             emitted ? "," : "", sa, ea, perms, off, dev, inode, epath);
-        if (w < 0) continue;
+        if (w < 0 || (size_t)w >= sizeof(rec)) continue;
         if (max_bytes > 0 && emitted > 0 && len + (size_t)w > max_bytes) {
             has_more = 1;
             trunc = 1;

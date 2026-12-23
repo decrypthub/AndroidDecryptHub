@@ -53,6 +53,7 @@ set(AGENT_SOURCES
     src/trace/commands.c
     src/trace/qbdi_trace.c
     src/trace/paged_store.c
+    src/script/script_eval.c
 )
 list(APPEND AGENT_SOURCES src/bootstrap/runtime_local.c)
 
@@ -132,6 +133,32 @@ else()
     message(WARNING "LSPlant absent — run tools/fetch_lsplant.sh for Java-method hooking")
 endif()
 
+# QuickJS-ng (MIT, pure C11) — optional in-process bounded JS script evaluator (script_eval).
+# Core engine only (no libc/os/filesystem modules); keeps dynamic export footprint unchanged.
+set(QJS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
+set(QJS_INC "")
+if(EXISTS "${QJS}/quickjs.c" AND EXISTS "${QJS}/quickjs.h" AND EXISTS "${QJS}/cutils.c")
+    message(STATUS "QuickJS-ng present — enabling bounded in-process script_eval engine")
+    set(QJS_SOURCES
+        "${QJS}/quickjs.c"
+        "${QJS}/cutils.c"
+        "${QJS}/libregexp.c"
+        "${QJS}/libunicode.c"
+    )
+    if(EXISTS "${QJS}/dtoa.c")
+        list(APPEND QJS_SOURCES "${QJS}/dtoa.c")
+    endif()
+    if(EXISTS "${QJS}/xsum.c")
+        list(APPEND QJS_SOURCES "${QJS}/xsum.c")
+    endif()
+    list(APPEND AGENT_SOURCES ${QJS_SOURCES})
+    set(QJS_INC "${QJS}")
+    add_compile_definitions(ADH_HAVE_QUICKJS=1)
+    set_source_files_properties(${QJS_SOURCES} PROPERTIES COMPILE_FLAGS "-Wno-everything -fvisibility=hidden")
+else()
+    message(WARNING "QuickJS-ng absent — run tools/fetch_quickjs.sh for in-process script_eval")
+endif()
+
 add_library(adh_agent SHARED ${AGENT_SOURCES})
 
 # Release footprint: keep only the bootstrap entry points in .dynsym.
@@ -151,7 +178,7 @@ set_property(TARGET adh_agent APPEND PROPERTY LINK_DEPENDS "${AGENT_EXPORT_MAP}"
 # the property.
 set_target_properties(adh_agent PROPERTIES NO_SONAME TRUE)
 
-target_include_directories(adh_agent PRIVATE ${QBDI_INC} ${HOOK_INC} ${LSPLANT_INC})
+target_include_directories(adh_agent PRIVATE ${QBDI_INC} ${HOOK_INC} ${LSPLANT_INC} ${QJS_INC})
 
 # Android system libs: log (android/log.h), plus libc/pthread (implicit).
 find_library(log-lib log)

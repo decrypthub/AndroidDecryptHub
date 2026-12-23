@@ -128,9 +128,9 @@ adh call <tool_name> --endpoint http://127.0.0.1:8088
 | `adh devices` | 列出已保存 Host 地址，并显示在线状态 |
 | `adh status` | 只读查询服务在线状态与当前目标清单（`--json`） |
 | `adh tools` | 列出 Host 的真实 MCP 工具及参数 schema |
-| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成并发 stdio MCP（带独立取消通道；可选 `--auto-start` 自动拉起本机 Host） |
+| `adh mcp` | 把已保存 Daemon 的 `POST /mcp` 转成并发 stdio MCP（带独立取消通道；支持 `--auto-start`、`--focused` 精简核心工具视图 + `adh_find_tools` 按需检索，默认开启单 Agent `CONTROL_REQUIRED` 自动快照填充，可用 `--no-auto-control` 关闭） |
 | `adh host <动作>` | 一键托管本机 Host ADH Daemon（`start/stop/status/logs`） |
-| `adh doctor` | 一键体检 CLI/Host/在线目标并生成可直接复制的 MCP 配置 JSON（`--mcp-config`） |
+| `adh doctor` | 一键体检 CLI/Host/在线目标并生成可直接复制的 MCP 配置 JSON（`--mcp-config`，可选 `--auto-start` / `--focused`） |
 | `adh call <工具名>` | 同步调用一个 Host MCP 工具 |
 | `adh run <工具名>` | 观察当前控制版本并异步提交持久操作 |
 | `adh tasks <动作>` | 管理持久任务与操作（`create/list/get/pause/resume/cancel/complete`） |

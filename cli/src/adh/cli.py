@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import uuid
 from collections.abc import Sequence
@@ -62,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--host-dir", help="explicit Host directory when using --auto-start")
     mcp.add_argument("--data-dir", help="explicit ADH_DATA_DIR when using --auto-start")
     mcp.add_argument("--lan-only", action="store_true", help="start local Host with ADH_LAN_ONLY=1 when using --auto-start")
+    mcp.add_argument("--focused", action="store_true", help="expose curated core tools + adh_find_tools to reduce LLM tool context overhead")
+    mcp.add_argument("--profile", choices=["full", "focused"], help="MCP tool exposure profile (overrides ADH_MCP_PROFILE)")
+    mcp.add_argument("--no-auto-control", action="store_true", help="disable automatic single-agent snapshot injection on CONTROL_REQUIRED")
 
     host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs)")
     host.add_argument("action", choices=["start", "stop", "status", "logs"])
@@ -81,6 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--host-dir", help="explicit Host directory to inspect")
     doctor.add_argument("--mcp-config", action="store_true", help="print only the ready-to-paste mcpServers JSON")
     doctor.add_argument("--auto-start", action="store_true", help="include --auto-start in generated MCP config")
+    doctor.add_argument("--focused", action="store_true", help="include --focused in generated MCP config for compact core tool listing")
     doctor.add_argument("--json", action="store_true")
 
     call = sub.add_parser("call", help="call one Host MCP tool")
@@ -282,7 +287,17 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     notice = _format_update_notice(probed)
     if notice:
         print(notice, file=sys.stderr)
-    serve_stdio(TransparentProxy(endpoint).handle)
+    env_profile = os.environ.get("ADH_MCP_PROFILE", "").strip().lower()
+    if getattr(args, "profile", None):
+        profile = args.profile
+    elif getattr(args, "focused", False):
+        profile = "focused"
+    elif env_profile in ("full", "focused"):
+        profile = env_profile
+    else:
+        profile = "full"
+    auto_control = not bool(getattr(args, "no_auto_control", False))
+    serve_stdio(TransparentProxy(endpoint, auto_control=auto_control, profile=profile).handle)
     return 0
 
 
@@ -379,7 +394,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     saved = load_saved_endpoints()
     explicit = [HostEndpoint.from_url(v) for v in args.endpoint] if args.endpoint else []
     target_url = explicit[0].base_url if explicit else (saved[0].base_url if len(saved) == 1 else None)
-    cfg = mcp_client_config(target_url if explicit else None, auto_start=args.auto_start)
+    cfg = mcp_client_config(
+        target_url if explicit else None,
+        auto_start=args.auto_start,
+        focused=bool(getattr(args, "focused", False)),
+    )
     if args.mcp_config:
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return 0

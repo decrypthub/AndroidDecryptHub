@@ -33,6 +33,7 @@
 #include "../hook/java_lsplant.h"
 #include "../hook/ssl_bypass.h"
 #include "../hook/java_crypto.h"
+#include "../script/script_eval.h"
 #include "agent_internal.h"
 #include "process_identity.h"
 #include "agent_cmds_internal.h"
@@ -52,7 +53,7 @@ static const char *ADH_AGENT_OPS[] = {
     "capture_stop", "trigger", "load_so", "file_probe", "qbdi_trace", "qbdi_read",
     "compat_probe", "object_inspect", "object_set", "object_invoke", "art_dexfiles", "list_dir",
     "read_file", "scan_magic", "mem_backend", "search", "frame_echo", "ping", "module_watch", "capture_policy", "capture_methods", "java_capture",
-    "bulk_prepare", "bulk_release",
+    "bulk_prepare", "bulk_release", "script_eval",
 };
 
 int adh_command_known(const char *op) {
@@ -980,6 +981,8 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_bulk_prepare(fd,id,line);
         } else if (strcmp(op, "bulk_release") == 0) {
             adh_cmd_bulk_release(fd,id,line);
+        } else if (strcmp(op, "script_eval") == 0) {
+            adh_cmd_script_eval(fd, id, line);
         } else if (strcmp(op, "frame_echo") == 0) {
             cmd_frame_echo(fd, id, line);
         } else if (strcmp(op, "ping") == 0) {
