@@ -12,23 +12,23 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [AndroidDecryptHub/cli](https://github.com/decrypthub/AndroidDecryptHub/tree/main/cli) (consolidated from `decrypthub/adh-cli`). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.5.2**.
+Source: [AndroidDecryptHub/cli](https://github.com/decrypthub/AndroidDecryptHub/tree/main/cli) (consolidated from `decrypthub/adh-cli`). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.6.0**.
 
 Full connection authentication and TLS are not implemented. P1 operator credentials coordinate human control only. Use the Host on a trusted LAN, and do not point an MCP client at the HTTP `/mcp` endpoint directly.
 
 ## P1 durable operations and control
 
-This branch pairs with AndroidDecryptHub 3.2.4 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.5.2. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's `docs/P1_OPERATIONS.md` for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.3.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.6.0. It adds `adh control recover --session <sid> [--disposition retain|cleanup]` to explicitly recover an expired or residual Runtime controller lease without killing the target process, alongside `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's [../docs/P1_OPERATIONS.md](../docs/P1_OPERATIONS.md) for the shared execution contract.
 
 ```bash
-adh tasks create --title "Request analysis" --endpoint 127.0.0.1:18088 --json
-adh run TOOL --arguments JSON --task-id TASK_ID --idempotency-key INTENT_ID --endpoint 127.0.0.1:18088 --json
-adh tasks get OPERATION_ID --include-result --endpoint 127.0.0.1:18088 --json
-adh tasks cancel OPERATION_ID --endpoint 127.0.0.1:18088
-adh tasks cancel --task-id TASK_ID --endpoint 127.0.0.1:18088
-adh tasks list --limit 50 --offset 0 --endpoint 127.0.0.1:18088
-adh control snapshot --session SESSION --endpoint 127.0.0.1:18088
-adh control recover --session SESSION --disposition retain --endpoint 127.0.0.1:18088
+adh tasks create --title "Request analysis" --endpoint 127.0.0.1:8088 --json
+adh run TOOL --arguments JSON --task-id TASK_ID --idempotency-key INTENT_ID --endpoint 127.0.0.1:8088 --json
+adh tasks get OPERATION_ID --include-result --endpoint 127.0.0.1:8088 --json
+adh tasks cancel OPERATION_ID --endpoint 127.0.0.1:8088
+adh tasks cancel --task-id TASK_ID --endpoint 127.0.0.1:8088
+adh tasks list --limit 50 --offset 0 --endpoint 127.0.0.1:8088
+adh control snapshot --session SESSION --endpoint 127.0.0.1:8088
+adh control recover --session SESSION --disposition retain --endpoint 127.0.0.1:8088
 ```
 
 `run` observes once and submits asynchronously. Queued/running means accepted; query `tasks get` for the outcome. Use `adh call TOOL --arguments JSON --operation METADATA_JSON` to preserve previously observed versions. On a conflict, observe and re-plan; the CLI never silently replaces stale versions or retries. Keep the same idempotency key for the same intent.
@@ -45,7 +45,7 @@ python -m pip install -U android-decrypt-hub
 
 ## Connect
 
-Start the Host ADH Daemon first. Its current default HTTP port is `8088`. This CLI still uses `8088` when the port is omitted, so pass the real port:
+Start the Host ADH Daemon first, then save its address. Both the Daemon and this CLI default to HTTP port `8088`; any saved or explicitly specified custom port remains supported:
 
 ```bash
 adh connect 127.0.0.1:8088
@@ -155,3 +155,11 @@ ADH defaults to port 8088. `devices --endpoint` inspects a temporary address. `c
 
 Run `python -m pytest` from the source checkout. The test configuration imports this repository's `src` first, avoiding an older globally installed `adh`.
 Before publishing, also run `python -m build` and `python -m twine check dist/*`, then verify the built wheel in an isolated environment.
+
+## DecryptHub Ecosystem
+
+- [DecryptHub Website](https://decrypthub.com/) · [GitHub Organization](https://github.com/decrypthub)
+- [AndroidDecryptHub (ADH)](https://github.com/decrypthub/AndroidDecryptHub)
+- [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) (Jailbreak) · [iOS Website](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) (TrollStore edition)
+- [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) (Browser forensics & reverse-engineering MCP/CLI)

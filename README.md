@@ -2,11 +2,11 @@
 
 **中文** | [English](README.en.md)
 
-Android DecryptHub（ADH）是一套**专为 AI Agent 设计的 Android 运行时取证与逆向分析工具**。它把一个轻量原生 Agent（`libadh_agent.so`）注入到勾选的应用中执行 Hook、采集、追踪与内存/DEX 转储，由电脑上的 Host ADH Daemon（`adhd`）完成索引、反汇编、证据核验与编排，并通过 **MCP / 仓内 [`adh` CLI](cli/README.md) / 机器 API** 将全部逆向与分析能力直接交给 AI Agent。同家族项目：[IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)。
+Android DecryptHub（ADH）是一套**专为 AI Agent 设计的 Android 运行时取证与逆向分析工具**。它把一个轻量原生 Agent（`libadh_agent.so`）注入到勾选的应用中执行 Hook、采集、追踪与内存/DEX 转储，由电脑上的 Host ADH Daemon（`adhd`）完成索引、反汇编、证据核验与编排，并通过 **MCP / 仓内 [`adh` CLI](cli/README.md) / 机器 API** 将全部逆向与分析能力直接交给 AI Agent。同家族生态：[DecryptHub 官网](https://decrypthub.com/) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（[iOS 官网](https://ios.decrypthub.com/) / [巨魔版](https://github.com/decrypthub/IOSDecryptHubTrollStore)）· [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)。
 
 **v3.3.0 Agent-First 架构**：浏览器工作台已全面移除。Agent 专注采集与执行（内置按需隔离 QuickJS-ng 脚本逃生舱 `script_eval`），Device 服务负责本机认证、路由与有界账本，电脑 Host 负责编排、存储、分析与 **100 项 MCP 工具**（含 `quick_triage`、`memory_read_chain`、`batch_ops`、`script_eval` 与聚焦视图 `adh mcp --focused`）；手机 ADH Manager 仅负责注入范围、系统 CA 证书、局域网调试开关与模块维护。入口见[文档库索引](docs/INDEX.md)、[v3.3.0 发布说明](docs/RELEASE_3.3.0.md)、[当前迁移表](docs/capability-platform/MIGRATION.md)和[调用示例](docs/capability-platform/QUICKSTART.md)。
 
-Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `adh run`）驱动，全部写操作共用共享操作层、代际校验与回执账本。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md) 为历史切片，不代替当前 3.2.x 验收。
+Hook 与分析策略由 AI Agent 通过 MCP 工具或 `adh` CLI（`adh call` / `adh run`）驱动，全部写操作共用共享操作层、代际校验与回执账本。旧 [P5 验收](docs/P5_ZYGISK_EXTENDED_ACCEPTANCE.md) 为历史切片，不代替当前 3.3.x 验收。
 
 ## 开发与实现文档
 
@@ -142,6 +142,13 @@ adh connect 127.0.0.1:8088      # 按包固定：adh connect 127.0.0.1:8088/<包
 模块信息里有一条 `updateJson`。KernelSU、SukiSU、KernelSU Next 和 Magisk 会读取这个地址。远端的 `versionCode` 比手机上已安装的更高时，模块页面会出现更新。点更新会安装新的 zip，并在安装脚本里自动覆盖安装配套的 ADH Manager；若自动安装失败，点击模块 Action 按钮会按版本核对并重新安装随包 `manager.apk`。已经勾选的注入范围留在 `/data/adb/adh/scope.json`，不会被清空。更新后重启手机。**Root 管理器只更新手机模块、Device Daemon 与随包 Manager，不会更新电脑 Host 与 `adh` CLI。** 请同时在 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 更新配套 Host，并执行 `pip install -U android-decrypt-hub` 更新 CLI；已有 Host 必须继续指向原数据目录。
 
 没有 `updateJson` 的旧模块使用管理器里的「从本地安装」。按[快速开始](#快速开始)备份并核对旧配置。
+
+## DecryptHub 生态
+
+- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（越狱版） · [iOS 官网](https://ios.decrypthub.com/)
+- [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)（巨魔版）
+- [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)（浏览器取证与逆向分析 MCP/CLI）
 
 ## 许可证
 

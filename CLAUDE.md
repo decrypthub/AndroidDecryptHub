@@ -4,7 +4,7 @@ Guidance for Claude working in this repo. Keep this file short. Only rules that 
 
 ## What this is
 
-**ADH (Android DecryptHub)** — a general-purpose **Android runtime reverse-analysis** tool. **IDH** is the iOS counterpart ([ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper)); do not use IDH as this project's product name. Injects a native agent into a target app, observes/dumps/hooks/traces at runtime, controlled through MCP, the `adh` CLI, and explicit HTTP APIs. Targets are frequently **evasive** (anti-debug, root/signature detection, code obfuscation, encrypted traffic) — the design assumes hostile runtimes.
+**ADH (Android DecryptHub)** — a general-purpose **Android runtime reverse-analysis** tool. **IDH** is the iOS counterpart ([IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub)); do not use IDH as this project's product name. Injects a native agent into a target app, observes/dumps/hooks/traces at runtime, controlled through MCP, the `adh` CLI, and explicit HTTP APIs. Targets are frequently **evasive** (anti-debug, root/signature detection, code obfuscation, encrypted traffic) — the design assumes hostile runtimes.
 
 ## Source of truth (read before changing scope)
 
@@ -29,7 +29,7 @@ Guidance for Claude working in this repo. Keep this file short. Only rules that 
 | **Device Daemon** | 手机侧作用域服务（`device/:daemon`，AIDL）；**不是** Host 分析进程 |
 | **ADH Manager** | 手机侧 Compose UI（`device/:manager`）；注入作用域与目标进程启停 |
 | **ADH Sandbox** / `com.adh.sandbox` | 模拟注入与确定性验收宿主；不是产品目标包 |
-| **IDH** | iOS 参考项目（IOSDecryptHub / ios-decrypt-helper），仅作对照 |
+| **IDH** | iOS 参考项目（IOSDecryptHub），仅作对照 |
 | `libadh_agent.so` | 本产品 agent `.so`（唯一交付名，随 Zygisk 模块与沙盒打包） |
 - 新代码/新文案使用 `ADH` / `Host ADH Daemon` / `adhd` / `adh_*`。不保留 IDH 名称兼容层：不再产出或接受 `libidh_agent.so`，不导出 `idh_agent_start`，不读取 `IDH_*` 环境变量，不兼容 `idhd-data/` 或 `libidhdetect.so`；IDH 仅指 iOS 参考项目。`com.idh.probe` / `IDH_PROBE_OK` 是 hash 绑定的固定 probe dex 例外。
 
@@ -48,7 +48,7 @@ Never merge these layers.
 
 - `libadh_agent.so` (in target process) — **collect / execute only**: hook, trace, dump, maps scan, light RPC. Keep it minimal, low-memory, non-blocking.
 - **Host ADH Daemon** (`daemon/`, npm `adhd`) — HTTP / WebSocket / MCP / DB / index / disasm cache / analysis.
-- **Device** (`device/`: `:core` + `:daemon` + `:manager`) — injection scope + module status + target process stop/restart. No analysis.
+- **Device** (`device/`: `:core` + `:daemon` + `:manager`) — injection scope + module status + target process stop/restart + lightweight authenticated Agent capability proxy (per the 2026-11-28 capability-platform decision). No heavy analysis, log DB, or MCP.
 - Calling clients (MCP / `adh` CLI / explicit HTTP API) — observe / search / visualize results and, per the 2026-11-16 user direction, edit / take control through the shared Host operation layer. The browser workbench was removed on 2026-12-08; there is no panel-only write path. P1 versions and operator credentials fence old AI writes; see docs/P1_OPERATIONS.md. The former read-only freeze is superseded for this scope.
 
 **Never** put HTTP, MCP, a database, the dex indexer, or Capstone/QBDI heavy analysis inside the agent `.so` or the Device Daemon/Manager. That causes target OOM/ANR and is easy to detect.
@@ -74,7 +74,7 @@ Loop: **Explore → Plan → Implement → Verify**, then iterate on the result.
 
 ## Scope priority (current)
 
-Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbox `dlopen`). **Module W**: Zygisk (`injector/zygisk`) + device multi-module (`device/` Compose Manager + root Device Daemon). Module X (Android UI automation) is retired and removed: do not restore the Manager AccessibilityService, notification reader, phone_* MCP tools, or device input/power/volume/clipboard bridge. When an AI agent needs to interact with the attached phone, use `adb` directly. Keep the Device surface limited to injection scope, module status, and target app process control. **Frida Gadget is retired from the product surface** (2026-10-20): do not restore the Web/MCP Gadget panel or treat `load_frida_gadget.sh` as an official inject path. Do not block feature verification on real injection — CI stays on 模拟注入.
+Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbox `dlopen`). **Module W**: Zygisk (`injector/zygisk`) + device multi-module (`device/` Compose Manager + root Device Daemon). Module X (Android UI automation) is retired and removed: do not restore the Manager AccessibilityService, notification reader, phone_* MCP tools, or device input/power/volume/clipboard bridge. When an AI agent needs to interact with the attached phone, use `adb` directly. Keep the Device surface limited to injection scope, module status, target app process control, and the approved lightweight Agent capability proxy (no UI automation, heavy analysis, log DB, or MCP). **Frida Gadget is retired from the product surface** (2026-10-20): do not restore the Web/MCP Gadget panel or treat `load_frida_gadget.sh` as an official inject path. Do not block feature verification on real injection — CI stays on 模拟注入.
 
 ## Verification (give yourself a real signal)
 
@@ -113,9 +113,9 @@ bash tools/fetch_dobby.sh          # one-time: Dobby (verified native inline-hoo
 node src/index.ts                  # start (HTTP/WS 8088; authenticated Device Runtime); or: npm start
 node --watch src/index.ts          # dev; or: npm run dev
 node test/smoke.ts                 # smoke; or: npm run smoke
-node src/cli.ts --help             # `adh` CLI (npm run adh): doctor | target | unpack — the client of adhd,
+node src/cli.ts --help             # internal Host helper (npm run adh): doctor | target | unpack — local daemon/ helper
                                    # and the one implementation of "resolve the target agent" (see docs/PROGRESS.md)
-# MCP client onboarding is the PUBLISHED `adh` CLI (PyPI android-decrypt-hub, in-repo `cli/`):
+# Published user/MCP CLI is `adh` (PyPI `android-decrypt-hub`, in-repo `cli/`):
 # `adh connect <host:8088>` then `adh mcp` (stdio). Clients never get the HTTP /mcp directly.
 
 # --- sandbox app (Kotlin, AGP 8.7.3 / Gradle 8.9 / compileSdk 36) — from sandbox-app/
@@ -171,7 +171,7 @@ Each layer has a `MAP.md` — read it before editing that layer:
 
 ## P3 device-domain boundary (2026-11-16 user direction)
 
-The existing Device Daemon now shares device control between authenticated Binder and adh.device/1 USB RPC. Installation identity, module/app/process discovery, scope, certificates and the Host endpoint remain device coordination, never analysis. The phone exposes only an authenticated abstract UDS in this slice, no HTTP/MCP/database/TCP listener. Host device:UUID controls fence writes; legacy target sessions have no inferred device association. See docs/P3_DEVICE_DOMAIN.md for capability limits and explicit unverified Android/SELinux paths. P4 pairing/TLS and agent local routing are not delivered by the P3 JVM tests. Keep current sessions and their transport mappings untouched during host-only validation.
+The existing Device Daemon now shares device control between authenticated Binder and adh.device/1 USB RPC. Installation identity, module/app/process discovery, scope, certificates and the Host endpoint remain device coordination, never analysis. The phone exposes only an authenticated abstract UDS in this slice, no HTTP/MCP/database/TCP listener. Host device:UUID controls fence writes; legacy target sessions have no inferred device association. See docs/P3_DEVICE_DOMAIN.md for capability limits and explicit unverified Android/SELinux paths. Opt-in direct LAN TLS (without pairing codes or enrollment) and local Runtime UDS routing are governed by the 2026-11-30 LAN boundary below and docs/implementation/CONNECTIONS.md. Keep current sessions and their transport mappings untouched during host-only validation.
 
 ## Opt-in direct LAN boundary (2026-11-30 user decision)
 
