@@ -168,12 +168,12 @@ jobs:
             "platforms;android-36" \
             "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
-      - name: Cache native third-party dependencies (Dobby, LSPlant, QBDI)
+      - name: Cache native third-party dependencies (Dobby, LSPlant, QBDI, QuickJS-ng)
         if: steps.gate.outputs.run == 'true'
         uses: actions/cache@v4
         with:
           path: agent/third_party
-          key: adh-agent-tp-${{ hashFiles('tools/fetch_dobby.sh', 'tools/fetch_lsplant.sh', 'tools/fetch_qbdi.sh', 'tools/patch_vendor_signatures.sh') }}
+          key: adh-agent-tp-${{ hashFiles('tools/fetch_dobby.sh', 'tools/fetch_lsplant.sh', 'tools/fetch_qbdi.sh', 'tools/fetch_quickjs.sh', 'tools/patch_vendor_signatures.sh') }}
       - name: Fetch pinned native dependencies
         if: steps.gate.outputs.run == 'true'
         shell: bash
@@ -181,6 +181,7 @@ jobs:
           bash tools/fetch_dobby.sh
           bash tools/fetch_lsplant.sh
           bash tools/fetch_qbdi.sh
+          bash tools/fetch_quickjs.sh
       - name: Build Android Zygisk + Manager bundle
         if: steps.gate.outputs.run == 'true'
         shell: bash

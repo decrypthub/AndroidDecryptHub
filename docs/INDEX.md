@@ -15,7 +15,7 @@
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
 | 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
 | 改 `adh` CLI / stdio MCP 网关与桌面组件打包 | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`、`cli/scripts/build_component.py`；`pytest` in `cli/` |
-| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.2.7 发布说明](RELEASE_3.2.7.md) |
+| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.3.0 发布说明](RELEASE_3.3.0.md) |
 
 精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
 它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
@@ -37,7 +37,7 @@
 
 ## 3. 已知缺口：不能用文档掩盖
 
-- **当前版本为 v3.2.7（Agent-First）**：提供 97 项 MCP 工具（在 v3.2.6 基础上修复超大进程 `maps` 超越 768 KiB 帧上限引发 `maps_query`/`native_backtrace`/`native_symbols` 报 `AGENT_UNAVAILABLE`、设备账本 1024 条自动安全滚动归档消除 `LEDGER_FULL`、`hw_watch` 顶层 `ok`/`error` 透传、以及 `devices(reconcile)` 空值防崩、`operations(get)` 支持已记录子操作 ID、`root_watch` 错误码与 `quick_triage` 版本错配告警），配套仓内 `cli/`（`android-decrypt-hub 0.5.5`），发布与升级说明见 [v3.2.7 说明](RELEASE_3.2.7.md)。
+- **当前版本为 v3.3.0（Agent-First）**：提供 100 项 MCP 工具（在 v3.2.7 基础上新增内嵌受控 QuickJS-ng 进程内脚本逃生舱 `script_eval`、ASLR `module+offset` 多跳指针链解码 `memory_read_chain`、单往返批处理 `batch_ops`、`adh mcp --focused` 聚焦核心工具视图与单 Agent 自动控制版本托管，并修复 `build_maps_json_paged` TBI 地址失配与 `snprintf` 边界、设备账本 512+ 未决记录归档死锁与 `v26` 足迹白名单对齐），配套仓内 `cli/`（`android-decrypt-hub 0.6.0`），发布与升级说明见 [v3.3.0 说明](RELEASE_3.3.0.md)。
 - 手机纯 LAN 直连默认关闭；开启后仅 IP＋端口连接，无配对码/电脑审批/USB/ADB，完整路径与风险边界见 [连接专题](implementation/CONNECTIONS.md)。
 - 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
 - 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。
