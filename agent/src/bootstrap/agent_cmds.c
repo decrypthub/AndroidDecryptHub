@@ -582,7 +582,13 @@ static int dispatch_unlocked(int fd, const char *line) {
         json_get_str(line, "id", id, sizeof(id));
         json_get_str(line, "op", op, sizeof(op));
         if (strcmp(op, "maps") == 0) {
-            cmd_maps(fd, id);
+            long long moff = json_get_num(line, "offset");
+            long long mlim = json_get_num(line, "limit");
+            char mpath[512] = "", mperm[16] = "", maddr[32] = "";
+            json_get_str(line, "path", mpath, sizeof(mpath));
+            json_get_str(line, "perm", mperm, sizeof(mperm));
+            json_get_str(line, "addr", maddr, sizeof(maddr));
+            cmd_maps(fd, id, moff > 0 ? (int)moff : 0, mlim > 0 ? (int)mlim : 0, mpath, mperm, maddr);
         } else if (strcmp(op, "read") == 0) {
             char addr[40] = "", via[16] = "";
             json_get_str(line, "addr", addr, sizeof(addr));
@@ -715,10 +721,24 @@ static int dispatch_unlocked(int fd, const char *line) {
                 adh_hw_watch_cmd_tid(hact, haddr, (int)(hlen > 0 ? hlen : 8), hmode, (int)hslot, htid,
                                  hbody, sizeof(hbody));
             }
-            char hresp[4300];
-            snprintf(hresp, sizeof(hresp),
-                     "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"hw_watch\",\"result\":%s}\n",
-                     hidj, hbody);
+            // Mirror result.ok and result.error at top level so runtime_control / runtime_gateway
+            // never misclassify hw_watch failures as "failed without detail" while keeping result:{...}.
+            int hok = (strstr(hbody, "\"ok\":false") == NULL) ? 1 : 0;
+            char herr[512] = "", herrj[768] = "";
+            if (!hok) {
+                json_get_str(hbody, "error", herr, sizeof(herr));
+                if (herr[0]) json_escape(herr, herrj, sizeof(herrj));
+            }
+            char hresp[5200];
+            if (hok) {
+                snprintf(hresp, sizeof(hresp),
+                         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"hw_watch\",\"ok\":true,\"result\":%s}\n",
+                         hidj, hbody);
+            } else {
+                snprintf(hresp, sizeof(hresp),
+                         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"hw_watch\",\"ok\":false,\"error\":\"%s\",\"result\":%s}\n",
+                         hidj, herrj[0] ? herrj : "hw_watch failed", hbody);
+            }
             send_line(fd, hresp);
         } else if (strcmp(op, "native_hook") == 0) {
             char naction[16] = "", nmode[16] = "", nmodule[128] = "", nsymbol[160] = "", naddr[32] = "";

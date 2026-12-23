@@ -19,7 +19,7 @@
 // .so, so "which agent is flashed?" and "which module is flashed?" must not be two different
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
-#define AGENT_VER   "3.2.6"
+#define AGENT_VER   "3.2.7"
 #define TAG         "rt.agent"
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +65,10 @@ int adh_frame_single_writer_end(void);
 
 // ---- mem.c ----
 char *build_maps_json(int limit, int *total, int *truncated);
+char *build_maps_json_paged(int offset, int limit, const char *path_filter,
+                            const char *perm_filter, const char *addr_hex,
+                            size_t max_bytes, int *total_matched,
+                            int *emitted_out, int *has_more_out, int *truncated_out);
 void cmd_read(int fd, const char *id, const char *addr_hex, long long size, const char *via);
 void adh_cmd_bulk_memory(int fd,const char *id,const char *addr_hex,size_t size);
 // Deliberate host-driven write (up to 4096 bytes). force:1 may patch a non-writable page; the
@@ -94,7 +98,8 @@ static inline unsigned long long adh_untag(unsigned long long addr) {
 void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned long long win_hi);
 void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
                 unsigned long long win_lo, unsigned long long win_hi);
-void cmd_maps(int fd, const char *id);
+void cmd_maps(int fd, const char *id, int offset, int limit,
+              const char *path_filter, const char *perm_filter, const char *addr_hex);
 
 // ---- mem_read.c ----
 // The one memory-read backend. /proc/self/mem when the target is dumpable, a bounds-checked

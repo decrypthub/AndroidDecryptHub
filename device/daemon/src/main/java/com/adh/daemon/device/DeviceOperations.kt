@@ -19,6 +19,9 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
     private val maxResultBytes = 32 * 1024
     // Final state, result wrapper, error and completion metadata must fit before dispatch.
     private val receiptReserveBytes = maxResultBytes + 4096
+    private val maxLedgerEntries = 1024
+    private val retainTerminalEntries = 512
+    private val archiveDir = File(files.directory, "archive")
     private val stateFile = File(files.directory, "operations.json")
     private val lock = Any()
     private val writer = Any() // effects remain single-writer; ledger readers never wait for Agent I/O
@@ -40,13 +43,54 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         check(!stateFile.exists() || stateFile.length() <= maxLedgerBytes) { "device operation ledger exceeds limit" }
         state = if (stateFile.exists()) JSONObject(stateFile.readText()) else JSONObject().put("schemaVersion", 1).put("revision", 0L).put("operations", JSONObject())
         check(state.getInt("schemaVersion") == 1 && state.getLong("revision") >= 0)
-        check(records().length() <= 1024)
         for (id in records().keys()) {
             val record = records().getJSONObject(id)
             if (record.getString("state") == "running") record.put("state", "unknown").put("code", "DAEMON_RESTARTED").put("uncertain", true)
         }
+        if (records().length() > maxLedgerEntries) archiveOldestTerminalLocked()
+        check(records().length() <= maxLedgerEntries)
         save()
         durableRevision = state.getLong("revision")
+    }
+    private fun isTerminalRecord(record: JSONObject): Boolean {
+        val s = record.optString("state")
+        return s == "succeeded" || s == "failed" || (s == "unknown" && record.has("resolvedAt"))
+    }
+    /** Atomically archive oldest settled records when the 1024-entry bound is reached.
+     *  Active `running` and unresolved `unknown` records are NEVER pruned or archived. */
+    private fun archiveOldestTerminalLocked(): Int {
+        val ops = records()
+        val terminal = mutableListOf<Pair<String, Long>>()
+        for (id in ops.keys()) {
+            val rec = ops.getJSONObject(id)
+            if (isTerminalRecord(rec)) {
+                val ts = rec.optLong("finishedAt", rec.optLong("startedAt", 0L))
+                terminal.add(id to ts)
+            }
+        }
+        if (terminal.size <= retainTerminalEntries) return 0
+        terminal.sortWith(compareBy<Pair<String, Long>>({ it.second }, { it.first }))
+        val toArchiveCount = terminal.size - retainTerminalEntries
+        val archivedOps = JSONObject()
+        val toRemove = mutableListOf<String>()
+        for (i in 0 until toArchiveCount) {
+            val id = terminal[i].first
+            archivedOps.put(id, ops.getJSONObject(id))
+            toRemove.add(id)
+        }
+        if (toRemove.isEmpty()) return 0
+        val archivePayload = JSONObject()
+            .put("schemaVersion", 1)
+            .put("archivedAt", System.currentTimeMillis())
+            .put("stateRevision", state.getLong("revision"))
+            .put("count", toRemove.size)
+            .put("operations", archivedOps)
+        if (!archiveDir.exists()) archiveDir.mkdirs()
+        val archiveFile = File(archiveDir, "operations-auto-${System.currentTimeMillis()}-r${state.getLong("revision")}.json")
+        files.write(archiveFile, archivePayload.toString())
+        for (id in toRemove) ops.remove(id)
+        save()
+        return toRemove.size
     }
     private fun records() = state.getJSONObject("operations")
     private fun encoded(value: JSONObject): String { val text = value.toString(); if (text.toByteArray(Charsets.UTF_8).size > maxLedgerBytes) throw DeviceFault("LEDGER_FULL", "device operation ledger full; no automatic pruning"); return text }
@@ -160,7 +204,14 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             val old = records().optJSONObject(params.optString("operationId")) ?: throw DeviceFault("OPERATION_NOT_FOUND", "no uncertain operation")
             if (old.optString("state") != "unknown" || old.has("resolvedAt")) throw DeviceFault("INVALID_STATE", "operation is not unresolved unknown")
         } else if(method in AgentControl.WRITE_METHODS) AgentRequests.validate(method, params) else if (method.startsWith("rootWatch.")) (rootWatch ?: throw DeviceFault("UNSUPPORTED_METHOD", "fixed collector is not configured")).validate(method, params) else if(method in(hookCache?.methods?:emptySet()))hookCache!!.validate(method,params)else if (method in (network?.methods ?: emptySet())) network!!.validate(method, params) else backend.validate(method, params)
-        if (records().length() >= 1024) throw DeviceFault("LEDGER_FULL", "device ledger needs explicit archival; nothing dispatched")
+        if (records().length() >= maxLedgerEntries) {
+            synchronized(lock) {
+                try { archiveOldestTerminalLocked() } catch (_: Exception) {
+                    // Archive failure leaves existing ledger untouched; fall through to LEDGER_FULL.
+                }
+            }
+        }
+        if (records().length() >= maxLedgerEntries) throw DeviceFault("LEDGER_FULL", "device ledger needs explicit archival; nothing dispatched")
         val agentWrite = if (method in AgentControl.WRITE_METHODS) agents!!.prepareWrite(method, params, principal, operationId) else null
         val record = JSONObject().put("operationId", operationId).put("method", method).put("bootId", identity.bootId).put("fingerprint", fingerprint)
             .put("principalId", principal.id).put("principalSource", principal.source).put("principalSessionId", principal.sessionId)

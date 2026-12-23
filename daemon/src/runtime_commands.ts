@@ -25,11 +25,71 @@ export async function sendCmd(sessionId: string, op: string, args: Record<string
   if(target?.route?.kind==='device-runtime'){
     const cmdId=nextCmdId(),startedAt=Date.now();broadcastLive('cmd.start',{cmdId,op,sessionId,timeoutMs});
     const beat=setInterval(()=>broadcastLive('cmd.progress',{cmdId,op,sessionId,elapsedMs:Date.now()-startedAt,remainingMs:Math.max(0,timeoutMs-(Date.now()-startedAt))}),1000);beat.unref();
-    try{const result=await sendRuntimeCommand(target,op,args,timeoutMs);broadcastLive('cmd.done',{cmdId,op,sessionId,ok:result.ok!==false,state:'responded',targetStopped:false,elapsedMs:Date.now()-startedAt});return result;}
+    try{
+      const result=op==='maps'
+        ? await sendPagedMaps(target,sessionId,args,timeoutMs)
+        : await sendRuntimeCommand(target,op,args,timeoutMs);
+      broadcastLive('cmd.done',{cmdId,op,sessionId,ok:result.ok!==false,state:'responded',targetStopped:false,elapsedMs:Date.now()-startedAt});
+      return result;
+    }
     catch(error){broadcastLive('cmd.done',{cmdId,op,sessionId,ok:false,state:(error as {uncertain?:boolean}).uncertain?'unknown':'failed',targetStopped:false,elapsedMs:Date.now()-startedAt});throw error;}
     finally{clearInterval(beat);}
   }
   throw Object.assign(new Error('需要已认证的 Device Runtime 会话；未尝试旧 Agent TCP'),{code:'DEVICE_CAPABILITY_REQUIRED'});
+}
+
+// Fetch /proc/self/maps in frame-safe pages (agent caps each page at ~400 KiB so large processes
+// with 5000+ VMAs never overflow AgentFrame.MAX_RESPONSE_BYTES). Transparently reassembles all
+// pages unless the caller explicitly passed offset/limit, and falls back to unfiltered {} if
+// talking to an older device-daemon that rejects optional maps filter args.
+async function sendPagedMaps(target: any, sessionId: string, args: Record<string, unknown>, timeoutMs: number): Promise<any> {
+  const manualPage = args.offset !== undefined || args.limit !== undefined;
+  const hasFilter = Object.keys(args).length > 0;
+  let effectiveArgs = { ...args };
+  let first: any;
+  try {
+    first = await sendRuntimeCommand(target, 'maps', effectiveArgs, timeoutMs);
+  } catch (err: any) {
+    if (hasFilter && !manualPage && err?.code === 'INVALID_ARGUMENT') {
+      effectiveArgs = {};
+      first = await sendRuntimeCommand(target, 'maps', effectiveArgs, timeoutMs);
+    } else {
+      throw err;
+    }
+  }
+  if (manualPage || !first?.ok || first?.hasMore !== true || !Number.isSafeInteger(first?.nextOffset)) {
+    return first;
+  }
+  const regions: any[] = Array.isArray(first.regions) ? [...first.regions] : [];
+  let nextOffset: number = first.nextOffset;
+  let pages = 1;
+  let lastHasMore = true;
+  let lastTruncated = Boolean(first.truncated);
+  const MAX_PAGES = 32;
+  while (lastHasMore && pages < MAX_PAGES && nextOffset > 0) {
+    checkpoint(sessionId);
+    const page = await sendRuntimeCommand(target, 'maps', { ...effectiveArgs, offset: nextOffset }, timeoutMs);
+    if (!page?.ok || !Array.isArray(page.regions)) break;
+    regions.push(...page.regions);
+    pages++;
+    lastHasMore = page.hasMore === true;
+    lastTruncated = Boolean(page.truncated);
+    if (!lastHasMore || !Number.isSafeInteger(page.nextOffset) || page.nextOffset <= nextOffset) {
+      lastHasMore = false;
+      break;
+    }
+    nextOffset = page.nextOffset;
+  }
+  return {
+    ...first,
+    regions,
+    count: regions.length,
+    returned: regions.length,
+    pages,
+    hasMore: lastHasMore,
+    nextOffset: lastHasMore ? nextOffset : null,
+    truncated: lastHasMore ? true : lastTruncated,
+  };
 }
 
 

@@ -11,7 +11,7 @@ import org.json.JSONObject
 internal object AgentRequests {
     val targetFields = setOf("deviceId", "bootId", "package", "process", "pid", "uid", "starttimeTicks", "agentInstanceId")
     private val arguments = mapOf(
-        "ping" to emptySet(), "maps" to emptySet(),
+        "ping" to emptySet(), "maps" to setOf("offset", "limit", "path", "perm", "addr"),
         "read" to setOf("addr", "size", "via"), "list_dir" to setOf("path"), "read_file" to setOf("path"),
     )
     private fun integer(value: Any, minimum: Long, maximum: Long) =
@@ -107,9 +107,15 @@ internal object AgentRequests {
             val args = params.getJSONObject("args")
             require(args.keys().asSequence().all { it in arguments.getValue(op) })
             // No nested JSON: the existing Agent parser reads scalar command arguments.
-            for (key in args.keys()) require(if (key == "size") args.get(key) is Number else args.get(key) is String)
+            for (key in args.keys()) require(if (key in setOf("size", "offset", "limit")) args.get(key) is Number else args.get(key) is String)
             if (args.has("addr")) require(Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(args.getString("addr")))
             when (op) {
+                "maps" -> {
+                    if (args.has("offset")) require(integer(args.get("offset"), 0, 1_000_000))
+                    if (args.has("limit")) require(integer(args.get("limit"), 1, 10_000))
+                    if (args.has("path")) { val p = args.getString("path"); require(p.length in 1..512 && !p.contains('\u0000')) }
+                    if (args.has("perm")) { val p = args.getString("perm"); require(p.length in 1..8 && !p.contains('\u0000')) }
+                }
                 "read" -> { require(args.has("addr") && integer(args.get("size"), 1, 256 * 1024)); if (args.has("via")) require(args.getString("via") in setOf("auto", "proc", "direct")) }
                 "list_dir", "read_file" -> { val path = args.getString("path"); require(path.length in 1..2047 && !path.contains('\u0000')) }
             }

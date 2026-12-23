@@ -69,6 +69,9 @@ test('quick_triage focuses on an explicit online session and surfaces artifacts'
     const out = buildQuickTriage({ session: sid }, MCP_TOOLS.length);
     assert.equal(out.sessions.selected?.sessionId, sid);
     assert.equal(out.artifacts.total, 1);
+    assert.equal(out.sessions.versionMismatches?.length, 1);
+    assert.equal(out.sessions.versionMismatches?.[0]?.agentVer, '3.1.0');
+    assert.ok(out.host.warnings?.some((w) => w.includes('3.1.0')));
     assert.ok(out.recommendedNextSteps.some((s) => s.tool === 'maps_query' && s.arguments.session === sid));
     assert.ok(out.recommendedNextSteps.some((s) => s.tool === 'capture_controls' && s.arguments.action === 'observe'));
   } finally {

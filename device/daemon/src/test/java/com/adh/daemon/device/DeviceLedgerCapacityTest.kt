@@ -48,4 +48,64 @@ class DeviceLedgerCapacityTest {
             println("LEDGER_FULL_BEFORE_DISPATCH; EFFECTS=0; REVISION=7; ORIGINAL_BYTES_UNCHANGED")
         } finally { dir.deleteRecursively() }
     }
+
+    @Test fun autoArchivesOldestTerminalEntriesAt1024WhileRetainingRecentAndUnresolved() {
+        val dir = Files.createTempDirectory("adh-ledger-archive-").toFile()
+        try {
+            val files = DeviceFiles(dir)
+            val identity = DeviceIdentity(files, "00000000-0000-4000-8000-000000000001")
+            // Pre-seed 1024 settled entries so the next write triggers automatic archival.
+            val opsJson = JSONObject()
+            for (i in 0 until 1024) {
+                opsJson.put("old-$i", JSONObject()
+                    .put("operationId", "old-$i")
+                    .put("method", "certificates.put")
+                    .put("state", "succeeded")
+                    .put("principalId", TEST_WRITER.id)
+                    .put("startedAt", 1000L + i)
+                    .put("finishedAt", 2000L + i))
+            }
+            files.write(File(dir, "operations.json"), JSONObject().put("schemaVersion", 1).put("revision", 1024L).put("operations", opsJson).toString())
+            var effects = 0
+            val operations = DeviceOperations(identity, files, DeviceBackend { _, _ -> effects++; JSONObject().put("ok", true) })
+            for (n in 0 until 10) {
+                val res = operations.write("certificates.put", JSONObject(), "fresh-$n", operations.revision(), TEST_WRITER, 10_000)
+                assertEquals("succeeded", res.getString("state"))
+            }
+            assertEquals(10, effects)
+            assertEquals(1034L, operations.revision())
+            val archiveFiles = File(dir, "archive").listFiles()?.filter { it.name.startsWith("operations-auto-") } ?: emptyList()
+            assertEquals(1, archiveFiles.size)
+            val archived = JSONObject(archiveFiles.first().readText())
+            assertEquals(512, archived.getInt("count"))
+            // Oldest entry archived, newest pre-seeded & fresh entries still retained in active ledger
+            assertTrue(archived.getJSONObject("operations").has("old-0"))
+            assertEquals("succeeded", operations.read("operations.get", JSONObject().put("operationId", "old-1023"), principal = TEST_WRITER).getString("state"))
+            assertEquals("succeeded", operations.read("operations.get", JSONObject().put("operationId", "fresh-9"), principal = TEST_WRITER).getString("state"))
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun refusesLedgerFullWhenAll1024EntriesAreUnresolvedUnknown() {
+        val dir = Files.createTempDirectory("adh-ledger-unresolved-").toFile()
+        try {
+            val files = DeviceFiles(dir)
+            val identity = DeviceIdentity(files, "00000000-0000-4000-8000-000000000001")
+            val opsJson = JSONObject()
+            for (i in 0 until 1024) {
+                opsJson.put("unk-$i", JSONObject()
+                    .put("operationId", "unk-$i")
+                    .put("method", "certificates.put")
+                    .put("state", "unknown")
+                    .put("principalId", TEST_OPERATOR.id)
+                    .put("startedAt", 1000L + i))
+            }
+            files.write(File(dir, "operations.json"), JSONObject().put("schemaVersion", 1).put("revision", 1024L).put("operations", opsJson).toString())
+            val operations = DeviceOperations(identity, files, DeviceBackend { _, _ -> JSONObject().put("ok", true) })
+            // Resolving an existing unknown when all 1024 entries are unresolved cannot archive any terminal entries -> LEDGER_FULL
+            val error = runCatching {
+                operations.write("operations.resolve", JSONObject().put("operationId", "unk-0").put("acknowledge", true), "res-0", 1024L, TEST_OPERATOR, 10_000)
+            }.exceptionOrNull() as DeviceFault
+            assertEquals("LEDGER_FULL", error.code)
+        } finally { dir.deleteRecursively() }
+    }
 }

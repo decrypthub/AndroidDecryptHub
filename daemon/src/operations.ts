@@ -267,13 +267,39 @@ export class Operations {
   }
   getOperation(id: string, includeResult = false) {
     const records=this.store.read().operations;
-    const op = Object.hasOwn(records,id)?records[id]:undefined;
+    let op = Object.hasOwn(records,id)?records[id]:undefined;
+    let matchedByDeviceOperationId: string | undefined;
+    if (!op && typeof id === 'string' && id) {
+      // Allow lookup by an exact recorded child deviceOperationId (e.g. "<hostOpId>-d1") without suffix guessing.
+      for (const candidate of Object.values(records)) {
+        if (candidate.effects?.some(e => e.deviceOperationId === id)) {
+          op = candidate;
+          matchedByDeviceOperationId = id;
+          break;
+        }
+      }
+    }
     if (!op) fail('OPERATION_NOT_FOUND', 'operation does not exist');
     const out: any = structuredClone(op);
+    if (matchedByDeviceOperationId) out.matchedByDeviceOperationId = matchedByDeviceOperationId;
     if (includeResult && op.resultFile) out.result = JSON.parse(readFileSync(op.resultFile, 'utf8'));
     if (includeResult && op.lateResultFile) out.lateResult = JSON.parse(readFileSync(op.lateResultFile, 'utf8'));
     if (includeResult && op.reconciliations) out.reconciliations=op.reconciliations.map(r=>({...r,evidence:JSON.parse(readFileSync(r.file,'utf8'))}));
     return out;
+  }
+  inferDeviceIdForOperations(ids: string[]): string | undefined {
+    const records = this.store.read().operations;
+    const found = new Set<string>();
+    for (const id of ids) {
+      const op = Object.hasOwn(records, id) ? records[id] : undefined;
+      if (!op) continue;
+      for (const effect of op.effects ?? []) {
+        if (typeof effect.deviceId === 'string' && effect.deviceId) found.add(effect.deviceId);
+      }
+      const scoped = declaredResourceScope(op.resource)?.deviceId;
+      if (scoped) found.add(scoped);
+    }
+    return found.size === 1 ? [...found][0] : undefined;
   }
   recordDeviceReconciliation(id:string,deviceId:string,evidence:any){
     this.deviceSubOperations(id,deviceId);
@@ -283,6 +309,7 @@ export class Operations {
   }
   /** Exact recorded Device intents, not guessed suffixes or a PID/serial join. */
   deviceSubOperations(id:string,deviceId:string):string[]{
+    if(typeof deviceId!=='string'||!deviceId.trim())fail('INVALID_ARGUMENT','deviceId is required for reconciliation');
     const op=this.getOperation(id);
     if(op.mode!=='write'||op.connectionOnly)fail('TARGET_CHANGED','reconciliation requires a recorded device mutation');
     const children=new Set<string>();

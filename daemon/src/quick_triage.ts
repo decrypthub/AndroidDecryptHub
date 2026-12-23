@@ -60,6 +60,16 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
     connectionId: s.route?.connectionId ?? null,
   }));
   const onlineSessions = sessionRows.filter((s) => s.online);
+  const versionMismatches = onlineSessions
+    .filter((s) => s.agentVer && s.agentVer !== HOST_VERSION)
+    .map((s) => ({
+      sessionId: s.sessionId,
+      package: s.package,
+      pid: s.pid,
+      agentVer: s.agentVer,
+      hostVer: HOST_VERSION,
+      hint: `Agent ${s.agentVer} != Host ${HOST_VERSION}; update the ADH Zygisk module to v${HOST_VERSION} and reboot the device to get all fixes.`,
+    }));
 
   const selectedSession = sidFilter
     ? onlineSessions.find((s) => s.sessionId === sidFilter) ?? sessionRows[0]
@@ -152,6 +162,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
   }
 
   const update = cachedHostUpdate();
+  const warnings = versionMismatches.map((m) => m.hint);
   return {
     ok: true,
     readOnly: true,
@@ -160,6 +171,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
       mcpTools: mcpToolsCount,
       adbEnabled: deviceList.adbEnabled,
       ...(update?.available ? { update } : {}),
+      ...(warnings.length ? { warnings } : {}),
     },
     devices: {
       connectedCount: connectedDevices.length,
@@ -170,6 +182,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
       online: onlineSessions.length,
       selected: selectedSession ?? null,
       rows: sessionRows,
+      ...(versionMismatches.length ? { versionMismatches } : {}),
     },
     captures: {
       scope: effectivePkg ?? (selectedSession ? selectedSession.sessionId : 'all'),

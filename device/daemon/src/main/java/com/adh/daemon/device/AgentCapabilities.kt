@@ -277,6 +277,7 @@ internal class AgentCapabilities(
                 return result
             }
         } catch (error: DeviceFault) { throw error }
+        catch (error: com.adh.core.AgentFrameFault) { throw DeviceFault("AGENT_FRAME_TOO_LARGE", error.message ?: "Agent reply exceeded frame limit") }
         catch (_: java.net.SocketTimeoutException) { throw DeviceFault("AGENT_TIMEOUT", "Agent read exceeded budget; no retry or fallback") }
         catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "Agent read could not be confirmed; no retry or fallback") }
     }

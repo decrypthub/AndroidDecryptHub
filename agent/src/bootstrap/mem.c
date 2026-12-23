@@ -58,23 +58,61 @@ static int ends_with_archive_ext(const char *p) {
     return strcasecmp(ext, ".apk") == 0 || strcasecmp(ext, ".zip") == 0 || strcasecmp(ext, ".jar") == 0;
 }
 
-// Build a JSON array of maps regions. limit<=0 = all. *total set to line count.
-// *truncated set to 1 iff the buffer could not grow (OOM data-loss) — distinct from the
-// intentional `limit` cap. Returns malloc'd string (caller frees) or NULL.
-char *build_maps_json(int limit, int *total, int *truncated) {
+static int ci_contains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return 1;
+    if (!hay) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+// Build a JSON array of maps regions with optional filtering, offset/limit paging, and a hard
+// byte budget so large processes (5000+ VMAs) never overflow AgentFrame.MAX_RESPONSE_BYTES.
+// *total_matched is the count of regions matching filters (across the whole /proc/self/maps).
+// *emitted_out is how many regions were placed in this page.
+// *has_more_out is 1 iff additional matching regions remain after offset + emitted_out.
+// *truncated_out is 1 iff OOM prevented growing the buffer (or budget stopped emission early).
+char *build_maps_json_paged(int offset, int limit, const char *path_filter,
+                            const char *perm_filter, const char *addr_hex,
+                            size_t max_bytes, int *total_matched,
+                            int *emitted_out, int *has_more_out, int *truncated_out) {
+    if (offset < 0) offset = 0;
+    if (total_matched) *total_matched = 0;
+    if (emitted_out) *emitted_out = 0;
+    if (has_more_out) *has_more_out = 0;
+    if (truncated_out) *truncated_out = 0;
+
+    unsigned long long target_addr = 0;
+    int has_addr = 0;
+    if (addr_hex && addr_hex[0]) {
+        const char *s = addr_hex;
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+        char *endp = NULL;
+        unsigned long long v = strtoull(s, &endp, 16);
+        if (endp && endp != s && *endp == '\0') {
+            target_addr = v;
+            has_addr = 1;
+        }
+    }
+
     FILE *m = fopen("/proc/self/maps", "r");
-    if (!m) { *total = 0; if (truncated) *truncated = 0; return NULL; }
+    if (!m) return NULL;
     struct phdr_so_list archive_sos = { NULL, 0, 0 };
     dl_iterate_phdr(collect_archive_so_cb, &archive_sos);
     size_t cap = 1 << 16, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) { free(archive_sos.items); fclose(m); *total = 0; if (truncated) *truncated = 1; return NULL; }
+    if (!buf) {
+        free(archive_sos.items);
+        fclose(m);
+        if (truncated_out) *truncated_out = 1;
+        return NULL;
+    }
     buf[0] = 0;
-    int count = 0, emitted = 0, trunc = 0;
+    int matched = 0, emitted = 0, has_more = 0, trunc = 0;
     char line[1024];
     while (fgets(line, sizeof(line), m)) {
-        count++;
-        if (limit > 0 && emitted >= limit) continue;
         char sa[64], ea[64], perms[8], off[32], dev[16], path[600] = "";
         unsigned long long inode = 0;
         int nf = sscanf(line, "%63[0-9a-f]-%63[0-9a-f] %7s %31s %15s %llu %599[^\n]",
@@ -82,9 +120,16 @@ char *build_maps_json(int limit, int *total, int *truncated) {
         if (nf < 6) continue;
         char *p = path; while (*p == ' ') p++;
         const char *effective_path = p;
+        unsigned long long rs = 0, re = 0;
+        int parsed_range = 0;
+        if (has_addr || (archive_sos.count > 0 && ends_with_archive_ext(p))) {
+            rs = strtoull(sa, NULL, 16);
+            re = strtoull(ea, NULL, 16);
+            parsed_range = 1;
+        }
+        if (has_addr && !(parsed_range && target_addr >= rs && target_addr < re)) continue;
+        if (perm_filter && perm_filter[0] && !strstr(perms, perm_filter)) continue;
         if (archive_sos.count > 0 && ends_with_archive_ext(p)) {
-            unsigned long long rs = strtoull(sa, NULL, 16);
-            unsigned long long re = strtoull(ea, NULL, 16);
             for (size_t i = 0; i < archive_sos.count; i++) {
                 if (rs >= archive_sos.items[i].start && re <= archive_sos.items[i].end) {
                     effective_path = archive_sos.items[i].name;
@@ -92,16 +137,31 @@ char *build_maps_json(int limit, int *total, int *truncated) {
                 }
             }
         }
+        if (path_filter && path_filter[0] && !ci_contains(effective_path, path_filter)) continue;
+
+        int idx = matched++;
+        if (idx < offset) continue;
+        if (limit > 0 && emitted >= limit) {
+            has_more = 1;
+            continue;
+        }
+        if (has_more) continue;
+
         char epath[640]; json_escape(effective_path, epath, sizeof(epath));
         char rec[900];
         int w = snprintf(rec, sizeof(rec),
             "%s{\"start\":\"%s\",\"end\":\"%s\",\"perms\":\"%s\",\"offset\":\"%s\",\"dev\":\"%s\",\"inode\":%llu,\"path\":\"%s\"}",
             emitted ? "," : "", sa, ea, perms, off, dev, inode, epath);
         if (w < 0) continue;
+        if (max_bytes > 0 && emitted > 0 && len + (size_t)w > max_bytes) {
+            has_more = 1;
+            trunc = 1;
+            continue;
+        }
         if (len + (size_t)w + 1 >= cap) {
             while (len + (size_t)w + 1 >= cap) cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { trunc = 1; break; }   // OOM: stop, but report it — don't silently under-report
+            if (!nb) { trunc = 1; has_more = 1; break; }
             buf = nb;
         }
         memcpy(buf + len, rec, (size_t)w);
@@ -110,9 +170,16 @@ char *build_maps_json(int limit, int *total, int *truncated) {
     }
     fclose(m);
     free(archive_sos.items);
-    *total = count;
-    if (truncated) *truncated = trunc;
+    if (total_matched) *total_matched = matched;
+    if (emitted_out) *emitted_out = emitted;
+    if (has_more_out) *has_more_out = has_more;
+    if (truncated_out) *truncated_out = trunc;
     return buf;
+}
+
+// Build a JSON array of maps regions. limit<=0 = all (subject to frame-safe budget).
+char *build_maps_json(int limit, int *total, int *truncated) {
+    return build_maps_json_paged(0, limit, NULL, NULL, NULL, 0, total, NULL, NULL, truncated);
 }
 
 // ---- address -> region metadata -----------------------------------------------------------
@@ -629,21 +696,33 @@ void cmd_mem_backend(int fd, const char *id, const char *backend) {
          adh_mem_backend_name(), adh_mem_forced_direct());
 }
 
-void cmd_maps(int fd, const char *id) {
+// Default byte budget for one maps reply (400 KiB raw JSON): even after AOSP JSONObject
+// escapes every '/' in file paths, the frame stays well under AgentFrame.MAX_RESPONSE_BYTES (768 KiB).
+#define ADH_MAPS_PAGE_MAX_BYTES (400 * 1024)
+
+void cmd_maps(int fd, const char *id, int offset, int limit,
+              const char *path_filter, const char *perm_filter, const char *addr_hex) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
-    int total = 0, trunc = 0;
-    char *regions = build_maps_json(0, &total, &trunc);
+    if (offset < 0) offset = 0;
+    if (limit < 0) limit = 0;
+    int total = 0, emitted = 0, has_more = 0, trunc = 0;
+    char *regions = build_maps_json_paged(offset, limit, path_filter, perm_filter, addr_hex,
+                                          ADH_MAPS_PAGE_MAX_BYTES, &total, &emitted, &has_more, &trunc);
     if (!regions) {
         char err[160];
         snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"maps\",\"ok\":false,\"error\":\"read maps\"}\n", idj);
         send_line(fd, err); return;
     }
-    size_t hlen = strlen(regions) + 200;
+    char next_buf[32];
+    if (has_more) snprintf(next_buf, sizeof(next_buf), "%d", offset + emitted);
+    else snprintf(next_buf, sizeof(next_buf), "null");
+    size_t hlen = strlen(regions) + 320;
     char *out = (char *)malloc(hlen);
     if (out) {
         snprintf(out, hlen,
-            "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"maps\",\"ok\":true,\"count\":%d,\"truncated\":%s,\"regions\":[%s]}\n",
-            idj, total, trunc ? "true" : "false", regions);
+            "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"maps\",\"ok\":true,\"count\":%d,\"returned\":%d,\"offset\":%d,\"nextOffset\":%s,\"hasMore\":%s,\"truncated\":%s,\"regions\":[%s]}\n",
+            idj, total, emitted, offset, next_buf, has_more ? "true" : "false",
+            (trunc || has_more) ? "true" : "false", regions);
         send_line(fd, out);
         free(out);
     }
