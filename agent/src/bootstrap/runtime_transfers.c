@@ -68,7 +68,7 @@ void adh_cmd_bulk_file(int fd,const char *id,const char *ticket,unsigned long lo
 }
 void adh_cmd_bulk_trace(int fd,const char *id,unsigned long long trace_id,unsigned long long offset,int limit) {
     if(offset>INT_MAX||limit<1||limit>128){transfer_error(fd,id,"bulk_read","INVALID_TRACE_RANGE");return;}
-    char *body=malloc(32768),*out=malloc(33280);if(!body||!out){free(body);free(out);send_oom(fd,id,"bulk_read");return;}
-    int result=adh_qbdi_read(trace_id,(int)offset,limit,0,body,32768);char ij[128];json_escape(id,ij,sizeof(ij));
-    snprintf(out,33280,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"source\":\"trace\",%s}",ij,body);(void)result;send_line(fd,out);free(out);free(body);
+    char *body=malloc(60000),*out=malloc(60512);if(!body||!out){free(body);free(out);send_oom(fd,id,"bulk_read");return;}
+    int result=adh_qbdi_read(trace_id,(int)offset,limit,0,body,60000);char ij[128];json_escape(id,ij,sizeof(ij));
+    snprintf(out,60512,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"source\":\"trace\",%s}",ij,body);(void)result;send_line(fd,out);free(out);free(body);
 }

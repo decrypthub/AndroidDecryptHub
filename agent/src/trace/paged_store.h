@@ -1,11 +1,31 @@
 #ifndef ADH_TRACE_PAGED_STORE_H
 #define ADH_TRACE_PAGED_STORE_H
 #include <stddef.h>
+#include <stdint.h>
 /* Raw bounded instruction records only; execution remains in qbdi_trace.c. */
-struct QInsn {unsigned long long addr;char text[56];};
+#define ADH_QINSN_MAX_MEM 2
+struct QMemAccess {
+    uint64_t addr;
+    uint64_t val;
+    uint8_t op;    // 1=r, 2=w, 3=rw
+    uint8_t size;  // bytes accessed
+};
+struct QInsn {
+    unsigned long long addr;
+    char text[56];
+    uint8_t mem_n;
+    uint8_t has_regs;
+    struct QMemAccess mem[ADH_QINSN_MAX_MEM];
+};
+struct QRegs {
+    uint64_t x[31];
+    uint64_t sp;
+};
 extern struct QInsn *adh_trace_paged_records;
+extern struct QRegs *adh_trace_paged_regs;
 extern int adh_trace_paged_count;
 extern unsigned long long adh_trace_paged_id;
 int adh_trace_paged_begin(int capacity,char *error,int error_size);
+int adh_trace_paged_begin_ex(int capacity,int record_regs,char *error,int error_size);
 void adh_trace_paged_end(int success);
 #endif

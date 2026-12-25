@@ -48,6 +48,7 @@ typedef void (*p_alignedFree_t)(void *);
 // Memory-write watch: the software stand-in for a hardware watchpoint (perf is denied to app domains).
 typedef uint32_t (*p_addMemRangeCB_t)(VMInstanceRef, rword, rword, MemoryAccessType, InstCallback, void *);
 typedef bool (*p_delInstr_t)(VMInstanceRef, uint32_t);
+typedef bool (*p_recordMemAccess_t)(VMInstanceRef, MemoryAccessType);
 typedef MemoryAccess *(*p_getInstMemAccess_t)(VMInstanceRef, size_t *);
 
 // One resolved library. Both paths resolve the same symbol set; only the lifetime of the handle
@@ -68,6 +69,7 @@ struct QbdiApi {
     p_alignedFree_t alignedFree;
     p_addMemRangeCB_t addMemRangeCB;
     p_delInstr_t deleteInstrumentation;
+    p_recordMemAccess_t recordMemoryAccess;
     p_getInstMemAccess_t getInstMemoryAccess;
 };
 
@@ -160,6 +162,7 @@ static int api_load(struct QbdiApi *api, const char *libname, char *err, size_t 
     // refuses the watch loudly instead of pretending to watch.
     api->addMemRangeCB = (p_addMemRangeCB_t)dlsym(api->handle, "qbdi_addMemRangeCB");
     api->deleteInstrumentation = (p_delInstr_t)dlsym(api->handle, "qbdi_deleteInstrumentation");
+    api->recordMemoryAccess = (p_recordMemAccess_t)dlsym(api->handle, "qbdi_recordMemoryAccess");
     api->getInstMemoryAccess = (p_getInstMemAccess_t)dlsym(api->handle, "qbdi_getInstMemoryAccess");
     if (!api->initVM || !api->terminateVM || !api->getGPRState || !api->allocateVirtualStack ||
         !api->addInstrumentedModuleFromAddr || !api->addInstrumentedRange || !api->addCodeCB ||
@@ -291,7 +294,7 @@ static struct QInsn g_qtrace[QTRACE_MAX];
 
 static unsigned long long monotonic_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    if (adh_raw_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)(ts.tv_nsec / 1000000);
 }
 
@@ -312,8 +315,19 @@ struct RunCtx {
     int budget_hit, time_hit, runaway, returned, capped, text_clipped;
     // Standalone sink.
     struct QInsn *insns;
+    struct QRegs *regs_out;
     int max_insns;
     int n_insns;
+    int record_mem;
+    int record_regs;
+    int last_rec_idx;
+    unsigned long long skip_insns;
+    unsigned long long skipped;
+    unsigned long long filtered;
+    unsigned long long only_pcs[ADH_QTRACE_MAX_ONLY_PCS];
+    int only_pc_count;
+    struct { unsigned long long lo, hi; } pc_ranges[ADH_QTRACE_MAX_PC_RANGES];
+    int pc_range_count;
     // In-hook sink.
     qbdi_summary_t *sum;
     // Optional write watch for this run only.
@@ -356,8 +370,9 @@ static void mnemonic_count(struct RunCtx *c, const char *mnemonic) {
 }
 
 // One instrumented instruction. Every guard lives here so both paths get the same three bounds.
-static VMAction run_step(struct RunCtx *c, VMInstanceRef vm) {
+static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
     if (!c) return QBDI_STOP;
+    c->last_rec_idx = -1;
     // Instruction budget. `seen` counts instructions actually EXECUTED, so a stop at the budget
     // reports exactly the budget instead of "budget + 1".
     if ((int)c->seen >= c->budget) {
@@ -371,8 +386,8 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm) {
         return QBDI_STOP;
     }
     const InstAnalysis *a = NULL;
-    unsigned long long pc = 0;
-    if (c->api && c->api->getInstAnalysis) {
+    unsigned long long pc = gpr ? (unsigned long long)gpr->pc : 0ULL;
+    if (!pc && c->api && c->api->getInstAnalysis) {
         a = c->api->getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY);
         if (a) pc = (unsigned long long)a->address;
     }
@@ -393,6 +408,31 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm) {
         c->last_pc = pc;
     }
     c->seen++;
+    if (c->insns && !c->sum) {
+        // Fast VMP checkpoint / PC-range filter BEFORE requesting disassembly.
+        if (c->only_pc_count > 0) {
+            int hit = 0;
+            for (int i = 0; i < c->only_pc_count; i++) {
+                if (c->only_pcs[i] == pc) { hit = 1; break; }
+            }
+            if (!hit) { c->filtered++; return QBDI_CONTINUE; }
+        }
+        if (c->pc_range_count > 0) {
+            int in_range = 0;
+            for (int i = 0; i < c->pc_range_count; i++) {
+                if (pc >= c->pc_ranges[i].lo && pc < c->pc_ranges[i].hi) { in_range = 1; break; }
+            }
+            if (!in_range) { c->filtered++; return QBDI_CONTINUE; }
+        }
+        if (c->skipped < c->skip_insns) {
+            c->skipped++;
+            return QBDI_CONTINUE;
+        }
+    }
+    if (!a && c->api && c->api->getInstAnalysis) {
+        a = c->api->getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY);
+        if (a && !pc) pc = (unsigned long long)a->address;
+    }
     if (c->sum) {
         // QBDI's disassembly text starts with a space ("  ldr x0, [x1, #8]"), so every consumer here
         // trims before using it: taking the first token of the raw string yields an EMPTY mnemonic,
@@ -421,21 +461,61 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm) {
         if (c->n_insns >= c->max_insns) {
             c->capped = 1;
         } else {
-            struct QInsn *r = &c->insns[c->n_insns++];
+            int idx = c->n_insns++;
+            struct QInsn *r = &c->insns[idx];
             r->addr = pc;
+            r->mem_n = 0;
+            r->has_regs = 0;
             const char *s = a && a->disassembly ? a->disassembly : (a && a->mnemonic ? a->mnemonic : "");
             if (!pc || !s[0] || strlen(s) >= sizeof(r->text)) c->text_clipped++;
             sanitize_text(r->text, sizeof(r->text), s);
+            if (c->record_regs && c->regs_out && gpr) {
+                struct QRegs *rg = &c->regs_out[idx];
+                memcpy(rg->x, &gpr->x0, sizeof(rg->x));
+                rg->sp = (uint64_t)gpr->sp;
+                r->has_regs = 1;
+            }
+            c->last_rec_idx = idx;
         }
     }
+    return QBDI_CONTINUE;
+}
+
+static VMAction qbdi_post_mem_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
+    (void)gpr; (void)fpr;
+    struct RunCtx *c = (struct RunCtx *)data;
+    if (!c || c->last_rec_idx < 0 || !c->insns || !c->api || !c->api->getInstMemoryAccess) return QBDI_CONTINUE;
+    int idx = c->last_rec_idx;
+    c->last_rec_idx = -1;
+    struct QInsn *r = &c->insns[idx];
+    size_t n = 0;
+    MemoryAccess *ma = c->api->getInstMemoryAccess(vm, &n);
+    if (!ma || !n) {
+        if (ma) free(ma);
+        return QBDI_CONTINUE;
+    }
+    uint8_t out_n = 0;
+    for (size_t i = 0; i < n && out_n < ADH_QINSN_MAX_MEM; i++) {
+        if ((unsigned long long)ma[i].instAddress != r->addr) continue;
+        uint8_t op = 0;
+        if (ma[i].type & QBDI_MEMORY_READ) op |= 1;
+        if (ma[i].type & QBDI_MEMORY_WRITE) op |= 2;
+        r->mem[out_n].addr = (uint64_t)ma[i].accessAddress;
+        r->mem[out_n].val = (uint64_t)ma[i].value;
+        r->mem[out_n].op = op ? op : 1;
+        r->mem[out_n].size = ma[i].size > 255 ? 255 : (uint8_t)ma[i].size;
+        out_n++;
+    }
+    r->mem_n = out_n;
+    free(ma);
     return QBDI_CONTINUE;
 }
 
 // Two wrappers because QBDI hands the registration's data pointer back: the standalone path stores
 // its RunCtx there, the in-hook path stores the thread VM (whose `run` points at the current ctx).
 static VMAction qbdi_insn_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
-    (void)gpr; (void)fpr;
-    return run_step((struct RunCtx *)data, vm);
+    (void)fpr;
+    return run_step((struct RunCtx *)data, vm, gpr);
 }
 
 struct ThreadVM {
@@ -447,9 +527,9 @@ struct ThreadVM {
 };
 
 static VMAction qbdi_insn_cb_tv(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
-    (void)gpr; (void)fpr;
+    (void)fpr;
     struct ThreadVM *tv = (struct ThreadVM *)data;
-    return tv ? run_step(tv->run, vm) : QBDI_STOP;
+    return tv ? run_step(tv->run, vm, gpr) : QBDI_STOP;
 }
 
 // Re-entrancy: one VM cannot run twice, and a traced function may itself call a hooked function.
@@ -952,7 +1032,7 @@ compact:
 // Trace `func` (invoked with no args) via QBDI. Writes JSON FIELDS (no outer braces)
 // into out — the caller wraps them in the cmdResult object. Returns insn count / -1.
 static int trace_collect(void *func, const unsigned long long *args, int argc, char *out, int outsz,
-                          int paged, int budget, int time_ms, int capacity) {
+                          int paged, int budget, int time_ms, int capacity, const adh_trace_filter_t *filter) {
     // Refuse a target that still carries one of our own inline patches. A SOFT unhook leaves the
     // Dobby branch in the prologue by design (that is what makes reactivation free), so the first
     // bytes QBDI sees are a jump into the hook trampoline in an anonymous executable page. QBDI
@@ -996,7 +1076,23 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     ctx.budget = budget;
     ctx.deadline_ms = monotonic_ms() + (unsigned long long)time_ms;
     ctx.insns = paged ? g_paged : g_qtrace;
+    ctx.regs_out = (paged && filter && filter->record_regs) ? adh_trace_paged_regs : NULL;
     ctx.max_insns = capacity;
+    ctx.last_rec_idx = -1;
+    if (filter) {
+        ctx.record_mem = filter->record_mem ? 1 : 0;
+        ctx.record_regs = (paged && filter->record_regs && adh_trace_paged_regs) ? 1 : 0;
+        ctx.skip_insns = filter->skip_insns;
+        ctx.only_pc_count = filter->only_pc_count > ADH_QTRACE_MAX_ONLY_PCS ? ADH_QTRACE_MAX_ONLY_PCS : filter->only_pc_count;
+        if (ctx.only_pc_count > 0) memcpy(ctx.only_pcs, filter->only_pcs, (size_t)ctx.only_pc_count * sizeof(ctx.only_pcs[0]));
+        ctx.pc_range_count = filter->pc_range_count > ADH_QTRACE_MAX_PC_RANGES ? ADH_QTRACE_MAX_PC_RANGES : filter->pc_range_count;
+        if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, filter->pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
+    }
+    if (ctx.record_mem && (!api.recordMemoryAccess || !api.getInstMemoryAccess)) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"libQBDI build lacks qbdi_recordMemoryAccess/qbdi_getInstMemoryAccess\"");
+        (void)dlclose(api.handle);
+        return -1;
+    }
 
     VMInstanceRef vm = NULL;
     api.initVM(&vm, NULL, NULL, (Options)0);
@@ -1019,6 +1115,13 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     if (api.addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeCB failed\"");
         api.alignedFree(stack); api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+    }
+    if (ctx.record_mem) {
+        if (!api.recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
+            api.addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_recordMemoryAccess/POSTINST setup failed\"");
+            api.alignedFree(stack); api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+        }
     }
     rword ret = 0;
     bool called = false;
@@ -1065,10 +1168,12 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
             "\"ok\":%s,\"traceId\":%llu,\"execution\":\"active-call\",\"virtualStack\":true,"
             "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
             "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
-            "\"count\":%d,\"seen\":%llu,\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
+            "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
+            "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
             ctx.seen ? "true" : "false", g_paged_id, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
             (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
             ctx.runaway ? ctx.runaway_pc : ctx.last_pc, budget, time_ms, n, ctx.seen,
+            ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
             capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
         return n;
     }
@@ -1107,20 +1212,34 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
 }
 
 int adh_qbdi_trace(void *func, const unsigned long long *args, int argc, char *out, int outsz) {
-    return trace_collect(func, args, argc, out, outsz, 0, ADH_QTRACE_BUDGET, ADH_QTRACE_TIME_MS, QTRACE_MAX);
+    return trace_collect(func, args, argc, out, outsz, 0, ADH_QTRACE_BUDGET, ADH_QTRACE_TIME_MS, QTRACE_MAX, NULL);
+}
+
+int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc,
+                            int budget, int time_ms, int capacity,
+                            const adh_trace_filter_t *filter, char *out, int outsz) {
+    if (!budget) budget = ADH_QTRACE_BUDGET;
+    if (!time_ms) time_ms = ADH_QTRACE_TIME_MS;
+    int rec_regs = filter && filter->record_regs ? 1 : 0;
+    int max_cap = rec_regs ? 32768 : 65536;
+    if (!capacity) capacity = max_cap;
+    if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
+        capacity < 1 || capacity > max_cap) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"budget 1..%d, timeMs 1..%d, capacity 1..%d required\"",
+                 ADH_QTRACE_BUDGET_MAX, ADH_QTRACE_TIME_MAX_MS, max_cap);
+        return -1;
+    }
+    if (filter && filter->skip_insns > ADH_QTRACE_BUDGET_MAX) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"skipInsns must be 0..%d\"", ADH_QTRACE_BUDGET_MAX);
+        return -1;
+    }
+    if(adh_trace_paged_begin_ex(capacity,rec_regs,out,outsz))return -1;
+    int result = trace_collect(func, args, argc, out, outsz, 1, budget, time_ms, capacity, filter);
+    adh_trace_paged_end(result>=0);
+    return result;
 }
 
 int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
                          int budget, int time_ms, int capacity, char *out, int outsz) {
-    if (!budget) budget = ADH_QTRACE_BUDGET;
-    if (!time_ms) time_ms = ADH_QTRACE_TIME_MS;
-    if (!capacity) capacity = 65536;
-    if (budget < 1 || budget > 1000000 || time_ms < 1 || time_ms > 10000 || capacity < 1 || capacity > 65536) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"budget 1..1000000, timeMs 1..10000, capacity 1..65536 required\"");
-        return -1;
-    }
-    if(adh_trace_paged_begin(capacity,out,outsz))return -1;
-    int result = trace_collect(func, args, argc, out, outsz, 1, budget, time_ms, capacity);
-    adh_trace_paged_end(result>=0);
-    return result;
+    return adh_qbdi_trace_paged_ex(func, args, argc, budget, time_ms, capacity, NULL, out, outsz);
 }

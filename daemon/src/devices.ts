@@ -11,7 +11,7 @@ import {log} from './host_environment.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;lanEndpoint?:{address:string;port:number}}
 interface BaseHeartbeat {timer?:ReturnType<typeof setInterval>;inFlight:boolean;stopped:boolean}
-interface ConnectionDiagnostic {registeredAt:number;heartbeat:{lastSentAt?:number;lastSuccessAt?:number;lastErrorCode?:string};closed?:{source:'heartbeat'|'transport'|'disconnect'|'shutdown';code:string;at:number}}
+interface ConnectionDiagnostic {registeredAt:number;heartbeat:{lastSentAt?:number;lastSuccessAt?:number;lastStateRevision?:number;lastErrorCode?:string};closed?:{source:'heartbeat'|'transport'|'disconnect'|'shutdown';code:string;at:number}}
 /** Device identity is persistent; transport connections are deliberately ephemeral and replaceable. */
 export class Devices {
   private file:string;readonly adapter:AdbDeviceTransport;private generationChanged:(deviceId:string)=>void;
@@ -74,6 +74,7 @@ export class Devices {
         if(base.id!==connectionId||!samePeer()||this.connections.get(connectionId)!==base)deviceFail('TARGET_CHANGED','connection generation changed during keepalive');
         if(!Number.isSafeInteger(result?.stateRevision)||result.stateRevision<0)deviceFail('INVALID_REPLY','neutral keepalive did not return a state version');
         diagnostic.heartbeat.lastSuccessAt=Date.now();
+        diagnostic.heartbeat.lastStateRevision=result.stateRevision;
       }catch(error){
         const code=(error as {code?:string}).code??'HEARTBEAT_FAILED';diagnostic.heartbeat.lastErrorCode=/^[A-Z0-9_]{1,48}$/.test(code)?code:'HEARTBEAT_FAILED';
         if(!state.stopped){this.noteClose(base,'heartbeat',diagnostic.heartbeat.lastErrorCode);this.stopHeartbeat(base);try{await this.closeBase(base);}catch{/* The owned transport cleanup is unconfirmed, never retried on another link. */}finally{base.rpc.close();}}
@@ -97,7 +98,8 @@ export class Devices {
   }
   list(){return {adbEnabled:process.env.ADH_LAN_ONLY!=='1',devices:Object.values(this.records).map(record=>({deviceId:record.deviceId,identityFingerprint:record.identityFingerprint,lastSeen:record.lastSeen,lastKnown:record.lastPeer,lanEndpoint:record.lanEndpoint,
     online:[...this.connections.values()].some(c=>c.peer.deviceId===record.deviceId&&!c.rpc.stream.destroyed),connections:[...this.connections.values()].filter(c=>c.peer.deviceId===record.deviceId).map(c=>this.connectionView(c))})),
-    legacyAgentAssociation:'unverified; no session is assigned by ADB serial',discoveryIsExplicit:true};}
+    legacyAgentAssociation:'unverified; no session is assigned by ADB serial',discoveryIsExplicit:true,
+    stateRevisionNote:'for an authoritative live stateRevision before device writes, call devices(action="info", deviceId=...); heartbeat.lastStateRevision is the last keepalive observation'};}
   private connectionView(c:DeviceConnection){const data=this.dataPeers.get(c),online=!c.rpc.stream.destroyed;return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online,active:online,diagnostics:{...this.diagnostics.get(c),rpc:c.rpc.closedReason,data:data?{connectionId:data.id,online:!data.rpc.stream.destroyed,rpc:data.rpc.closedReason}:undefined}};}
   private pruneDeadConnections(deviceId:string,keepClosed=2){
     const closed=[...this.connections.values()].filter(c=>c.peer.deviceId===deviceId&&c.rpc.stream.destroyed);

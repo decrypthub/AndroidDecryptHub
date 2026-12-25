@@ -46,7 +46,10 @@ extern "C" int adh_agent_log_verbose(void);
 // bootstrap/util.c + bootstrap/mem.c live in C translation units and agent_internal.h is not
 // included here (its logging macros are already defined), so declare the two helpers we need.
 extern "C" int hex2bytes(const char *hex, unsigned char *out, int maxlen);
+extern "C" void json_escape(const char *src, char *dst, size_t dst_size);
 extern "C" int adh_mem_write_checked(unsigned long long addr, const void *src, size_t len);
+extern "C" int adh_raw_clock_gettime(clockid_t clk, struct timespec *ts);
+extern "C" pid_t adh_raw_getpid(void);
 
 // ADH_NATIVE_MAX_HOOKS lives in native_hooks.h: the hello `caps` message and the install path must
 // not be able to advertise/enforce two different ceilings.
@@ -85,6 +88,10 @@ struct NativeHookContext {
     int sample_every;        // 1 = every selected hit; N = first and every Nth matching hit
     int tid_filter;          // 0 = any thread; like register filter, unmatched calls run untouched
     uint64_t return_address; // 0 = any caller; otherwise exact entry x30
+    uint64_t caller_lo;      // 0 = disabled; otherwise entry x30 must be in [caller_lo, caller_hi)
+    uint64_t caller_hi;
+    char caller_module[96];  // non-empty when caller_lo..caller_hi came from callerModule
+    int got_total_slots;     // mode 0: total relocation slots referencing symbol in module (>1 warns)
     // Hit-time memory windows (x0-x8 + offset). Copied on the hitting thread before the
     // original runs. Empty when the install did not ask. Written before active=1 is published.
     struct {
@@ -116,6 +123,15 @@ struct NativeHookContext {
     int filter_reg;
     unsigned long long filter_val;
     char filter_spec[48];
+    // Hit-time memory content filter (optional): [@]x<0-8>[+-off]:(prefix|contains|hex|hexcontains)=<pat>.
+    // mem_filter_reg < 0 means off. Evaluated safely via hook_mem_copy BEFORE admission/rewrites/budgeting.
+    int mem_filter_reg;
+    int mem_filter_off;
+    int mem_filter_deref;
+    int mem_filter_mode;      // 1=prefix, 2=contains, 3=hex(prefix), 4=hexcontains
+    int mem_filter_len;
+    unsigned char mem_filter_bytes[ADH_MEM_FILTER_MAX];
+    char mem_filter_spec[160];
     // Hit-time pointer write (optional). write_arg == -1 means off; otherwise the bytes are copied
     // into *(regs[write_arg] + write_off) BEFORE the original runs, and only when the whole range
     // sits in a writable mapping (adh_mem_write_checked): a bad pointer must never fault the target.
@@ -215,6 +231,9 @@ void hook_mem_copy_auto(const uint64_t *addr, unsigned char dst[9][64], int got[
 enum { ADH_REG_ORIG_SP=32, ADH_REG_X19=33, ADH_REG_COUNT=43, ADH_REG_FRAME_BYTES=352 };
 static_assert(ADH_REG_COUNT*sizeof(uint64_t)<=ADH_REG_FRAME_BYTES);
 int parse_mem_spec(const char *spec, int *regs, int *offsets, int *lens, int *derefs, int *froms, unsigned long long *abs_addrs, int *is_abs, int *nout, char *canon, size_t canon_sz, char *error, size_t error_size);
+int parse_mem_filter(const char *spec, int *reg_out, int *off_out, int *deref_out, int *mode_out,
+                     unsigned char *bytes_out, int *len_out, char *canon, size_t canon_sz,
+                     char *error, size_t error_size);
 int parse_window(const char **pp, int max_len, const char *label, WinSpec *w, char *error, size_t error_size);
 int trace_from_stub_index(const char *spec, char *canon, size_t canon_size);
 void * after_stub_for_id(int id);

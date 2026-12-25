@@ -193,13 +193,23 @@ export function capturePackage(c: { package?: string; sessionId?: string }): str
  * `package` is resolved per record (its own stamp first), so a target's records stay attributable
  * after its process exits and the session is pruned.
  */
-export function filterLiveCaptures<T extends { category: string; package?: string; sessionId: string; hookId?: number }>(
-  list: readonly T[], opts: { category?: string; session?: string; package?: string; hookId?: number },
+export function filterLiveCaptures<T extends { category: string; func?: string; package?: string; sessionId: string; hookId?: number }>(
+  list: readonly T[], opts: { category?: string; session?: string; package?: string; hookId?: number; func?: string; kind?: string },
 ): T[] {
   let out = list.filter(entry=>captureMatchesDevice(entry as {deviceBinding?:Readonly<AgentDeviceBinding>})) as readonly T[];
   if (opts.category) out = out.filter((c) => c.category === opts.category);
   if (opts.session) out = out.filter((c) => c.sessionId === opts.session);
   if (opts.package) out = out.filter((c) => capturePackage(c) === opts.package);
+  if (opts.func) {
+    const wanted = opts.func.trim().toUpperCase();
+    if (wanted) out = out.filter((c) => String(c.func ?? '').toUpperCase() === wanted);
+  }
+  if (opts.kind) {
+    const k = opts.kind.trim().toLowerCase();
+    if (k === 'java') out = out.filter((c) => c.func === 'JAVA_HOOK');
+    else if (k === 'native') out = out.filter((c) => c.func === 'NATIVE_HOOK' || c.func === 'NATIVE_HOOK_MEM');
+    else if (k === 'jni') out = out.filter((c) => c.func === 'JNI_ENV' || c.func === 'JNI_NATIVE' || c.func === 'JNI_ONLOAD');
+  }
   // hookId is a number, so "unset" must not be tested with truthiness alone: hookId 0 is not a thing
   // (ids start at 1) but a caller passing 0 by mistake should get no records rather than all of them.
   if (opts.hookId !== undefined && opts.hookId !== null) {

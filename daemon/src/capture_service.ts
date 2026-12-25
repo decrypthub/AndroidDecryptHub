@@ -621,6 +621,21 @@ const runtimeReceivers=new Map<string,RuntimeEventReceiver<Capture>>();
 
 export function stopRuntimeDataReceivers(){for(const receiver of runtimeReceivers.values())receiver.close();}
 
+/** Trigger one bounded synchronous bulk-event poll on the active RuntimeEventReceiver(s) so
+ * callers (e.g. live_captures(flush=true)) observe newly produced events without blind sleeps. */
+export async function flushRuntimeCaptures(sid?: string): Promise<{ flushed: boolean; polled: number; errors?: string[] }> {
+  const targets = sid
+    ? (runtimeReceivers.has(sid) ? [[sid, runtimeReceivers.get(sid)!] as const] : [])
+    : [...runtimeReceivers.entries()];
+  if (!targets.length) return { flushed: false, polled: 0 };
+  const errors: string[] = [];
+  await Promise.all(targets.map(async ([sessionId, receiver]) => {
+    try { await receiver.poll(); }
+    catch (error) { errors.push(`${sessionId}: ${(error as Error).message}`); }
+  }));
+  return { flushed: true, polled: targets.length, ...(errors.length ? { errors } : {}) };
+}
+
 function runtimeProject(sid:string,event:RuntimeEvent,nextId:()=>number):Capture[]{
   const s=sessions.get(sid),route=s?.route;if(!s||route?.kind!=='device-runtime')throw new Error('Runtime capture session changed');
   const frame=event.kind==='java'?{jcaptures:[event.payload]}:{captures:[event.payload]};

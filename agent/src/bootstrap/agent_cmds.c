@@ -488,7 +488,9 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                             const char *write_hex, int set_errno, const char *after_spec,
                             const char *filter_spec, int trace_insns, const char *trace_from,
                             const char *trace_watch, int max_events, int sample_every,
-                            int tid_filter, const char *return_address) {
+                            int tid_filter, const char *return_address,
+                            const char *return_address_range, const char *caller_module,
+                            const char *mem_filter) {
     char idj[64];
     json_escape(id, idj, sizeof(idj));
     char error[512] = "";
@@ -505,6 +507,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                                     write_reg, write_off, write_hex, set_errno, after_spec, filter_spec,
                                     trace_insns, trace_from, trace_watch,
                                     max_events, sample_every, tid_filter, return_address,
+                                    return_address_range, caller_module, mem_filter,
                                     &new_id, error, sizeof(error));
         }
     } else if (strcmp(action, "unhook") == 0) {
@@ -539,12 +542,12 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
     free(status);
     LOGI("native_hook: action=%s ok=%d id=%d error=%s", action, ok, new_id, error);
 }
-static void cmd_got_enum(int fd, const char *id, const char *module, const char *filter, int offset, int limit) {
+static void cmd_got_enum(int fd, const char *id, const char *module, const char *filter, const char *match_mode, int offset, int limit) {
     char idj[64];
     json_escape(id, idj, sizeof(idj));
     char error[512] = "";
     char *json = NULL;
-    int ok = adh_got_enum_json_paged(module, filter, offset, limit, &json, error, sizeof(error));
+    int ok = adh_got_enum_json_paged_ex(module, filter, match_mode, offset, limit, &json, error, sizeof(error));
     if (ok && json) {
         size_t len = strlen(json) + 512;
         char *out = (char *)malloc(len);
@@ -619,9 +622,14 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_jni_onload(fd, id, oaction, omodule, oskip_original, oreturn_value);
         } else if (strcmp(op, "jni_env_hook") == 0) {
             char eaction[16] = "", efunction[64] = "", esetval[48] = "";
+            char ecallerrange[64] = "", ecallermod[96] = "";
             json_get_str(line, "action", eaction, sizeof(eaction));
             json_get_str(line, "function", efunction, sizeof(efunction));
             json_get_str(line, "setValue", esetval, sizeof(esetval));
+            json_get_str(line, "returnAddressRange", ecallerrange, sizeof(ecallerrange));
+            json_get_str(line, "callerModule", ecallermod, sizeof(ecallermod));
+            long long etid = json_get_num(line, "tid");
+            int etid_filter = etid == -1 ? 0 : (etid >= 0 && etid <= 2147483647 ? (int)etid : -1);
             // setValue rewrites what a Set<Type>Field hook stores. Parsed into both an integer
             // and a double so the slot wrapper can use the one its field type needs.
             int eov_active = 0; long long eov_i = 0; double eov_d = 0;
@@ -652,7 +660,8 @@ static int dispatch_unlocked(int fd, const char *line) {
                 else eov_i = (long long)eov_d;
                 eov_active = 1;
             }
-            adh_cmd_jni_env_hook(fd, id, eaction, efunction, eov_active, eov_i, eov_d);
+            adh_cmd_jni_env_hook(fd, id, eaction, efunction, eov_active, eov_i, eov_d,
+                                 etid_filter, ecallerrange, ecallermod);
         } else if (strcmp(op, "java_hook") == 0) {
             char jaction[16] = "", jcls[256] = "", jmethod[128] = "", jparams[512] = "";
             char jskip[8] = "", jreturn[512] = "", jargvalue[512] = "", jstack[8] = "";
@@ -819,8 +828,11 @@ static int dispatch_unlocked(int fd, const char *line) {
             long long nmaxevents = json_get_num(line, "maxEvents");
             long long nsample = json_get_num(line, "sampleEvery");
             long long ntid = json_get_num(line, "tid");
-            char ncaller[32] = "";
+            char ncaller[32] = "", ncallerrange[64] = "", ncallermod[96] = "", nmemfilter[160] = "";
             json_get_str(line, "returnAddress", ncaller, sizeof(ncaller));
+            json_get_str(line, "returnAddressRange", ncallerrange, sizeof(ncallerrange));
+            json_get_str(line, "callerModule", ncallermod, sizeof(ncallermod));
+            json_get_str(line, "memFilter", nmemfilter, sizeof(nmemfilter));
             // Keep wide values invalid instead of wrapping them into a different valid
             // setting. Missing numeric keys answer -1; defaults preserve old callers.
             int max_events = nmaxevents == -1 ? 0 :
@@ -834,7 +846,7 @@ static int dispatch_unlocked(int fd, const char *line) {
                             nmem, (int)nwreg, (int)(nwoff > 0 ? nwoff : 0), nwritehex,
                             (int)(nerrno > 0 ? nerrno : 0), nafter, nfilter,
                             (int)(ntrinsns > 0 ? ntrinsns : 0), ntrfrom, ntrwatch,
-                            max_events, sample_every, tid_filter, ncaller);
+                            max_events, sample_every, tid_filter, ncaller, ncallerrange, ncallermod, nmemfilter);
         } else if (strcmp(op, "native_call") == 0) {
             char cmodule[128] = "", csymbol[160] = "", caddr[32] = "", cargs[256] = "";
             json_get_str(line, "module", cmodule, sizeof(cmodule));
@@ -843,12 +855,13 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "args", cargs, sizeof(cargs));
             adh_cmd_native_call(fd, id, cmodule, csymbol, caddr, cargs);
         } else if (strcmp(op, "got_enum") == 0) {
-            char gmodule[128] = "", gfilter[160] = "";
+            char gmodule[128] = "", gfilter[160] = "", gmatch[16] = "";
             json_get_str(line, "module", gmodule, sizeof(gmodule));
             json_get_str(line, "filter", gfilter, sizeof(gfilter));
+            json_get_str(line, "match", gmatch, sizeof(gmatch));
             long long goffset = json_get_num(line, "offset");
             long long glimit = json_get_num(line, "limit");
-            cmd_got_enum(fd, id, gmodule, gfilter, goffset > 0 ? (int)goffset : 0, glimit > 0 ? (int)glimit : 512);
+            cmd_got_enum(fd, id, gmodule, gfilter, gmatch, goffset > 0 ? (int)goffset : 0, glimit > 0 ? (int)glimit : 512);
         } else if (strcmp(op, "stealth") == 0) {
             char saction[16] = "";
             json_get_str(line, "action", saction, sizeof(saction));
@@ -909,14 +922,24 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_file_probe(fd, id);
         } else if (strcmp(op, "qbdi_trace") == 0) {
             char sl[64] = "", sy[80] = "", targs[256] = "", taddr[40] = "";
+            char paged[8] = "", recmem[8] = "", recregs[8] = "", onlypcs[384] = "", pcranges[384] = "";
             json_get_str(line, "symLib", sl, sizeof(sl));
             json_get_str(line, "symbol", sy, sizeof(sy));
             json_get_str(line, "args", targs, sizeof(targs));
             json_get_str(line, "addr", taddr, sizeof(taddr));
-            char paged[8] = ""; json_get_str(line, "paged", paged, sizeof(paged));
+            json_get_str(line, "paged", paged, sizeof(paged));
+            json_get_str(line, "recordMem", recmem, sizeof(recmem));
+            json_get_str(line, "recordRegs", recregs, sizeof(recregs));
+            json_get_str(line, "onlyAtPcs", onlypcs, sizeof(onlypcs));
+            json_get_str(line, "pcRanges", pcranges, sizeof(pcranges));
+            int rec_mem_flag = (strcmp(recmem, "true") == 0 || strcmp(recmem, "1") == 0 || strstr(line, "\"recordMem\":true") != NULL) ? 1 : 0;
+            int rec_regs_flag = (strcmp(recregs, "true") == 0 || strcmp(recregs, "1") == 0 || strstr(line, "\"recordRegs\":true") != NULL) ? 1 : 0;
+            long long skip_raw = json_get_num(line, "skipInsns");
+            unsigned long long skip_insns = skip_raw > 0 ? (unsigned long long)skip_raw : 0ULL;
             adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
                 strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
-                (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"));
+                (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"),
+                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges);
         } else if (strcmp(op, "qbdi_read") == 0) {
             char release[8] = ""; json_get_str(line, "release", release, sizeof(release));
             adh_cmd_qbdi_read(fd, id, (unsigned long long)json_get_num(line, "traceId"),

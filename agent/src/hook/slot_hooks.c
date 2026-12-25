@@ -22,7 +22,7 @@
 #define TLOGI(...) __android_log_print(ANDROID_LOG_INFO, TSTAG, __VA_ARGS__)
 #define TLOGE(...) __android_log_print(ANDROID_LOG_ERROR, TSTAG, __VA_ARGS__)
 
-#define ADH_SLOT_MAX_SLOTS_CTX 16
+#define ADH_SLOT_MAX_SLOTS_CTX 64
 #define ADH_SLOT_MAX_ENTRIES 8
 static size_t slot_page_len(void) {
     long n=sysconf(_SC_PAGESIZE);

@@ -590,7 +590,7 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     if (lstat(bridge_dex_path.c_str(), &existing) != 0 || !S_ISREG(existing.st_mode) ||
         existing.st_size != (off_t)ADH_JAVA_HOOK_BRIDGE_DEX_SIZE || (existing.st_mode & 0222)) {
         static unsigned long sequence = 0;
-        std::string temporary = code_cache_dir_path + "/adh_bridge." + std::to_string(getpid()) +
+        std::string temporary = code_cache_dir_path + "/adh_bridge." + std::to_string((long)syscall(SYS_getpid)) +
             "." + std::to_string((long)syscall(SYS_gettid)) + "." +
             std::to_string(__atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED)) + ".tmp";
         int dex_fd = open(temporary.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -1095,7 +1095,7 @@ static int find_hook_slot_locked(int id) {
 
 static int64_t wall_now_ms() {
     struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
+    syscall(SYS_clock_gettime, CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 

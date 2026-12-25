@@ -160,6 +160,9 @@ export interface NativeObservationOptions {
   sampleEvery?: number;
   tid?: number;
   returnAddress?: string;
+  returnAddressRange?: string;
+  callerModule?: string;
+  memFilter?: string;
 }
 
 export const NATIVE_EVENT_LIMIT_MAX = 1_000_000;
@@ -185,7 +188,49 @@ export function nativeObservationPayload(opts: NativeObservationOptions): Record
     if (addr <= 0n || addr > 0xffff_ffff_ffff_ffffn) throw new Error('returnAddress must be a nonzero 64-bit hexadecimal entry x30 address');
     returnAddress = `0x${addr.toString(16)}`;
   }
-  return { maxEvents, sampleEvery, tid, returnAddress };
+  let returnAddressRange = String(opts.returnAddressRange ?? '').trim();
+  const callerModule = String(opts.callerModule ?? '').trim();
+  if (returnAddressRange && callerModule) {
+    throw new Error('pass either returnAddressRange or callerModule, not both');
+  }
+  if (returnAddressRange) {
+    const m = /^(?:0x)?([0-9a-f]+)\s*-\s*(?:0x)?([0-9a-f]+)$/i.exec(returnAddressRange);
+    if (!m) throw new Error('returnAddressRange must look like 0xlo-0xhi (hex)');
+    const lo = BigInt(`0x${m[1]}`);
+    const hi = BigInt(`0x${m[2]}`);
+    if (lo <= 0n || lo >= hi || hi > 0xffff_ffff_ffff_ffffn) {
+      throw new Error('returnAddressRange must be nonzero 64-bit hex 0xlo-0xhi with lo < hi');
+    }
+    returnAddressRange = `0x${lo.toString(16)}-0x${hi.toString(16)}`;
+  }
+  if (callerModule && (callerModule.length > 95 || /[\r\n"\\]/.test(callerModule))) {
+    throw new Error('callerModule must be a valid module name/path (1..95 chars)');
+  }
+  const memFilter = String(opts.memFilter ?? '').trim();
+  if (memFilter) {
+    const m = /^(@?)x([0-8])(?:([+-])([0-9]+))?:(prefix|contains|hex|hexcontains)=(.+)$/.exec(memFilter);
+    if (!m) throw new Error('memFilter must look like [@]x0..x8[+-off]:(prefix|contains|hex|hexcontains)=<pattern>');
+    if (m[4] !== undefined && Number(m[4]) > NATIVE_MEM_WIN_OFF_MAX) {
+      throw new Error(`memFilter offset exceeds ±${NATIVE_MEM_WIN_OFF_MAX}`);
+    }
+    const mode = m[5], pat = m[6];
+    if (mode === 'hex' || mode === 'hexcontains') {
+      if (!/^[0-9a-fA-F]+$/.test(pat) || pat.length % 2 !== 0 || pat.length > 128) {
+        throw new Error('memFilter hex pattern must be 1..64 bytes of even-length hex');
+      }
+    } else if (pat.length > 64 || /[\r\n]/.test(pat)) {
+      throw new Error('memFilter pattern must be 1..64 chars without CR/LF');
+    }
+  }
+  return {
+    maxEvents,
+    sampleEvery,
+    tid,
+    returnAddress,
+    ...(returnAddressRange ? { returnAddressRange } : {}),
+    ...(callerModule ? { callerModule } : {}),
+    ...(memFilter ? { memFilter } : {}),
+  };
 }
 
 type NativeObservationSender = (session: string, op: string, args: Record<string, unknown>, timeout?: number) => Promise<any>;
@@ -196,7 +241,8 @@ export async function ensureNativeObservationSupport(
   session: string, opts: NativeObservationOptions, send: NativeObservationSender,
 ): Promise<Record<string, string | number>> {
   const payload = nativeObservationPayload(opts);
-  if (payload.maxEvents === 0 && payload.sampleEvery === 1 && payload.tid === 0 && payload.returnAddress === '') return payload;
+  if (payload.maxEvents === 0 && payload.sampleEvery === 1 && payload.tid === 0 && payload.returnAddress === '' &&
+      !payload.returnAddressRange && !payload.callerModule && !payload.memFilter) return payload;
   let reply;
   try { reply = await send(session, 'native_hook', { action: 'status' }, 10_000); }
   catch (e) { throw new Error(`cannot verify native observation controls: ${(e as Error).message}; no hook installed`); }

@@ -62,7 +62,7 @@ async function sync(run:DeviceRun):Promise<void>{
   }
   if(page?.id!==run.id||!Array.isArray(page.events)||page.events.length>8||!Number.isSafeInteger(page.nextSeq)||page.nextSeq<run.afterSeq||typeof page.hasMore!=='boolean')throw new DeviceError('INVALID_REPLY','collector data page invalid');
   let seq=run.afterSeq;const lines:string[]=[];
-  for(const event of page.events){if(!Number.isSafeInteger(event?.seq)||event.seq<=seq||event.seq>2048)throw new DeviceError('SOURCE_CONFLICT','collector sequence is not increasing');seq=event.seq;lines.push(JSON.stringify(event)+'\n');}
+  for(const event of page.events){if(!Number.isSafeInteger(event?.seq)||event.seq<=seq||event.seq>8192)throw new DeviceError('SOURCE_CONFLICT','collector sequence is not increasing');seq=event.seq;lines.push(JSON.stringify(event)+'\n');}
   if(seq!==page.nextSeq||page.hasMore&&!lines.length)throw new DeviceError('INVALID_REPLY','collector cursor did not match committed records');
   if(lines.length){
    const bytes=Buffer.from(lines.join(''));const fd=openSync(run.file,'a',0o600);
@@ -84,7 +84,7 @@ export async function statusDeviceRootWatch(id:string){
 }
 export async function readDeviceRootWatch(id:string,args:Record<string,any>){
  const run=get(id),state=await statusDeviceRootWatch(id);const after=args.afterSeq??0,limit=args.limit??8;
- if(!Number.isSafeInteger(after)||after<0||after>2048||!Number.isSafeInteger(limit)||limit<1||limit>32)throw new DeviceError('INVALID_ARGUMENT','collector page outside budget');
+ if(!Number.isSafeInteger(after)||after<0||after>8192||!Number.isSafeInteger(limit)||limit<1||limit>32)throw new DeviceError('INVALID_ARGUMENT','collector page outside budget');
  const selected:any[]=[];
  for(const line of scanJsonlSync(run.file,{strict:true,maxLineBytes:512*1024})){const record=JSON.parse(line.text);if(record.seq>after){selected.push(record);if(selected.length>limit)break;}}
  const page=selected.slice(0,limit);return {...state,events:page.map(record=>projectRootSample(record,args)),nextSeq:page.at(-1)?.seq??after,hasMore:selected.length>limit};

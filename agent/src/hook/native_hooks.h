@@ -53,9 +53,11 @@ extern "C" {
 
 // Hard ceiling of concurrent native hooks. Lives here (not native_hooks.cpp) so the hello `caps`
 // message cannot advertise a different number than the install path enforces.
-#define ADH_NATIVE_MAX_HOOKS 16
+#define ADH_NATIVE_MAX_HOOKS 64
 // Hit-time pointer write: at most this many bytes copied into one x0-x8 argument per hit.
 #define ADH_HOOK_WRITE_MAX 256
+// Hit-time memory content filter pattern ceiling (bytes): [@]x<0-8>[+-off]:(prefix|contains|hex|hexcontains)=<pat>.
+#define ADH_MEM_FILTER_MAX 64
 
 // after_spec is an optional POST-CALL memory window, same syntax as mem_spec ("x0:256" or
 // "x0+16:32"), at most ONE window of 1..512 bytes. It is copied after the original returns, which is
@@ -105,6 +107,8 @@ int adh_native_hook_install(const char *mode, const char *module, const char *sy
                             int set_errno, const char *after_spec, const char *filter_spec,
                             int trace_insns, const char *trace_from, const char *trace_watch,
                             int max_events, int sample_every, int tid_filter, const char *return_address,
+                            const char *return_address_range, const char *caller_module,
+                            const char *mem_filter,
                             int *hook_id_out, char *error, size_t error_size);
 // hard=1 restores original bytes and permanently retires the exposed slot/backend;
 // hard=0 keeps same-target soft-inline reactivation. GOT/sites/vtable always restore+retire.

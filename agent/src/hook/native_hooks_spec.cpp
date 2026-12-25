@@ -269,6 +269,110 @@
     return 1;
 }
 
+// Parse hit-time memory content filter:
+//   [@]x<0-8>[+-<off>]:(prefix|contains|hex|hexcontains)=<pattern>
+// Returns 1 on valid empty or parsed spec; 0 with error set on syntax/bounds error.
+int parse_mem_filter(const char *spec, int *reg_out, int *off_out, int *deref_out, int *mode_out,
+                     unsigned char *bytes_out, int *len_out, char *canon, size_t canon_sz,
+                     char *error, size_t error_size) {
+    if (reg_out) *reg_out = -1;
+    if (off_out) *off_out = 0;
+    if (deref_out) *deref_out = 0;
+    if (mode_out) *mode_out = 0;
+    if (len_out) *len_out = 0;
+    if (canon && canon_sz) canon[0] = 0;
+    if (!spec) return 1;
+    const char *p = spec;
+    while (*p == ' ') p++;
+    if (!*p) return 1;
+    int deref = 0;
+    if (*p == '@') { deref = 1; p++; }
+    if (p[0] != 'x' || p[1] < '0' || p[1] > '8') {
+        set_error(error, error_size, "memFilter must start with [@]x0..x8[+-off]:(prefix|contains|hex|hexcontains)=<pattern>");
+        return 0;
+    }
+    int reg = p[1] - '0';
+    p += 2;
+    int off = 0;
+    if (*p == '+' || *p == '-') {
+        int neg = (*p == '-');
+        p++;
+        if (*p < '0' || *p > '9') {
+            set_error(error, error_size, "memFilter offset must be decimal");
+            return 0;
+        }
+        long long v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            if (v > ADH_MEM_WIN_OFF_MAX) {
+                set_error(error, error_size, "memFilter offset exceeds %d", ADH_MEM_WIN_OFF_MAX);
+                return 0;
+            }
+            p++;
+        }
+        off = neg ? -(int)v : (int)v;
+    }
+    if (*p != ':') {
+        set_error(error, error_size, "memFilter requires ':' before prefix=/contains=/hex=/hexcontains=");
+        return 0;
+    }
+    p++;
+    int mode = 0;
+    const char *mode_name = "";
+    if (strncmp(p, "prefix=", 7) == 0) { mode = 1; mode_name = "prefix"; p += 7; }
+    else if (strncmp(p, "contains=", 9) == 0) { mode = 2; mode_name = "contains"; p += 9; }
+    else if (strncmp(p, "hex=", 4) == 0) { mode = 3; mode_name = "hex"; p += 4; }
+    else if (strncmp(p, "hexcontains=", 12) == 0) { mode = 4; mode_name = "hexcontains"; p += 12; }
+    else {
+        set_error(error, error_size, "memFilter matcher must be prefix=, contains=, hex=, or hexcontains=");
+        return 0;
+    }
+    if (!*p) {
+        set_error(error, error_size, "memFilter pattern must not be empty");
+        return 0;
+    }
+    unsigned char decoded[ADH_MEM_FILTER_MAX];
+    int pat_len = 0;
+    if (mode == 3 || mode == 4) {
+        size_t slen = strlen(p);
+        if (slen == 0 || (slen % 2) != 0 || slen > (size_t)ADH_MEM_FILTER_MAX * 2) {
+            set_error(error, error_size, "memFilter hex pattern must be 1..%d bytes of even-length hex", ADH_MEM_FILTER_MAX);
+            return 0;
+        }
+        pat_len = hex2bytes(p, decoded, ADH_MEM_FILTER_MAX);
+        if (pat_len <= 0 || (size_t)pat_len * 2 != slen) {
+            set_error(error, error_size, "memFilter hex pattern contains invalid hex digits");
+            return 0;
+        }
+    } else {
+        size_t slen = strlen(p);
+        if (slen > ADH_MEM_FILTER_MAX) {
+            set_error(error, error_size, "memFilter pattern exceeds %d bytes", ADH_MEM_FILTER_MAX);
+            return 0;
+        }
+        for (size_t i = 0; i < slen; i++) {
+            if (p[i] == '\r' || p[i] == '\n') {
+                set_error(error, error_size, "memFilter text pattern cannot contain CR/LF; use hex=");
+                return 0;
+            }
+            decoded[i] = (unsigned char)p[i];
+        }
+        pat_len = (int)slen;
+    }
+    if (reg_out) *reg_out = reg;
+    if (off_out) *off_out = off;
+    if (deref_out) *deref_out = deref;
+    if (mode_out) *mode_out = mode;
+    if (len_out) *len_out = pat_len;
+    if (bytes_out) memcpy(bytes_out, decoded, (size_t)pat_len);
+    if (canon && canon_sz) {
+        if (off > 0) snprintf(canon, canon_sz, "%sx%d+%d:%s=%s", deref ? "@" : "", reg, off, mode_name, p);
+        else if (off < 0) snprintf(canon, canon_sz, "%sx%d-%d:%s=%s", deref ? "@" : "", reg, -off, mode_name, p);
+        else snprintf(canon, canon_sz, "%sx%d:%s=%s", deref ? "@" : "", reg, mode_name, p);
+    }
+    return 1;
+}
+
 // Copy [addr, addr+n) without raising SIGSEGV in the target. process_vm_readv returns EFAULT
 // for an unmapped page. The /proc/self/mem fallback exists for a seccomp filter that blocks
 // that syscall; it is not used when the first read works, so a dumpable process does not gain
@@ -285,7 +389,7 @@
     local.iov_len = (size_t)n;
     remote.iov_base = (void *)(uintptr_t)addr;
     remote.iov_len = (size_t)n;
-    ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
     if (got > 0) return (int)got;
     int fd = adh_mem_fd();
     if (fd < 0) return -1;
@@ -312,7 +416,7 @@ void hook_mem_copy_auto(const uint64_t *addr, unsigned char dst[9][64], int got[
             owner[count++]=r; off+=len;
         }
     }
-    ssize_t total=count?process_vm_readv(getpid(),local,count,remote,count,0):-1;
+    ssize_t total=count?process_vm_readv(adh_raw_getpid(),local,count,remote,count,0):-1;
     if(total>0) for(int i=0;i<count && total>0;i++) {
         int n=(int)((size_t)total<local[i].iov_len?(size_t)total:local[i].iov_len);
         if(got[owner[i]]<0) got[owner[i]]=0;

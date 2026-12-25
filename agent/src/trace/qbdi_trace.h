@@ -17,10 +17,29 @@ extern "C" {
 void adh_qbdi_set_source_fd(int fd);
 
 int adh_qbdi_trace(void *func, const unsigned long long *args, int argc, char *out, int out_size);
+
+#define ADH_QTRACE_MAX_ONLY_PCS 16
+#define ADH_QTRACE_MAX_PC_RANGES 8
+#define ADH_QTRACE_BUDGET_MAX 5000000
+#define ADH_QTRACE_TIME_MAX_MS 30000
+
+typedef struct {
+    int record_mem;
+    int record_regs;
+    unsigned long long skip_insns;
+    unsigned long long only_pcs[ADH_QTRACE_MAX_ONLY_PCS];
+    int only_pc_count;
+    struct { unsigned long long lo, hi; } pc_ranges[ADH_QTRACE_MAX_PC_RANGES];
+    int pc_range_count;
+} adh_trace_filter_t;
+
 // Explicit command-thread collection. One bounded recording is retained until released/replaced;
 // replies carry metadata only, and qbdi_read retrieves <=128 instructions per page.
 int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
                          int budget, int time_ms, int capacity, char *out, int out_size);
+int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc,
+                            int budget, int time_ms, int capacity,
+                            const adh_trace_filter_t *filter, char *out, int out_size);
 int adh_qbdi_read(unsigned long long trace_id, int offset, int limit, int release,
                   char *out, int out_size);
 

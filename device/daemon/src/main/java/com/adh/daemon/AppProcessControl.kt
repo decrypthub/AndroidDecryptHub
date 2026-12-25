@@ -59,21 +59,28 @@ internal object AppProcessControl {
     }
 
     private fun start(context: Context, intent: Intent, pkg: String): Boolean {
+        // Android 14/15 BAL silently drops context.startActivity() from background app_process
+        // without throwing, leaving cold-started apps unlaunched. Prefer `cmd activity start` as
+        // uid 0 first (matching force-stop --user 0), falling back to startActivity only when needed.
+        val component = intent.component?.flattenToShortString()
+        if (!component.isNullOrBlank()) {
+            val viaCmd = runCmd(
+                "/system/bin/cmd", "activity", "start",
+                "--user", "0",
+                "-a", Intent.ACTION_MAIN,
+                "-c", Intent.CATEGORY_LAUNCHER,
+                "-n", component,
+            )
+            if (viaCmd) return true
+        }
         val started = runCatching {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
-        if (started) return true
-        val component = intent.component?.flattenToShortString()
-        if (component.isNullOrBlank()) {
+        if (!started && component.isNullOrBlank()) {
             Log.w(TAG, "no launch component for $pkg")
-            return false
         }
-        return runCmd(
-            "/system/bin/cmd", "activity", "start",
-            "--user", "0",
-            "-n", component,
-        )
+        return started
     }
 
     private fun launchIntent(context: Context, pkg: String): Intent? {
@@ -120,9 +127,14 @@ internal object AppProcessControl {
         collector.join(100)
         val output = synchronized(captured) { captured.toString("UTF-8") }
         val code = runCatching { proc.exitValue() }.getOrDefault(-1)
-        if (code != 0) {
-            Log.w(TAG, "cmd exit $code: ${args.joinToString(" ")} ${output.take(200)}")
+        val hasActivityError = output.lineSequence().any {
+            val trimmed = it.trimStart()
+            trimmed.startsWith("Error:") || trimmed.startsWith("Error type ")
         }
-        return code == 0
+        if (code != 0 || hasActivityError) {
+            Log.w(TAG, "cmd exit $code: ${args.joinToString(" ")} ${output.take(200)}")
+            return false
+        }
+        return true
     }
 }

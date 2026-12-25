@@ -23,6 +23,13 @@ export function targetResource(session: string) {
   if(!target || !target.online)throw new OperationError('TARGET_OFFLINE','explicit online session required');
   return `target:${session}:${target.pid}:${target.uid}:${target.starttimeTicks || 'legacy'}`;
 }
+/** Resolve a known session's control resource even after it goes offline (e.g. crashed during an
+ * uncertain write), strictly for control-plane inspection/resolve/release — never for write execution. */
+function knownTargetResource(session: string) {
+  const target=sessions.get(session);
+  if(!target)throw new OperationError('TARGET_OFFLINE','unknown session; pass an observed session or explicit resource');
+  return `target:${session}:${target.pid}:${target.uid}:${target.starttimeTicks || 'legacy'}`;
+}
 export function getOperations() { return coordinator ??= new Operations(operationsRoot,targetResource,sid=>{const target=sessions.get(sid),r=target?.route;if(r?.kind!=='device-runtime')return;assertSessionScope(target!);return {deviceId:r.target.deviceId,package:r.target.package};}); }
 export function initializeOperations() { initializeOperatorAccess(operationsRoot); return getOperations(); }
 export function automaticSnapshot(session: string) { return getOperations().snapshot(targetResource(session)); }
@@ -89,8 +96,8 @@ export async function manageOperations(a:any,principal:Principal,lookup?:ToolLoo
   const engine=getOperations();
   const specFor=()=>resolveSpec(describeTool(a.tool || 'settings',a.arguments || {action:'patch',session:a.session}),a.arguments || {session:a.session});
   if(a.action==='snapshot') {
-    const spec=a.tool?specFor():{name:'snapshot',mode:'read' as const,session:a.session};
-    return {ok:true,...engine.snapshot(a.resource || engine.resource(spec)),role:principal.role};
+    const resource=a.resource || (!a.tool && a.session ? knownTargetResource(a.session) : engine.resource(a.tool?specFor():{name:'snapshot',mode:'read' as const,session:a.session}));
+    return {ok:true,...engine.snapshot(resource),role:principal.role};
   }
   if(a.action==='create')return {ok:true,task:engine.createTask(a.title,principal)};
   const page=()=>({limit:Math.max(1,Math.min(100,Math.floor(Number(a.limit)||50))),offset:Math.max(0,Math.min(10000,Math.floor(Number(a.offset)||0)))});
@@ -107,7 +114,14 @@ export async function manageOperations(a:any,principal:Principal,lookup?:ToolLoo
     return {ok:true,task:engine.taskAction(a.taskId,a.action,principal,a._operation?.expectedTaskRevision)};
   }
   if(['takeover','release','resolve','hold'].includes(a.action)) {
-    return {ok:true,...engine.control(a.action==='hold'?'pause':a.action,a.resource || (a.session?targetResource(a.session):'host'),principal,a._operation || {},a.acknowledge===true)};
+    const resource=a.resource || (a.session?knownTargetResource(a.session):'host');
+    const out=engine.control(a.action==='hold'?'pause':a.action,resource,principal,a._operation || {},a.acknowledge===true);
+    if(a.action==='resolve') {
+      const { clearResolvedRuntimeController } = await import('./runtime_gateway.ts');
+      const clearedControllers=clearResolvedRuntimeController(resource);
+      return {ok:true,...out,...(clearedControllers>0?{clearedControllers}:{})};
+    }
+    return {ok:true,...out};
   }
   if(a.action==='submit') {
     if(a.tool==='operations')throw new OperationError('INVALID_OPERATION','cannot recursively submit operation management');

@@ -139,7 +139,7 @@ internal class DeviceRootWatch(
                 if (method == "rootWatch.read") {
                     if (!Regex("[a-f0-9]{64}").matches(params.optString("ticket"))) throw DeviceFault("DATA_TICKET_INVALID", "base owner must authorize an independent data session")
                     if (params.keys().asSequence().any { it !in setOf("id", "ticket", "afterSeq", "limit") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector data field")
-                    integer(params, "afterSeq", 0, 0, 2048); integer(params, "limit", 8, 1, 32)
+                    integer(params, "afterSeq", 0, 0, 8192); integer(params, "limit", 8, 1, 32)
                 }
             }
         }
@@ -221,6 +221,9 @@ internal class DeviceRootWatch(
             spec.getInt("width").toString(), spec.getString("mode"), spec.getInt("durationMs").toString(), spec.getInt("maxEvents").toString(), spec.getInt("stackBytes").toString(), stop.absolutePath)
         for (i in 0 until spec.optJSONArray("breakpoints").let { it?.length() ?: 0 }) args.add(spec.getJSONArray("breakpoints").getString(i))
         for (i in 0 until spec.optJSONArray("mem").let { it?.length() ?: 0 }) args.add("mem=" + spec.getJSONArray("mem").getString(i))
+        if (spec.has("periodUs") && !spec.isNull("periodUs")) args.add("period=" + spec.getInt("periodUs"))
+        val dyn = spec.optString("dynamicWatch", "")
+        if (dyn.isNotEmpty()) args.add(dyn)
         // Recheck immediately before fixed executable dispatch.
         val process = try { verify(target); requireOwner(principal, params); checkHelper(); launch(args) } catch (error: Exception) {
             synchronized(scratchLock) {
@@ -244,7 +247,7 @@ internal class DeviceRootWatch(
         }, "adh-root-watch-deadline").apply { isDaemon = true; start() }
         if (!run.ready.await(5000, TimeUnit.MILLISECONDS) || run.readyRecord == null) throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)
         try { verify(target) } catch (e: Exception) { stop.createNewFile(); throw DeviceFault("TARGET_CHANGED", "target changed during collector startup; exact run stop requested", true) }
-        status(run).put("ok", true).put("scope", "one-existing-thread").put("controllerOwner", owner)
+        status(run).put("ok", true).put("scope", if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread").put("controllerOwner", owner)
     }
 
     private fun consume(run: Run) {
@@ -266,7 +269,7 @@ internal class DeviceRootWatch(
                         }
                         if (event.has("seq")) synchronized(run) {
                             val seq = event.getInt("seq")
-                            if (seq !in 1..2048 || run.index.isNotEmpty() && seq <= run.index.last().seq) throw DeviceFault("HELPER_INVALID_REPLY", "collector sequence is not increasing")
+                            if (seq !in 1..8192 || run.index.isNotEmpty() && seq <= run.index.last().seq) throw DeviceFault("HELPER_INVALID_REPLY", "collector sequence is not increasing")
                             run.index.add(Entry(seq, offset, encoded.size))
                         }
                         if (event.optBoolean("ready")) {
@@ -300,7 +303,7 @@ internal class DeviceRootWatch(
         .put("summary", run.summary ?: JSONObject.NULL).put("error", run.error ?: JSONObject.NULL).put("exitCode", run.exitCode ?: JSONObject.NULL)
         .put("ready", run.readyRecord ?: JSONObject.NULL).put("controllerOwner", run.owner).put("retention", "bounded-transfer-scratch").put("scratch", scratchInfo())
     private fun read(run: Run, params: JSONObject): JSONObject {
-        val after = integer(params, "afterSeq", 0, 0, 2048); val limit = integer(params, "limit", 8, 1, 32)
+        val after = integer(params, "afterSeq", 0, 0, 8192); val limit = integer(params, "limit", 8, 1, 32)
         val entries = synchronized(run) { run.index.filter { it.seq > after }.take(limit) }; val events = JSONArray(); var bytes = 0
         RandomAccessFile(run.file, "r").use { input -> for (entry in entries) {
             if (bytes + entry.bytes > 512 * 1024) break
@@ -339,16 +342,42 @@ internal class DeviceRootWatch(
         private fun sameTarget(a: JSONObject, b: JSONObject) = listOf("package", "process", "pid", "uid", "starttimeTicks").all { a.opt(it)?.toString() == b.opt(it)?.toString() }
         private fun boundedLine(reader: Reader): String? { val out = StringBuilder(); while (true) { val c = reader.read(); if (c < 0) return if (out.isEmpty()) null else throw DeviceFault("HELPER_INVALID_REPLY", "partial collector record"); if (c == 10) return out.toString(); if (out.length >= 131072) throw DeviceFault("BYTE_LIMIT", "collector record exceeds budget"); out.append(c.toChar()) } }
         fun specification(spec: JSONObject) {
-            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
-            integer(spec, "tid", -1, 1, Int.MAX_VALUE); integer(spec, "durationMs", -1, 1, 30000); integer(spec, "maxEvents", -1, 1, 2048)
-            val width = integer(spec, "width", -1, 1, 8); val stack = integer(spec, "stackBytes", -1, 0, 16384)
-            val addr = spec.optString("addr"); val mode = spec.optString("mode")
-            if (!Regex("0x[0-9a-fA-F]{1,16}").matches(addr) || mode !in setOf("r", "w", "rw", "x") || width !in setOf(1, 2, 4, 8) || stack % 8 != 0 || (mode == "x" && width != 4)) throw DeviceFault("INVALID_ARGUMENT", "collector address/mode/alignment outside contract")
-            val value = java.math.BigInteger(addr.substring(2), 16)
-            if (value.signum() == 0 || value.mod(java.math.BigInteger.valueOf(width.toLong())).signum() != 0) throw DeviceFault("INVALID_ARGUMENT", "collector address is not aligned")
+            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "periodUs", "dynamicWatch") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
+            val allThreads = if (spec.has("allThreads")) {
+                val v = spec.get("allThreads")
+                if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "allThreads must be boolean")
+                v
+            } else false
+            val tid = integer(spec, "tid", -1, if (allThreads) 0 else 1, Int.MAX_VALUE)
+            if (allThreads && tid != 0) throw DeviceFault("INVALID_ARGUMENT", "allThreads requires tid=0")
+            val mode = spec.optString("mode")
+            val isProfile = mode == "profile"
+            if (mode !in setOf("r", "w", "rw", "x", "profile")) throw DeviceFault("INVALID_ARGUMENT", "collector mode outside contract")
+            integer(spec, "durationMs", -1, 1, 30000)
+            integer(spec, "maxEvents", -1, 1, if (isProfile) 8192 else 2048)
+            val stack = integer(spec, "stackBytes", -1, 0, 16384)
+            if (stack % 8 != 0) throw DeviceFault("INVALID_ARGUMENT", "stackBytes must be multiple of 8")
+            val addr = spec.optString("addr")
+            val width = integer(spec, "width", -1, if (isProfile) 0 else 1, 8)
+            if (isProfile) {
+                if (addr != "0x0" || width != 0) throw DeviceFault("INVALID_ARGUMENT", "profile mode requires addr=0x0 and width=0")
+                if (spec.has("periodUs") && !spec.isNull("periodUs")) integer(spec, "periodUs", 500, 100, 100000)
+            } else {
+                if (spec.has("periodUs") && !spec.isNull("periodUs")) throw DeviceFault("INVALID_ARGUMENT", "periodUs applies only to profile mode")
+                if (!Regex("0x[0-9a-fA-F]{1,16}").matches(addr) || width !in setOf(1, 2, 4, 8) || (mode == "x" && width != 4)) throw DeviceFault("INVALID_ARGUMENT", "collector address/mode/alignment outside contract")
+                val value = java.math.BigInteger(addr.substring(2), 16)
+                if (value.signum() == 0 || value.mod(java.math.BigInteger.valueOf(width.toLong())).signum() != 0) throw DeviceFault("INVALID_ARGUMENT", "collector address is not aligned")
+            }
             val bps = spec.optJSONArray("breakpoints") ?: JSONArray(); val mem = spec.optJSONArray("mem") ?: JSONArray()
+            if (isProfile && bps.length() > 0) throw DeviceFault("INVALID_ARGUMENT", "breakpoints cannot be used in profile mode")
             if (bps.length() > 3 || mem.length() > 4) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
             for (i in 0 until bps.length()) if (!Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)").matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
+            val dyn = spec.optString("dynamicWatch", "")
+            if (dyn.isNotEmpty()) {
+                if (mode != "x" || !Regex("dyn=(x([0-9]|[12][0-9]|30)|sp|lr)([+-](0x[0-9a-fA-F]+|[0-9]+))?:[1248]:(r|w|rw)").matches(dyn)) {
+                    throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires mode=x)")
+                }
+            }
             for (i in 0 until mem.length()) if (mem.opt(i) !is String || mem.getString(i).length !in 1..60 || !Regex("@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@(0x[0-9a-fA-F]+|[0-9]+))*(:([1-9][0-9]*|0x[1-9a-fA-F][0-9a-fA-F]{0,2}))?").matches(mem.getString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
             for (i in 0 until mem.length()) if (mem.getString(i).contains(':')) {
                 val length = mem.getString(i).substringAfterLast(':')

@@ -101,7 +101,12 @@ struct DeferredReply {
 };
 
 uint64_t mono_ms() {
-    timespec t{}; if(clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    timespec t{};
+#ifdef __ANDROID__
+    if(adh_raw_clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+#else
+    if(clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+#endif
     return uint64_t(t.tv_sec)*1000+uint64_t(t.tv_nsec)/1000000;
 }
 bool number(const char *s,uint64_t &v) {

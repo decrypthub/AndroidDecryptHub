@@ -238,7 +238,10 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
         snprintf(out, outsz,
                  "{\"ok\":false,\"error\":\"perf_event_open failed: %s (errno %d)  - perf events are "
                  "usually forbidden for apps (perf_event_paranoid=2/3), and SELinux can deny them "
-                 "even when the sysctl allows it\",\"errno\":%d}",
+                 "even when the sysctl allows it\",\"errno\":%d,"
+                 "\"hint\":\"Use root_watch(action='prepare'/'start') for root-side kernel perf hardware "
+                 "watchpoints/breakpoints (w/r/rw/x, up to 4 slots), or native_hook(traceInsns>0, traceWatch=...) "
+                 "for software write-watch.\"}",
                  strerror(e), e, e);
         w->fd = -1;
         return -1;

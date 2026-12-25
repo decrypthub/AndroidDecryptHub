@@ -659,6 +659,65 @@ int adh_got_slot_value(const char *module, const char *symbol, void **slot_out, 
     if (value_out) *value_out = value;
     return 1;
 }
+
+int adh_module_bounds(const char *module, unsigned long long *start, unsigned long long *end) {
+    if (start) *start = 0;
+    if (end) *end = 0;
+    if (!module || !module[0]) return 0;
+    unsigned long long base = module_base_of(module);
+    if (!base) return 0;
+    return adh_image_bounds_of((const void *)(uintptr_t)base, start, end);
+}
+
+int adh_got_count_symbol_slots(const char *module, const char *symbol) {
+    if (!module || !symbol || !module[0] || !symbol[0]) return 0;
+    unsigned long long base = module_base_of(module);
+    if (!base) return 0;
+    unsigned char *p = (unsigned char *)base;
+    if (memcmp(p, "\x7f" "ELF", 4) != 0) return 0;
+    unsigned long long phoff = *(unsigned long long *)(p + 32);
+    unsigned short phentsize = *(unsigned short *)(p + 54);
+    unsigned short phnum = *(unsigned short *)(p + 56);
+    unsigned long long dyn_vaddr = 0;
+    for (int i = 0; i < phnum; i++) {
+        unsigned char *ph = p + phoff + (unsigned long long)i * phentsize;
+        if (*(unsigned int *)ph == 2) { dyn_vaddr = *(unsigned long long *)(ph + 16); break; }
+    }
+    if (!dyn_vaddr) return 0;
+    unsigned long long jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0, relaent = 24;
+    unsigned long long symtab = 0, strtab = 0;
+    unsigned long long *d = (unsigned long long *)(base + dyn_vaddr);
+    for (; d[0] != 0; d += 2) {
+        if (d[0] == 23) jmprel = d[1];
+        else if (d[0] == 2) pltrelsz = d[1];
+        else if (d[0] == 7) rela = d[1];
+        else if (d[0] == 8) relasz = d[1];
+        else if (d[0] == 9) relaent = d[1];
+        else if (d[0] == 6) symtab = d[1];
+        else if (d[0] == 5) strtab = d[1];
+    }
+    if (!symtab || !strtab) return 0;
+    if (relaent == 0) relaent = 24;
+    if (symtab < base) symtab += base;
+    if (strtab < base) strtab += base;
+    int total = 0;
+    const unsigned long long regions[2][2] = { { jmprel, pltrelsz }, { rela, relasz } };
+    for (int r = 0; r < 2; r++) {
+        unsigned long long off = regions[r][0], sz = regions[r][1];
+        if (!off || !sz) continue;
+        if (off < base) off += base;
+        for (unsigned long long e = off; e + relaent <= off + sz; e += relaent) {
+            unsigned long long r_info = *(unsigned long long *)(e + 8);
+            unsigned int sym_idx = (unsigned int)(r_info >> 32);
+            if (sym_idx == 0) continue;
+            unsigned char *symrec = (unsigned char *)(symtab + (unsigned long long)sym_idx * 24);
+            unsigned int st_name = *(unsigned int *)symrec;
+            const char *name = (const char *)(strtab + st_name);
+            if (name && strcmp(name, symbol) == 0) total++;
+        }
+    }
+    return total;
+}
 // Exact module-name matching: full path compares exactly; a bare basename compares the
 // mapping's basename exactly (never a substring, so "libc" does not match "libcrypto.so").
 static int module_path_matches(const char *path, const char *wanted) {
@@ -1154,8 +1213,30 @@ static const char *reloc_type_name(unsigned long long type) {
     }
 }
 
-int adh_got_enum_json_paged(const char *module, const char *filter, int offset, int limit,
-                            char **out_json, char *error, size_t error_size) {
+static int got_glob_match(const char *pat, const char *str) {
+    const char *star = NULL, *ss = str;
+    while (*str) {
+        if (*pat == '*') { star = pat++; ss = str; }
+        else if (*pat == *str) { pat++; str++; }
+        else if (star) { pat = star + 1; str = ++ss; }
+        else return 0;
+    }
+    while (*pat == '*') pat++;
+    return *pat == 0;
+}
+
+static int got_symbol_matches(const char *name, const char *filter, const char *match_mode) {
+    if (!filter || !filter[0]) return 1;
+    if (strchr(filter, '*') != NULL) return got_glob_match(filter, name);
+    if (match_mode && (strcmp(match_mode, "contains") == 0 || strcmp(match_mode, "substring") == 0)) {
+        return strstr(name, filter) != NULL;
+    }
+    return strcmp(name, filter) == 0;
+}
+
+int adh_got_enum_json_paged_ex(const char *module, const char *filter, const char *match_mode,
+                               int offset, int limit, char **out_json,
+                               char *error, size_t error_size) {
     if (out_json) *out_json = NULL;
     if (!module || !module[0]) {
         snprintf(error, error_size, "need module");
@@ -1239,7 +1320,7 @@ int adh_got_enum_json_paged(const char *module, const char *filter, int offset, 
             unsigned int st_name = *(unsigned int *)symrec;
             const char *name = (const char *)(strtab + st_name);
             if (!name || !name[0]) continue;
-            if (filter && filter[0] && strcmp(name, filter) != 0) continue;
+            if (!got_symbol_matches(name, filter, match_mode)) continue;
             int idx = total++;
             if (idx < offset) continue;
             if (stop_emitting) continue;
@@ -1286,8 +1367,8 @@ int adh_got_enum_json_paged(const char *module, const char *filter, int offset, 
         return 0;
     }
     snprintf(out, out_cap,
-             "{\"module\":\"%s\",\"count\":%d,\"total\":%d,\"offset\":%d,\"limit\":%d,\"nextOffset\":%s,\"truncated\":%s,\"byteTruncated\":%s,\"packed\":%s,\"packedSize\":%llu,\"filter\":\"%s\",\"entries\":%s,\"packedUnsupported\":%s}",
-             module_escaped, count, total, offset, limit, next_offset_buf,
+             "{\"module\":\"%s\",\"moduleBase\":\"0x%llx\",\"count\":%d,\"total\":%d,\"offset\":%d,\"limit\":%d,\"nextOffset\":%s,\"truncated\":%s,\"byteTruncated\":%s,\"packed\":%s,\"packedSize\":%llu,\"filter\":\"%s\",\"entries\":%s,\"packedUnsupported\":%s}",
+             module_escaped, base, count, total, offset, limit, next_offset_buf,
              truncated ? "true" : "false", byte_truncated ? "true" : "false",
              android_rela ? "true" : "false", (unsigned long long)android_relasz, filter_escaped, entries,
              android_rela ? "true" : "false");
@@ -1300,6 +1381,11 @@ int adh_got_enum_json_paged(const char *module, const char *filter, int offset, 
     }
     *out_json = copy;
     return 1;
+}
+
+int adh_got_enum_json_paged(const char *module, const char *filter, int offset, int limit,
+                            char **out_json, char *error, size_t error_size) {
+    return adh_got_enum_json_paged_ex(module, filter, "exact", offset, limit, out_json, error, error_size);
 }
 
 int adh_got_enum_json(const char *module, const char *filter, char **out_json,

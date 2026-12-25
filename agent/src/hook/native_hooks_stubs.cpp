@@ -72,6 +72,54 @@ ADH_NATIVE_STUB(12, 96)
 ADH_NATIVE_STUB(13, 104)
 ADH_NATIVE_STUB(14, 112)
 ADH_NATIVE_STUB(15, 120)
+ADH_NATIVE_STUB(16, 128)
+ADH_NATIVE_STUB(17, 136)
+ADH_NATIVE_STUB(18, 144)
+ADH_NATIVE_STUB(19, 152)
+ADH_NATIVE_STUB(20, 160)
+ADH_NATIVE_STUB(21, 168)
+ADH_NATIVE_STUB(22, 176)
+ADH_NATIVE_STUB(23, 184)
+ADH_NATIVE_STUB(24, 192)
+ADH_NATIVE_STUB(25, 200)
+ADH_NATIVE_STUB(26, 208)
+ADH_NATIVE_STUB(27, 216)
+ADH_NATIVE_STUB(28, 224)
+ADH_NATIVE_STUB(29, 232)
+ADH_NATIVE_STUB(30, 240)
+ADH_NATIVE_STUB(31, 248)
+ADH_NATIVE_STUB(32, 256)
+ADH_NATIVE_STUB(33, 264)
+ADH_NATIVE_STUB(34, 272)
+ADH_NATIVE_STUB(35, 280)
+ADH_NATIVE_STUB(36, 288)
+ADH_NATIVE_STUB(37, 296)
+ADH_NATIVE_STUB(38, 304)
+ADH_NATIVE_STUB(39, 312)
+ADH_NATIVE_STUB(40, 320)
+ADH_NATIVE_STUB(41, 328)
+ADH_NATIVE_STUB(42, 336)
+ADH_NATIVE_STUB(43, 344)
+ADH_NATIVE_STUB(44, 352)
+ADH_NATIVE_STUB(45, 360)
+ADH_NATIVE_STUB(46, 368)
+ADH_NATIVE_STUB(47, 376)
+ADH_NATIVE_STUB(48, 384)
+ADH_NATIVE_STUB(49, 392)
+ADH_NATIVE_STUB(50, 400)
+ADH_NATIVE_STUB(51, 408)
+ADH_NATIVE_STUB(52, 416)
+ADH_NATIVE_STUB(53, 424)
+ADH_NATIVE_STUB(54, 432)
+ADH_NATIVE_STUB(55, 440)
+ADH_NATIVE_STUB(56, 448)
+ADH_NATIVE_STUB(57, 456)
+ADH_NATIVE_STUB(58, 464)
+ADH_NATIVE_STUB(59, 472)
+ADH_NATIVE_STUB(60, 480)
+ADH_NATIVE_STUB(61, 488)
+ADH_NATIVE_STUB(62, 496)
+ADH_NATIVE_STUB(63, 504)
 
 // ---- post-call stubs -----------------------------------------------------------------------
 // The ordinary stub TAIL-JUMPS to the original, so nothing of ours can run after it returns. A hook
@@ -176,48 +224,98 @@ ADH_NATIVE_STUB_AFTER(12, 96)
 ADH_NATIVE_STUB_AFTER(13, 104)
 ADH_NATIVE_STUB_AFTER(14, 112)
 ADH_NATIVE_STUB_AFTER(15, 120)
+ADH_NATIVE_STUB_AFTER(16, 128)
+ADH_NATIVE_STUB_AFTER(17, 136)
+ADH_NATIVE_STUB_AFTER(18, 144)
+ADH_NATIVE_STUB_AFTER(19, 152)
+ADH_NATIVE_STUB_AFTER(20, 160)
+ADH_NATIVE_STUB_AFTER(21, 168)
+ADH_NATIVE_STUB_AFTER(22, 176)
+ADH_NATIVE_STUB_AFTER(23, 184)
+ADH_NATIVE_STUB_AFTER(24, 192)
+ADH_NATIVE_STUB_AFTER(25, 200)
+ADH_NATIVE_STUB_AFTER(26, 208)
+ADH_NATIVE_STUB_AFTER(27, 216)
+ADH_NATIVE_STUB_AFTER(28, 224)
+ADH_NATIVE_STUB_AFTER(29, 232)
+ADH_NATIVE_STUB_AFTER(30, 240)
+ADH_NATIVE_STUB_AFTER(31, 248)
+ADH_NATIVE_STUB_AFTER(32, 256)
+ADH_NATIVE_STUB_AFTER(33, 264)
+ADH_NATIVE_STUB_AFTER(34, 272)
+ADH_NATIVE_STUB_AFTER(35, 280)
+ADH_NATIVE_STUB_AFTER(36, 288)
+ADH_NATIVE_STUB_AFTER(37, 296)
+ADH_NATIVE_STUB_AFTER(38, 304)
+ADH_NATIVE_STUB_AFTER(39, 312)
+ADH_NATIVE_STUB_AFTER(40, 320)
+ADH_NATIVE_STUB_AFTER(41, 328)
+ADH_NATIVE_STUB_AFTER(42, 336)
+ADH_NATIVE_STUB_AFTER(43, 344)
+ADH_NATIVE_STUB_AFTER(44, 352)
+ADH_NATIVE_STUB_AFTER(45, 360)
+ADH_NATIVE_STUB_AFTER(46, 368)
+ADH_NATIVE_STUB_AFTER(47, 376)
+ADH_NATIVE_STUB_AFTER(48, 384)
+ADH_NATIVE_STUB_AFTER(49, 392)
+ADH_NATIVE_STUB_AFTER(50, 400)
+ADH_NATIVE_STUB_AFTER(51, 408)
+ADH_NATIVE_STUB_AFTER(52, 416)
+ADH_NATIVE_STUB_AFTER(53, 424)
+ADH_NATIVE_STUB_AFTER(54, 432)
+ADH_NATIVE_STUB_AFTER(55, 440)
+ADH_NATIVE_STUB_AFTER(56, 448)
+ADH_NATIVE_STUB_AFTER(57, 456)
+ADH_NATIVE_STUB_AFTER(58, 464)
+ADH_NATIVE_STUB_AFTER(59, 472)
+ADH_NATIVE_STUB_AFTER(60, 480)
+ADH_NATIVE_STUB_AFTER(61, 488)
+ADH_NATIVE_STUB_AFTER(62, 496)
+ADH_NATIVE_STUB_AFTER(63, 504)
 
- void *after_stub_for_id(int id) {
-    switch (id) {
-        case 0: return (void *)adh_native_stub_after_0;
-        case 1: return (void *)adh_native_stub_after_1;
-        case 2: return (void *)adh_native_stub_after_2;
-        case 3: return (void *)adh_native_stub_after_3;
-        case 4: return (void *)adh_native_stub_after_4;
-        case 5: return (void *)adh_native_stub_after_5;
-        case 6: return (void *)adh_native_stub_after_6;
-        case 7: return (void *)adh_native_stub_after_7;
-        case 8: return (void *)adh_native_stub_after_8;
-        case 9: return (void *)adh_native_stub_after_9;
-        case 10: return (void *)adh_native_stub_after_10;
-        case 11: return (void *)adh_native_stub_after_11;
-        case 12: return (void *)adh_native_stub_after_12;
-        case 13: return (void *)adh_native_stub_after_13;
-        case 14: return (void *)adh_native_stub_after_14;
-        case 15: return (void *)adh_native_stub_after_15;
-        default: return nullptr;
-    }
+static void *const kAfterStubs[64] = {
+    (void *)adh_native_stub_after_0,  (void *)adh_native_stub_after_1,  (void *)adh_native_stub_after_2,  (void *)adh_native_stub_after_3,
+    (void *)adh_native_stub_after_4,  (void *)adh_native_stub_after_5,  (void *)adh_native_stub_after_6,  (void *)adh_native_stub_after_7,
+    (void *)adh_native_stub_after_8,  (void *)adh_native_stub_after_9,  (void *)adh_native_stub_after_10, (void *)adh_native_stub_after_11,
+    (void *)adh_native_stub_after_12, (void *)adh_native_stub_after_13, (void *)adh_native_stub_after_14, (void *)adh_native_stub_after_15,
+    (void *)adh_native_stub_after_16, (void *)adh_native_stub_after_17, (void *)adh_native_stub_after_18, (void *)adh_native_stub_after_19,
+    (void *)adh_native_stub_after_20, (void *)adh_native_stub_after_21, (void *)adh_native_stub_after_22, (void *)adh_native_stub_after_23,
+    (void *)adh_native_stub_after_24, (void *)adh_native_stub_after_25, (void *)adh_native_stub_after_26, (void *)adh_native_stub_after_27,
+    (void *)adh_native_stub_after_28, (void *)adh_native_stub_after_29, (void *)adh_native_stub_after_30, (void *)adh_native_stub_after_31,
+    (void *)adh_native_stub_after_32, (void *)adh_native_stub_after_33, (void *)adh_native_stub_after_34, (void *)adh_native_stub_after_35,
+    (void *)adh_native_stub_after_36, (void *)adh_native_stub_after_37, (void *)adh_native_stub_after_38, (void *)adh_native_stub_after_39,
+    (void *)adh_native_stub_after_40, (void *)adh_native_stub_after_41, (void *)adh_native_stub_after_42, (void *)adh_native_stub_after_43,
+    (void *)adh_native_stub_after_44, (void *)adh_native_stub_after_45, (void *)adh_native_stub_after_46, (void *)adh_native_stub_after_47,
+    (void *)adh_native_stub_after_48, (void *)adh_native_stub_after_49, (void *)adh_native_stub_after_50, (void *)adh_native_stub_after_51,
+    (void *)adh_native_stub_after_52, (void *)adh_native_stub_after_53, (void *)adh_native_stub_after_54, (void *)adh_native_stub_after_55,
+    (void *)adh_native_stub_after_56, (void *)adh_native_stub_after_57, (void *)adh_native_stub_after_58, (void *)adh_native_stub_after_59,
+    (void *)adh_native_stub_after_60, (void *)adh_native_stub_after_61, (void *)adh_native_stub_after_62, (void *)adh_native_stub_after_63,
+};
+
+static void *const kStubs[64] = {
+    (void *)adh_native_stub_0,  (void *)adh_native_stub_1,  (void *)adh_native_stub_2,  (void *)adh_native_stub_3,
+    (void *)adh_native_stub_4,  (void *)adh_native_stub_5,  (void *)adh_native_stub_6,  (void *)adh_native_stub_7,
+    (void *)adh_native_stub_8,  (void *)adh_native_stub_9,  (void *)adh_native_stub_10, (void *)adh_native_stub_11,
+    (void *)adh_native_stub_12, (void *)adh_native_stub_13, (void *)adh_native_stub_14, (void *)adh_native_stub_15,
+    (void *)adh_native_stub_16, (void *)adh_native_stub_17, (void *)adh_native_stub_18, (void *)adh_native_stub_19,
+    (void *)adh_native_stub_20, (void *)adh_native_stub_21, (void *)adh_native_stub_22, (void *)adh_native_stub_23,
+    (void *)adh_native_stub_24, (void *)adh_native_stub_25, (void *)adh_native_stub_26, (void *)adh_native_stub_27,
+    (void *)adh_native_stub_28, (void *)adh_native_stub_29, (void *)adh_native_stub_30, (void *)adh_native_stub_31,
+    (void *)adh_native_stub_32, (void *)adh_native_stub_33, (void *)adh_native_stub_34, (void *)adh_native_stub_35,
+    (void *)adh_native_stub_36, (void *)adh_native_stub_37, (void *)adh_native_stub_38, (void *)adh_native_stub_39,
+    (void *)adh_native_stub_40, (void *)adh_native_stub_41, (void *)adh_native_stub_42, (void *)adh_native_stub_43,
+    (void *)adh_native_stub_44, (void *)adh_native_stub_45, (void *)adh_native_stub_46, (void *)adh_native_stub_47,
+    (void *)adh_native_stub_48, (void *)adh_native_stub_49, (void *)adh_native_stub_50, (void *)adh_native_stub_51,
+    (void *)adh_native_stub_52, (void *)adh_native_stub_53, (void *)adh_native_stub_54, (void *)adh_native_stub_55,
+    (void *)adh_native_stub_56, (void *)adh_native_stub_57, (void *)adh_native_stub_58, (void *)adh_native_stub_59,
+    (void *)adh_native_stub_60, (void *)adh_native_stub_61, (void *)adh_native_stub_62, (void *)adh_native_stub_63,
+};
+
+void *after_stub_for_id(int id) {
+    return (id >= 0 && id < ADH_NATIVE_MAX_HOOKS) ? kAfterStubs[id] : nullptr;
 }
 
- void *stub_for_id(int id) {
-    switch (id) {
-        case 0: return (void *)adh_native_stub_0;
-        case 1: return (void *)adh_native_stub_1;
-        case 2: return (void *)adh_native_stub_2;
-        case 3: return (void *)adh_native_stub_3;
-        case 4: return (void *)adh_native_stub_4;
-        case 5: return (void *)adh_native_stub_5;
-        case 6: return (void *)adh_native_stub_6;
-        case 7: return (void *)adh_native_stub_7;
-        case 8: return (void *)adh_native_stub_8;
-        case 9: return (void *)adh_native_stub_9;
-        case 10: return (void *)adh_native_stub_10;
-        case 11: return (void *)adh_native_stub_11;
-        case 12: return (void *)adh_native_stub_12;
-        case 13: return (void *)adh_native_stub_13;
-        case 14: return (void *)adh_native_stub_14;
-        case 15: return (void *)adh_native_stub_15;
-        default: return nullptr;
-    }
+void *stub_for_id(int id) {
+    return (id >= 0 && id < ADH_NATIVE_MAX_HOOKS) ? kStubs[id] : nullptr;
 }
 

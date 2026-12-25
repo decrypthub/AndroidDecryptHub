@@ -12,6 +12,7 @@
 #include "../hook/got.h"
 #include "../runtime/jni.h"
 #include "../runtime/jni_method_names.h"
+#include <errno.h>
 #include <jni.h>
 #include <limits.h>
 #include <math.h>
@@ -20,6 +21,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #define ENV_EVENT_LIMIT 256
 #define ENV_HEX_PREVIEW 24     // bytes of array payload echoed in one event
@@ -39,7 +41,7 @@
     X(SetStaticObjectField) X(SetStaticBooleanField) X(SetStaticByteField) X(SetStaticCharField) X(SetStaticShortField) X(SetStaticIntField) X(SetStaticLongField) X(SetStaticFloatField) X(SetStaticDoubleField)
 
 #define ADH_FIELD_ENUM_ENTRY(name) ENV_SLOT_##name,
-#define ADH_FIELD_NAME_ENTRY(name) { #name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0, 0 },
+#define ADH_FIELD_NAME_ENTRY(name) ADH_SLOT_INIT(#name)
 #define ADH_FIELD_SLOT_CASE(name) case ENV_SLOT_##name: return (void **)(uintptr_t)&table->name;
 #define ADH_FIELD_WRAPPER_CASE(name) case ENV_SLOT_##name: return (void *)&name##_wrapper;
 // Fixed-slot dispatch cases, generated from the same list as the enum and the name table: which
@@ -139,6 +141,11 @@ struct EnvHookSlot {
     int active;               // atomic: wrappers forward without emitting while 0
     unsigned long long hits;
     unsigned long long dropped;
+    unsigned long long filtered;
+    int tid_filter;
+    uint64_t caller_lo;
+    uint64_t caller_hi;
+    char caller_module[96];
     // Last emitted value, so status can show what a slot saw even when the capture ring has
     // already evicted the record (a busy target can push thousands of events). Benignly racy:
     // hits/dropped stay authoritative, this is a diagnostic snapshot.
@@ -194,7 +201,7 @@ struct EnvHookSlot {
 #define ADH_CALLNV_VOID_FAMILIES(X) \
     X(CallNonvirtualVoidMethod, jobject, ADH_MEMBER_INSTANCE, ENV_SLOT_CallNonvirtualVoidMethod, 91)
 
-#define ADH_SLOT_INIT(name) { name, NULL, NULL, 0, 0, 0, 0, "", 0, 0, 0.0, 0 },
+#define ADH_SLOT_INIT(name) { name, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0.0, 0 },
 #define ADH_FIXED_INIT(name) ADH_SLOT_INIT(#name)
 #define ADH_CALL_INITS_3(name, ret, tgt, kind, base) \
     ADH_SLOT_INIT(#name) ADH_SLOT_INIT(#name "V") ADH_SLOT_INIT(#name "A")
@@ -231,7 +238,9 @@ void detail_method_plain(const char *name, const char *sig, char *out, size_t ou
 int env_budget_left(int index);
 void env_note(int index, const char *value, int ok);
 void hex_preview(const jbyte *data, jsize len, char *out, size_t out_size);
-int slot_active(int index);
+int slot_active_raw(int index);
+int slot_active_caller(int index, uintptr_t caller_pc);
+#define slot_active(index) slot_active_caller((index), (uintptr_t)__builtin_return_address(0))
 void * slot_original(int index);
 
 /* wrapper functions live in the family TUs; dispatch takes their address.

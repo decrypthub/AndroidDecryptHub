@@ -26,7 +26,7 @@
 #define SLOGI(...) __android_log_print(ANDROID_LOG_INFO, STAG, __VA_ARGS__)
 #define SLOGE(...) __android_log_print(ANDROID_LOG_ERROR, STAG, __VA_ARGS__)
 
-#define ADH_SITE_MAX_SLOTS 16
+#define ADH_SITE_MAX_SLOTS 64
 #define ADH_SITE_MAX_SITES 8
 #define ADH_SITE_THUNK_STRIDE 256
 static size_t site_page_len(void) {long n=sysconf(_SC_PAGESIZE);return n>0?(size_t)n:4096u;}

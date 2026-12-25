@@ -171,7 +171,7 @@ async function ensureController(session:AgentSession,budget:number):Promise<Cont
   if(controllerShutdown)throw new DeviceError('HOST_CLOSED','Host is shutting down; no controller effects are accepted');
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','runtime route required');
   const version=await contextVersions(session);let current=controllers.get(session.sessionId);
-  if(current?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation instead of renewing or claiming',true);
+  if(current?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation, resolve via operations(action="resolve", resource=..., acknowledge=true) with operator credential, then call capture_controls(action="recover")',true);
   if(current&&(current.hostEpoch!==version.hostEpoch||current.controlEpoch!==version.epoch))throw new DeviceError('STALE_CONTROL','Host control changed; the old runtime handle cannot be silently reused');
   if(current&&current.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_EXPIRED','controller lease expired; observe and explicitly recover via capture_controls(action="recover") without restarting the target');
   if(current&&current.expiresAt-Date.now()<=renewWindowMs(current.leaseMs)){
@@ -211,7 +211,7 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
   const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','select an authenticated Device runtime session');
   if(disposition!=='retain'&&disposition!=='cleanup')throw new DeviceError('INVALID_ARGUMENT','disposition must be retain or cleanup');
   const existing=controllers.get(sid);
-  if(existing?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation instead of recovering',true);
+  if(existing?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation and resolve via operations(action="resolve", resource=..., acknowledge=true) with operator credential before calling capture_controls(action="recover")',true);
   return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{
     await verifyAgentBinding(s);
     const version=await contextVersions(s);
@@ -237,6 +237,22 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
 }
 export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true,...(c?.maintenanceError?{maintenanceError:c.maintenanceError}:{})};}
 export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);for(const key of dataTickets.keys())if(JSON.parse(key)[0]===sid)dataTickets.delete(key);}
+/** Clear in-memory unknown quarantine on controllers covered by an explicitly operator-resolved
+ * control resource so the caller can subsequently run capture_controls(action="recover") or claim
+ * a fresh lease without killing the target process. Never clears healthy leases or replays writes. */
+export function clearResolvedRuntimeController(resource:string):number{
+  let cleared=0;
+  for(const [sid,current] of [...controllers.entries()]){
+    if(!current.unknown)continue;
+    const s=sessions.get(sid);
+    const targetKey=s?`target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}`:`target:${sid}`;
+    const route=s?.route?.kind==='device-runtime'?s.route:undefined;
+    const matches=resource==='host'||resource===targetKey||resource===`target:${sid}`||
+      (route!==undefined&&(resource===`device:${route.target.deviceId}`||resource===`app:${route.target.deviceId}:${route.target.package}`));
+    if(matches){forgetRuntimeController(sid);cleared++;}
+  }
+  return cleared;
+}
 /** Best-effort exact owned cleanup, never recovery/adoption and never a forced unknown clear. */
 export async function releaseRuntimeControllers():Promise<{session:string;released:boolean;code?:string}[]>{
   controllerShutdown=true;

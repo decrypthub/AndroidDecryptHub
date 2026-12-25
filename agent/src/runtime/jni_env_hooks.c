@@ -38,7 +38,7 @@ static pthread_mutex_t g_env_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 // update fails open/pass-through rather than mixing values from two generations.
 int env_override_snapshot(int index,long long *i,double *d) {
     if(pthread_mutex_trylock(&g_env_hook_lock)!=0) return 0;
-    int on=slot_active(index) && __atomic_load_n(&g_env_hooks[index].override_active,__ATOMIC_ACQUIRE);
+    int on=slot_active_raw(index) && __atomic_load_n(&g_env_hooks[index].override_active,__ATOMIC_ACQUIRE);
     if(on){*i=g_env_hooks[index].override_i;*d=g_env_hooks[index].override_d;}
     pthread_mutex_unlock(&g_env_hook_lock);return on;
 }
@@ -67,9 +67,27 @@ static unsigned long long g_env_hook_table = 0;
  void *slot_original(int index) {
     return __atomic_load_n(&g_env_hooks[index].original, __ATOMIC_ACQUIRE);
 }
- int slot_active(int index) {
+ int slot_active_raw(int index) {
     return __atomic_load_n(&g_env_hooks[index].active, __ATOMIC_ACQUIRE)&&
        adh_controller_epoch_active(__atomic_load_n(&g_env_hooks[index].controller_epoch,__ATOMIC_ACQUIRE));
+}
+ int slot_active_caller(int index, uintptr_t caller_pc) {
+    if (!slot_active_raw(index)) return 0;
+    int tf = __atomic_load_n(&g_env_hooks[index].tid_filter, __ATOMIC_RELAXED);
+    if (tf > 0 && tf != (int)gettid()) {
+        __atomic_add_fetch(&g_env_hooks[index].filtered, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    uint64_t lo = __atomic_load_n(&g_env_hooks[index].caller_lo, __ATOMIC_RELAXED);
+    uint64_t hi = __atomic_load_n(&g_env_hooks[index].caller_hi, __ATOMIC_RELAXED);
+    if (lo && hi) {
+        uint64_t pc = (uint64_t)caller_pc;
+        if (pc < lo || pc >= hi) {
+            __atomic_add_fetch(&g_env_hooks[index].filtered, 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+    }
+    return 1;
 }
 // True while the slot may still emit a record - the gate for all expensive detail work.
  int env_budget_left(int index) {
@@ -88,10 +106,10 @@ static unsigned long long g_env_hook_table = 0;
         snprintf(g_env_hooks[index].last, sizeof(g_env_hooks[index].last), "%s", value ? value : "");
         pthread_mutex_unlock(&g_env_hook_lock);
     }
-    char valuej[1024], json[1280];
+    char valuej[1024], json[1344];
     json_escape(value ? value : "", valuej, sizeof(valuej));
-    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"value\":\"%s\",\"ok\":%s}",
-             g_env_hooks[index].name, valuej, ok ? "true" : "false");
+    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"tid\":%d,\"value\":\"%s\",\"ok\":%s}",
+             g_env_hooks[index].name, (int)gettid(), valuej, ok ? "true" : "false");
     adh_capture_push_text("JNI_ENV", json);
 }
 
@@ -564,7 +582,7 @@ static void send_env_status(int fd, const char *id, const char *function, const 
     for (int i = 0; i < ENV_HOOK_MAX; i++) {
         if (filter->installed_only && !g_env_hooks[i].installed) continue;
         if (!env_filter_match(filter, g_env_hooks[i].name)) continue;
-        if (len + 900 >= sizeof(out)) continue;
+        if (len + 1150 >= sizeof(out)) continue;
         char slot_perms[8] = "";
         char lastj[512];
         json_escape(g_env_hooks[i].last, lastj, sizeof(lastj));
@@ -579,14 +597,34 @@ static void send_env_status(int fd, const char *id, const char *function, const 
             adh_perms_of_addr((void *)(uintptr_t)g_env_hooks[i].slot, slot_perms, sizeof(slot_perms));
             live = __atomic_load_n(g_env_hooks[i].slot, __ATOMIC_ACQUIRE);
         }
+        char filter_extra[256] = "";
+        if (g_env_hooks[i].caller_lo && g_env_hooks[i].caller_hi) {
+            if (g_env_hooks[i].caller_module[0]) {
+                char cmj[128]; json_escape(g_env_hooks[i].caller_module, cmj, sizeof(cmj));
+                snprintf(filter_extra, sizeof(filter_extra),
+                         ",\"returnAddressRange\":\"0x%llx-0x%llx\",\"callerModule\":\"%s\"",
+                         (unsigned long long)g_env_hooks[i].caller_lo,
+                         (unsigned long long)g_env_hooks[i].caller_hi, cmj);
+            } else {
+                snprintf(filter_extra, sizeof(filter_extra),
+                         ",\"returnAddressRange\":\"0x%llx-0x%llx\"",
+                         (unsigned long long)g_env_hooks[i].caller_lo,
+                         (unsigned long long)g_env_hooks[i].caller_hi);
+            }
+        }
         len += snprintf(out + len, sizeof(out) - len,
                         "%s{\"function\":\"%s\",\"installed\":%s,\"active\":%s,"
-                        "\"hits\":%llu,\"dropped\":%llu,\"entry\":\"0x%llx\",\"perms\":\"%s\","
+                        "\"hits\":%llu,\"dropped\":%llu,\"filtered\":%llu,\"tid\":%d%s,"
+                        "\"entry\":\"0x%llx\",\"perms\":\"%s\","
                         "\"slotValue\":\"0x%llx\",\"original\":\"0x%llx\",\"override\":%s,\"last\":\"%s\"}",
                         first ? "" : ",", g_env_hooks[i].name,
                         g_env_hooks[i].installed ? "true" : "false",
-                        slot_active(i) ? "true" : "false",
-                        __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED), __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
+                        slot_active_raw(i) ? "true" : "false",
+                        __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED),
+                        __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
+                        __atomic_load_n(&g_env_hooks[i].filtered,__ATOMIC_RELAXED),
+                        __atomic_load_n(&g_env_hooks[i].tid_filter,__ATOMIC_RELAXED),
+                        filter_extra,
                         (unsigned long long)(uintptr_t)g_env_hooks[i].slot, slot_perms,
                         (unsigned long long)(uintptr_t)live,
                         (unsigned long long)(uintptr_t)g_env_hooks[i].original,
@@ -801,6 +839,7 @@ static int env_hook_spec_index(int index) {
 
 
 static int env_hook_install_index(int index, int override_active, long long override_i, double override_d,
+                                  int tid_filter, uint64_t caller_lo, uint64_t caller_hi, const char *caller_mod,
                                   char *error, size_t error_size) {
     uint64_t epoch=adh_controller_current_epoch();
     if(!adh_controller_install_permitted(epoch)||!adh_controller_resource_allowed("jni-env",g_env_hooks[index].name,epoch)) {
@@ -885,6 +924,11 @@ static int env_hook_install_index(int index, int override_active, long long over
         }
         __atomic_store_n(&g_env_hooks[index].hits,0,__ATOMIC_RELAXED);
         __atomic_store_n(&g_env_hooks[index].dropped,0,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_env_hooks[index].filtered,0,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_env_hooks[index].tid_filter,tid_filter,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_env_hooks[index].caller_lo,caller_lo,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_env_hooks[index].caller_hi,caller_hi,__ATOMIC_RELAXED);
+        snprintf(g_env_hooks[index].caller_module, sizeof(g_env_hooks[index].caller_module), "%s", caller_mod ? caller_mod : "");
         g_env_hooks[index].override_i = override_i;
         g_env_hooks[index].override_d = override_d;
         // Publish the entire override pair under the same lock as field-wrapper snapshots.
@@ -927,6 +971,11 @@ static int env_hook_install_index(int index, int override_active, long long over
     __atomic_store_n(&g_env_hooks[index].override_active, override_active ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_env_hooks[index].hits,0,__ATOMIC_RELAXED);
     __atomic_store_n(&g_env_hooks[index].dropped,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].filtered,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].tid_filter,tid_filter,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].caller_lo,caller_lo,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_env_hooks[index].caller_hi,caller_hi,__ATOMIC_RELAXED);
+    snprintf(g_env_hooks[index].caller_module, sizeof(g_env_hooks[index].caller_module), "%s", caller_mod ? caller_mod : "");
     __atomic_store_n(&g_env_hooks[index].controller_epoch,epoch,__ATOMIC_RELEASE);
     __atomic_store_n(&g_env_hooks[index].active,1,__ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_env_hook_lock);
@@ -941,7 +990,8 @@ int adh_jni_env_revoke_owned(const char *name,uint64_t epoch) {
 }
 
 void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char *function,
-                          int override_active, long long override_i, double override_d) {
+                          int override_active, long long override_i, double override_d,
+                          int tid_filter, const char *return_address_range, const char *caller_module) {
     if (!action || !action[0]) {
         send_env_result(fd, id, action, function, 0, 0, 0,
                         "jni_env_hook requires action: install | uninstall | status");
@@ -999,6 +1049,56 @@ void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char
         return;
     }
     int applying = strcmp(action, "install") == 0;
+    uint64_t caller_lo = 0, caller_hi = 0;
+    char caller_mod_canon[96] = "";
+    if (applying) {
+        if (tid_filter < 0) {
+            send_env_result(fd, id, action, function, 0, 0, 0, "tid must be >= 0");
+            return;
+        }
+        int has_range = return_address_range && return_address_range[0];
+        int has_cmod = caller_module && caller_module[0];
+        if (has_range && has_cmod) {
+            send_env_result(fd, id, action, function, 0, 0, 0, "pass either returnAddressRange or callerModule, not both");
+            return;
+        }
+        if (has_range) {
+            const char *dash = strchr(return_address_range, '-');
+            if (!dash || dash == return_address_range || !dash[1]) {
+                send_env_result(fd, id, action, function, 0, 0, 0, "returnAddressRange must look like 0xlo-0xhi (hex)");
+                return;
+            }
+            char lo_s[32] = "", hi_s[32] = "";
+            size_t lo_len = (size_t)(dash - return_address_range);
+            if (lo_len >= sizeof(lo_s) || strlen(dash + 1) >= sizeof(hi_s)) {
+                send_env_result(fd, id, action, function, 0, 0, 0, "returnAddressRange address is too long");
+                return;
+            }
+            memcpy(lo_s, return_address_range, lo_len); lo_s[lo_len] = 0;
+            snprintf(hi_s, sizeof(hi_s), "%s", dash + 1);
+            char *e1 = NULL, *e2 = NULL;
+            errno = 0;
+            uint64_t lo = strtoull(lo_s, &e1, 16);
+            uint64_t hi = strtoull(hi_s, &e2, 16);
+            if (errno || e1 == lo_s || *e1 || e2 == hi_s || *e2 || !lo || lo >= hi || lo_s[0] == '-' || hi_s[0] == '-') {
+                send_env_result(fd, id, action, function, 0, 0, 0, "returnAddressRange must be nonzero hex 0xlo-0xhi with lo < hi");
+                return;
+            }
+            caller_lo = lo;
+            caller_hi = hi;
+        } else if (has_cmod) {
+            unsigned long long mlo = 0, mhi = 0;
+            if (!adh_module_bounds(caller_module, &mlo, &mhi) || !mlo || mlo >= mhi) {
+                char cerr[192];
+                snprintf(cerr, sizeof(cerr), "callerModule '%s' is not loaded", caller_module);
+                send_env_result(fd, id, action, function, 0, 0, 0, cerr);
+                return;
+            }
+            caller_lo = (uint64_t)mlo;
+            caller_hi = (uint64_t)mhi;
+            snprintf(caller_mod_canon, sizeof(caller_mod_canon), "%s", caller_module);
+        }
+    }
     int applied = 0, failed = 0, matched = 0;
     char first_error[320] = "";
     if (!wildcard) {
@@ -1009,7 +1109,8 @@ void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char
         }
         matched = 1;
         char error[320] = "";
-        int ok = applying ? env_hook_install_index(index, override_active, override_i, override_d, error, sizeof(error))
+        int ok = applying ? env_hook_install_index(index, override_active, override_i, override_d,
+                                                   tid_filter, caller_lo, caller_hi, caller_mod_canon, error, sizeof(error))
                           : env_hook_uninstall_index(index, error, sizeof(error));
         if (ok) applied = 1; else { failed = 1; snprintf(first_error, sizeof(first_error), "%s", error); }
     } else {
@@ -1018,7 +1119,8 @@ void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char
             if (!env_filter_match(&filter, n)) continue;
             matched++;
             char error[320] = "";
-            int ok = applying ? env_hook_install_index(i, 0, 0, 0, error, sizeof(error))
+            int ok = applying ? env_hook_install_index(i, 0, 0, 0,
+                                                       tid_filter, caller_lo, caller_hi, caller_mod_canon, error, sizeof(error))
                               : env_hook_uninstall_index(i, error, sizeof(error));
             if (ok) applied++;
             else {

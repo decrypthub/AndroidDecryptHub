@@ -41,7 +41,7 @@ Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混
 - 连接恢复只恢复已授权观察/查询，不隐式创建控制权或重放写入。
 - 有效原租约才能走原身份、同目标代际/epoch、匹配版本的窄续租（按 Device 能力上限协商租约时长，最高 120s，瞬时繁忙/离线不提前放弃续期）；失效后需通过 `capture_controls(action="recover", disposition="retain"|"cleanup")` 或 `adh control recover --session <sid>` 显式恢复，无需杀死目标进程即可保住现场证据。
 - `checkedResponse` 逐层解包内嵌业务错误（包括 `operation.state="partial"` / `"failed-before-dispatch"` 下的 `operation.response.error`）并保留真实内层错误码（`CLASS_NOT_FOUND` / `METHOD_NOT_FOUND` / `AMBIGUOUS_METHOD` / `CONTROLLER_BUSY` 等，避免 `DEVICE_OPERATION_FAILED` 套娃或 `without detail (runtimeState=partial)` 吞错）。
-- 派发后断连 / 超时保留 `unknown`；`found=false` 不代表未发送。只有对应权威回执才能确认那笔操作。
+- 派发后断连 / 超时保留 `unknown`；`found=false` 不代表未发送。只有对应权威回执才能确认那笔操作。2026-12-25 起，操作员显式执行 `operations(action="resolve", ..., acknowledge=true)` 成功后，Host 通过 `clearResolvedRuntimeController` 同步解除对应会话内存态 `controllers` 的 `unknown` 隔离（绝不自动重放、续租或认领），以便随后显式执行 `capture_controls(action="recover")` 继续工作而无需强杀目标进程；对已离线/崩溃会话执行控制面 `snapshot`/`resolve` 时允许通过 `--session <sid>` 定位其既有 `target:<sid>:<pid>:<uid>:<ticks>` 资源。
 - APP 重启即使复用 PID，也必须区分 `uid/starttimeTicks/agentInstanceId/boot`；旧快照不冒充新进程。
 - Device 账本当前预算 **8 MiB / 1024 条 / 每条结果 32 KiB**；派发前预留回执空间，容量不足先拒绝。
   不自动删除历史记录来腾空间。容量边界、序列化和实际效果见 `DeviceLedgerCapacityTest.kt`。

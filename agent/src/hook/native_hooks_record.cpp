@@ -133,10 +133,48 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     const int hit_tid = (int)gettid();
     const int tid_filter = __atomic_load_n(&ctx.tid_filter, __ATOMIC_RELAXED);
     const uint64_t caller_filter = __atomic_load_n(&ctx.return_address, __ATOMIC_RELAXED);
+    const uint64_t caller_lo = __atomic_load_n(&ctx.caller_lo, __ATOMIC_RELAXED);
+    const uint64_t caller_hi = __atomic_load_n(&ctx.caller_hi, __ATOMIC_RELAXED);
     if ((filter_reg >= 0 && (filter_reg > 8 || regs[filter_reg] != ctx.filter_val)) ||
-        (tid_filter > 0 && tid_filter != hit_tid) || (caller_filter && caller_filter != regs[11])) {
+        (tid_filter > 0 && tid_filter != hit_tid) ||
+        (caller_filter && caller_filter != regs[11]) ||
+        (caller_lo && caller_hi && (regs[11] < caller_lo || regs[11] >= caller_hi))) {
         g_native_hook_budget[hook_id].filtered.fetch_add(1, std::memory_order_relaxed);
         return 0;
+    }
+    const int mf_reg = __atomic_load_n(&ctx.mem_filter_reg, __ATOMIC_RELAXED);
+    if (mf_reg >= 0) {
+        int matched = 0;
+        if (mf_reg <= 8 && ctx.mem_filter_len > 0 && ctx.mem_filter_len <= ADH_MEM_FILTER_MAX) {
+            uint64_t maddr = (uint64_t)((int64_t)regs[mf_reg] + ctx.mem_filter_off);
+            int addr_ok = 1;
+            if (ctx.mem_filter_deref) {
+                uint64_t deref_ptr = 0;
+                if (hook_mem_copy(maddr, (unsigned char *)&deref_ptr, (int)sizeof(deref_ptr)) == (int)sizeof(deref_ptr) && deref_ptr >= 0x1000) {
+                    maddr = deref_ptr;
+                } else {
+                    addr_ok = 0;
+                }
+            }
+            if (addr_ok) {
+                unsigned char mprobe[256];
+                const int need = (ctx.mem_filter_mode == 1 || ctx.mem_filter_mode == 3)
+                    ? ctx.mem_filter_len
+                    : (int)sizeof(mprobe);
+                const int got = hook_mem_copy(maddr, mprobe, need);
+                if (got >= ctx.mem_filter_len) {
+                    if (ctx.mem_filter_mode == 1 || ctx.mem_filter_mode == 3) {
+                        matched = (memcmp(mprobe, ctx.mem_filter_bytes, (size_t)ctx.mem_filter_len) == 0);
+                    } else if (ctx.mem_filter_mode == 2 || ctx.mem_filter_mode == 4) {
+                        matched = (memmem(mprobe, (size_t)got, ctx.mem_filter_bytes, (size_t)ctx.mem_filter_len) != nullptr);
+                    }
+                }
+            }
+        }
+        if (!matched) {
+            g_native_hook_budget[hook_id].filtered.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
     }
 
     uint64_t in0 = regs[0], in1 = regs[1], in2 = regs[2], in3 = regs[3];

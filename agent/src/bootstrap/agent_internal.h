@@ -13,18 +13,23 @@
 #include <string.h>
 #include <unistd.h>
 #include <stddef.h>
+#include <time.h>
 #include <android/log.h>
 
 // Agent build version. Keep it equal to injector/zygisk/module/module.prop: the module ships this
 // .so, so "which agent is flashed?" and "which module is flashed?" must not be two different
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
-#define AGENT_VER   "3.3.0"
+#define AGENT_VER   "3.4.0"
 #define TAG         "rt.agent"
 #ifdef __cplusplus
 extern "C" {
 #endif
 int adh_agent_log_verbose(void);
+// Direct kernel syscalls so target/user hooks on libc clock_gettime or getpid
+// cannot stall controller lease timers, corrupt target identity, or recurse in hooks.
+int adh_raw_clock_gettime(clockid_t clk, struct timespec *ts);
+pid_t adh_raw_getpid(void);
 #ifdef __cplusplus
 }
 #endif

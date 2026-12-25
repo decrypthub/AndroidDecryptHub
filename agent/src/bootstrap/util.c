@@ -2,6 +2,7 @@
 // own controlled protocol, base64, Android system-property reads, /proc/self/cmdline, hex
 // decode, and a monotonic nanosecond clock. No globals, no target knowledge.
 #include "agent_internal.h"
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <errno.h>
 #include <time.h>
@@ -167,8 +168,24 @@ int hex2bytes(const char *hex, unsigned char *out, int maxlen) {
     return n;
 }
 
+int adh_raw_clock_gettime(clockid_t clk, struct timespec *ts) {
+#if defined(__NR_clock_gettime)
+    return (int)syscall(__NR_clock_gettime, clk, ts);
+#else
+    return clock_gettime(clk, ts);
+#endif
+}
+
+pid_t adh_raw_getpid(void) {
+#if defined(__NR_getpid)
+    return (pid_t)syscall(__NR_getpid);
+#else
+    return getpid();
+#endif
+}
+
 long long now_ns(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts; adh_raw_clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 

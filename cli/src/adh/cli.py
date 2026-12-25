@@ -94,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--endpoint")
     call.add_argument("--json", action="store_true")
     call.add_argument("--operation", help="explicit operation control metadata as JSON")
+    call.add_argument("--auto-control", action="store_true", help="fetch current control snapshot once and attach _operation automatically for write tools")
     call.add_argument("--operator", action="store_true", help="use ADH_OPERATOR_TOKEN explicitly")
 
     run = sub.add_parser("run", help="observe current control once and submit a durable tool operation")
@@ -467,6 +468,16 @@ def _cmd_call(args: argparse.Namespace) -> int:
             return 2
     try:
         client = MCPHTTPClient(endpoint, operator=True) if args.operator else MCPHTTPClient(endpoint)
+        if getattr(args, "auto_control", False) and "_operation" not in arguments:
+            snapshot = _operation_rpc(client, {"action": "snapshot", "tool": args.tool_name, "arguments": arguments})
+            if snapshot.get("ok") is False:
+                print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+                return 1
+            arguments["_operation"] = {
+                "expectedRevision": snapshot["revision"],
+                "controlEpoch": snapshot["epoch"],
+                "hostEpoch": snapshot["hostEpoch"],
+            }
         response = client.send(
             {
                 "jsonrpc": "2.0",
@@ -547,7 +558,7 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     if any(n is not None for n in numbers) and not all(n is not None for n in numbers):
                         raise ValueError("supply --revision, --epoch and --host-epoch together")
                     if args.acknowledge and args.action != "resolve":
-                        raise ValueError("--acknowledge only applies to resolve")
+                        raise ValueError(f"--acknowledge only applies to `adh control resolve --acknowledge` (not `{args.action}`)")
                     snapshot = _operation_rpc(client, {"action": "snapshot", **target}) if numbers[0] is None else None
                     if snapshot and snapshot.get("ok") is False:
                         print(json.dumps(snapshot, ensure_ascii=False, indent=2))

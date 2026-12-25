@@ -56,12 +56,20 @@ int adh_resolve_sym_all(const char *module, const char *symbol, void **out, int 
 // defined by the module itself.
 int adh_got_slot_value(const char *module, const char *symbol, void **slot_out, void **value_out);
 int adh_got_unique_slot(const char *module, const char *symbol, void **slot_out, void **value_out);
+// Count all relocation slots (DT_JMPREL + DT_RELA) referencing symbol in module.
+int adh_got_count_symbol_slots(const char *module, const char *symbol);
+// Resolve [start, end) image bounds for a loaded module name/path. 1 on success.
+int adh_module_bounds(const char *module, unsigned long long *start, unsigned long long *end);
 // Enumerate relocation/GOT entries for one loaded module. filter may be empty/NULL to
-// list all entries. Returns a malloc-backed JSON object through out_json; callers free it.
+// list all entries, contain '*' wildcards, or use match_mode="contains" for substring matching.
+// Returns a malloc-backed JSON object through out_json; callers free it.
 int adh_got_enum_json(const char *module, const char *filter, char **out_json,
                       char *error, size_t error_size);
 int adh_got_enum_json_paged(const char *module, const char *filter, int offset, int limit,
                             char **out_json, char *error, size_t error_size);
+int adh_got_enum_json_paged_ex(const char *module, const char *filter, const char *match_mode,
+                               int offset, int limit, char **out_json,
+                               char *error, size_t error_size);
 int adh_addr_is_executable(void *addr);
 // Swap one pointer-sized slot in a (possibly read-only/RELRO) page and restore the
 // original protection. Returns 1 on success. Used by the JNIEnv function-table hooks.

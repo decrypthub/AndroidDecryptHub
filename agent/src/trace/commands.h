@@ -7,7 +7,9 @@ extern "C" {
 
 void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
                         const char *symbol, const char *args_csv, const char *addr_hex,
-                        int paged, int budget, int time_ms, int capacity);
+                        int paged, int budget, int time_ms, int capacity,
+                        int record_mem, int record_regs, unsigned long long skip_insns,
+                        const char *only_pcs_csv, const char *pc_ranges_csv);
 void adh_cmd_qbdi_read(int fd, const char *id, unsigned long long trace_id, int offset, int limit, int release);
 
 #ifdef __cplusplus

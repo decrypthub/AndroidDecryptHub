@@ -266,7 +266,8 @@ export class Operations {
     return this.getOperation(op.id, true);
   }
   getOperation(id: string, includeResult = false) {
-    const records=this.store.read().operations;
+    const data=this.store.read();
+    const records=data.operations;
     let op = Object.hasOwn(records,id)?records[id]:undefined;
     let matchedByDeviceOperationId: string | undefined;
     if (!op && typeof id === 'string' && id) {
@@ -279,7 +280,12 @@ export class Operations {
         }
       }
     }
-    if (!op) fail('OPERATION_NOT_FOUND', 'operation does not exist');
+    if (!op) {
+      if (typeof id === 'string' && Object.hasOwn(data.tasks, id)) {
+        fail('OPERATION_NOT_FOUND', `operation does not exist (${id} is a taskId; pass taskId="${id}" instead of id)`);
+      }
+      fail('OPERATION_NOT_FOUND', 'operation does not exist');
+    }
     const out: any = structuredClone(op);
     if (matchedByDeviceOperationId) out.matchedByDeviceOperationId = matchedByDeviceOperationId;
     if (includeResult && op.resultFile) out.result = JSON.parse(readFileSync(op.resultFile, 'utf8'));
@@ -327,7 +333,12 @@ export class Operations {
   }
   getTask(id: string) {
     const data=this.store.read(),task=Object.hasOwn(data.tasks,id)?data.tasks[id]:undefined;
-    if(!task)fail('TASK_NOT_FOUND','task does not exist');
+    if(!task) {
+      if (typeof id === 'string' && Object.hasOwn(data.operations, id)) {
+        fail('TASK_NOT_FOUND', `task does not exist (${id} is an operationId belonging to taskId "${data.operations[id].taskId}"; pass id="${id}" instead of taskId)`);
+      }
+      fail('TASK_NOT_FOUND','task does not exist');
+    }
     const ops=Object.values(data.operations).filter(op=>op.taskId===id),counts:Record<string,number>={};
     for(const op of ops)counts[op.state]=(counts[op.state]||0)+1;
     return {...task,revision:task.revision ?? 0,operationCounts:counts,totalOperations:ops.length,

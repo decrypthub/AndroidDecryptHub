@@ -77,7 +77,7 @@ static int connection_claim(void) {
     // bounded condition handoff waits for actual cleanup, not a fixed sleep or
     // a replay. An active peer which does not finish is still rejected.
     struct timespec until;
-    if (clock_gettime(CLOCK_MONOTONIC,&until)) return -1;
+    if (adh_raw_clock_gettime(CLOCK_MONOTONIC,&until)) return -1;
     until.tv_nsec+=250000000;
     if (until.tv_nsec>=1000000000) { until.tv_sec++; until.tv_nsec-=1000000000; }
     pthread_mutex_lock(&g_connection_lock);
@@ -236,7 +236,7 @@ static int target_matches(struct value v) {
     struct member m[6]; size_t n;
     if (!object(&p, m, 6, &n) || p.p != p.end || n != 6) return 0;
     char ticks[24];
-    if (getpid() != g_identity.pid || getuid() != g_identity.uid ||
+    if (adh_raw_getpid() != g_identity.pid || getuid() != g_identity.uid ||
         !adh_self_starttime_ticks(ticks, sizeof(ticks)) || strcmp(ticks, g_identity.ticks)) return 0;
     return same_text(find(m,n,"package"), g_identity.package) &&
            same_text(find(m,n,"process"), g_identity.process) &&
@@ -631,7 +631,7 @@ int adh_runtime_local_socket_name(char *out, size_t cap) {
     if (!out || !cap) return -1;
     char ticks[24];
     if (!adh_self_starttime_ticks(ticks,sizeof(ticks))) return -1;
-    int n = snprintf(out,cap,"adh.runtime.%d.%s",(int)getpid(),ticks);
+    int n = snprintf(out,cap,"adh.runtime.%d.%s",(int)adh_raw_getpid(),ticks);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 static int read_local_process(char *out, size_t cap) {
@@ -654,7 +654,7 @@ int adh_runtime_local_start(void) {
     int listener=-1,bulk=-1,random_fd=-1,wake_pipe[2]={-1,-1},rc=-1,error=0,timed_out=0;
     const char*stage="identity-stat";struct LocalIdentity identity={0};
     unsigned char random[16];char verify_ticks[24],verify_process[512];
-    identity.pid=getpid();identity.uid=getuid();errno=0;
+    identity.pid=adh_raw_getpid();identity.uid=getuid();errno=0;
     if(!adh_self_starttime_ticks(identity.ticks,sizeof(identity.ticks)))goto done;
     if(!g_start_identity_bound) {
         stage="identity-handover";
@@ -675,7 +675,7 @@ int adh_runtime_local_start(void) {
         g_start_transient=1;errno=EAGAIN;goto done;
     }
     stage="identity-generation";
-    if(getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
+    if(adh_raw_getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
        !adh_self_starttime_ticks(verify_ticks,sizeof(verify_ticks))||strcmp(verify_ticks,identity.ticks)||
        read_local_process(verify_process,sizeof(verify_process))!=1||strcmp(verify_process,identity.process)) {
         g_start_transient=1;errno=EAGAIN;goto done;
@@ -705,7 +705,7 @@ int adh_runtime_local_start(void) {
     bulk=make_bulk_listener(&identity,&stage);if(bulk<0)goto done;
     // Recheck the real kernel identity immediately before publishing either listener.
     stage="identity-publish";
-    if(getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
+    if(adh_raw_getpid()!=identity.pid||getuid()!=identity.uid||geteuid()!=identity.uid||
        !adh_self_starttime_ticks(verify_ticks,sizeof(verify_ticks))||strcmp(verify_ticks,identity.ticks)||
        read_local_process(verify_process,sizeof(verify_process))!=1||strcmp(verify_process,identity.process)) {
         g_start_transient=1;errno=EAGAIN;goto done;
@@ -737,7 +737,7 @@ done:
     pthread_mutex_unlock(&g_start_lock);errno=error;return rc;
 }
 static long long startup_ms(void) {
-    struct timespec now;if(clock_gettime(CLOCK_MONOTONIC,&now))return -1;
+    struct timespec now;if(adh_raw_clock_gettime(CLOCK_MONOTONIC,&now))return -1;
     return (long long)now.tv_sec*1000+now.tv_nsec/1000000;
 }
 static void *deferred_start(void*unused) {

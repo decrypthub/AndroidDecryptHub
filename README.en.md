@@ -2,16 +2,16 @@
 
 [中文](README.md) | **English**
 
-![Version](https://img.shields.io/badge/version-v3.3.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v3.4.0-1f6feb)
 ![Platform](https://img.shields.io/badge/platform-Android%20arm64--v8a-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.6.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.7.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **AndroidDecryptHub (ADH)** is an **Agent-first Android runtime forensics and reverse-analysis platform**.
 
 It injects a minimal native agent (`libadh_agent.so`) into explicitly selected apps via Zygisk. Inside the target process, the agent strictly handles hooks, capture, tracing, memory/DEX dumping, and bounded script evaluation. Storage, DEX/ELF indexing, Capstone disassembly, crypto evidence verification, persistent task orchestration, and MCP serving all run on the desktop **Host ADH Daemon (`adhd`)**. Every capability is exposed to AI agents and automation clients through **standard MCP, the in-repo `adh` CLI, and HTTP/WS APIs**.
 
-- **Current release**: **v3.3.0** (`versionCode 50`, Binder24, `adh.device/1` `lan-open`, **100 MCP tools**), paired with **`android-decrypt-hub 0.6.0`**.
+- **Current release**: **v3.4.0** (`versionCode 51`, Binder24, `adh.device/1` `lan-open`, **100 MCP tools**), paired with **`android-decrypt-hub 0.7.0`**.
 - **Agent-first positioning**: the browser workbench was removed in v3.0.0. On-device ADH Manager handles only injection scope, system CAs, the LAN switch, and module status; all analysis and hooking policies are driven by AI agents or the CLI through the shared Host operation layer.
 
 Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) ([iOS site](https://ios.decrypthub.com/) / [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore)) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
@@ -98,25 +98,25 @@ See [docs/architecture.md](docs/architecture.md) and [docs/INDEX.md](docs/INDEX.
 ### Requirements
 
 - **Phone**: Rooted `arm64-v8a` Android device with Zygisk enabled (KernelSU, SukiSU, KernelSU Next, or Magisk). ART structural resolution is validated on Android SDK 35 (primary) and 36 (secondary).
-- **Desktop**: Windows x64 / macOS arm64 / Linux x64. Prebuilt Host packages bundle Node 24 and `adh 0.6.0`; standalone CLI installation requires Python 3.10+.
+- **Desktop**: Windows x64 / macOS arm64 / Linux x64. Prebuilt Host packages bundle Node 24 and `adh 0.7.0`; standalone CLI installation requires Python 3.10+.
 - **Transport**: Trusted local Wi-Fi/LAN recommended (no USB/ADB required); optional USB transport is also supported.
 
 ### Step 1: Install the Phone Module & Select Target Apps
 
-1. Download `adh-bundle-v3.3.0.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest).
+1. Download `adh-bundle-v3.4.0.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest).
 2. Flash the ZIP in KernelSU / SukiSU / Magisk and **reboot**. The installer automatically updates the bundled `manager.apk`.
 3. Open **ADH Manager** on the phone:
    - Check the target apps you want to inject and save;
    - Restart the target app so Zygisk loads `libadh_agent.so`;
    - Open the **Connections** page, enable **LAN debugging**, and note the phone's real IPv4 address and port (default `8762`, e.g., `192.168.1.217:8762`).
 
-> Before upgrading an older installation, back up the Host data directory (default `adhd-data/`) and phone `/data/adb/adh/` (including `scope.json`). Host, phone module, Device Daemon, and Manager must be upgraded as a matched set (v3.3.0 / Binder24).
+> Before upgrading an older installation, back up the Host data directory (default `adhd-data/`) and phone `/data/adb/adh/` (including `scope.json`). Host, phone module, Device Daemon, and Manager must be upgraded as a matched set (v3.4.0 / Binder24).
 
 ### Step 2: Start the Desktop Host & Connect the Phone
 
 **Option A: Prebuilt Host package (recommended)**
 
-Download `adh-host-v3.3.0-{windows-x64,darwin-arm64,linux-x64}.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest), extract it, and launch `start.cmd` (Windows) or `./start.sh` (macOS/Linux)—or install the PyPI CLI and run `adh host start`.
+Download `adh-host-v3.4.0-{windows-x64,darwin-arm64,linux-x64}.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest), extract it, and launch `start.cmd` (Windows) or `./start.sh` (macOS/Linux)—or install the PyPI CLI and run `adh host start`.
 
 **Option B: Install the CLI via PyPI (with source or an existing Host)**
 
@@ -224,7 +224,7 @@ bash tools/fetch_qbdi.sh      # optional: QBDI instruction tracing backend
 
 # 2. Build arm64-v8a agent and flashable phone bundle
 bash tools/build_agent.sh
-bash tools/build_bundle.sh    # -> injector/zygisk/dist/adh-bundle-v3.3.0.zip
+bash tools/build_bundle.sh    # -> injector/zygisk/dist/adh-bundle-v3.4.0.zip
 # Strict release build: bash tools/build_bundle.sh --release (requires keystore + libQBDI.so)
 
 # 3. Start the Host in another terminal
@@ -260,7 +260,7 @@ agent/          Native agent libadh_agent.so (C/C++ NDK, arm64-v8a, collect/exec
 daemon/         Host ADH Daemon (Node.js 24 / TypeScript, npm package adhd, indexing/analysis/MCP)
 device/         Kotlin modules: :core scope contract, :daemon AIDL service, :manager Compose UI
 injector/       Zygisk module (memfd loading) and flashable bundle builder
-cli/            adh CLI and concurrent stdio MCP gateway (PyPI android-decrypt-hub 0.6.0)
+cli/            adh CLI and concurrent stdio MCP gateway (PyPI android-decrypt-hub 0.7.0)
 shared/         Cross-language shared protocol contracts and types
 proto/          Wire protocol and adh.device/1 device protocol specs
 sandbox-app/    Isolated simulated-injection and deterministic acceptance host (com.adh.sandbox)
@@ -275,7 +275,7 @@ docs/           Architecture, connectivity, state/operations, capture, MCP tools
 
 - **Phone module OTA**: `updateJson` points to `injector/zygisk/update.json`. KernelSU / SukiSU / KernelSU Next / Magisk notify and flash newer bundles automatically, updating `manager.apk` while preserving `/data/adb/adh/scope.json`. If automatic APK install fails, tap the module Action button to reinstall the bundled Manager. Reboot after updating.
 - **Desktop Host & CLI**: phone OTA **does not** update desktop components. Download the matching Host zip from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) (keeping `ADH_DATA_DIR` / `daemon/.env.local` pointed at your existing data directory) and run `pip install -U android-decrypt-hub`.
-- **Matched-set policy**: v3.3.0 (Binder24, `adh.device/1` `lan-open`) requires Host, phone module, Device Daemon, Manager, and CLI to be upgraded together. Retired pairing protocols and legacy Agent TCP transports are not retained as fallbacks.
+- **Matched-set policy**: v3.4.0 (Binder24, `adh.device/1` `lan-open`) requires Host, phone module, Device Daemon, Manager, and CLI to be upgraded together. Retired pairing protocols and legacy Agent TCP transports are not retained as fallbacks.
 
 ---
 
@@ -315,7 +315,7 @@ docs/           Architecture, connectivity, state/operations, capture, MCP tools
 | [docs/mcp-tools.md](docs/mcp-tools.md) | Complete list of 100 MCP tools and arguments |
 | [docs/P1_OPERATIONS.md](docs/P1_OPERATIONS.md) | P1 persistent tasks, revision fences, and operator takeover |
 | [docs/P0_HOST_STATE.md](docs/P0_HOST_STATE.md) | Host data directory, initialization, retention, and backups |
-| [docs/RELEASE_3.3.0.md](docs/RELEASE_3.3.0.md) | v3.3.0 release notes and upgrade instructions |
+| [docs/RELEASE_3.4.0.md](docs/RELEASE_3.4.0.md) | v3.4.0 release notes and upgrade instructions |
 | [docs/BUILDING.md](docs/BUILDING.md) | Building Agent, phone bundle, Host packages, and running tests |
 | [docs/CASE_STUDIES.md](docs/CASE_STUDIES.md) | Sanitized field reverse-engineering case studies |
 | [cli/README.en.md](cli/README.en.md) | `adh` CLI command reference, MCP proxy, and troubleshooting |

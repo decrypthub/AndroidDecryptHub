@@ -33,7 +33,8 @@ void adh_jni_ours_leave(int previous);
 // override_* apply to ONE Set<Type>Field slot: when active the wrapper writes the given value
 // instead of the caller's, and the event reports both (requested -> applied).
 void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char *function,
-                          int override_active, long long override_i, double override_d);
+                          int override_active, long long override_i, double override_d,
+                          int tid_filter, const char *return_address_range, const char *caller_module);
 
 #ifdef __cplusplus
 }

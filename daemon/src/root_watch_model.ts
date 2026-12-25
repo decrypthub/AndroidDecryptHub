@@ -18,20 +18,35 @@ function address(value: unknown, name: string): bigint {
 }
 
 export function normalizeRootWatch(a: Record<string, any>) {
-  const tid = integer(a.tid, 0, 1, 0x7fffffff, 'tid');
+  const allThreads = a.allThreads === true;
+  if (a.allThreads !== undefined && typeof a.allThreads !== 'boolean') throw new Error('allThreads must be a boolean');
+  if (allThreads && a.tid !== undefined && a.tid !== 0) throw new Error('allThreads:true cannot be combined with a nonzero tid');
+  const tid = allThreads ? 0 : integer(a.tid, 0, 1, 0x7fffffff, 'tid');
   const mode = a.mode ?? 'w';
-  if (!['w', 'r', 'rw', 'x'].includes(mode)) throw new Error('mode must be w, r, rw or x');
-  const width = integer(a.width, mode === 'x' ? 4 : 8, 1, 8, 'width');
-  const addr = address(a.addr, 'addr');
-  if (![1, 2, 4, 8].includes(width) || addr % BigInt(width) || (mode === 'x' && width !== 4)) throw new Error('width must be 1/2/4/8 and address aligned; execution breakpoints need width 4');
+  if (!['w', 'r', 'rw', 'x', 'profile'].includes(mode)) throw new Error('mode must be w, r, rw, x or profile');
+  const isProfile = mode === 'profile';
   const durationMs = integer(a.durationMs, 5000, 1, 30000, 'durationMs');
-  const maxEvents = integer(a.maxEvents, 128, 1, 2048, 'maxEvents');
-  const stackBytes = integer(a.stackBytes, 8192, 0, 16384, 'stackBytes');
+  const maxEvents = integer(a.maxEvents, isProfile ? 1024 : 128, 1, isProfile ? 8192 : 2048, 'maxEvents');
+  const stackBytes = integer(a.stackBytes, isProfile ? 0 : 8192, 0, 16384, 'stackBytes');
   if (stackBytes % 8) throw new Error('stackBytes must be a multiple of 8');
-  // Extra hardware slots on the SAME thread. A stateful VM normally needs two or three
-  // stops (fetch / dispatch / tail) to see one operation, which one slot cannot express.
+  let width = 0;
+  let addrHex = '0x0';
+  let periodUs: number | undefined;
+  if (isProfile) {
+    if (a.addr !== undefined && a.addr !== '' && a.addr !== '0x0') throw new Error('addr is not used in profile mode');
+    if (a.width !== undefined && a.width !== 0) throw new Error('width is not used in profile mode');
+    periodUs = integer(a.periodUs, 500, 100, 100000, 'periodUs');
+  } else {
+    if (a.periodUs !== undefined) throw new Error('periodUs applies only to mode=profile');
+    width = integer(a.width, mode === 'x' ? 4 : 8, 1, 8, 'width');
+    const addr = address(a.addr, 'addr');
+    if (![1, 2, 4, 8].includes(width) || addr % BigInt(width) || (mode === 'x' && width !== 4)) throw new Error('width must be 1/2/4/8 and address aligned; execution breakpoints need width 4');
+    addrHex = '0x' + addr.toString(16);
+  }
+  // Extra hardware slots on the SAME thread (or all threads when allThreads:true).
   const rawBps = a.breakpoints === undefined ? [] : a.breakpoints;
   if (!Array.isArray(rawBps) || rawBps.length > 3) throw new Error('breakpoints must be an array of at most 3 extra slots');
+  if (isProfile && rawBps.length > 0) throw new Error('breakpoints cannot be combined with mode=profile');
   const breakpoints = rawBps.map((value: Record<string, any>, index: number) => {
     if (!value || typeof value !== 'object') throw new Error(`breakpoints[${index}] must be an object`);
     const modeOf = value.mode ?? 'x';
@@ -42,6 +57,22 @@ export function normalizeRootWatch(a: Record<string, any>) {
       throw new Error(`breakpoints[${index}] width must be 1/2/4/8 and address aligned; execution breakpoints need width 4`);
     return `bp=0x${addrOf.toString(16)}:${widthOf}:${modeOf}`;
   });
+  // Optional two-stage dynamic watchpoint: when Stage-1 mode=x bp[0] hits, arm HW watchpoint on (reg+offset).
+  let dynamicWatch: string | undefined;
+  if (a.dynamicWatch !== undefined) {
+    if (mode !== 'x') throw new Error('dynamicWatch requires Stage-1 mode="x"');
+    const dw = a.dynamicWatch;
+    if (!dw || typeof dw !== 'object') throw new Error('dynamicWatch must be an object { reg, offset?, width?, mode? }');
+    const reg = String(dw.reg ?? '').trim().toLowerCase();
+    if (!/^(x(?:[0-9]|[12][0-9]|30)|sp|lr)$/.test(reg)) throw new Error('dynamicWatch.reg must be x0..x30, sp or lr');
+    const dwOff = dw.offset === undefined ? 0 : integer(dw.offset, 0, -65536, 65536, 'dynamicWatch.offset');
+    const dwWidth = integer(dw.width, 8, 1, 8, 'dynamicWatch.width');
+    if (![1, 2, 4, 8].includes(dwWidth)) throw new Error('dynamicWatch.width must be 1/2/4/8');
+    const dwMode = String(dw.mode ?? 'w');
+    if (!['w', 'r', 'rw'].includes(dwMode)) throw new Error('dynamicWatch.mode must be w, r or rw');
+    const offStr = dwOff > 0 ? `+${dwOff}` : dwOff < 0 ? `${dwOff}` : '';
+    dynamicWatch = `dyn=${reg}${offStr}:${dwWidth}:${dwMode}`;
+  }
   // Memory windows are read by the collector at the moment of the hit; that is the only
   // time the sampled registers still describe the state the instruction operated on.
   const rawMem = a.mem === undefined ? [] : typeof a.mem === 'string' ? [a.mem] : a.mem;
@@ -56,7 +87,12 @@ export function normalizeRootWatch(a: Record<string, any>) {
     }
     return spec;
   });
-  return { tid, addr: '0x' + addr.toString(16), width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem };
+  return {
+    tid, addr: addrHex, width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem,
+    ...(allThreads ? { allThreads: true } : {}),
+    ...(periodUs !== undefined ? { periodUs } : {}),
+    ...(dynamicWatch ? { dynamicWatch } : {}),
+  };
 }
 
 // perf snapshots registers and the user stack in the kernel. In contrast, the
