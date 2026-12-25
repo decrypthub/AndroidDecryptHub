@@ -96,10 +96,15 @@ export class Devices {
       this.records=value.devices;
     }
   }
-  list(){return {adbEnabled:process.env.ADH_LAN_ONLY!=='1',devices:Object.values(this.records).map(record=>({deviceId:record.deviceId,identityFingerprint:record.identityFingerprint,lastSeen:record.lastSeen,lastKnown:record.lastPeer,lanEndpoint:record.lanEndpoint,
-    online:[...this.connections.values()].some(c=>c.peer.deviceId===record.deviceId&&!c.rpc.stream.destroyed),connections:[...this.connections.values()].filter(c=>c.peer.deviceId===record.deviceId).map(c=>this.connectionView(c))})),
+  list(){return {adbEnabled:process.env.ADH_LAN_ONLY!=='1',devices:Object.values(this.records).map(record=>{
+    const conns=[...this.connections.values()].filter(c=>c.peer.deviceId===record.deviceId);
+    const liveRevs=conns.filter(c=>!c.rpc.stream.destroyed).map(c=>this.diagnostics.get(c)?.heartbeat.lastStateRevision).filter((v):v is number=>typeof v==='number'&&Number.isSafeInteger(v));
+    const lastStateRevision=liveRevs.length?Math.max(...liveRevs):null;
+    return {deviceId:record.deviceId,identityFingerprint:record.identityFingerprint,lastSeen:record.lastSeen,lastKnown:record.lastPeer,lanEndpoint:record.lanEndpoint,
+      online:conns.some(c=>!c.rpc.stream.destroyed),lastStateRevision,connections:conns.map(c=>this.connectionView(c))};
+  }),
     legacyAgentAssociation:'unverified; no session is assigned by ADB serial',discoveryIsExplicit:true,
-    stateRevisionNote:'for an authoritative live stateRevision before device writes, call devices(action="info", deviceId=...); heartbeat.lastStateRevision is the last keepalive observation'};}
+    stateRevisionNote:'lastStateRevision is the latest keepalive observation; for an authoritative live stateRevision before device writes, call devices(action="info", deviceId=...)'};}
   private connectionView(c:DeviceConnection){const data=this.dataPeers.get(c),online=!c.rpc.stream.destroyed;return {connectionId:c.id,transport:c.transport,usbMode:c.transport==='adb'?(c.usbMode||'forward'):undefined,adbLink:c.transport==='adb'?(c.adbLink||'unknown'):undefined,serial:c.serial,transportId:c.transportId,address:c.address,port:c.transport==='lan'?c.port:undefined,tlsVersion:c.tlsVersion,deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId,identityVerified:true,online,active:online,diagnostics:{...this.diagnostics.get(c),rpc:c.rpc.closedReason,data:data?{connectionId:data.id,online:!data.rpc.stream.destroyed,rpc:data.rpc.closedReason}:undefined}};}
   private pruneDeadConnections(deviceId:string,keepClosed=2){
     const closed=[...this.connections.values()].filter(c=>c.peer.deviceId===deviceId&&c.rpc.stream.destroyed);

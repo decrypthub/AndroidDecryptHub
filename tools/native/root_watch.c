@@ -15,6 +15,16 @@
 // - dyn=REG[+/-OFF]:WIDTH:MODE: two-stage dynamic hardware watchpoint — when bp[0] hits on
 //   a thread, computes addr = regs[REG] + OFF and dynamically arms HW_BREAKPOINT_{W|R|RW}
 //   on that hitting TID for per-call heap/VM-context buffers.
+// 2026-12-25 (2.1 short-lived worker thread upgrades):
+// - scope=per-cpu (with tid=0): opens perf_event_open(pid=-1, cpu=c) across every CPU in
+//   /sys/devices/system/cpu/possible and filters sample_pid == target_pid. Catches newly
+//   spawned short-lived worker threads on their very first instruction without /proc/task lag.
+// - exclude_main=1: ignores sample_tid == pid (main-thread noise) before pause/dynamicWatch/quota.
+// - stop_on_hit=1: sends SIGSTOP on matching Stage-1 hits, waits briefly for TASK_STOPPED,
+//   arms Stage-2 dynamicWatch + reads mem= windows consistently, then immediately sends SIGCONT
+//   (with signal/atexit SIGCONT safeguards so the target process can never be left frozen).
+// - dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE: optional leading '@' dereferences a pointer stored
+//   in a VM context struct (*(REG+OFF)+POST_OFF) before arming the Stage-2 watchpoint.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +32,7 @@
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +54,7 @@
 #define MAX_BP_SPECS 4
 #define MAX_WATCH_SLOTS 256
 #define MAX_TRACKED_TIDS 256
+#define MAX_CPUS 128
 #define MAX_DYN_ARMS 16
 #define MAX_MEM 4
 #define MAX_MEM_BYTES 256
@@ -50,7 +62,19 @@
 #define MAX_EVENTS_PROFILE 8192
 
 static volatile sig_atomic_t stopping;
-static void on_signal(int sig) { (void)sig; stopping = 1; }
+static volatile sig_atomic_t g_stopped_pid;
+static void resume_target(void) {
+    pid_t p = (pid_t)g_stopped_pid;
+    if (p > 0) {
+        g_stopped_pid = 0;
+        (void)kill(p, SIGCONT);
+    }
+}
+static void on_signal(int sig) {
+    (void)sig;
+    resume_target();
+    stopping = 1;
+}
 static int64_t millis(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
@@ -161,11 +185,13 @@ static int parse_mem(const char *text) {
     return 1;
 }
 
-// ---- two-stage dynamic watchpoint spec: dyn=REG[+/-OFF]:WIDTH:w|r|rw ------
+// ---- two-stage dynamic watchpoint spec: dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:w|r|rw --
 struct dyn_spec {
     int enabled;
+    int deref;
     int reg;
     int64_t offset;
+    int64_t post_offset;
     uint32_t width;
     uint32_t type;
     char mode_str[4];
@@ -174,20 +200,33 @@ static struct dyn_spec g_dyn;
 
 static int parse_dyn(const char *text) {
     if (!text || !*text || g_dyn.enabled) return 0;
-    const char *c1 = strchr(text, ':');
+    const char *p = text;
+    int deref = 0;
+    if (*p == '@') { deref = 1; p++; }
+    const char *c1 = strchr(p, ':');
     if (!c1) return 0;
     const char *c2 = strchr(c1 + 1, ':');
     if (!c2) return 0;
-    size_t head_len = (size_t)(c1 - text);
+    const char *at_post = NULL;
+    for (const char *q = p; q < c1; q++) if (*q == '@') { at_post = q; break; }
+    if (at_post && !deref) return 0;
+    const char *seg1_end = at_post ? at_post : c1;
+    size_t head_len = (size_t)(seg1_end - p);
     const char *sign = NULL;
-    for (size_t i = 0; i < head_len; i++) if (text[i] == '+' || text[i] == '-') { sign = text + i; break; }
-    size_t reg_len = sign ? (size_t)(sign - text) : head_len;
-    int reg = reg_of(text, reg_len);
+    for (size_t i = 0; i < head_len; i++) if (p[i] == '+' || p[i] == '-') { sign = p + i; break; }
+    size_t reg_len = sign ? (size_t)(sign - p) : head_len;
+    int reg = reg_of(p, reg_len);
     if (reg < 0 || reg > 31) return 0;
-    int64_t off = 0;
+    int64_t off = 0, post_off = 0;
     if (sign) {
         char *end = NULL; errno = 0;
         off = strtoll(sign, &end, 0);
+        if (errno || !end || end != seg1_end) return 0;
+    }
+    if (at_post) {
+        if (at_post + 1 == c1) return 0;
+        char *end = NULL; errno = 0;
+        post_off = strtoll(at_post + 1, &end, 0);
         if (errno || !end || end != c1) return 0;
     }
     char wbuf[16];
@@ -201,8 +240,10 @@ static int parse_dyn(const char *text) {
                     !strcmp(ms, "rw") ? HW_BREAKPOINT_RW : 0;
     if (!type) return 0;
     g_dyn.enabled = 1;
+    g_dyn.deref = deref;
     g_dyn.reg = reg;
     g_dyn.offset = off;
+    g_dyn.post_offset = post_off;
     g_dyn.width = (uint32_t)width;
     g_dyn.type = type;
     snprintf(g_dyn.mode_str, sizeof(g_dyn.mode_str), "%s", ms);
@@ -238,6 +279,8 @@ struct perf_slot {
     int bp_index;      // 0..3 for configured slots, 10+ for dynamic stage-2 watchpoints
     int is_dynamic;
     int is_profile;
+    int is_per_cpu;
+    int cpu;
     pid_t tid;
     uint64_t addr;
     uint32_t width;
@@ -258,7 +301,50 @@ struct dyn_armed { pid_t tid; uint64_t addr; };
 static struct dyn_armed dyn_arms[MAX_DYN_ARMS];
 static int dyn_arm_count;
 
-static int open_perf_slot(struct perf_slot *s, pid_t tid, int bp_index, int is_profile, int is_dynamic,
+static int g_per_cpu = 0;
+static int g_exclude_main = 0;
+static int g_stop_on_hit = 0;
+static int g_possible_cpus = 0;
+static int g_opened_cpus = 0;
+static uint64_t g_other_pid_filtered = 0;
+static uint64_t g_main_thread_filtered = 0;
+
+static int parse_possible_cpus(int *out, int cap) {
+    int count = 0;
+    FILE *f = fopen("/sys/devices/system/cpu/possible", "r");
+    if (f) {
+        char buf[256] = "";
+        if (fgets(buf, sizeof(buf), f)) {
+            const char *p = buf;
+            while (*p && count < cap) {
+                while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+                if (!*p) break;
+                char *end = NULL;
+                long lo = strtol(p, &end, 10);
+                if (end == p || lo < 0 || lo >= MAX_CPUS) break;
+                long hi = lo;
+                if (*end == '-') {
+                    char *end2 = NULL;
+                    hi = strtol(end + 1, &end2, 10);
+                    if (end2 == end + 1 || hi < lo || hi >= MAX_CPUS) break;
+                    end = end2;
+                }
+                for (long c = lo; c <= hi && count < cap; c++) out[count++] = (int)c;
+                p = end;
+            }
+        }
+        fclose(f);
+    }
+    if (count == 0) {
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        if (n <= 0) n = 1;
+        if (n > cap) n = cap;
+        for (int c = 0; c < (int)n; c++) out[count++] = c;
+    }
+    return count;
+}
+
+static int open_perf_slot(struct perf_slot *s, pid_t tid, int cpu, int bp_index, int is_profile, int is_dynamic,
                           uint64_t addr, uint64_t width, uint32_t type, uint64_t period_us,
                           uint64_t stack_bytes, size_t pages) {
     struct perf_event_attr attr = {0};
@@ -281,9 +367,10 @@ static int open_perf_slot(struct perf_slot *s, pid_t tid, int bp_index, int is_p
     attr.sample_regs_user = (UINT64_C(1) << REGS) - 1;
     if (stack_bytes) { attr.sample_type |= PERF_SAMPLE_STACK_USER; attr.sample_stack_user = stack_bytes; }
     // mmap of a task event with inherit enabled is rejected on the reference kernel.
-    // Multi-thread coverage explicitly attaches per-TID via /proc/<pid>/task when tid=0.
+    // Multi-thread coverage uses either per-TID /proc/<pid>/task scanning (allThreads)
+    // or system-wide per-CPU events (pid=-1, cpu=c) filtered by sample_pid == target_pid.
     attr.inherit = 0; attr.disabled = 1; attr.exclude_kernel = 1; attr.exclude_hv = 1; attr.wakeup_events = 1;
-    int fd = syscall(__NR_perf_event_open, &attr, (int)tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+    int fd = syscall(__NR_perf_event_open, &attr, (int)tid, cpu, -1, PERF_FLAG_FD_CLOEXEC);
     if (fd < 0) return -1;
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     size_t data_size = page * pages, map_size = data_size + page;
@@ -292,6 +379,8 @@ static int open_perf_slot(struct perf_slot *s, pid_t tid, int bp_index, int is_p
     s->bp_index = bp_index;
     s->is_dynamic = is_dynamic;
     s->is_profile = is_profile;
+    s->is_per_cpu = (tid == -1 && cpu >= 0);
+    s->cpu = cpu;
     s->tid = tid;
     s->addr = addr;
     s->width = (uint32_t)width;
@@ -319,6 +408,46 @@ static int tid_is_tracked(pid_t tid) {
     for (int i = 0; i < tracked_tid_count; i++) if (tracked_tids[i] == tid) return 1;
     return 0;
 }
+static int attach_per_cpu(uint64_t stack_bytes, int *err_out) {
+    int cpus[MAX_CPUS];
+    int ncpus = parse_possible_cpus(cpus, MAX_CPUS);
+    g_possible_cpus = ncpus;
+    g_opened_cpus = 0;
+    int last_err = 0;
+    for (int ci = 0; ci < ncpus; ci++) {
+        int cpu = cpus[ci];
+        if (slot_count + bp_cfg_count > MAX_WATCH_SLOTS) { last_err = ENOSPC; break; }
+        int base = slot_count;
+        int cpu_ok = 1;
+        for (int i = 0; i < bp_cfg_count; i++) {
+            struct perf_slot s; memset(&s, 0, sizeof(s)); s.fd = -1;
+            if (open_perf_slot(&s, (pid_t)-1, cpu, i, 0, 0,
+                               bp_cfgs[i].addr, bp_cfgs[i].width, bp_cfgs[i].type, 0, stack_bytes, PAGES_MULTI)) {
+                last_err = errno;
+                cpu_ok = 0;
+                break;
+            }
+            slots[slot_count] = s;
+            slot_pfds[slot_count].fd = s.fd;
+            slot_pfds[slot_count].events = POLLIN;
+            slot_pfds[slot_count].revents = 0;
+            slot_count++;
+        }
+        if (cpu_ok) {
+            g_opened_cpus++;
+        } else {
+            for (int j = base; j < slot_count; j++) close_perf_slot(&slots[j]);
+            slot_count = base;
+            // Offline/hotplugged CPUs return ENODEV; continue opening remaining CPUs.
+            if (last_err != ENODEV && g_opened_cpus == 0 && ci == ncpus - 1) break;
+        }
+    }
+    if (g_opened_cpus <= 0) {
+        if (err_out) *err_out = last_err ? last_err : ENODEV;
+        return -1;
+    }
+    return g_opened_cpus;
+}
 static int attach_tid(pid_t tid, int is_profile, uint64_t period_us, uint64_t stack_bytes,
                       size_t pages, int enable_now, int *err_out) {
     if (tid_is_tracked(tid)) return 0;
@@ -333,7 +462,7 @@ static int attach_tid(pid_t tid, int is_profile, uint64_t period_us, uint64_t st
         uint64_t a = is_profile ? 0 : bp_cfgs[i].addr;
         uint32_t w = is_profile ? 0 : bp_cfgs[i].width;
         uint32_t t = is_profile ? 0 : bp_cfgs[i].type;
-        if (open_perf_slot(&s, tid, i, is_profile, 0, a, w, t, period_us, stack_bytes, pages)) {
+        if (open_perf_slot(&s, tid, -1, i, is_profile, 0, a, w, t, period_us, stack_bytes, pages)) {
             int err = errno;
             for (int j = base; j < slot_count; j++) close_perf_slot(&slots[j]);
             slot_count = base;
@@ -387,8 +516,8 @@ static int arm_dynamic_watch(pid_t tid, uint64_t addr, uint64_t stack_bytes, cha
         return -1;
     }
     struct perf_slot s; memset(&s, 0, sizeof(s)); s.fd = -1;
-    size_t pages = tracked_tid_count > 1 ? PAGES_MULTI : PAGES_SINGLE;
-    if (open_perf_slot(&s, tid, 10 + dyn_arm_count, 0, 1, addr, g_dyn.width, g_dyn.type, 0, stack_bytes, pages)) {
+    size_t pages = (tracked_tid_count > 1 || g_per_cpu) ? PAGES_MULTI : PAGES_SINGLE;
+    if (open_perf_slot(&s, tid, -1, 10 + dyn_arm_count, 0, 1, addr, g_dyn.width, g_dyn.type, 0, stack_bytes, pages)) {
         snprintf(err_buf, err_sz, "perf_event_open-errno-%d", errno);
         return -1;
     }
@@ -409,9 +538,34 @@ static int arm_dynamic_watch(pid_t tid, uint64_t addr, uint64_t stack_bytes, cha
     return 1;
 }
 
-static void emit_mem(pid_t pid, const uint64_t *regs) {
-    if (!mem_count) return;
-    printf(",\"mem\":[");
+static int wait_tid_stopped(pid_t pid, pid_t tid) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", (int)pid, (int)tid);
+    for (int attempt = 0; attempt < 40; attempt++) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[512];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = 0;
+                const char *rp = strrchr(buf, ')');
+                if (rp && rp[1] == ' ' && (rp[2] == 'T' || rp[2] == 't')) return 1;
+            }
+        }
+        usleep(50);
+    }
+    return 0;
+}
+
+struct mem_capture {
+    uint64_t addr;
+    const char *err;
+    unsigned char buf[MAX_MEM_BYTES];
+    int paused_consistent;
+};
+
+static void capture_mem(pid_t pid, const uint64_t *regs, struct mem_capture *out, int paused_consistent) {
     for (int i = 0; i < mem_count; i++) {
         struct memspec *m = &mems[i];
         uint64_t addr = (uint64_t)((int64_t)regs[m->reg] + m->off[0]);
@@ -422,20 +576,40 @@ static void emit_mem(pid_t pid, const uint64_t *regs) {
             else if (!ptr) err = "null-pointer";
             else addr = (uint64_t)((int64_t)ptr + m->off[d + 1]);
         }
-        unsigned char buf[MAX_MEM_BYTES];
-        if (!err && read_target(pid, addr, buf, m->len)) err = "unreadable";
-        printf("%s{\"spec\":\"%s\",\"addr\":\"0x%llx\",\"source\":\"process-memory-after-sample\",\"snapshotConsistent\":false", i ? "," : "", m->text, (unsigned long long)addr);
-        if (err) printf(",\"error\":\"%s\"}", err);
-        else { printf(",\"hex\":\""); print_hex(buf, m->len); printf("\"}"); }
+        if (!err && read_target(pid, addr, out[i].buf, m->len)) err = "unreadable";
+        out[i].addr = addr;
+        out[i].err = err;
+        out[i].paused_consistent = paused_consistent;
+    }
+}
+
+static void print_mem(const struct mem_capture *caps) {
+    if (!mem_count) return;
+    printf(",\"mem\":[");
+    for (int i = 0; i < mem_count; i++) {
+        const struct memspec *m = &mems[i];
+        const struct mem_capture *c = &caps[i];
+        const char *src = c->paused_consistent ? "process-memory-sigstop-paused" : "process-memory-after-sample";
+        printf("%s{\"spec\":\"%s\",\"addr\":\"0x%llx\",\"source\":\"%s\",\"snapshotConsistent\":%s",
+               i ? "," : "", m->text, (unsigned long long)c->addr, src,
+               c->paused_consistent ? "true" : "false");
+        if (c->err) printf(",\"error\":\"%s\"}", c->err);
+        else { printf(",\"hex\":\""); print_hex(c->buf, m->len); printf("\"}"); }
     }
     printf("]");
 }
 
 static volatile uint64_t fixture_value;
 static volatile uint64_t fixture_ptr;
+static volatile uint64_t percpu_main_val;
+static volatile uint64_t percpu_main_ptr;
+static volatile uint64_t percpu_worker_val;
+static volatile uint64_t percpu_worker_ptr;
+static volatile uint64_t percpu_sink;
+
 static int handle_sample(const struct perf_slot *slot, unsigned char *body, size_t n,
                          pid_t pid, pid_t expected_tid, uint64_t stack_bytes, uint64_t *samples,
-                         int self_test, uint64_t *self_ok, uint64_t addr) {
+                         int self_test, int self_test_percpu, uint64_t *self_ok, uint64_t addr) {
     // Profile samples omit PERF_SAMPLE_ADDR (8 bytes); breakpoint samples include it.
     size_t hdr_size = slot->is_profile ? 32 : 40;
     if (n < hdr_size) return 0;
@@ -446,8 +620,16 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
     uint64_t time_ns = u64(body + 16);
     uint64_t address = slot->is_profile ? ip : u64(body + 24);
     uint64_t count = u64(body + (slot->is_profile ? 24 : 32));
-    if (count > (n - hdr_size) / 8 || (pid_t)sample_pid != pid) return 0;
+    if (count > (n - hdr_size) / 8) return 0;
+    if ((pid_t)sample_pid != pid) {
+        if (g_per_cpu) g_other_pid_filtered++;
+        return 0;
+    }
     if (expected_tid > 0 && (pid_t)sample_tid != expected_tid) return 0;
+    if (g_exclude_main && (pid_t)sample_tid == pid) {
+        g_main_thread_filtered++;
+        return 0;
+    }
     size_t regoff = hdr_size + (size_t)count * 8;
     if (regoff + 8 + REGS * 8 > n || u64(body + regoff) != PERF_SAMPLE_REGS_ABI_64) return 0;
     uint64_t regs[REGS]; memcpy(regs, body + regoff + 8, sizeof(regs));
@@ -460,15 +642,48 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
         if (reserved) captured = u64(body + stackoff + 8 + reserved);
         if (captured > reserved) return 0;
     }
+    // Optional brief SIGSTOP around Stage-2 dynamicWatch arming + mem= snapshot.
+    // Target is ALWAYS resumed via SIGCONT before stdout I/O, and signal/atexit guards also SIGCONT.
+    int paused_target = 0, pause_confirmed = 0;
+    int need_pause = g_stop_on_hit && !slot->is_dynamic && !slot->is_profile &&
+                     (mem_count > 0 || (g_dyn.enabled && slot->bp_index == 0));
+    if (need_pause) {
+        g_stopped_pid = pid;
+        if (kill(pid, SIGSTOP) == 0) {
+            paused_target = 1;
+            pause_confirmed = wait_tid_stopped(pid, (pid_t)sample_tid);
+        } else {
+            g_stopped_pid = 0;
+        }
+    }
     // Two-stage dynamic hardware watchpoint: when Stage-1 bp[0] hits on a thread,
-    // immediately arm HW_BREAKPOINT_{W|R|RW} on (regs[dyn.reg] + dyn.offset) for THAT TID.
+    // immediately arm HW_BREAKPOINT_{W|R|RW} on (regs[dyn.reg] + dyn.offset) [or deref] for THAT TID.
     int dyn_rc = 0;
     uint64_t dyn_target = 0;
     char dyn_err[64] = "";
     if (g_dyn.enabled && !slot->is_dynamic && !slot->is_profile && slot->bp_index == 0) {
-        dyn_target = (uint64_t)((int64_t)regs[g_dyn.reg] + g_dyn.offset);
-        dyn_rc = arm_dynamic_watch((pid_t)sample_tid, dyn_target, stack_bytes, dyn_err, sizeof(dyn_err));
+        uint64_t base_addr = (uint64_t)((int64_t)regs[g_dyn.reg] + g_dyn.offset);
+        if (g_dyn.deref) {
+            uint64_t ptr = 0;
+            if (read_target(pid, base_addr, &ptr, 8) != 0) {
+                snprintf(dyn_err, sizeof(dyn_err), "deref-unreadable");
+                dyn_rc = -1;
+            } else if (!ptr) {
+                snprintf(dyn_err, sizeof(dyn_err), "deref-null");
+                dyn_rc = -1;
+            } else {
+                dyn_target = (uint64_t)((int64_t)ptr + g_dyn.post_offset);
+                dyn_rc = arm_dynamic_watch((pid_t)sample_tid, dyn_target, stack_bytes, dyn_err, sizeof(dyn_err));
+            }
+        } else {
+            dyn_target = base_addr;
+            dyn_rc = arm_dynamic_watch((pid_t)sample_tid, dyn_target, stack_bytes, dyn_err, sizeof(dyn_err));
+        }
     }
+    struct mem_capture mem_caps[MAX_MEM];
+    if (mem_count > 0) capture_mem(pid, regs, mem_caps, paused_target && pause_confirmed);
+    if (paused_target) resume_target();
+
     (*samples)++;
     printf("{\"seq\":%llu,\"bp\":%d,%s\"ip\":\"0x%llx\",\"pid\":%u,\"tid\":%u,\"timeNs\":\"%llu\",\"addr\":\"0x%llx\",\"regs\":[",
            (unsigned long long)*samples, slot->bp_index,
@@ -480,19 +695,25 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
     size_t emitted_chain = count < 64 ? (size_t)count : 64;
     for (size_t j = 0; j < emitted_chain; j++) printf("%s\"0x%llx\"", j ? "," : "", (unsigned long long)u64(body + hdr_size + j * 8));
     printf("],\"chainTruncated\":%s", count > 64 ? "true" : "false");
+    if (slot->is_per_cpu) printf(",\"cpu\":%d", slot->cpu);
+    if (paused_target) printf(",\"pausedTarget\":true,\"pauseConfirmed\":%s", pause_confirmed ? "true" : "false");
     if (dyn_rc > 0) {
         printf(",\"dynamicWatchArmed\":{\"tid\":%u,\"addr\":\"0x%llx\",\"width\":%u,\"mode\":\"%s\"}",
                sample_tid, (unsigned long long)dyn_target, g_dyn.width, g_dyn.mode_str);
     } else if (dyn_rc < 0 && dyn_err[0]) {
         printf(",\"dynamicWatchError\":\"%s\"", dyn_err);
     }
-    emit_mem(pid, regs);
+    print_mem(mem_caps);
     printf(",\"stack\":{\"addr\":\"0x%llx\",\"requested\":%llu,\"got\":%llu,\"hex\":\"",
            (unsigned long long)regs[31], (unsigned long long)stack_bytes, (unsigned long long)captured);
     for (size_t j = 0; j < captured; j++) printf("%02x", body[stackoff + 8 + j]);
     puts("\"}}"); fflush(stdout);
     if (self_test && regs[0] == addr && regs[1] == (uint64_t)(uintptr_t)&fixture_value) *self_ok |= 1;
     if (self_test && slot->bp_index == 1) *self_ok |= 2;
+    if (self_test_percpu) {
+        if (!slot->is_dynamic && (pid_t)sample_tid != pid && paused_target && dyn_rc > 0) *self_ok |= 1;
+        if (slot->is_dynamic && (pid_t)sample_tid != pid && address == (uint64_t)(uintptr_t)&percpu_worker_val) *self_ok |= 2;
+    }
     return 1;
 }
 
@@ -502,8 +723,24 @@ __attribute__((naked, noinline)) static void fixture(volatile uint64_t *p, uint6
 __attribute__((naked, noinline)) static void fixture_load(volatile uint64_t *p) {
     __asm__ volatile("ldr x0, [x0]\nret");
 }
+__attribute__((noinline)) static void percpu_stage1_target(volatile uint64_t *ptr_slot) {
+    // Realistic short-lived worker entry: x0 = &ptr_slot where *ptr_slot = &target_val.
+    // Brief compute loop (~2-3ms) simulating VM interpreter setup before writing M,
+    // then stores marker value to *ptr_slot so Stage-2 HW_BREAKPOINT_W catches it.
+    volatile uint64_t *dst = (volatile uint64_t *)(uintptr_t)(*ptr_slot);
+    uint64_t acc = 0x12345678ULL;
+    for (int i = 0; i < 400000; i++) acc = (acc * 6364136223846793005ULL) + 1ULL;
+    percpu_sink = acc;
+    *dst = UINT64_C(0xdeadbeefcafebabe);
+}
+static void *percpu_worker_fn(void *arg) {
+    (void)arg;
+    percpu_stage1_target(&percpu_worker_ptr);
+    return NULL;
+}
 
 int main(int argc, char **argv) {
+    atexit(resume_target);
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(VERSION); return 0; }
     if (geteuid() != 0) { errno = EPERM; return fail("root-required"); }
     uint64_t pid, tid, addr, width, duration, maximum, stack_bytes;
@@ -514,6 +751,7 @@ int main(int argc, char **argv) {
     int all_threads = 0;
     int test_child = -1, gate[2] = {-1, -1};
     int self_test = argc == 2 && !strcmp(argv[1], "--self-test");
+    int self_test_percpu = argc == 2 && !strcmp(argv[1], "--self-test-percpu");
     int self_test_read = 0;
     int first_extra = argc;
     if (self_test) {
@@ -534,15 +772,40 @@ int main(int argc, char **argv) {
         if (mems[mem_count - 1].off[1] != 8) return fail("self-test-mem3-off");
         self_test_read = 1;
         first_extra = 2;
+    } else if (self_test_percpu) {
+        percpu_main_val = UINT64_C(0x1111111111111111);
+        percpu_main_ptr = (uint64_t)(uintptr_t)&percpu_main_val;
+        percpu_worker_val = UINT64_C(0x2222222222222222);
+        percpu_worker_ptr = (uint64_t)(uintptr_t)&percpu_worker_val;
+        if (pipe(gate)) return fail("self-test-pipe");
+        test_child = fork();
+        if (test_child < 0) return fail("self-test-fork");
+        if (!test_child) {
+            close(gate[1]); char b;
+            if (read(gate[0], &b, 1) == 1) {
+                // 1) Main thread calls target — MUST be skipped by exclude_main=1.
+                percpu_stage1_target(&percpu_main_ptr);
+                // 2) Brand-new short-lived worker thread spawned AFTER per-CPU BP is live.
+                pthread_t th;
+                if (pthread_create(&th, NULL, percpu_worker_fn, NULL) == 0) pthread_join(th, NULL);
+            }
+            close(gate[0]); usleep(100000); _exit(0);
+        }
+        close(gate[0]); gate[0] = -1;
+        pid = (uint64_t)test_child; tid = 0; addr = (uintptr_t)&percpu_stage1_target;
+        width = 4; duration = 2000; maximum = 4; stack_bytes = 256; type = HW_BREAKPOINT_X;
+        g_per_cpu = 1; g_exclude_main = 1; g_stop_on_hit = 1;
+        if (!parse_mem("@x0:8")) return fail("self-test-percpu-mem");
+        if (!parse_dyn("@x0:8:w")) return fail("self-test-percpu-dyn");
+        first_extra = 2;
     } else {
         if (argc < 9 || !number(argv[1], &pid) || !number(argv[2], &tid) ||
             !number(argv[3], &addr) || !number(argv[4], &width) ||
             !number(argv[6], &duration) || !number(argv[7], &maximum) || !number(argv[8], &stack_bytes)) {
-            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=REG[+/-OFF]:WIDTH:MODE]\n");
+            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE] [scope=per-cpu] [exclude_main=1] [stop_on_hit=1]\n");
             return 2;
         }
         is_profile = !strcmp(argv[5], "profile");
-        all_threads = (tid == 0);
         if (!is_profile) {
             type = !strcmp(argv[5], "w") ? HW_BREAKPOINT_W : !strcmp(argv[5], "r") ? HW_BREAKPOINT_R :
                    !strcmp(argv[5], "rw") ? HW_BREAKPOINT_RW : !strcmp(argv[5], "x") ? HW_BREAKPOINT_X : 0;
@@ -559,13 +822,15 @@ int main(int argc, char **argv) {
         }
         int at = 9;
         if (argc > at && strncmp(argv[at], "bp=", 3) && strncmp(argv[at], "mem=", 4) &&
-            strncmp(argv[at], "period=", 7) && strncmp(argv[at], "dyn=", 4)) {
+            strncmp(argv[at], "period=", 7) && strncmp(argv[at], "dyn=", 4) &&
+            strncmp(argv[at], "scope=", 6) && strncmp(argv[at], "exclude_main=", 13) &&
+            strncmp(argv[at], "stop_on_hit=", 12)) {
             if (!valid_stop_file(argv[at])) return 2;
             stop_file = argv[at];
             at++;
         }
         first_extra = at;
-        if (!all_threads) {
+        if (tid > 0) {
             char path[80], line[256]; snprintf(path, sizeof(path), "/proc/%llu/status", (unsigned long long)tid);
             FILE *f = fopen(path, "r"); if (!f) return fail("thread-status");
             unsigned long owner = 0;
@@ -594,6 +859,14 @@ int main(int argc, char **argv) {
             if (is_profile || type != HW_BREAKPOINT_X || !parse_dyn(arg + 4)) {
                 fprintf(stderr, "bad dyn spec (requires mode=x): %s\n", arg); return 2;
             }
+        } else if (!strcmp(arg, "scope=per-cpu")) {
+            if (is_profile || tid != 0) { fprintf(stderr, "scope=per-cpu requires tid=0 and breakpoint mode\n"); return 2; }
+            g_per_cpu = 1;
+        } else if (!strcmp(arg, "exclude_main=1")) {
+            g_exclude_main = 1;
+        } else if (!strcmp(arg, "stop_on_hit=1")) {
+            if (is_profile) { fprintf(stderr, "stop_on_hit=1 is not allowed in profile mode\n"); return 2; }
+            g_stop_on_hit = 1;
         } else if (!strncmp(arg, "bp=", 3)) {
             if (is_profile || bp_cfg_count >= MAX_BP_SPECS) { fprintf(stderr, "at most %d breakpoints (not allowed in profile mode)\n", MAX_BP_SPECS); return 2; }
             char *p = (char *)arg + 3, *c1 = strchr(p, ':');
@@ -611,8 +884,16 @@ int main(int argc, char **argv) {
             bp_cfg_count++;
         } else { fprintf(stderr, "unknown extra arg: %s\n", arg); return 2; }
     }
-    // Open perf FDs for single TID or all current threads of PID.
-    if (all_threads) {
+    all_threads = (!g_per_cpu && tid == 0);
+    // Open perf FDs: per-CPU system-wide, allThreads (/proc/task), or single TID.
+    if (g_per_cpu) {
+        int open_err = 0;
+        if (attach_per_cpu(stack_bytes, &open_err) <= 0) {
+            if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+            errno = open_err ? open_err : EIO;
+            return fail("perf_event_open");
+        }
+    } else if (all_threads) {
         int attached = scan_process_threads((pid_t)pid, is_profile, period_us, stack_bytes, 0);
         if (attached <= 0) {
             if (!errno) errno = ESRCH;
@@ -632,13 +913,17 @@ int main(int argc, char **argv) {
             for (int j = 0; j < slot_count; j++) close_perf_slot(&slots[j]);
             return fail("enable");
         }
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"allThreads\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"stopOnHit\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
            VERSION, getpid(), (unsigned long long)pid, (unsigned long long)tid,
-           all_threads ? "true" : "false", tracked_tid_count,
+           g_per_cpu ? "per-cpu" : (all_threads ? "process-all-threads" : "one-existing-thread"),
+           all_threads ? "true" : "false", g_per_cpu ? "true" : "false",
+           g_opened_cpus, g_possible_cpus,
+           g_exclude_main ? "true" : "false", g_stop_on_hit ? "true" : "false",
+           tracked_tid_count,
            is_profile ? "profile" : "breakpoint",
            is_profile ? 0 : bp_cfg_count, mem_count, g_dyn.enabled ? "true" : "false");
     fflush(stdout);
-    if (self_test) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
+    if (self_test || self_test_percpu) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
     uint64_t samples = 0, lost = 0, throttles = 0, malformed = 0;
     uint64_t self_ok = 0; int64_t until = millis() + (int64_t)duration;
     int64_t next_scan = millis() + 25;
@@ -656,14 +941,14 @@ int main(int argc, char **argv) {
         }
         int rc = 0;
         if (!disabled && slot_count > 0) {
-            rc = poll(slot_pfds, (nfds_t)slot_count, all_threads ? 20 : 50);
+            rc = poll(slot_pfds, (nfds_t)slot_count, (all_threads || g_per_cpu) ? 20 : 50);
             if (rc < 0 && errno != EINTR) { malformed++; break; }
             for (int i = slot_count - 1; i >= 0; i--) {
                 if (slot_pfds[i].revents & (POLLHUP | POLLERR)) {
                     if (slot_pfds[i].revents & POLLERR) malformed++;
-                    if (all_threads) {
-                        // In process-wide mode, one worker exiting does not stop other threads.
-                        // Drain remaining bytes from its ring before removing the slot.
+                    if (all_threads || g_per_cpu || slots[i].is_dynamic) {
+                        // In process-wide / per-CPU mode (or for a dynamic Stage-2 TID slot),
+                        // one worker exiting does not stop the run. Drain remaining bytes first.
                         struct perf_slot *b = &slots[i];
                         uint64_t head = __atomic_load_n(&b->meta->data_head, __ATOMIC_ACQUIRE), tail = b->meta->data_tail;
                         if (head - tail <= b->data_size) {
@@ -674,7 +959,7 @@ int main(int argc, char **argv) {
                                 if (n <= sizeof(body)) {
                                     ring_copy(body, b->data, b->data_size, tail + sizeof(h), n);
                                     if (h.type == PERF_RECORD_SAMPLE)
-                                        (void)handle_sample(b, body, n, (pid_t)pid, 0, stack_bytes, &samples, self_test, &self_ok, addr);
+                                        (void)handle_sample(b, body, n, (pid_t)pid, 0, stack_bytes, &samples, self_test, self_test_percpu, &self_ok, addr);
                                 }
                                 tail += h.size;
                             }
@@ -705,23 +990,35 @@ int main(int argc, char **argv) {
                 if (h.type == PERF_RECORD_LOST && n >= 16) lost += u64(body + 8);
                 else if (h.type == PERF_RECORD_THROTTLE) throttles++;
                 else if (h.type == PERF_RECORD_SAMPLE) {
-                    if (!handle_sample(b, body, n, (pid_t)pid, all_threads ? 0 : (pid_t)tid, stack_bytes,
-                                       &samples, self_test, &self_ok, addr)) { /* skipped */ }
+                    if (!handle_sample(b, body, n, (pid_t)pid, (all_threads || g_per_cpu) ? 0 : (pid_t)tid, stack_bytes,
+                                       &samples, self_test, self_test_percpu, &self_ok, addr)) { /* skipped */ }
                 }
                 tail += h.size;
             }
             __atomic_store_n(&b->meta->data_tail, tail, __ATOMIC_RELEASE);
         }
+        if (self_test_percpu && self_ok == 3 && g_main_thread_filtered >= 1 && !disabled) {
+            for (int i = 0; i < slot_count; i++) (void)ioctl(slots[i].fd, PERF_EVENT_IOC_DISABLE, 0);
+            disabled = 1;
+        }
         if (disabled) break;
     }
+    resume_target();
     for (int i = 0; i < slot_count; i++) close_perf_slot(&slots[i]);
     if (stop_file) (void)unlink(stop_file);
-    if (test_child > 0) waitpid(test_child, NULL, 0);
+    int child_status = 0;
+    if (test_child > 0) waitpid(test_child, &child_status, 0);
     int capped = samples >= maximum;
-    printf("{\"done\":true,\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    int percpu_pass = self_test_percpu && self_ok == 3 && g_main_thread_filtered >= 1 && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+    int st_any = self_test || self_test_percpu;
+    int st_pass = self_test ? (self_ok == 3) : percpu_pass;
+    printf("{\"done\":true,\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)lost, (unsigned long long)throttles, (unsigned long long)malformed,
-           tracked_tid_count, dyn_arm_count,
+           tracked_tid_count, g_opened_cpus, g_possible_cpus,
+           (unsigned long long)g_other_pid_filtered, (unsigned long long)g_main_thread_filtered,
+           dyn_arm_count,
            !lost && !throttles && !malformed && !capped && !stopping ? "true" : "false",
-           stopping ? "stopped" : capped ? "event-limit" : thread_exited ? "thread-exited" : "time-budget", self_test ? (self_ok ? "true" : "false") : "null");
-    return self_test && self_ok != 3 ? 1 : 0;
+           stopping ? "stopped" : capped ? "event-limit" : thread_exited ? "thread-exited" : "time-budget",
+           st_any ? (st_pass ? "true" : "false") : "null");
+    return st_any && !st_pass ? 1 : 0;
 }

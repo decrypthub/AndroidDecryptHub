@@ -159,6 +159,7 @@ export interface NativeObservationOptions {
   maxEvents?: number;
   sampleEvery?: number;
   tid?: number;
+  excludeMainThread?: boolean;
   returnAddress?: string;
   returnAddressRange?: string;
   callerModule?: string;
@@ -181,6 +182,13 @@ export function nativeObservationPayload(opts: NativeObservationOptions): Record
   const maxEvents = boundedWhole(opts.maxEvents, 'maxEvents', 0, 0, NATIVE_EVENT_LIMIT_MAX);
   const sampleEvery = boundedWhole(opts.sampleEvery, 'sampleEvery', 1, 1, NATIVE_EVENT_LIMIT_MAX);
   const tid = boundedWhole(opts.tid, 'tid', 0, 0, 2_147_483_647);
+  if (opts.excludeMainThread !== undefined && typeof opts.excludeMainThread !== 'boolean') {
+    throw new Error('excludeMainThread must be a boolean');
+  }
+  const excludeMainThread = opts.excludeMainThread === true;
+  if (excludeMainThread && tid > 0) {
+    throw new Error('excludeMainThread cannot be combined with an explicit tid');
+  }
   let returnAddress = String(opts.returnAddress ?? '').trim();
   if (returnAddress) {
     if (!/^(?:0x)?[0-9a-f]+$/i.test(returnAddress)) throw new Error('returnAddress must be a nonzero hexadecimal entry x30 address');
@@ -227,6 +235,7 @@ export function nativeObservationPayload(opts: NativeObservationOptions): Record
     sampleEvery,
     tid,
     returnAddress,
+    ...(excludeMainThread ? { excludeMainThread: 'true' } : {}),
     ...(returnAddressRange ? { returnAddressRange } : {}),
     ...(callerModule ? { callerModule } : {}),
     ...(memFilter ? { memFilter } : {}),
@@ -242,7 +251,7 @@ export async function ensureNativeObservationSupport(
 ): Promise<Record<string, string | number>> {
   const payload = nativeObservationPayload(opts);
   if (payload.maxEvents === 0 && payload.sampleEvery === 1 && payload.tid === 0 && payload.returnAddress === '' &&
-      !payload.returnAddressRange && !payload.callerModule && !payload.memFilter) return payload;
+      !payload.excludeMainThread && !payload.returnAddressRange && !payload.callerModule && !payload.memFilter) return payload;
   let reply;
   try { reply = await send(session, 'native_hook', { action: 'status' }, 10_000); }
   catch (e) { throw new Error(`cannot verify native observation controls: ${(e as Error).message}; no hook installed`); }
@@ -353,6 +362,108 @@ export function nativeTracePayload(insns: unknown, from: unknown, watch?: unknow
   const out: Record<string, string | number> = { traceInsns: n };
   if (reg) out.traceFrom = reg;
   if (watchSpec) out.traceWatch = watchSpec;
+  return out;
+}
+
+/** Decode NATIVE_HOOK_MEM JSON into unified windows with both hex and bounded printable text. */
+export interface DecodedMemWindow {
+  reg?: string;
+  offset?: number;
+  addr?: string;
+  ptr?: string;
+  deref?: boolean;
+  from?: number;
+  requested?: number;
+  got?: number;
+  hex?: string;
+  text?: string;
+  error?: string;
+}
+
+export function decodeMemWindowsFromCapture(jsonText: string): DecodedMemWindow[] {
+  let obj: { mem?: unknown };
+  try { obj = JSON.parse(jsonText); } catch { return []; }
+  if (!Array.isArray(obj?.mem)) return [];
+  return obj.mem.map((w: any) => {
+    const hex = typeof w?.hex === 'string' ? w.hex : '';
+    let text: string | undefined;
+    if (hex && hex.length % 2 === 0) {
+      const bytes = Buffer.from(hex, 'hex');
+      let out = '';
+      for (const b of bytes) out += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+      text = out;
+    }
+    return {
+      ...(w?.reg !== undefined ? { reg: String(w.reg) } : {}),
+      ...(typeof w?.offset === 'number' ? { offset: w.offset } : {}),
+      ...(typeof w?.addr === 'string' ? { addr: w.addr } : {}),
+      ...(typeof w?.ptr === 'string' ? { ptr: w.ptr } : {}),
+      ...(w?.deref === true ? { deref: true } : {}),
+      ...(typeof w?.from === 'number' ? { from: w.from } : {}),
+      ...(typeof w?.requested === 'number' ? { requested: w.requested } : {}),
+      ...(typeof w?.got === 'number' ? { got: w.got } : {}),
+      ...(hex ? { hex } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(typeof w?.error === 'string' && w.error ? { error: w.error } : {}),
+    };
+  });
+}
+
+export interface SimpleMapRegion {
+  start: string;
+  end: string;
+  offset?: string;
+  path?: string;
+}
+
+/** Resolve a hex address against normalized /proc/<pid>/maps regions into "basename+0xoffset". */
+export function resolveAddressInMaps(addrHex: unknown, regions: readonly SimpleMapRegion[]): string | null {
+  if (typeof addrHex !== 'string' || !/^0x[0-9a-f]+$/i.test(addrHex.trim())) return null;
+  let value: bigint;
+  try { value = BigInt(addrHex.trim()); } catch { return null; }
+  if (value === 0n) return null;
+  // Compute lowest mapping base per file-backed module path so offset matches static Ghidra/IDA base.
+  let matched: SimpleMapRegion | null = null;
+  let matchedStart = 0n;
+  for (const r of regions) {
+    let s: bigint, e: bigint;
+    try {
+      s = BigInt(r.start.startsWith('0x') ? r.start : `0x${r.start}`);
+      e = BigInt(r.end.startsWith('0x') ? r.end : `0x${r.end}`);
+    } catch { continue; }
+    if (value >= s && value < e) { matched = r; matchedStart = s; break; }
+  }
+  if (!matched) return null;
+  const rawPath = String(matched.path ?? '').trim();
+  if (!rawPath) return `[anon]+0x${(value - matchedStart).toString(16)}`;
+  const slash = rawPath.lastIndexOf('/');
+  const baseName = slash >= 0 ? rawPath.slice(slash + 1) : rawPath;
+  let modBase = matchedStart;
+  for (const r of regions) {
+    if (String(r.path ?? '').trim() !== rawPath) continue;
+    try {
+      const s = BigInt(r.start.startsWith('0x') ? r.start : `0x${r.start}`);
+      if (s < modBase) modBase = s;
+    } catch { /* skip */ }
+  }
+  return `${baseName}+0x${(value - modBase).toString(16)}`;
+}
+
+/** Annotate a parsed NATIVE_HOOK JSON object with module+0xoffset for addr, x30 (lr), and bt[]. */
+export function annotateNativeHookCapture(
+  parsed: Record<string, any>,
+  regions: readonly SimpleMapRegion[],
+): { addrSymbol?: string; lrSymbol?: string; backtraceSymbols?: Array<string | null> } {
+  const out: { addrSymbol?: string; lrSymbol?: string; backtraceSymbols?: Array<string | null> } = {};
+  if (!regions.length) return out;
+  const addrSym = resolveAddressInMaps(parsed.addr ?? parsed.address, regions);
+  if (addrSym) out.addrSymbol = addrSym;
+  const lrSym = resolveAddressInMaps(parsed.x30 ?? parsed.lr, regions);
+  if (lrSym) out.lrSymbol = lrSym;
+  const bt = Array.isArray(parsed.bt) ? parsed.bt : Array.isArray(parsed.backtrace) ? parsed.backtrace : null;
+  if (bt && bt.length) {
+    out.backtraceSymbols = bt.map((frame: unknown) => resolveAddressInMaps(frame, regions));
+  }
   return out;
 }
 

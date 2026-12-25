@@ -669,10 +669,9 @@ int adh_module_bounds(const char *module, unsigned long long *start, unsigned lo
     return adh_image_bounds_of((const void *)(uintptr_t)base, start, end);
 }
 
-int adh_got_count_symbol_slots(const char *module, const char *symbol) {
-    if (!module || !symbol || !module[0] || !symbol[0]) return 0;
-    unsigned long long base = module_base_of(module);
-    if (!base) return 0;
+static int collect_symbol_slots_in_base(unsigned long long base, const char *symbol,
+                                        void **slots_out, int cap) {
+    if (!base || !symbol || !symbol[0]) return 0;
     unsigned char *p = (unsigned char *)base;
     if (memcmp(p, "\x7f" "ELF", 4) != 0) return 0;
     unsigned long long phoff = *(unsigned long long *)(p + 32);
@@ -686,6 +685,7 @@ int adh_got_count_symbol_slots(const char *module, const char *symbol) {
     if (!dyn_vaddr) return 0;
     unsigned long long jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0, relaent = 24;
     unsigned long long symtab = 0, strtab = 0;
+    unsigned long long android_rela = 0, android_relasz = 0;
     unsigned long long *d = (unsigned long long *)(base + dyn_vaddr);
     for (; d[0] != 0; d += 2) {
         if (d[0] == 23) jmprel = d[1];
@@ -695,11 +695,14 @@ int adh_got_count_symbol_slots(const char *module, const char *symbol) {
         else if (d[0] == 9) relaent = d[1];
         else if (d[0] == 6) symtab = d[1];
         else if (d[0] == 5) strtab = d[1];
+        else if (d[0] == 0x60000011ULL) android_rela = d[1];
+        else if (d[0] == 0x60000012ULL) android_relasz = d[1];
     }
     if (!symtab || !strtab) return 0;
     if (relaent == 0) relaent = 24;
     if (symtab < base) symtab += base;
     if (strtab < base) strtab += base;
+    void *seen[64];
     int total = 0;
     const unsigned long long regions[2][2] = { { jmprel, pltrelsz }, { rela, relasz } };
     for (int r = 0; r < 2; r++) {
@@ -707,16 +710,84 @@ int adh_got_count_symbol_slots(const char *module, const char *symbol) {
         if (!off || !sz) continue;
         if (off < base) off += base;
         for (unsigned long long e = off; e + relaent <= off + sz; e += relaent) {
+            unsigned long long r_offset = *(unsigned long long *)e;
             unsigned long long r_info = *(unsigned long long *)(e + 8);
+            long long r_addend = relaent >= 24 ? *(long long *)(e + 16) : 0;
+            unsigned int type = (unsigned int)(r_info & 0xffffffffu);
+            // Accept PLT JUMP_SLOT (1026), GLOB_DAT (1025), and zero-addend ABS64 (257)
+            // function-pointer imports (used by packed/obfuscated libraries like libsgmainso).
+            if (type != 1026u && type != 1025u && !(type == 257u && r_addend == 0)) continue;
             unsigned int sym_idx = (unsigned int)(r_info >> 32);
             if (sym_idx == 0) continue;
             unsigned char *symrec = (unsigned char *)(symtab + (unsigned long long)sym_idx * 24);
             unsigned int st_name = *(unsigned int *)symrec;
             const char *name = (const char *)(strtab + st_name);
-            if (name && strcmp(name, symbol) == 0) total++;
+            if (!name || strcmp(name, symbol) != 0) continue;
+            void *slot_addr = (void *)(uintptr_t)(r_offset < base ? base + r_offset : r_offset);
+            int dup = 0;
+            for (int k = 0; k < total && k < 64; k++) if (seen[k] == slot_addr) { dup = 1; break; }
+            if (dup) continue;
+            if (total < 64) seen[total] = slot_addr;
+            if (slots_out && total < cap) slots_out[total] = slot_addr;
+            total++;
+        }
+    }
+    if (android_rela && android_relasz >= 4) {
+        if (android_rela < base) android_rela += base;
+        unsigned char *ap = (unsigned char *)android_rela;
+        unsigned char *aend = ap + android_relasz;
+        if (memcmp(ap, "APS2", 4) == 0) {
+            ap += 4;
+            long long count = sleb128_decode(&ap, aend);
+            unsigned long long r_offset = (unsigned long long)sleb128_decode(&ap, aend);
+            long long group_size = 0, group_flags = 0, group_index = 0;
+            unsigned long long group_r_offset_delta = 0, group_r_info = 0, r_info = 0;
+            long long r_addend = 0, group_addend_delta = 0;
+            for (long long i = 0; i < count && ap <= aend; i++) {
+                if (group_index == group_size) {
+                    group_size = sleb128_decode(&ap, aend);
+                    group_flags = sleb128_decode(&ap, aend);
+                    group_r_offset_delta = (group_flags & 2) ? (unsigned long long)sleb128_decode(&ap, aend) : 0;
+                    if (group_flags & 1) group_r_info = (unsigned long long)sleb128_decode(&ap, aend);
+                    group_addend_delta = ((group_flags & 8) && (group_flags & 4)) ? sleb128_decode(&ap, aend) : 0;
+                    if (!(group_flags & 8)) r_addend = 0;
+                    group_index = 0;
+                }
+                if (group_flags & 2) r_offset += group_r_offset_delta;
+                else r_offset += (unsigned long long)sleb128_decode(&ap, aend);
+                if (group_flags & 1) r_info = group_r_info;
+                else r_info = (unsigned long long)sleb128_decode(&ap, aend);
+                if (group_flags & 8) {
+                    if (group_flags & 4) r_addend += group_addend_delta;
+                    else r_addend += sleb128_decode(&ap, aend);
+                }
+                group_index++;
+                unsigned int type = (unsigned int)(r_info & 0xffffffffu);
+                if (type != 1026u && type != 1025u && !(type == 257u && r_addend == 0)) continue;
+                unsigned int sym_idx = (unsigned int)(r_info >> 32);
+                if (sym_idx == 0) continue;
+                unsigned char *symrec = (unsigned char *)(symtab + (unsigned long long)sym_idx * 24);
+                unsigned int st_name = *(unsigned int *)symrec;
+                const char *name = (const char *)(strtab + st_name);
+                if (!name || strcmp(name, symbol) != 0) continue;
+                void *slot_addr = (void *)(uintptr_t)(r_offset < base ? base + r_offset : r_offset);
+                int dup = 0;
+                for (int k = 0; k < total && k < 64; k++) if (seen[k] == slot_addr) { dup = 1; break; }
+                if (dup) continue;
+                if (total < 64) seen[total] = slot_addr;
+                if (slots_out && total < cap) slots_out[total] = slot_addr;
+                total++;
+            }
         }
     }
     return total;
+}
+
+int adh_got_count_symbol_slots(const char *module, const char *symbol) {
+    if (!module || !symbol || !module[0] || !symbol[0]) return 0;
+    unsigned long long base = module_base_of(module);
+    if (!base) return 0;
+    return collect_symbol_slots_in_base(base, symbol, NULL, 0);
 }
 // Exact module-name matching: full path compares exactly; a bare basename compares the
 // mapping's basename exactly (never a substring, so "libc" does not match "libcrypto.so").
@@ -726,6 +797,51 @@ static int module_path_matches(const char *path, const char *wanted) {
     const char *bn = strrchr(path, '/');
     bn = bn ? bn + 1 : path;
     return strcmp(bn, wanted) == 0;
+}
+
+int adh_got_symbol_slots(const char *module, const char *symbol, void **slots_out, int cap,
+                         int *total_out) {
+    if (total_out) *total_out = 0;
+    if (!module || !symbol || !module[0] || !symbol[0]) return 0;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return -1;
+    char line[512], previous[400] = "";
+    int mod_count = 0;
+    unsigned long long matched_base = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long start = 0, end = 0, off = 0, inode = 0;
+        char perms[8], dev[16], path[400] = "";
+        if (sscanf(line, "%llx-%llx %7s %llx %15s %llu %399[^\n]",
+                   &start, &end, perms, &off, dev, &inode, path) < 7) continue;
+        char *pp = path; while (*pp == ' ') pp++;
+        if (!module_path_matches(pp, module) || strcmp(pp, previous) == 0) continue;
+        snprintf(previous, sizeof(previous), "%s", pp);
+        unsigned long long base = module_base_of(pp);
+        if (!base || base == matched_base) continue;
+        int n = collect_symbol_slots_in_base(base, symbol, NULL, 0);
+        if (n > 0) {
+            mod_count++;
+            matched_base = base;
+        }
+    }
+    fclose(maps);
+    // Fallback for split-APK libraries only discoverable via dl_iterate_phdr.
+    if (mod_count == 0) {
+        unsigned long long base = module_base_of(module);
+        if (base) {
+            int n = collect_symbol_slots_in_base(base, symbol, slots_out, cap);
+            if (n > 0) {
+                if (total_out) *total_out = n;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (mod_count == 1 && matched_base) {
+        int n = collect_symbol_slots_in_base(matched_base, symbol, slots_out, cap);
+        if (total_out) *total_out = n;
+    }
+    return mod_count;
 }
 
 // Resolve an exact-module GOT slot WITHOUT publishing a replacement. Multiple matches are an

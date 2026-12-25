@@ -116,7 +116,7 @@ export async function manageOperations(a:any,principal:Principal,lookup?:ToolLoo
   if(['takeover','release','resolve','hold'].includes(a.action)) {
     const resource=a.resource || (a.session?knownTargetResource(a.session):'host');
     const out=engine.control(a.action==='hold'?'pause':a.action,resource,principal,a._operation || {},a.acknowledge===true);
-    if(a.action==='resolve') {
+    if(a.action==='resolve' || a.action==='release') {
       const { clearResolvedRuntimeController } = await import('./runtime_gateway.ts');
       const clearedControllers=clearResolvedRuntimeController(resource);
       return {ok:true,...out,...(clearedControllers>0?{clearedControllers}:{})};

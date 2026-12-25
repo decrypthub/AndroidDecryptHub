@@ -58,6 +58,7 @@ extern "C" pid_t adh_raw_getpid(void);
 
 #define ADH_NATIVE_BT_MAX 8
 #define ADH_TRACE_JSON_MAX 3584
+#define ADH_GOT_MAX_SLOTS 8
 // ADH_NATIVE_THROTTLE_MAX_MS (the window ceiling) lives in native_hooks.h so the install clamp, the
 // command parser in agent_main.c and this file cannot drift apart.
 
@@ -87,11 +88,14 @@ struct NativeHookContext {
     int max_events;          // 0 = unlimited capture admission; never changes replacement behavior
     int sample_every;        // 1 = every selected hit; N = first and every Nth matching hit
     int tid_filter;          // 0 = any thread; like register filter, unmatched calls run untouched
+    int exclude_main_thread; // 1 = skip hits on main process thread (gettid() == getpid())
     uint64_t return_address; // 0 = any caller; otherwise exact entry x30
     uint64_t caller_lo;      // 0 = disabled; otherwise entry x30 must be in [caller_lo, caller_hi)
     uint64_t caller_hi;
     char caller_module[96];  // non-empty when caller_lo..caller_hi came from callerModule
-    int got_total_slots;     // mode 0: total relocation slots referencing symbol in module (>1 warns)
+    int got_total_slots;     // mode 0: total relocation slots referencing symbol in module
+    int got_slots_patched;   // mode 0: how many relocation slots were actually rewritten
+    uintptr_t got_slots[ADH_GOT_MAX_SLOTS]; // mode 0: all rewritten relocation slots (restored on unhook)
     // Hit-time memory windows (x0-x8 + offset). Copied on the hitting thread before the
     // original runs. Empty when the install did not ask. Written before active=1 is published.
     struct {

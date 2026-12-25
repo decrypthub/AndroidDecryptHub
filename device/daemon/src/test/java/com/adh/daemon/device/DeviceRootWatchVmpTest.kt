@@ -77,4 +77,63 @@ class DeviceRootWatchVmpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun validatesPerCpuExcludeMainStopOnHitAndDerefDynamicWatch() {
+        val perCpu = JSONObject().put("tid", 0).put("perCpu", true).put("excludeMainThread", true).put("stopOnHit", true)
+            .put("addr", "0x7891d3da90").put("width", 4).put("mode", "x")
+            .put("dynamicWatch", "dyn=@x0+24@8:8:w").put("durationMs", 5000).put("maxEvents", 128).put("stackBytes", 256)
+        DeviceRootWatch.specification(perCpu)
+
+        val badSpecs = listOf(
+            JSONObject().put("tid", 0).put("perCpu", true).put("allThreads", true).put("addr", "0x1000").put("width", 4).put("mode", "x").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0),
+            JSONObject().put("tid", 42).put("perCpu", true).put("addr", "0x1000").put("width", 4).put("mode", "x").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0),
+            JSONObject().put("tid", 0).put("perCpu", true).put("addr", "0x0").put("width", 0).put("mode", "profile").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0),
+            JSONObject().put("tid", 0).put("allThreads", true).put("stopOnHit", true).put("addr", "0x0").put("width", 0).put("mode", "profile").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0),
+            JSONObject().put("tid", 0).put("perCpu", true).put("addr", "0x1000").put("width", 4).put("mode", "x").put("dynamicWatch", "dyn=x0@8:8:w").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0),
+        )
+        for (bad in badSpecs) {
+            try {
+                DeviceRootWatch.specification(bad)
+                fail("expected INVALID_ARGUMENT for $bad")
+            } catch (e: DeviceFault) {
+                assertEquals("INVALID_ARGUMENT", e.code)
+            }
+        }
+    }
+
+    @Test fun passesPerCpuExcludeMainAndStopOnHitArgsToHelper() {
+        val dir = Files.createTempDirectory("adh-root-watch-percpu-").toFile()
+        try {
+            val proc = File(dir, "proc").apply { mkdirs() }; val p = File(proc, "42").apply { mkdirs() }
+            File(p, "cmdline").writeText("com.adh.fixture\u0000")
+            File(p, "status").writeText("Uid:\t10001 10001 10001 10001\n")
+            File(p, "stat").writeText("42 (fixture) S " + (1..18).joinToString(" ") { "0" } + " 123 0")
+            val files = DeviceFiles(dir); val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+            scopes.replace("""{"version":2,"mode":"allowlist","packages":["com.adh.fixture"]}""")
+            val helper = File(dir, "helper").apply { writeText("fixture executable bytes"); setExecutable(true) }
+            val sha = MessageDigest.getInstance("SHA-256").digest(helper.readBytes()).joinToString("") { "%02x".format(it) }
+            val capturedArgs = mutableListOf<List<String>>()
+            val service = DeviceRootWatch(files, scopes, ProcessCatalog(proc), AgentPackageVerifier { _, _ -> }, sha,
+                { _, _ -> "controller:1" }, helper) { args ->
+                capturedArgs.add(args)
+                DoneProcess("""{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":0,"scope":"per-cpu","perCpu":true,"openedCpus":8,"collectorPid":99}
+{"seq":1,"bp":0,"ip":"0x70001000","pid":42,"tid":99,"cpu":2,"pausedTarget":true}
+{"done":true,"complete":true}
+""")
+            }
+            val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
+            val spec = JSONObject().put("tid", 0).put("perCpu", true).put("excludeMainThread", true).put("stopOnHit", true)
+                .put("addr", "0x70001000").put("width", 4).put("mode", "x").put("dynamicWatch", "dyn=@x0:8:w")
+                .put("durationMs", 10).put("maxEvents", 64).put("stackBytes", 0)
+            val result = service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", spec), TEST_OPERATOR)
+            assertEquals("per-cpu", result.getString("scope"))
+            val argv = capturedArgs.single()
+            assertTrue(argv.contains("scope=per-cpu"))
+            assertTrue(argv.contains("exclude_main=1"))
+            assertTrue(argv.contains("stop_on_hit=1"))
+            assertTrue(argv.contains("dyn=@x0:8:w"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

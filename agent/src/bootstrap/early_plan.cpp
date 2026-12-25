@@ -15,7 +15,7 @@ static char capture_receipt[2048]="null";
 static char last_error[256]="";
 static bool attempted=false;
 static int apply(const AdhEarlyStep& step,int* hookId,void*){
-    if(step.type==2){char error[512]{};int ok=adh_native_hook_install("got",step.a,step.b,"",0,0,0,-1,0,0,"",0,0,0,step.c,-1,0,"",0,"","",0,"","",0,1,0,"","","","",hookId,error,sizeof(error));if(!ok)snprintf(last_error,sizeof(last_error),"%.240s",error);return ok&&*hookId>0?1:0;}
+    if(step.type==2){char error[512]{};int ok=adh_native_hook_install("got",step.a,step.b,"",0,0,0,-1,0,0,"",0,0,0,step.c,-1,0,"",0,"","",0,"","",0,1,0,0,"","","","",hookId,error,sizeof(error));if(!ok)snprintf(last_error,sizeof(last_error),"%.240s",error);return ok&&*hookId>0?1:0;}
     int fd=int(syscall(SYS_memfd_create,"adh-early-result",1));if(fd<0)return -1;
     adh_cmd_capture_start(fd,"early-cache",step.a,step.b,step.c);
     auto size=lseek(fd,0,SEEK_END);if(size<5||size>8192||lseek(fd,0,SEEK_SET)<0){close(fd);return -1;}char data[8193]{};auto n=read(fd,data,size_t(size));close(fd);if(n!=size)return -1;

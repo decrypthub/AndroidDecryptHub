@@ -106,7 +106,8 @@ int adh_native_hook_install(const char *mode, const char *module, const char *sy
                             int write_reg, int write_off, const char *write_hex,
                             int set_errno, const char *after_spec, const char *filter_spec,
                             int trace_insns, const char *trace_from, const char *trace_watch,
-                            int max_events, int sample_every, int tid_filter, const char *return_address,
+                            int max_events, int sample_every, int tid_filter, int exclude_main_thread,
+                            const char *return_address,
                             const char *return_address_range, const char *caller_module,
                             const char *mem_filter,
                             int *hook_id_out, char *error, size_t error_size);

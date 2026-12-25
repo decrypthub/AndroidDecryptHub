@@ -17,6 +17,8 @@ import {onlineSessionsForPackage, runUnpackBundle} from "./unpack_service.ts";
 export interface AnalyzeOptions {
   /** Add the package to the phone's injection allowlist when it is missing. Default: true. */
   autoScope?: boolean;
+  /** Cold-start the app if it has no online agent yet. Default: true. Pass false to require an already-running session. */
+  launch?: boolean;
   /** Force-stop and relaunch even when the app already has an online agent. */
   forceRestart?: boolean;
   /** Triage observation window (ms) while capture is armed. Default 3000. */
@@ -71,13 +73,32 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
   let launch: unknown = null;
   const existing = onlineSessionsForPackage(name);
   let rows = existing;
+  if (!existing.length && opts.launch === false && opts.forceRestart !== true) {
+    phases.launch = { ok: false, error: `no running process for ${name} (launch:false)` };
+    return {
+      ok: false,
+      code: 'TARGET_OFFLINE',
+      package: name,
+      error: `no running process for ${name}; pass launch:true (default) or forceRestart:true to launch it`,
+      scopeAdded,
+      phases,
+    };
+  }
   if (!existing.length || opts.forceRestart === true) {
     const since = Date.now();
     const startedApp = await coldStartPackage(name);
     launch = startedApp;
     if (!startedApp.ok) {
       phases.launch = { ok: false, error: startedApp.error || '启动失败', detail: startedApp };
-      return { ok: false, package: name, error: startedApp.error || '启动失败', scopeAdded, phases };
+      return {
+        ok: false,
+        code: 'LAUNCH_FAILED',
+        package: name,
+        error: startedApp.error || `failed to launch ${name}`,
+        hint: 'verify the device is connected via devices(action="list") and the package has a launchable activity, or start it manually then call process_list',
+        scopeAdded,
+        phases,
+      };
     }
     const waited = await waitForFreshSessions(() => onlineSessionsForPackage(name), {
       package: name,
@@ -87,7 +108,16 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
     });
     phases.launch = { ok: waited.ok, detail: { mode: startedApp.mode, waitedMs: waited.waitedMs, error: waited.error } };
     if (!waited.ok) {
-      return { ok: false, package: name, error: waited.error || '等待注入超时', scopeAdded, launch, phases };
+      return {
+        ok: false,
+        code: 'AGENT_CONNECT_TIMEOUT',
+        package: name,
+        error: waited.error || `no running injected agent for ${name} within timeout`,
+        hint: 'confirm Zygisk module is active and package is in scope_list, or check process_list(package=...) for delayed startup',
+        scopeAdded,
+        launch,
+        phases,
+      };
     }
     rows = onlineSessionsForPackage(name);
   } else {

@@ -224,6 +224,9 @@ internal class DeviceRootWatch(
         if (spec.has("periodUs") && !spec.isNull("periodUs")) args.add("period=" + spec.getInt("periodUs"))
         val dyn = spec.optString("dynamicWatch", "")
         if (dyn.isNotEmpty()) args.add(dyn)
+        if (spec.optBoolean("perCpu", false)) args.add("scope=per-cpu")
+        if (spec.optBoolean("excludeMainThread", false)) args.add("exclude_main=1")
+        if (spec.optBoolean("stopOnHit", false)) args.add("stop_on_hit=1")
         // Recheck immediately before fixed executable dispatch.
         val process = try { verify(target); requireOwner(principal, params); checkHelper(); launch(args) } catch (error: Exception) {
             synchronized(scratchLock) {
@@ -247,7 +250,8 @@ internal class DeviceRootWatch(
         }, "adh-root-watch-deadline").apply { isDaemon = true; start() }
         if (!run.ready.await(5000, TimeUnit.MILLISECONDS) || run.readyRecord == null) throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)
         try { verify(target) } catch (e: Exception) { stop.createNewFile(); throw DeviceFault("TARGET_CHANGED", "target changed during collector startup; exact run stop requested", true) }
-        status(run).put("ok", true).put("scope", if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread").put("controllerOwner", owner)
+        val scopeLabel = if (spec.optBoolean("perCpu", false)) "per-cpu" else if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread"
+        status(run).put("ok", true).put("scope", scopeLabel).put("controllerOwner", owner)
     }
 
     private fun consume(run: Run) {
@@ -342,17 +346,35 @@ internal class DeviceRootWatch(
         private fun sameTarget(a: JSONObject, b: JSONObject) = listOf("package", "process", "pid", "uid", "starttimeTicks").all { a.opt(it)?.toString() == b.opt(it)?.toString() }
         private fun boundedLine(reader: Reader): String? { val out = StringBuilder(); while (true) { val c = reader.read(); if (c < 0) return if (out.isEmpty()) null else throw DeviceFault("HELPER_INVALID_REPLY", "partial collector record"); if (c == 10) return out.toString(); if (out.length >= 131072) throw DeviceFault("BYTE_LIMIT", "collector record exceeds budget"); out.append(c.toChar()) } }
         fun specification(spec: JSONObject) {
-            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "periodUs", "dynamicWatch") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
+            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "perCpu", "excludeMainThread", "stopOnHit", "periodUs", "dynamicWatch") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
             val allThreads = if (spec.has("allThreads")) {
                 val v = spec.get("allThreads")
                 if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "allThreads must be boolean")
                 v
             } else false
-            val tid = integer(spec, "tid", -1, if (allThreads) 0 else 1, Int.MAX_VALUE)
-            if (allThreads && tid != 0) throw DeviceFault("INVALID_ARGUMENT", "allThreads requires tid=0")
+            val perCpu = if (spec.has("perCpu")) {
+                val v = spec.get("perCpu")
+                if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "perCpu must be boolean")
+                v
+            } else false
+            val excludeMainThread = if (spec.has("excludeMainThread")) {
+                val v = spec.get("excludeMainThread")
+                if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "excludeMainThread must be boolean")
+                v
+            } else false
+            val stopOnHit = if (spec.has("stopOnHit")) {
+                val v = spec.get("stopOnHit")
+                if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "stopOnHit must be boolean")
+                v
+            } else false
+            if (allThreads && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be combined with allThreads")
+            val tid = integer(spec, "tid", -1, if (allThreads || perCpu) 0 else 1, Int.MAX_VALUE)
+            if ((allThreads || perCpu) && tid != 0) throw DeviceFault("INVALID_ARGUMENT", "allThreads/perCpu requires tid=0")
             val mode = spec.optString("mode")
             val isProfile = mode == "profile"
             if (mode !in setOf("r", "w", "rw", "x", "profile")) throw DeviceFault("INVALID_ARGUMENT", "collector mode outside contract")
+            if (isProfile && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be used in profile mode")
+            if (isProfile && stopOnHit) throw DeviceFault("INVALID_ARGUMENT", "stopOnHit cannot be used in profile mode")
             integer(spec, "durationMs", -1, 1, 30000)
             integer(spec, "maxEvents", -1, 1, if (isProfile) 8192 else 2048)
             val stack = integer(spec, "stackBytes", -1, 0, 16384)
@@ -374,10 +396,12 @@ internal class DeviceRootWatch(
             for (i in 0 until bps.length()) if (!Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)").matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
             val dyn = spec.optString("dynamicWatch", "")
             if (dyn.isNotEmpty()) {
-                if (mode != "x" || !Regex("dyn=(x([0-9]|[12][0-9]|30)|sp|lr)([+-](0x[0-9a-fA-F]+|[0-9]+))?:[1248]:(r|w|rw)").matches(dyn)) {
+                val dynMatch = Regex("dyn=(@?)(x([0-9]|[12][0-9]|30)|sp|lr)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@[+-]?(0x[0-9a-fA-F]+|[0-9]+))?:[1248]:(r|w|rw)").matchEntire(dyn)
+                if (mode != "x" || dynMatch == null || (dynMatch.groupValues[1].isEmpty() && dynMatch.groupValues[6].isNotEmpty())) {
                     throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires mode=x)")
                 }
             }
+            @Suppress("UNUSED_VARIABLE") val ignoredExcludeMain = excludeMainThread
             for (i in 0 until mem.length()) if (mem.opt(i) !is String || mem.getString(i).length !in 1..60 || !Regex("@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@(0x[0-9a-fA-F]+|[0-9]+))*(:([1-9][0-9]*|0x[1-9a-fA-F][0-9a-fA-F]{0,2}))?").matches(mem.getString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
             for (i in 0 until mem.length()) if (mem.getString(i).contains(':')) {
                 val length = mem.getString(i).substringAfterLast(':')

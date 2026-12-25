@@ -56,7 +56,12 @@ int adh_resolve_sym_all(const char *module, const char *symbol, void **out, int 
 // defined by the module itself.
 int adh_got_slot_value(const char *module, const char *symbol, void **slot_out, void **value_out);
 int adh_got_unique_slot(const char *module, const char *symbol, void **slot_out, void **value_out);
-// Count all relocation slots (DT_JMPREL + DT_RELA) referencing symbol in module.
+// Collect all relocation slots (DT_JMPREL + DT_RELA + DT_ANDROID_RELA APS2; JUMP_SLOT, GLOB_DAT,
+// and zero-addend ABS64) referencing symbol in an exact-matched module. Returns the number of
+// matching modules (1 on exact match, 0 not found, >1 ambiguous, -1 maps error).
+int adh_got_symbol_slots(const char *module, const char *symbol, void **slots_out, int cap,
+                         int *total_out);
+// Count all relocation slots (DT_JMPREL + DT_RELA + DT_ANDROID_RELA) referencing symbol in module.
 int adh_got_count_symbol_slots(const char *module, const char *symbol);
 // Resolve [start, end) image bounds for a loaded module name/path. 1 on success.
 int adh_module_bounds(const char *module, unsigned long long *start, unsigned long long *end);

@@ -84,3 +84,54 @@ def test_control_acknowledge_error_names_resolve_command(monkeypatch, capsys):
     assert rc == 1
     err = capsys.readouterr().err
     assert "adh control resolve --acknowledge" in err
+
+
+def test_host_restart_target_runs_analyze_app_and_optional_claim(monkeypatch, capsys):
+    calls: list[dict] = []
+
+    class _RestartClient:
+        def __init__(self, endpoint, timeout: float = 10.0, operator: bool = False) -> None:
+            self.endpoint = endpoint
+            self.timeout = timeout
+            self.operator = operator
+
+        def send(self, payload: dict) -> dict:
+            calls.append(payload)
+            name = payload["params"]["name"]
+            args = payload["params"]["arguments"]
+            if name == "operations" and args.get("action") == "snapshot":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "revision": 3, "epoch": 1, "hostEpoch": 2})}]},
+                }
+            if name == "analyze_app":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "package": args["package"], "session": "s-new", "pid": 4321, "process": args["package"], "elapsedMs": 1200})}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "claimed": True})}]},
+            }
+
+    ep = HostEndpoint.from_url("http://127.0.0.1:8088")
+    monkeypatch.setattr(cli, "_resolve_saved", lambda override: ep)
+    monkeypatch.setattr(cli, "MCPHTTPClient", _RestartClient)
+
+    rc = cli.main(["host", "restart-target", "--package", "com.example.demo", "--claim", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["session"] == "s-new"
+    assert out["claim"] == {"ok": True, "claimed": True}
+    assert [c["params"]["name"] for c in calls] == ["operations", "analyze_app", "operations", "capture_controls"]
+    assert calls[1]["params"]["arguments"]["forceRestart"] is True
+
+
+def test_host_restart_target_requires_package(capsys):
+    rc = cli.main(["host", "restart-target"])
+    assert rc == 2
+    assert "--package" in capsys.readouterr().err

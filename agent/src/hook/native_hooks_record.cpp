@@ -132,11 +132,14 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     const int filter_reg = __atomic_load_n(&ctx.filter_reg, __ATOMIC_RELAXED);
     const int hit_tid = (int)gettid();
     const int tid_filter = __atomic_load_n(&ctx.tid_filter, __ATOMIC_RELAXED);
+    const int exclude_main = __atomic_load_n(&ctx.exclude_main_thread, __ATOMIC_RELAXED);
+    const int main_pid = exclude_main ? (int)adh_raw_getpid() : 0;
     const uint64_t caller_filter = __atomic_load_n(&ctx.return_address, __ATOMIC_RELAXED);
     const uint64_t caller_lo = __atomic_load_n(&ctx.caller_lo, __ATOMIC_RELAXED);
     const uint64_t caller_hi = __atomic_load_n(&ctx.caller_hi, __ATOMIC_RELAXED);
     if ((filter_reg >= 0 && (filter_reg > 8 || regs[filter_reg] != ctx.filter_val)) ||
         (tid_filter > 0 && tid_filter != hit_tid) ||
+        (exclude_main && hit_tid == main_pid) ||
         (caller_filter && caller_filter != regs[11]) ||
         (caller_lo && caller_hi && (regs[11] < caller_lo || regs[11] >= caller_hi))) {
         g_native_hook_budget[hook_id].filtered.fetch_add(1, std::memory_order_relaxed);

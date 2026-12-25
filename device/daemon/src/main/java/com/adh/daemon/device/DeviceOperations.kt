@@ -178,7 +178,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             require(Regex("[A-Za-z0-9_-]{1,128}").matches(operationId))
             if (storageUnavailable) throw DeviceFault("DEVICE_LEDGER_UNAVAILABLE", "ledger persistence failed; writes disabled until inspected restart")
             if ((System.nanoTime() - receivedAt) / 1_000_000 >= budgetMs) throw DeviceFault("DEADLINE_EXCEEDED", "expired before lease dispatch")
-            if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device changed before renewal; observe again")
+            if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device changed before renewal (current stateRevision=${revision()}); observe again")
             return JSONObject().put("operationId", operationId).put("state", "succeeded").put("result", (agents ?: throw DeviceFault("UNSUPPORTED_METHOD", "Agent unavailable")).renew(params, principal, operationId)).put("stateRevision", revision()).put("leaseMetadataOnly", true)
         }
         return synchronized(writer) { writeReserved(method, params, operationId, expectedRevision, principal, budgetMs, receivedAt, authorize, actor) }
@@ -197,7 +197,7 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             return JSONObject(existing.toString()).put("stateRevision", revision())
         }
         if ((System.nanoTime() - receivedAt) / 1_000_000 >= budgetMs) throw DeviceFault("DEADLINE_EXCEEDED", "expired before device dispatch")
-        if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device was modified; observe again, do not retry old intent")
+        if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device was modified (current stateRevision=${revision()}); observe again, do not retry old intent")
         val unresolved = records().keys().asSequence().map { records().getJSONObject(it) }.filter { it.optString("state") == "unknown" && !it.has("resolvedAt") }.toList()
         val securityOnly = method=="early.revoke"||method == "lan.configure" && params.opt("enabled") == false || method == "agent.controller.recover" || method == "rootWatch.stop"
         if (unresolved.isNotEmpty() && method != "operations.resolve" && !securityOnly) throw DeviceFault("UNKNOWN_EXECUTION", "device has unresolved side effects")

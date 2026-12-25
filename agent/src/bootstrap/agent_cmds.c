@@ -488,7 +488,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                             const char *write_hex, int set_errno, const char *after_spec,
                             const char *filter_spec, int trace_insns, const char *trace_from,
                             const char *trace_watch, int max_events, int sample_every,
-                            int tid_filter, const char *return_address,
+                            int tid_filter, int exclude_main_thread, const char *return_address,
                             const char *return_address_range, const char *caller_module,
                             const char *mem_filter) {
     char idj[64];
@@ -506,7 +506,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                                     allow_writable_slots, want_backtrace, throttle_ms, mem_spec,
                                     write_reg, write_off, write_hex, set_errno, after_spec, filter_spec,
                                     trace_insns, trace_from, trace_watch,
-                                    max_events, sample_every, tid_filter, return_address,
+                                    max_events, sample_every, tid_filter, exclude_main_thread, return_address,
                                     return_address_range, caller_module, mem_filter,
                                     &new_id, error, sizeof(error));
         }
@@ -828,6 +828,10 @@ static int dispatch_unlocked(int fd, const char *line) {
             long long nmaxevents = json_get_num(line, "maxEvents");
             long long nsample = json_get_num(line, "sampleEvery");
             long long ntid = json_get_num(line, "tid");
+            char nexmain[8] = "";
+            json_get_str(line, "excludeMainThread", nexmain, sizeof(nexmain));
+            int exclude_main_flag = (strcmp(nexmain, "true") == 0 || strcmp(nexmain, "1") == 0) ? 1 : 0;
+            if (strstr(line, "\"excludeMainThread\":true") != NULL) exclude_main_flag = 1;
             char ncaller[32] = "", ncallerrange[64] = "", ncallermod[96] = "", nmemfilter[160] = "";
             json_get_str(line, "returnAddress", ncaller, sizeof(ncaller));
             json_get_str(line, "returnAddressRange", ncallerrange, sizeof(ncallerrange));
@@ -846,7 +850,7 @@ static int dispatch_unlocked(int fd, const char *line) {
                             nmem, (int)nwreg, (int)(nwoff > 0 ? nwoff : 0), nwritehex,
                             (int)(nerrno > 0 ? nerrno : 0), nafter, nfilter,
                             (int)(ntrinsns > 0 ? ntrinsns : 0), ntrfrom, ntrwatch,
-                            max_events, sample_every, tid_filter, ncaller, ncallerrange, ncallermod, nmemfilter);
+                            max_events, sample_every, tid_filter, exclude_main_flag, ncaller, ncallerrange, ncallermod, nmemfilter);
         } else if (strcmp(op, "native_call") == 0) {
             char cmodule[128] = "", csymbol[160] = "", caddr[32] = "", cargs[256] = "";
             json_get_str(line, "module", cmodule, sizeof(cmodule));

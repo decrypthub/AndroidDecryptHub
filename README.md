@@ -2,16 +2,16 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v3.4.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v3.4.1-1f6feb)
 ![Platform](https://img.shields.io/badge/platform-Android%20arm64--v8a-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.7.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.7.1-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **AndroidDecryptHub（ADH）** 是面向 AI Agent 的 Android 运行时取证与逆向分析平台。
 
 它将一个极轻量的原生 Agent（`libadh_agent.so`）通过 Zygisk 注入勾选的目标应用，在进程内仅执行 Hook、采集、Trace、内存/DEX 转储与有界脚本求值；数据库、DEX/ELF 索引、Capstone 反汇编、证据核验、任务编排与 MCP 服务全部放在电脑端的 **Host ADH Daemon（`adhd`）** 中。所有能力通过 **标准 MCP、仓内 `adh` CLI 和 HTTP/WS API** 直接交给 AI Agent 与自动化客户端。
 
-- **当前版本**：**v3.4.0**（`versionCode 51`，Binder24，`adh.device/1` `lan-open`，**100 项 MCP 工具**），配套 CLI **`android-decrypt-hub 0.7.0`**。
+- **当前版本**：**v3.4.1**（`versionCode 52`，Binder24，`adh.device/1` `lan-open`，**100 项 MCP 工具**），配套 CLI **`android-decrypt-hub 0.7.1`**。
 - **Agent-First 定位**：浏览器工作台已于 v3.0.0 移除；手机端 ADH Manager 专注注入范围、系统 CA、局域网开关与模块状态，所有分析与 Hook 策略由 AI Agent 或 CLI 通过共享操作层驱动。
 
 同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（[iOS 官网](https://ios.decrypthub.com/) / [巨魔版](https://github.com/decrypthub/IOSDecryptHubTrollStore)）· [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
@@ -98,25 +98,25 @@ AI Agent / MCP 客户端 / adh CLI
 ### 环境要求
 
 - **手机端**：已 root 且开启 Zygisk 的 `arm64-v8a` Android 手机（支持 KernelSU、SukiSU、KernelSU Next 或 Magisk）；ART 结构解析在 Android SDK 35（主）与 36（次）验证。
-- **电脑端**：Windows x64 / macOS arm64 / Linux x64。使用官方预编译 Host 包时内置 Node 24 与 `adh 0.7.0`；单独安装 CLI 需要 Python 3.10+。
+- **电脑端**：Windows x64 / macOS arm64 / Linux x64。使用官方预编译 Host 包时内置 Node 24 与 `adh 0.7.1`；单独安装 CLI 需要 Python 3.10+。
 - **网络/连接**：推荐手机与电脑位于同一可信局域网（无需 USB/ADB）；也支持可选 USB 线连。
 
 ### 第 1 步：安装手机模块并勾选目标应用
 
-1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.4.0.zip`。
+1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.4.1.zip`。
 2. 在 KernelSU / SukiSU / Magisk 中刷入该 ZIP 并**重启手机**；安装脚本会自动覆盖安装随包 `manager.apk`。
 3. 打开手机上的 **ADH Manager**：
    - 在应用列表中勾选需要分析的目标应用并保存；
    - 重启该目标应用使其加载 `libadh_agent.so`；
    - 切换到 **连接** 页，开启 **局域网调试**，记下页面显示的手机实际 IPv4 与端口（默认 `8762`，例如 `192.168.1.217:8762`）。
 
-> 升级老版本前，请先备份电脑 Host 数据目录（默认 `adhd-data/`）与手机 `/data/adb/adh/`（含 `scope.json` 等配置）。Host、手机模块、Device Daemon 与 Manager 必须保持同版本配套（v3.4.0 / Binder24）。
+> 升级老版本前，请先备份电脑 Host 数据目录（默认 `adhd-data/`）与手机 `/data/adb/adh/`（含 `scope.json` 等配置）。Host、手机模块、Device Daemon 与 Manager 必须保持同版本配套（v3.4.1 / Binder24）。
 
 ### 第 2 步：在电脑启动 Host 并建立连接
 
 **方式 A：使用官方预编译 Host 包（推荐）**
 
-从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载对应平台的 `adh-host-v3.4.0-{windows-x64,darwin-arm64,linux-x64}.zip` 并解压（内置 Node 24 与 `adh 0.7.0`），运行目录内的 `start.cmd`（Windows）或 `./start.sh`（macOS/Linux）启动 Host，或直接安装 PyPI CLI 后使用 `adh host start` 托管启动。
+从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载对应平台的 `adh-host-v3.4.1-{windows-x64,darwin-arm64,linux-x64}.zip` 并解压（内置 Node 24 与 `adh 0.7.1`），运行目录内的 `start.cmd`（Windows）或 `./start.sh`（macOS/Linux）启动 Host，或直接安装 PyPI CLI 后使用 `adh host start` 托管启动。
 
 **方式 B：通过 PyPI 安装 CLI（配合源码或已启动的 Host）**
 
@@ -224,7 +224,7 @@ bash tools/fetch_qbdi.sh      # 可选：启用 QBDI 指令级 Trace 后端
 
 # 2. 编译 Agent（arm64-v8a）并打包手机刷机包
 bash tools/build_agent.sh
-bash tools/build_bundle.sh    # 输出 injector/zygisk/dist/adh-bundle-v3.4.0.zip
+bash tools/build_bundle.sh    # 输出 injector/zygisk/dist/adh-bundle-v3.4.1.zip
 # 正式发布签名构建：bash tools/build_bundle.sh --release（需要 keystore 与 libQBDI.so）
 
 # 3. 另一终端启动 Host ADH Daemon
@@ -260,7 +260,7 @@ agent/          libadh_agent.so 原生 Agent（C/C++ NDK，arm64-v8a，仅采集
 daemon/         Host ADH Daemon（Node.js 24 / TypeScript，npm 包 adhd，索引/分析/MCP）
 device/         Kotlin 多模块：:core 范围契约、:daemon AIDL 设备服务、:manager Compose UI
 injector/       Zygisk 注入模块（memfd 加载）与完整刷机包构建
-cli/            adh CLI 与并发 stdio MCP 网关（PyPI android-decrypt-hub 0.7.0）
+cli/            adh CLI 与并发 stdio MCP 网关（PyPI android-decrypt-hub 0.7.1）
 shared/         跨语言共享协议契约与类型定义
 proto/          线协议与 adh.device/1 设备协议规范
 sandbox-app/    隔离模拟注入与确定性验收宿主（com.adh.sandbox）
@@ -275,7 +275,7 @@ docs/           架构、连接、状态操作、采集、MCP 工具、安全与
 
 - **手机模块 OTA**：模块内置 `updateJson` 指向 `injector/zygisk/update.json`。KernelSU / SukiSU / KernelSU Next / Magisk 检测到更高 `versionCode` 后可直接在线更新，安装脚本会自动升级随包 `manager.apk` 并保留 `/data/adb/adh/scope.json`；若自动安装 APK 失败，点击模块 Action 按钮即可按版本重装。更新后重启手机。
 - **电脑 Host 与 CLI 同步升级**：手机 OTA **不会**更新电脑端。请同步从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 更新同版本 Host 包（继续通过 `ADH_DATA_DIR` 或 `daemon/.env.local` 指向原数据目录，不要切到空库），并执行 `pip install -U android-decrypt-hub`。
-- **同版本配套要求**：当前版本（v3.4.0 / Binder24 / `adh.device/1` `lan-open`）要求 Host、手机模块、Device Daemon、Manager 与 CLI 成对升级，不保留已退役配对协议或旧 Agent TCP 通道的降级兼容。
+- **同版本配套要求**：当前版本（v3.4.1 / Binder24 / `adh.device/1` `lan-open`）要求 Host、手机模块、Device Daemon、Manager 与 CLI 成对升级，不保留已退役配对协议或旧 Agent TCP 通道的降级兼容。
 
 ---
 
@@ -315,7 +315,7 @@ docs/           架构、连接、状态操作、采集、MCP 工具、安全与
 | [docs/mcp-tools.md](docs/mcp-tools.md) | 全部 100 项 MCP 工具名称、用途与参数说明 |
 | [docs/P1_OPERATIONS.md](docs/P1_OPERATIONS.md) | P1 持久任务、版本围栏与操作员接管协议 |
 | [docs/P0_HOST_STATE.md](docs/P0_HOST_STATE.md) | Host 数据目录、初始化、保留策略与备份说明 |
-| [docs/RELEASE_3.4.0.md](docs/RELEASE_3.4.0.md) | v3.4.0 完整更新内容与升级说明 |
+| [docs/RELEASE_3.4.1.md](docs/RELEASE_3.4.1.md) | v3.4.1 完整更新内容与升级说明 |
 | [docs/BUILDING.md](docs/BUILDING.md) | 从源码编译 Agent、模块包、Host 与验证指南 |
 | [docs/CASE_STUDIES.md](docs/CASE_STUDIES.md) | 脱敏实战逆向案例 |
 | [cli/README.md](cli/README.md) | `adh` CLI 命令大全、MCP 代理与排障指南 |

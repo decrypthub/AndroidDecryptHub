@@ -19,12 +19,21 @@ function address(value: unknown, name: string): bigint {
 
 export function normalizeRootWatch(a: Record<string, any>) {
   const allThreads = a.allThreads === true;
+  const perCpu = a.perCpu === true;
+  const excludeMainThread = a.excludeMainThread === true;
+  const stopOnHit = a.stopOnHit === true;
   if (a.allThreads !== undefined && typeof a.allThreads !== 'boolean') throw new Error('allThreads must be a boolean');
-  if (allThreads && a.tid !== undefined && a.tid !== 0) throw new Error('allThreads:true cannot be combined with a nonzero tid');
-  const tid = allThreads ? 0 : integer(a.tid, 0, 1, 0x7fffffff, 'tid');
+  if (a.perCpu !== undefined && typeof a.perCpu !== 'boolean') throw new Error('perCpu must be a boolean');
+  if (a.excludeMainThread !== undefined && typeof a.excludeMainThread !== 'boolean') throw new Error('excludeMainThread must be a boolean');
+  if (a.stopOnHit !== undefined && typeof a.stopOnHit !== 'boolean') throw new Error('stopOnHit must be a boolean');
+  if (allThreads && perCpu) throw new Error('perCpu:true cannot be combined with allThreads:true');
+  if ((allThreads || perCpu) && a.tid !== undefined && a.tid !== 0) throw new Error('allThreads/perCpu cannot be combined with a nonzero tid');
+  const tid = (allThreads || perCpu) ? 0 : integer(a.tid, 0, 1, 0x7fffffff, 'tid');
   const mode = a.mode ?? 'w';
   if (!['w', 'r', 'rw', 'x', 'profile'].includes(mode)) throw new Error('mode must be w, r, rw, x or profile');
   const isProfile = mode === 'profile';
+  if (isProfile && perCpu) throw new Error('perCpu:true cannot be combined with mode="profile"');
+  if (isProfile && stopOnHit) throw new Error('stopOnHit:true cannot be combined with mode="profile"');
   const durationMs = integer(a.durationMs, 5000, 1, 30000, 'durationMs');
   const maxEvents = integer(a.maxEvents, isProfile ? 1024 : 128, 1, isProfile ? 8192 : 2048, 'maxEvents');
   const stackBytes = integer(a.stackBytes, isProfile ? 0 : 8192, 0, 16384, 'stackBytes');
@@ -57,21 +66,26 @@ export function normalizeRootWatch(a: Record<string, any>) {
       throw new Error(`breakpoints[${index}] width must be 1/2/4/8 and address aligned; execution breakpoints need width 4`);
     return `bp=0x${addrOf.toString(16)}:${widthOf}:${modeOf}`;
   });
-  // Optional two-stage dynamic watchpoint: when Stage-1 mode=x bp[0] hits, arm HW watchpoint on (reg+offset).
+  // Optional two-stage dynamic watchpoint: when Stage-1 mode=x bp[0] hits, arm HW watchpoint on (reg+offset) or *(reg+offset)+postOffset.
   let dynamicWatch: string | undefined;
   if (a.dynamicWatch !== undefined) {
     if (mode !== 'x') throw new Error('dynamicWatch requires Stage-1 mode="x"');
     const dw = a.dynamicWatch;
-    if (!dw || typeof dw !== 'object') throw new Error('dynamicWatch must be an object { reg, offset?, width?, mode? }');
+    if (!dw || typeof dw !== 'object') throw new Error('dynamicWatch must be an object { reg, offset?, deref?, postOffset?, width?, mode? }');
     const reg = String(dw.reg ?? '').trim().toLowerCase();
     if (!/^(x(?:[0-9]|[12][0-9]|30)|sp|lr)$/.test(reg)) throw new Error('dynamicWatch.reg must be x0..x30, sp or lr');
+    const dwDeref = dw.deref === true;
+    if (dw.deref !== undefined && typeof dw.deref !== 'boolean') throw new Error('dynamicWatch.deref must be a boolean');
+    if (dw.postOffset !== undefined && !dwDeref) throw new Error('dynamicWatch.postOffset requires dynamicWatch.deref:true');
     const dwOff = dw.offset === undefined ? 0 : integer(dw.offset, 0, -65536, 65536, 'dynamicWatch.offset');
+    const dwPostOff = dwDeref && dw.postOffset !== undefined ? integer(dw.postOffset, 0, -65536, 65536, 'dynamicWatch.postOffset') : 0;
     const dwWidth = integer(dw.width, 8, 1, 8, 'dynamicWatch.width');
     if (![1, 2, 4, 8].includes(dwWidth)) throw new Error('dynamicWatch.width must be 1/2/4/8');
     const dwMode = String(dw.mode ?? 'w');
     if (!['w', 'r', 'rw'].includes(dwMode)) throw new Error('dynamicWatch.mode must be w, r or rw');
     const offStr = dwOff > 0 ? `+${dwOff}` : dwOff < 0 ? `${dwOff}` : '';
-    dynamicWatch = `dyn=${reg}${offStr}:${dwWidth}:${dwMode}`;
+    const postStr = dwDeref && dwPostOff !== 0 ? `@${dwPostOff}` : '';
+    dynamicWatch = `dyn=${dwDeref ? '@' : ''}${reg}${offStr}${postStr}:${dwWidth}:${dwMode}`;
   }
   // Memory windows are read by the collector at the moment of the hit; that is the only
   // time the sampled registers still describe the state the instruction operated on.
@@ -90,17 +104,24 @@ export function normalizeRootWatch(a: Record<string, any>) {
   return {
     tid, addr: addrHex, width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem,
     ...(allThreads ? { allThreads: true } : {}),
+    ...(perCpu ? { perCpu: true } : {}),
+    ...(excludeMainThread ? { excludeMainThread: true } : {}),
+    ...(stopOnHit ? { stopOnHit: true } : {}),
     ...(periodUs !== undefined ? { periodUs } : {}),
     ...(dynamicWatch ? { dynamicWatch } : {}),
   };
 }
 
 // perf snapshots registers and the user stack in the kernel. In contrast, the
-// helper's process_vm_readv happens later, after the target has resumed. Recover
+// helper's process_vm_readv happens later, after the target has resumed (unless
+// stopOnHit paused the target via SIGSTOP and confirmed TASK_STOPPED). Recover
 // windows from the kernel stack when every dereference and byte is covered;
 // never label an asynchronous heap read as an event-time snapshot.
 function projectMemoryWindow(window: any, regs: string[], stack: any) {
-  const delayed = { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
+  const pausedConsistent = window?.source === 'process-memory-sigstop-paused' && window?.snapshotConsistent === true;
+  const delayed = pausedConsistent
+    ? { ...window }
+    : { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
   const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
   if (!match || !Array.isArray(regs) || typeof stack?.hex !== 'string') return delayed;
   const reg = match[2].toLowerCase();

@@ -226,7 +226,8 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                                         int set_errno, const char *after_spec,
                                         const char *filter_spec,
                                         int trace_insns, const char *trace_from, const char *trace_watch,
-                                        int max_events, int sample_every, int tid_filter, const char *return_address,
+                                        int max_events, int sample_every, int tid_filter, int exclude_main_thread,
+                                        const char *return_address,
                                         const char *return_address_range, const char *caller_module,
                                         const char *mem_filter,
                                         int *hook_id_out, char *error, size_t error_size) {
@@ -250,6 +251,10 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         sample_every < 1 || sample_every > ADH_NATIVE_EVENT_LIMIT_MAX || tid_filter < 0) {
         set_error(error, error_size, "maxEvents must be 0..%d, sampleEvery 1..%d, tid >= 0",
                   ADH_NATIVE_EVENT_LIMIT_MAX, ADH_NATIVE_EVENT_LIMIT_MAX);
+        return 0;
+    }
+    if (exclude_main_thread && tid_filter > 0) {
+        set_error(error, error_size, "excludeMainThread cannot be combined with an explicit tid");
         return 0;
     }
     uint64_t caller_filter = 0;
@@ -536,28 +541,52 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
     // Mechanism facts only the got branch can produce; published with the rest of the context so the
     // status reply can prove what was actually rewritten.
     uintptr_t got_slot_addr = 0;
+    uintptr_t got_patched_slots[ADH_GOT_MAX_SLOTS] = {};
+    int got_slots_patched = 0;
     char got_perms_before[8] = "";
     int got_total_slots = 0;
     int resolved_via_import = 0;
 
     if (strcmp(mode, "got") == 0) {
         if (!module || !module[0] || !symbol || !symbol[0]) return fail("got hook needs module and symbol");
-        // Prefer the relocation slot's current resolved value: imported calls (open/access/
-        // ptrace/...) are not defined by the caller module, so adh_resolve_sym alone cannot
-        // recover the original function pointer. Fall back to the module-defined symbol.
-        void *slot_addr = nullptr;
-        void *slot_value = nullptr;
-        char perms_before[8] = "";
-        int replaced = adh_got_unique_slot(module, symbol, &slot_addr, &slot_value);
-        if (replaced != 1 || !slot_addr || !slot_value) {
-            return fail(replaced == 0 ? "GOT target symbol/slot not found"
-                                      : "GOT target matched multiple slots; use an exact module path");
+        // Collect ALL relocation slots (DT_JMPREL, DT_RELA, and APS2 DT_ANDROID_RELA: JUMP_SLOT,
+        // GLOB_DAT, and zero-addend ABS64) in the exact-matched module so libraries that hold
+        // multiple slots for one import (e.g. .rela.plt + .rela.dyn ABS64) are covered together.
+        void *found_slots[ADH_GOT_MAX_SLOTS] = {};
+        int mod_matches = adh_got_symbol_slots(module, symbol, found_slots, ADH_GOT_MAX_SLOTS, &got_total_slots);
+        if (mod_matches != 1 || got_total_slots <= 0 || !found_slots[0]) {
+            return fail(mod_matches <= 0 ? "GOT target symbol/slot not found"
+                                         : "GOT target matched multiple modules; use an exact module path");
         }
-        got_total_slots = adh_got_count_symbol_slots(module, symbol);
+        int found_n = got_total_slots < ADH_GOT_MAX_SLOTS ? got_total_slots : ADH_GOT_MAX_SLOTS;
+        void *slot_addr = found_slots[0];
+        void *slot_value = nullptr;
+        if (adh_mem_read_direct(&slot_value, sizeof(slot_value), (uintptr_t)slot_addr) != sizeof(slot_value) || !slot_value) {
+            return fail("GOT target slot is unreadable or null");
+        }
+        // Filter to slots pointing to the same resolved target value so we never clobber an unrelated slot.
+        void *eligible_slots[ADH_GOT_MAX_SLOTS] = {};
+        int eligible_n = 0;
+        for (int k = 0; k < found_n; k++) {
+            void *cur_val = nullptr;
+            if (!found_slots[k]) continue;
+            if (adh_mem_read_direct(&cur_val, sizeof(cur_val), (uintptr_t)found_slots[k]) == sizeof(cur_val) && cur_val == slot_value) {
+                eligible_slots[eligible_n++] = found_slots[k];
+            }
+        }
+        if (eligible_n <= 0) return fail("GOT target slot value mismatch");
+        char perms_before[8] = "";
         pthread_mutex_lock(&g_native_hooks_lock);
         int conflict=0;
-        for(int i=0;i<ADH_NATIVE_MAX_HOOKS;i++) if(i!=slot&&g_native_hooks[i].active==1&&
-            (g_native_hooks[i].target==slot_value||g_native_hooks[i].slot_addr==(uintptr_t)slot_addr)){conflict=g_native_hooks[i].id;break;}
+        for(int i=0;i<ADH_NATIVE_MAX_HOOKS;i++) if(i!=slot&&g_native_hooks[i].active==1) {
+            if (g_native_hooks[i].target==slot_value||g_native_hooks[i].slot_addr==(uintptr_t)slot_addr) { conflict=g_native_hooks[i].id; break; }
+            for (int k = 0; k < eligible_n && !conflict; k++) {
+                for (int m = 0; m < g_native_hooks[i].got_slots_patched; m++) {
+                    if (g_native_hooks[i].got_slots[m] == (uintptr_t)eligible_slots[k]) { conflict=g_native_hooks[i].id; break; }
+                }
+            }
+            if (conflict) break;
+        }
         pthread_mutex_unlock(&g_native_hooks_lock);
         if(conflict)return fail("GOT slot or target is already hooked");
         adh_perms_of_addr(slot_addr,perms_before,sizeof(perms_before));
@@ -571,10 +600,20 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         pending.mode=0;pending.target=target;pending.original=original;pending.replacement=stub;
         pending.address=(uintptr_t)target;pending.slot_addr=got_slot_addr;pending.got_total_slots=got_total_slots;pending.exposed=1;
         copy_cstr(pending.module,sizeof(pending.module),module);copy_cstr(pending.symbol,sizeof(pending.symbol),symbol);
-        if(!adh_swap_pointer_in_ro_page((void **)slot_addr,stub)){
-            pending.patches_restored=adh_swap_pointer_in_ro_page((void **)slot_addr,target)&&*(void **)slot_addr==target;
-            return fail("GOT publication failed; exposed slot retained for process lifetime");
+        for (int k = 0; k < eligible_n; k++) {
+            if (!adh_swap_pointer_in_ro_page((void **)eligible_slots[k], stub)) {
+                int all_restored = 1;
+                for (int r = 0; r < got_slots_patched; r++) {
+                    if (!(adh_swap_pointer_in_ro_page((void **)got_patched_slots[r], target) &&
+                          *(void **)got_patched_slots[r] == target)) all_restored = 0;
+                }
+                pending.patches_restored = all_restored;
+                return fail("GOT publication failed; exposed slot retained for process lifetime");
+            }
+            got_patched_slots[got_slots_patched++] = (uintptr_t)eligible_slots[k];
         }
+        for (int k = 0; k < got_slots_patched; k++) pending.got_slots[k] = got_patched_slots[k];
+        pending.got_slots_patched = got_slots_patched;
     } else if (strcmp(mode, "inline") == 0) {
         if (addr && addr[0]) {
             target = (void *)(uintptr_t)strtoull(addr, nullptr, 0);
@@ -591,13 +630,16 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             return fail("inline hook needs address or module+symbol");
         }
         if (!adh_addr_is_executable(target)) return fail("inline target is not in an executable mapping");
-        // Reuse an already-installed stub before touching Dobby. Re-hooking a patched
-        // function is not reliable across Dobby versions.
+        // Reuse an already-installed stub before touching Dobby — including a hard-unhooked
+        // inline slot on the EXACT same target whose Dobby trampoline is still intact and whose
+        // saved `installed_prologue` can be re-applied cleanly without a second DobbyHook call.
         pthread_mutex_lock(&g_native_hooks_lock);
         for (int i = 0; i < ADH_NATIVE_MAX_HOOKS; i++) {
             NativeHookContext &old = g_native_hooks[i];
             if (i == slot || old.active != 0 || old.target != target || (old.mode != 1 && old.mode != 2 && old.mode != 3) || !old.replacement) continue;
-            if (old.retired) continue;
+            const bool is_hard_reinstall = (old.retired && old.mode == 1 && old.patches_restored && old.original != nullptr &&
+                                            old.installed_prologue_len > 0 && old.installed_prologue_len == old.prologue_len);
+            if (old.retired && !is_hard_reinstall) continue;
             if(old.controller_epoch!=owner_epoch) {
                 pthread_mutex_unlock(&g_native_hooks_lock);
                 return fail("retained native trampoline belongs to a previous controller epoch; cross-owner reactivation refused");
@@ -613,6 +655,23 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             if (adh_native_hook_inflight(i) != 0) {
                 pthread_mutex_unlock(&g_native_hooks_lock);
                 return fail("previous hook callback is still in flight; retry reactivation after it finishes");
+            }
+            if (is_hard_reinstall) {
+                // Verify ownership before re-applying the exact saved Dobby branch bytes: current
+                // live code at target must still match the original prologue we restored earlier.
+                unsigned char live_pro[24];
+                if (adh_mem_read_direct(live_pro, (size_t)old.prologue_len, (unsigned long long)(uintptr_t)target) != old.prologue_len ||
+                    memcmp(live_pro, old.prologue, (size_t)old.prologue_len) != 0) {
+                    pthread_mutex_unlock(&g_native_hooks_lock);
+                    return fail("ownership-lost: prologue at hard-unhooked target changed; refusing reinstall");
+                }
+                if (!adh_patch_code_bytes(target, old.installed_prologue, (size_t)old.installed_prologue_len)) {
+                    pthread_mutex_unlock(&g_native_hooks_lock);
+                    return fail("failed to re-apply saved inline patch bytes on hard-unhooked target");
+                }
+                old.retired = 0;
+                old.patches_restored = 0;
+                old.patched = 1;
             }
             old.id = id;
             old.skip_original = skip_original ? 1 : 0;
@@ -631,6 +690,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             old.max_events = max_events;
             old.sample_every = sample_every;
             old.tid_filter = tid_filter;
+            old.exclude_main_thread = exclude_main_thread ? 1 : 0;
             old.return_address = caller_filter;
             old.caller_lo = caller_lo;
             old.caller_hi = caller_hi;
@@ -647,9 +707,6 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                 old.mem_win[w].abs_addr = mem_abs[w];
             }
             copy_cstr(old.mem_spec, sizeof(old.mem_spec), mem_canon);
-            // The post-call window and the hit-time filter must be re-applied too. They used to be
-            // left at the previous run's values, so "soft unhook then hook again with a different
-            // memAfter/filter" silently kept observing the old thing.
             old.after_arg = after_reg;
             old.after_off = after_off;
             old.after_len = after_len;
@@ -665,8 +722,6 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             if (mf_len > 0) memcpy(old.mem_filter_bytes, mf_bytes, (size_t)mf_len);
             else memset(old.mem_filter_bytes, 0, sizeof(old.mem_filter_bytes));
             copy_cstr(old.mem_filter_spec, sizeof(old.mem_filter_spec), mf_canon);
-            // The trace request belongs to this install too: reactivating an old target with a new
-            // traceInsns must not keep tracing (or stop tracing) because of the previous run.
             old.trace_insns = trace_insns;
             old.trace_from_reg = trace_from_reg;
             copy_cstr(old.trace_from, sizeof(old.trace_from), trace_from_canon);
@@ -678,23 +733,20 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             old.watch_abs_addr = watch_abs_addr;
             copy_cstr(old.watch_spec, sizeof(old.watch_spec), watch_canon);
             old.arg_value = arg_value;
-            // Reactivating a soft-unhooked target is a new hook for the operator: start its window
-            // and its suppressed-hit counters from zero instead of inheriting the old run.
             reset_throttle_counters(i);
             copy_cstr(old.module, sizeof(old.module), module);
             copy_cstr(old.symbol, sizeof(old.symbol), symbol);
             old.address = (uintptr_t)target;
+            old.installed_at_ms = wall_ms();
             g_native_hook_hits[i].store(0ULL, std::memory_order_relaxed);
             g_native_hook_first_hit_ms[i].store(0ULL, std::memory_order_relaxed);
-            // This new id is about to be returned to the Host, so the events this hook emits must
-            // carry it too; leaving the old value here makes status and events disagree.
             g_native_hook_slot_ids[i].store(id, std::memory_order_relaxed);
             __atomic_store_n(&old.active, 1, __ATOMIC_RELEASE);
             reset_context(g_native_hooks[slot]);
             g_native_hooks[slot].used = 0;
             pthread_mutex_unlock(&g_native_hooks_lock);
             if (hook_id_out) *hook_id_out = id;
-            LOGI("native_hook reactivated id=%d target=%p", id, target);
+            LOGI("native_hook %s id=%d target=%p", is_hard_reinstall ? "reinstalled-after-hard-unhook" : "reactivated", id, target);
             return 1;
         }
         pthread_mutex_unlock(&g_native_hooks_lock);
@@ -842,6 +894,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
     ctx.max_events = max_events;
     ctx.sample_every = sample_every;
     ctx.tid_filter = tid_filter;
+    ctx.exclude_main_thread = exclude_main_thread ? 1 : 0;
     ctx.return_address = caller_filter;
     ctx.caller_lo = caller_lo;
     ctx.caller_hi = caller_hi;
@@ -897,6 +950,8 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                     : (hook_mode == 3 ? adh_slot_hook_count(slot) : 0);
     ctx.slot_addr = got_slot_addr;
     ctx.got_total_slots = got_total_slots;
+    ctx.got_slots_patched = got_slots_patched;
+    for (int k = 0; k < got_slots_patched && k < ADH_GOT_MAX_SLOTS; k++) ctx.got_slots[k] = got_patched_slots[k];
     copy_cstr(ctx.slot_perms_before, sizeof(ctx.slot_perms_before), got_perms_before);
     ctx.installed_at_ms = wall_ms();
     copy_cstr(ctx.sites_scope, sizeof(ctx.sites_scope), ((hook_mode == 2 || hook_mode == 3) && effective_scope) ? effective_scope : "");
@@ -966,11 +1021,17 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
         return 1; // idempotent restore+retire, never a promise of resource reclamation
     }
     if (ctx->mode == 0) {
-        const int restored = adh_restore_pointer_if_owned((void **)ctx->slot_addr,
-                                                          ctx->replacement, ctx->original);
-        if (restored != 1) {
+        const int nslots = ctx->got_slots_patched > 0 ? ctx->got_slots_patched : (ctx->slot_addr ? 1 : 0);
+        int any_lost = 0, any_fail = 0;
+        for (int k = 0; k < nslots; k++) {
+            uintptr_t saddr = ctx->got_slots_patched > 0 ? ctx->got_slots[k] : ctx->slot_addr;
+            const int restored = adh_restore_pointer_if_owned((void **)saddr, ctx->replacement, ctx->original);
+            if (restored < 0) any_lost = 1;
+            else if (restored != 1) any_fail = 1;
+        }
+        if (any_lost || any_fail) {
             pthread_mutex_unlock(&g_native_hooks_lock);
-            return (set_error(error, error_size, restored < 0
+            return (set_error(error, error_size, any_lost
                 ? "not-unhooked: GOT ownership lost id=%d; current slot left untouched, stub retained"
                 : "not-unhooked: GOT restore/protection unconfirmed id=%d; stub retained", hook_id), 0);
         }
@@ -1188,10 +1249,12 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
         }
         char budgetbuf[1024];
         snprintf(budgetbuf, sizeof(budgetbuf),
-                 ",\"maxEvents\":%d,\"sampleEvery\":%d,\"tid\":%d,\"returnAddress\":\"0x%llx\"%s,"
+                 ",\"maxEvents\":%d,\"sampleEvery\":%d,\"tid\":%d%s,\"returnAddress\":\"0x%llx\"%s,"
                  "\"selected\":%llu,\"filtered\":%llu,\"sampledOut\":%llu,\"limited\":%llu,\"emitted\":%llu,"
                  "\"budgetReached\":%s,\"observationSuppressed\":%s,\"emittedMeaning\":\"submitted-to-capture-ring\",\"inFlight\":%llu",
-                 ctx.max_events, ctx.sample_every, ctx.tid_filter, (unsigned long long)ctx.return_address, caller_extra,
+                 ctx.max_events, ctx.sample_every, ctx.tid_filter,
+                 ctx.exclude_main_thread ? ",\"excludeMainThread\":true" : "",
+                 (unsigned long long)ctx.return_address, caller_extra,
                  selected, filtered, sampled_out, limited, emitted,
                  ctx.max_events > 0 && emitted >= (unsigned)ctx.max_events ? "true" : "false",
                  filtered || sampled_out || limited || throttled ? "true" : "false", adh_native_hook_inflight(i));
@@ -1206,13 +1269,11 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
             const int readable = perms_now[0] == 'r';
             void *cur = readable ? __atomic_load_n((void **)ctx.slot_addr, __ATOMIC_ACQUIRE) : NULL;
             got_owned = readable ? (cur == ctx.replacement ? 1 : 0) : -1;
-            // got_write_slot puts the page protection back; comparing the live value with the one we
-            // recorded before the write is what proves it. Leaving a RELRO page writable is a
-            // footprint a target can see.
             const int prot_restored = ctx.slot_perms_before[0] != 0 &&
                                       strncmp(perms_now, ctx.slot_perms_before, 3) == 0;
-            const int total_slots = ctx.got_total_slots > 0 ? ctx.got_total_slots : 1;
-            const int unpatched_slots = total_slots > 1 ? total_slots - 1 : 0;
+            const int patched_n = ctx.got_slots_patched > 0 ? ctx.got_slots_patched : 1;
+            const int total_slots = ctx.got_total_slots > patched_n ? ctx.got_total_slots : patched_n;
+            const int unpatched_slots = total_slots > patched_n ? total_slots - patched_n : 0;
             snprintf(gotbuf, sizeof(gotbuf),
                      ",\"slot\":\"0x%llx\",\"slotCurrent\":\"0x%llx\",\"pageProtRestored\":%s,"
                      "\"pagePermsBefore\":\"%s\",\"pagePermsNow\":\"%s\",\"slotOwned\":%s,"
@@ -1222,12 +1283,10 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                      got_owned < 0 ? "null" : got_owned ? "true" : "false",
                      total_slots, unpatched_slots,
                      unpatched_slots > 0
-                         ? ",\"multiSlotWarning\":\"module has multiple relocation slots for this symbol; mode=got patches only one — use mode=vtable or mode=inline to cover all slots\""
+                         ? ",\"multiSlotWarning\":\"module has additional relocation slots not covered by mode=got — use mode=vtable or mode=inline if hits remain 0\""
                          : "");
         }
-        // got rewrites exactly one relocation slot (its install refuses anything else); sites/vtable
-        // report how many they rewrote. Inline patches a function entry rather than a slot.
-        const int slots_patched = (ctx.mode == 0) ? (ctx.slot_addr ? 1 : 0) : ctx.site_count;
+        const int slots_patched = (ctx.mode == 0) ? (ctx.got_slots_patched > 0 ? ctx.got_slots_patched : (ctx.slot_addr ? 1 : 0)) : ctx.site_count;
         const uint64_t first_hit = g_native_hook_first_hit_ms[i].load(std::memory_order_relaxed);
         const char *verdict = got_owned < 0 ? "slot-unreadable" : !got_owned ? "ownership-lost" :
                               hits > 0 ? "fired" : "installed-never-fired";

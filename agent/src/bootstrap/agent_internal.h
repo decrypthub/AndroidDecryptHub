@@ -20,7 +20,7 @@
 // .so, so "which agent is flashed?" and "which module is flashed?" must not be two different
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
-#define AGENT_VER   "3.4.0"
+#define AGENT_VER   "3.4.1"
 #define TAG         "rt.agent"
 #ifdef __cplusplus
 extern "C" {

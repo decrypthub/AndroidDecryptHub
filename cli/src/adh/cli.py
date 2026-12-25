@@ -67,14 +67,18 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--profile", choices=["full", "focused"], help="MCP tool exposure profile (overrides ADH_MCP_PROFILE)")
     mcp.add_argument("--no-auto-control", action="store_true", help="disable automatic single-agent snapshot injection on CONTROL_REQUIRED")
 
-    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs)")
-    host.add_argument("action", choices=["start", "stop", "status", "logs"])
+    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target)")
+    host.add_argument("action", choices=["start", "stop", "status", "logs", "restart-target"])
     host.add_argument("--port", type=int, default=DEFAULT_PORT)
     host.add_argument("--host-dir", help="path to extracted Host bundle or AndroidDecryptHub repo")
     host.add_argument("--data-dir", help="override ADH_DATA_DIR")
     host.add_argument("--lan-only", action="store_true", help="start Host with ADH_LAN_ONLY=1")
     host.add_argument("--force", action="store_true", help="for `host stop`, stop a verified unmanaged ADH Daemon listening on --port")
     host.add_argument("--reconnect", metavar="SERIAL", help="for `host start`, explicitly reconnect ADB device SERIAL after Host is online")
+    host.add_argument("--package", metavar="PKG", help="for `host restart-target`, package name to cold-restart and wait for injected session")
+    host.add_argument("--endpoint", help="for `host restart-target`, override saved Host endpoint")
+    host.add_argument("--operator", action="store_true", help="for `host restart-target`, send ADH_OPERATOR_TOKEN")
+    host.add_argument("--claim", action="store_true", help="for `host restart-target`, also claim Runtime controller on the fresh session")
     host.add_argument("--timeout", type=float, default=15.0)
     host.add_argument("--lines", type=int, default=50, help="log lines for `host logs`")
     host.add_argument("--json", action="store_true")
@@ -367,6 +371,78 @@ def _cmd_host(args: argparse.Namespace) -> int:
         else:
             print(f"adh: {result.get('message') or result.get('error')}", file=sys.stderr if not result.get("ok") else sys.stdout)
         return 0 if result.get("ok") else 1
+
+    if args.action == "restart-target":
+        pkg = (args.package or "").strip()
+        if not pkg:
+            print("adh: `host restart-target` requires --package <packageName>", file=sys.stderr)
+            return 2
+        endpoint = _resolve_saved(args.endpoint)
+        timeout_ms = max(5000, int(args.timeout * 1000)) if args.timeout > 15.0 else 60000
+        try:
+            client = MCPHTTPClient(endpoint, timeout=max(30.0, timeout_ms / 1000.0 + 15.0), operator=bool(args.operator))
+            tool_args = {"package": pkg, "forceRestart": True, "autoScope": True, "timeoutMs": timeout_ms}
+            snapshot = _operation_rpc(client, {"action": "snapshot", "tool": "analyze_app", "arguments": tool_args})
+            if snapshot.get("ok") is False:
+                print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+                return 1
+            call_args = {
+                **tool_args,
+                "_operation": {
+                    "expectedRevision": snapshot["revision"],
+                    "controlEpoch": snapshot["epoch"],
+                    "hostEpoch": snapshot["hostEpoch"],
+                },
+            }
+            resp = client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "adh-restart-target",
+                    "method": "tools/call",
+                    "params": {"name": "analyze_app", "arguments": call_args},
+                }
+            )
+            text = (resp or {}).get("result", {}).get("content", [{}])[0].get("text", "")
+            parsed = json.loads(text) if text else {"ok": False, "error": "empty analyze_app reply"}
+            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("session") and args.claim:
+                sid = parsed["session"]
+                c_args = {"action": "claim", "session": sid}
+                c_snap = _operation_rpc(client, {"action": "snapshot", "tool": "capture_controls", "arguments": c_args})
+                if c_snap.get("ok") is not False:
+                    c_resp = client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "adh-restart-claim",
+                            "method": "tools/call",
+                            "params": {
+                                "name": "capture_controls",
+                                "arguments": {
+                                    **c_args,
+                                    "_operation": {
+                                        "expectedRevision": c_snap["revision"],
+                                        "controlEpoch": c_snap["epoch"],
+                                        "hostEpoch": c_snap["hostEpoch"],
+                                    },
+                                },
+                            },
+                        }
+                    )
+                    ctext = (c_resp or {}).get("result", {}).get("content", [{}])[0].get("text", "")
+                    parsed["claim"] = json.loads(ctext) if ctext else {}
+        except (MCPTransportError, json.JSONDecodeError) as exc:
+            print(f"adh: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(parsed, ensure_ascii=False, indent=2))
+        elif isinstance(parsed, dict) and parsed.get("ok"):
+            print(
+                f"adh: restarted {pkg} -> session={parsed.get('session')} "
+                f"pid={parsed.get('pid')} process={parsed.get('process')} ({parsed.get('elapsedMs')}ms)"
+            )
+        else:
+            err = parsed.get("error") if isinstance(parsed, dict) else str(parsed)
+            print(f"adh: restart-target failed for {pkg}: {err}", file=sys.stderr)
+        return 0 if isinstance(parsed, dict) and parsed.get("ok") else 1
 
     if args.action == "logs":
         result = read_host_logs(lines=args.lines)
