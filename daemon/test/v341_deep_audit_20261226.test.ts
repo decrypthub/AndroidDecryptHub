@@ -420,3 +420,69 @@ test('root_watch regFilter and raised mem bounds (6 windows, <=1024B, total <=40
   assert.equal(projected.mem[0].source, 'kernel-stack-sample');
   assert.equal(projected.mem[0].hex.length, 1024);
 });
+
+test('root_watch backend="ebpf_uprobe" and newThreadsOnly validate 16 uprobes, retprobe, maxEvents<=8192, and preserve in-kernel snapshot consistency', () => {
+  const extraBps = Array.from({ length: 15 }, (_, i) => ({
+    addr: `0x${(0x70002000 + i * 4).toString(16)}`,
+    mode: i % 2 === 0 ? 'x' : 'ret',
+  }));
+  const spec = normalizeRootWatch({
+    backend: 'ebpf_uprobe',
+    addr: '0x70001000',
+    mode: 'x',
+    newThreadsOnly: true,
+    excludeMainThread: true,
+    maxEvents: 8192,
+    regFilter: { reg: 'x21', values: ['0x7a001000'] },
+    breakpoints: extraBps,
+    mem: ['@x0:256', 'x1+0x10:512'],
+  });
+  assert.equal(spec.backend, 'ebpf_uprobe');
+  assert.equal(spec.tid, 0);
+  assert.equal(spec.width, 4);
+  assert.equal(spec.stackBytes, 0);
+  assert.equal(spec.newThreadsOnly, true);
+  assert.equal(spec.breakpoints.length, 15);
+  assert.equal(spec.breakpoints[1], 'bp=0x70002004:4:ret');
+
+  // Perf perCpu also supports newThreadsOnly
+  const perfNew = normalizeRootWatch({
+    perCpu: true,
+    newThreadsOnly: true,
+    mode: 'x',
+    addr: '0x70001000',
+  });
+  assert.equal(perfNew.newThreadsOnly, true);
+
+  for (const bad of [
+    { backend: 'unknown', addr: '0x70001000', mode: 'x' },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'w' },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', width: 8 },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', allThreads: true },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', perCpu: true },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', stopOnHit: true },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', dynamicWatch: { reg: 'x0' } },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', tid: 42, newThreadsOnly: true },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', breakpoints: [...extraBps, { addr: '0x70003000', mode: 'x' }] },
+    { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', breakpoints: [{ addr: '0x70002000', mode: 'w' }] },
+    { tid: 42, mode: 'x', addr: '0x70001000', newThreadsOnly: true },
+  ]) {
+    assert.throws(() => normalizeRootWatch(bad), `expected rejection for ${JSON.stringify(bad)}`);
+  }
+
+  // Heap memory captured synchronously in kernel by ebpf_uprobe must stay snapshotConsistent:true
+  const projected = projectRootSample(
+    {
+      seq: 1,
+      bp: 0,
+      backend: 'ebpf_uprobe',
+      regs: ['0x7f99990000'],
+      stack: { addr: '0x7fe0000000', got: 0, requested: 0, hex: '' },
+      mem: [{ spec: '@x0:8', addr: '0x7f99991234', source: 'ebpf-uprobe-in-kernel', snapshotConsistent: true, hex: 'efbefecacefaedfe' }],
+    },
+    {},
+  );
+  assert.equal(projected.mem[0].source, 'ebpf-uprobe-in-kernel');
+  assert.equal(projected.mem[0].snapshotConsistent, true);
+  assert.equal(projected.mem[0].hex, 'efbefecacefaedfe');
+});

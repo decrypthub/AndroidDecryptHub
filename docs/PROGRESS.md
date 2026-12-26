@@ -1,5 +1,18 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-26 — v3.4.1 深度复盘第 3 批：`root_watch` 零停顿内核态 `ebpf_uprobe` 后端与 `newThreadsOnly`（本地 + 内核自测通过，未刷机/未发版）
+
+- **固定 SHA-pinned `adh-root-watch` 新增 `backend: "ebpf_uprobe"`（`tools/native/root_watch.c`、`device/daemon/.../DeviceRootWatch.kt`、`daemon/src/root_watch_model.ts`、`daemon/src/mcp.ts`）**：
+  - 彻底补齐强 VMP 高频内层循环下 `perf` 硬件断点（4 槽硬顶）与异步 `SIGSTOP` / `pread` 的架构上限：以**固定参数化 eBPF 指令模板**（无任意字节码上传、无远程 shell、全部前向 DAG、通过真实 Linux 内核 eBPF verifier 校验）挂接 `PERF_TYPE_UPROBE`（自动经 `/proc/<pid>/maps` 解析文件映射路径与偏移，兼容 split-APK 内嵌 `.so`）。
+  - 单次运行支持最多 **16 个并发 uprobe/uretprobe 地址**（`mode: "x"` 入口探针 + `mode: "ret"` 返回探针，打破 4 槽硬件断点上限）；`tid` 省略/`0` 自动覆盖目标进程全部现有及新派生线程，`maxEvents` 支持至 `8192`（并在 `done` 中回报准确 `totalMatchedHits`）。
+  - 在内核态命中瞬间同步完成 `PID`/`TID`/`excludeMainThread`/`newThreadsOnly`/`regFilter` 过滤，以及全 33 个 ARM64 寄存器、最多 6 个 `mem=` 窗口（最高 3 级指针解引用、单窗口 `<=1024 B`、总计 `<=4096 B`）与可选用户栈（`<=16384 B`）的 `bpf_probe_read_user` 直写采集，输出 `source: "ebpf-uprobe-in-kernel"`、`snapshotConsistent: true`，零 `SIGSTOP`、零用户态漂移；支持 Linux 5.12+ `BPF_ATOMIC | BPF_FETCH` 并在 Linux 5.10 内核上自动回退至 `BPF_XADD` 计数。
+  - 新增 `newThreadsOnly: true`（在 `ebpf_uprobe`、`perCpu` 与 `allThreads` 模式下均可用）：武装前快照 `/proc/<pid>/task` 现有 TID，仅捕获新派生工作线程（`ebpf_uprobe` 通过内核 `BPF_MAP_TYPE_HASH` 零开销过滤，回报 `knownThreadFiltered`）。
+  - 新增 `--self-test-uprobe` 确定性自测（覆盖入口 uprobe、返回 uretprobe、内核态 `regFilter` 过滤与 `@x0:8` 指针解引用快照）。
+- **验证与状态边界（未重启运行中 `127.0.0.1:8088` Host、未刷机部署模块、未发版/未推送）**：
+  - Native 构建：`adh-root-watch`（`-O2 -Wall -Wextra -Werror`，`sha256=a398cc25…`）零警告编过。
+  - 真实内核自测（`aa165071` / `Linux 5.10.236` 独立临时 `/data/local/tmp` 二进制执行后即删，不触碰任何运行中目标 App 或 `8088`）：`--self-test`、`--self-test-percpu`、`--self-test-uprobe`（`samples: 2, regFiltered: 2, uprobes: 2, snapshotConsistent: true, selfTest: true`）3/3 全过。
+  - Host & Device & 文档：`tsc --noEmit` 0 错误；`daemon` 定向 5 套（含新增 `ebpf_uprobe` 用例）**28 passed / 0 failed**；Gradle `:daemon:testReleaseUnitTest`（含 `validatesAndForwardsEbpfUprobeAndNewThreadsOnly`）BUILD SUCCESSFUL；`generate_mcp_docs --check`（100 tools）、`check_docs_index`、`test_docs_index`（19/19）与 `verify_pick.mjs --run` 全部通过。
+
 ## 2026-12-26 — v3.4.1 深挖复盘第 2 批：11 项系统级缺陷与控制面死锁修复（本地验证，未发版/未刷机）
 
 - **Host 控制面、对账崩溃、感知盲区与批处理止损（`daemon/src/operations.ts`、`device_host.ts`、`error_codes.ts`、`runtime_gateway.ts`、`operation_host.ts`、`quick_triage.ts`、`mcp.ts`、`http/routes_runtime.ts`）**：

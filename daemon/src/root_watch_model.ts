@@ -18,25 +18,44 @@ function address(value: unknown, name: string): bigint {
 }
 
 export function normalizeRootWatch(a: Record<string, any>) {
+  const backend = a.backend ?? 'perf';
+  if (backend !== 'perf' && backend !== 'ebpf_uprobe') throw new Error('backend must be perf or ebpf_uprobe');
+  const isEbpfUprobe = backend === 'ebpf_uprobe';
   const allThreads = a.allThreads === true;
   const perCpu = a.perCpu === true;
   const excludeMainThread = a.excludeMainThread === true;
+  const newThreadsOnly = a.newThreadsOnly === true;
   const stopOnHit = a.stopOnHit === true;
   if (a.allThreads !== undefined && typeof a.allThreads !== 'boolean') throw new Error('allThreads must be a boolean');
   if (a.perCpu !== undefined && typeof a.perCpu !== 'boolean') throw new Error('perCpu must be a boolean');
   if (a.excludeMainThread !== undefined && typeof a.excludeMainThread !== 'boolean') throw new Error('excludeMainThread must be a boolean');
+  if (a.newThreadsOnly !== undefined && typeof a.newThreadsOnly !== 'boolean') throw new Error('newThreadsOnly must be a boolean');
   if (a.stopOnHit !== undefined && typeof a.stopOnHit !== 'boolean') throw new Error('stopOnHit must be a boolean');
+  if (isEbpfUprobe) {
+    if (allThreads || perCpu) throw new Error('allThreads/perCpu are not used with backend="ebpf_uprobe" (uprobes cover the whole process automatically when tid=0)');
+    if (stopOnHit) throw new Error('stopOnHit is not used with backend="ebpf_uprobe" (eBPF snapshots synchronously in-kernel without SIGSTOP)');
+    if (a.dynamicWatch !== undefined) throw new Error('dynamicWatch is only supported with backend="perf"');
+    if (a.periodUs !== undefined) throw new Error('periodUs is only supported with backend="perf" mode="profile"');
+  }
   if (allThreads && perCpu) throw new Error('perCpu:true cannot be combined with allThreads:true');
   if ((allThreads || perCpu) && a.tid !== undefined && a.tid !== 0) throw new Error('allThreads/perCpu cannot be combined with a nonzero tid');
-  const tid = (allThreads || perCpu) ? 0 : integer(a.tid, 0, 1, 0x7fffffff, 'tid');
-  const mode = a.mode ?? 'w';
-  if (!['w', 'r', 'rw', 'x', 'profile'].includes(mode)) throw new Error('mode must be w, r, rw, x or profile');
+  const tid = isEbpfUprobe
+    ? integer(a.tid, 0, 0, 0x7fffffff, 'tid')
+    : (allThreads || perCpu) ? 0 : integer(a.tid, 0, 1, 0x7fffffff, 'tid');
+  if (newThreadsOnly && tid !== 0) throw new Error('newThreadsOnly:true requires tid=0 (process-wide scope)');
+  if (newThreadsOnly && !isEbpfUprobe && !allThreads && !perCpu) throw new Error('newThreadsOnly:true requires allThreads:true, perCpu:true or backend="ebpf_uprobe"');
+  const mode = a.mode ?? (isEbpfUprobe ? 'x' : 'w');
+  if (isEbpfUprobe) {
+    if (!['x', 'ret'].includes(mode)) throw new Error('backend="ebpf_uprobe" only supports mode="x" (entry) or mode="ret" (uretprobe)');
+  } else if (!['w', 'r', 'rw', 'x', 'profile'].includes(mode)) {
+    throw new Error('mode must be w, r, rw, x or profile');
+  }
   const isProfile = mode === 'profile';
   if (isProfile && perCpu) throw new Error('perCpu:true cannot be combined with mode="profile"');
   if (isProfile && stopOnHit) throw new Error('stopOnHit:true cannot be combined with mode="profile"');
   const durationMs = integer(a.durationMs, 5000, 1, 30000, 'durationMs');
-  const maxEvents = integer(a.maxEvents, isProfile ? 1024 : 128, 1, isProfile ? 8192 : 2048, 'maxEvents');
-  const stackBytes = integer(a.stackBytes, isProfile ? 0 : 8192, 0, 16384, 'stackBytes');
+  const maxEvents = integer(a.maxEvents, isProfile ? 1024 : (isEbpfUprobe ? 256 : 128), 1, (isProfile || isEbpfUprobe) ? 8192 : 2048, 'maxEvents');
+  const stackBytes = integer(a.stackBytes, (isProfile || isEbpfUprobe) ? 0 : 8192, 0, 16384, 'stackBytes');
   if (stackBytes % 8) throw new Error('stackBytes must be a multiple of 8');
   let width = 0;
   let addrHex = '0x0';
@@ -47,23 +66,28 @@ export function normalizeRootWatch(a: Record<string, any>) {
     periodUs = integer(a.periodUs, 500, 100, 100000, 'periodUs');
   } else {
     if (a.periodUs !== undefined) throw new Error('periodUs applies only to mode=profile');
-    width = integer(a.width, mode === 'x' ? 4 : 8, 1, 8, 'width');
+    width = integer(a.width, (mode === 'x' || mode === 'ret') ? 4 : 8, 1, 8, 'width');
     const addr = address(a.addr, 'addr');
-    if (![1, 2, 4, 8].includes(width) || addr % BigInt(width) || (mode === 'x' && width !== 4)) throw new Error('width must be 1/2/4/8 and address aligned; execution breakpoints need width 4');
+    if (![1, 2, 4, 8].includes(width) || addr % BigInt(width) || ((mode === 'x' || mode === 'ret') && width !== 4)) throw new Error('width must be 1/2/4/8 and address aligned; execution/ret breakpoints need width 4');
     addrHex = '0x' + addr.toString(16);
   }
-  // Extra hardware slots on the SAME thread (or all threads when allThreads:true).
+  // Extra slots: at most 3 extra HW slots for perf (4 total), or 15 extra uprobes for ebpf_uprobe (16 total).
   const rawBps = a.breakpoints === undefined ? [] : a.breakpoints;
-  if (!Array.isArray(rawBps) || rawBps.length > 3) throw new Error('breakpoints must be an array of at most 3 extra slots');
+  const maxExtraBps = isEbpfUprobe ? 15 : 3;
+  if (!Array.isArray(rawBps) || rawBps.length > maxExtraBps) throw new Error(`breakpoints must be an array of at most ${maxExtraBps} extra slots`);
   if (isProfile && rawBps.length > 0) throw new Error('breakpoints cannot be combined with mode=profile');
   const breakpoints = rawBps.map((value: Record<string, any>, index: number) => {
     if (!value || typeof value !== 'object') throw new Error(`breakpoints[${index}] must be an object`);
     const modeOf = value.mode ?? 'x';
-    if (!['w', 'r', 'rw', 'x'].includes(modeOf)) throw new Error(`breakpoints[${index}].mode must be w, r, rw or x`);
-    const widthOf = integer(value.width, modeOf === 'x' ? 4 : 8, 1, 8, `breakpoints[${index}].width`);
+    if (isEbpfUprobe) {
+      if (!['x', 'ret'].includes(modeOf)) throw new Error(`breakpoints[${index}].mode must be x or ret for backend="ebpf_uprobe"`);
+    } else if (!['w', 'r', 'rw', 'x'].includes(modeOf)) {
+      throw new Error(`breakpoints[${index}].mode must be w, r, rw or x`);
+    }
+    const widthOf = integer(value.width, (modeOf === 'x' || modeOf === 'ret') ? 4 : 8, 1, 8, `breakpoints[${index}].width`);
     const addrOf = address(value.addr, `breakpoints[${index}].addr`);
-    if (![1, 2, 4, 8].includes(widthOf) || addrOf % BigInt(widthOf) || (modeOf === 'x' && widthOf !== 4))
-      throw new Error(`breakpoints[${index}] width must be 1/2/4/8 and address aligned; execution breakpoints need width 4`);
+    if (![1, 2, 4, 8].includes(widthOf) || addrOf % BigInt(widthOf) || ((modeOf === 'x' || modeOf === 'ret') && widthOf !== 4))
+      throw new Error(`breakpoints[${index}] width must be 1/2/4/8 and address aligned; execution/ret breakpoints need width 4`);
     return `bp=0x${addrOf.toString(16)}:${widthOf}:${modeOf}`;
   });
   // Optional two-stage dynamic watchpoint: when Stage-1 mode=x bp[0] hits, arm HW watchpoint on (reg+offset) or *(reg+offset)+postOffset.
@@ -123,9 +147,11 @@ export function normalizeRootWatch(a: Record<string, any>) {
   });
   return {
     tid, addr: addrHex, width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem,
+    ...(isEbpfUprobe ? { backend: 'ebpf_uprobe' } : {}),
     ...(allThreads ? { allThreads: true } : {}),
     ...(perCpu ? { perCpu: true } : {}),
     ...(excludeMainThread ? { excludeMainThread: true } : {}),
+    ...(newThreadsOnly ? { newThreadsOnly: true } : {}),
     ...(stopOnHit ? { stopOnHit: true } : {}),
     ...(periodUs !== undefined ? { periodUs } : {}),
     ...(dynamicWatch ? { dynamicWatch } : {}),
@@ -135,12 +161,17 @@ export function normalizeRootWatch(a: Record<string, any>) {
 
 // perf snapshots registers and the user stack in the kernel. In contrast, the
 // helper's process_vm_readv happens later, after the target has resumed (unless
-// stopOnHit paused the target via SIGSTOP and confirmed TASK_STOPPED). Recover
-// windows from the kernel stack when every dereference and byte is covered;
-// never label an asynchronous heap read as an event-time snapshot.
+// stopOnHit paused the target via SIGSTOP and confirmed TASK_STOPPED, or the
+// ebpf_uprobe backend snapshotted user memory synchronously inside the kernel
+// uprobe handler via bpf_probe_read_user). Recover windows from the kernel
+// stack when every dereference and byte is covered; never label an asynchronous
+// heap read as an event-time snapshot.
 function projectMemoryWindow(window: any, regs: string[], stack: any) {
-  const pausedConsistent = window?.source === 'process-memory-sigstop-paused' && window?.snapshotConsistent === true;
-  const delayed = pausedConsistent
+  const alreadyConsistent =
+    (window?.source === 'process-memory-sigstop-paused' || window?.source === 'ebpf-uprobe-in-kernel') &&
+    window?.snapshotConsistent === true;
+  if (window?.source === 'ebpf-uprobe-in-kernel') return { ...window };
+  const delayed = alreadyConsistent
     ? { ...window }
     : { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
   const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');

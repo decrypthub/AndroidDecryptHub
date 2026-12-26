@@ -188,4 +188,63 @@ class DeviceRootWatchVmpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun validatesAndForwardsEbpfUprobeAndNewThreadsOnly() {
+        val bps = org.json.JSONArray((0 until 15).map { i -> "bp=0x${(0x70002000 + i * 4).toString(16)}:4:${if (i % 2 == 0) "x" else "ret"}" })
+        val valid = JSONObject().put("backend", "ebpf_uprobe").put("tid", 0).put("newThreadsOnly", true)
+            .put("excludeMainThread", true).put("addr", "0x70001000").put("width", 4).put("mode", "x")
+            .put("breakpoints", bps).put("regFilter", "filter=x21=0x1000")
+            .put("mem", org.json.JSONArray(listOf("@x0:256")))
+            .put("durationMs", 10).put("maxEvents", 8192).put("stackBytes", 0)
+        DeviceRootWatch.specification(valid)
+
+        val badSpecs = listOf(
+            JSONObject(valid.toString()).put("backend", "other"),
+            JSONObject(valid.toString()).put("mode", "w"),
+            JSONObject(valid.toString()).put("perCpu", true),
+            JSONObject(valid.toString()).put("allThreads", true),
+            JSONObject(valid.toString()).put("stopOnHit", true),
+            JSONObject(valid.toString()).put("tid", 42), // conflicts with newThreadsOnly
+            JSONObject(valid.toString()).put("breakpoints", org.json.JSONArray((0 until 16).map { i -> "bp=0x${(0x70002000 + i * 4).toString(16)}:4:x" })),
+            JSONObject(valid.toString()).put("breakpoints", org.json.JSONArray(listOf("bp=0x70002000:8:w"))),
+        )
+        for (bad in badSpecs) {
+            try {
+                DeviceRootWatch.specification(bad)
+                fail("expected INVALID_ARGUMENT for $bad")
+            } catch (e: DeviceFault) {
+                assertEquals("INVALID_ARGUMENT", e.code)
+            }
+        }
+
+        val dir = Files.createTempDirectory("adh-root-watch-uprobe-").toFile()
+        try {
+            val proc = File(dir, "proc").apply { mkdirs() }; val p = File(proc, "42").apply { mkdirs() }
+            File(p, "cmdline").writeText("com.adh.fixture\u0000")
+            File(p, "status").writeText("Uid:\t10001 10001 10001 10001\n")
+            File(p, "stat").writeText("42 (fixture) S " + (1..18).joinToString(" ") { "0" } + " 123 0")
+            val files = DeviceFiles(dir); val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+            scopes.replace("""{"version":2,"mode":"allowlist","packages":["com.adh.fixture"]}""")
+            val helper = File(dir, "helper").apply { writeText("fixture executable bytes"); setExecutable(true) }
+            val sha = MessageDigest.getInstance("SHA-256").digest(helper.readBytes()).joinToString("") { "%02x".format(it) }
+            val capturedArgs = mutableListOf<List<String>>()
+            val service = DeviceRootWatch(files, scopes, ProcessCatalog(proc), AgentPackageVerifier { _, _ -> }, sha,
+                { _, _ -> "controller:1" }, helper) { args ->
+                capturedArgs.add(args)
+                DoneProcess("""{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":0,"backend":"ebpf_uprobe","uprobes":16,"collectorPid":99}
+{"seq":1,"bp":0,"backend":"ebpf_uprobe","ip":"0x70001000","pid":42,"tid":99}
+{"done":true,"backend":"ebpf_uprobe","complete":true}
+""")
+            }
+            val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
+            val result = service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", valid), TEST_OPERATOR)
+            assertEquals("uprobe-process", result.getString("scope"))
+            val argv = capturedArgs.single()
+            assertTrue(argv.contains("backend=ebpf_uprobe"))
+            assertTrue(argv.contains("new_threads_only=1"))
+            assertTrue(argv.contains("bp=0x70002004:4:ret"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

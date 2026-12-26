@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 #include <poll.h>
@@ -40,11 +41,22 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef BPF_PSEUDO_MAP_FD
+#define BPF_PSEUDO_MAP_FD 1
+#endif
+#ifndef BPF_ATOMIC
+#define BPF_ATOMIC 0xc0
+#endif
+#ifndef BPF_FETCH
+#define BPF_FETCH 0x01
+#endif
 
 #define VERSION "ADH_ROOT_WATCH_V1"
 // https://github.com/torvalds/linux/blob/v5.10/arch/arm64/include/uapi/asm/perf_regs.h
@@ -52,9 +64,12 @@
 #define PAGES_SINGLE 256
 #define PAGES_MULTI 32
 #define PAGES_PERCPU 128
-#define MAX_BP_SPECS 4
+#define MAX_BP_SPECS_PERF 4
+#define MAX_BP_SPECS 16
+#define HW_BREAKPOINT_RET 0x80000000U
 #define MAX_WATCH_SLOTS 256
 #define MAX_TRACKED_TIDS 256
+#define MAX_KNOWN_TIDS 8192
 #define MAX_CPUS 128
 #define MAX_DYN_ARMS 16
 #define MAX_MEM 6
@@ -63,6 +78,7 @@
 #define MAX_REG_FILTER_VALS 16
 #define MAX_EVENTS_BP 2048
 #define MAX_EVENTS_PROFILE 8192
+#define MAX_EVENTS_UPROBE 8192
 
 static volatile sig_atomic_t stopping;
 static volatile sig_atomic_t g_stopped_pid;
@@ -348,11 +364,36 @@ static int dyn_arm_count;
 
 static int g_per_cpu = 0;
 static int g_exclude_main = 0;
+static int g_new_threads_only = 0;
+static int g_use_ebpf_uprobe = 0;
 static int g_stop_on_hit = 0;
 static int g_possible_cpus = 0;
 static int g_opened_cpus = 0;
 static uint64_t g_other_pid_filtered = 0;
 static uint64_t g_main_thread_filtered = 0;
+static uint64_t g_known_thread_filtered = 0;
+static pid_t g_known_tids[MAX_KNOWN_TIDS];
+static int g_known_tid_count = 0;
+
+static void snapshot_known_tids(pid_t pid) {
+    g_known_tid_count = 0;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && g_known_tid_count < MAX_KNOWN_TIDS) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        uint64_t tv = 0;
+        if (!number(de->d_name, &tv) || tv == 0 || tv > INT32_MAX) continue;
+        g_known_tids[g_known_tid_count++] = (pid_t)tv;
+    }
+    closedir(d);
+}
+static int tid_was_known(pid_t tid) {
+    for (int i = 0; i < g_known_tid_count; i++) if (g_known_tids[i] == tid) return 1;
+    return 0;
+}
 
 static int parse_possible_cpus(int *out, int cap) {
     int count = 0;
@@ -675,6 +716,10 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
         g_main_thread_filtered++;
         return 0;
     }
+    if (g_new_threads_only && tid_was_known((pid_t)sample_tid)) {
+        g_known_thread_filtered++;
+        return 0;
+    }
     size_t regoff = hdr_size + (size_t)count * 8;
     if (regoff + 8 + REGS * 8 > n || u64(body + regoff) != PERF_SAMPLE_REGS_ABI_64) return 0;
     uint64_t regs[REGS]; memcpy(regs, body + regoff + 8, sizeof(regs));
@@ -796,6 +841,739 @@ static void *percpu_worker_fn(void *arg) {
     return NULL;
 }
 
+// ---- eBPF + uprobe in-kernel collector backend ----------------------------
+// Fixed, parameterized eBPF bytecode template (zero arbitrary bytecode upload).
+// Runs synchronously inside the target thread's kernel uprobe context before
+// returning to userspace: filters PID/TID/exclude_main/new_threads/regFilter
+// and snapshots all 33 ARM64 registers + up to 6 mem= windows (up to 3-hop
+// deref via bpf_probe_read_user) + optional user stack with zero SIGSTOP skid.
+
+#define UPROBE_MEM_UNSET     0u
+#define UPROBE_MEM_OK        1u
+#define UPROBE_MEM_ERR_DEREF 2u
+#define UPROBE_MEM_ERR_NULL  3u
+#define UPROBE_MEM_ERR_READ  4u
+
+struct uprobe_ev_hdr {
+    uint64_t seq;
+    uint64_t time_ns;
+    uint64_t ip;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t bp_idx;
+    uint32_t stack_got;
+    uint32_t flags;
+    uint32_t pad;
+    uint64_t regs[REGS];
+    uint64_t mem_addr[MAX_MEM];
+    uint32_t mem_status[MAX_MEM];
+};
+_Static_assert(sizeof(struct uprobe_ev_hdr) == 384, "uprobe_ev_hdr must be 384 bytes");
+
+static int bpf_sys(enum bpf_cmd cmd, union bpf_attr *attr) {
+    return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr));
+}
+static struct bpf_insn bpf_in(uint8_t code, uint8_t dst, uint8_t src, int16_t off, int32_t imm) {
+    struct bpf_insn ins;
+    memset(&ins, 0, sizeof(ins));
+    ins.code = code; ins.dst_reg = dst; ins.src_reg = src; ins.off = off; ins.imm = imm;
+    return ins;
+}
+static int bpf_map_create(uint32_t type, uint32_t ksz, uint32_t vsz, uint32_t maxe) {
+    union bpf_attr ma;
+    memset(&ma, 0, sizeof(ma));
+    ma.map_type = type; ma.key_size = ksz; ma.value_size = vsz; ma.max_entries = maxe;
+    return bpf_sys(BPF_MAP_CREATE, &ma);
+}
+static int bpf_map_update_u32(int fd, uint32_t key, uint32_t val) {
+    union bpf_attr ua;
+    memset(&ua, 0, sizeof(ua));
+    ua.map_fd = (uint32_t)fd;
+    ua.key = (uint64_t)(uintptr_t)&key;
+    ua.value = (uint64_t)(uintptr_t)&val;
+    ua.flags = BPF_ANY;
+    return bpf_sys(BPF_MAP_UPDATE_ELEM, &ua);
+}
+static int bpf_map_lookup(int fd, uint32_t key, void *dst) {
+    union bpf_attr la;
+    memset(&la, 0, sizeof(la));
+    la.map_fd = (uint32_t)fd;
+    la.key = (uint64_t)(uintptr_t)&key;
+    la.value = (uint64_t)(uintptr_t)dst;
+    return bpf_sys(BPF_MAP_LOOKUP_ELEM, &la);
+}
+static int resolve_uprobe_mapping(pid_t pid, uint64_t raw_vaddr, char *path_out, size_t path_sz, uint64_t *off_out) {
+    uint64_t vaddr = raw_vaddr & UINT64_C(0x00ffffffffffffff);
+    char maps_path[64];
+    snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", (int)pid);
+    FILE *f = fopen(maps_path, "r");
+    if (!f) return -1;
+    char line[1024];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo = 0, hi = 0, pgoff = 0, inode = 0;
+        char perms[8] = "", dev[32] = "", path[600] = "";
+        int nf = sscanf(line, "%llx-%llx %7s %llx %31s %llu %599[^\n]",
+                        &lo, &hi, perms, &pgoff, dev, &inode, path);
+        if (nf < 6 || vaddr < lo || vaddr >= hi) continue;
+        if (perms[2] != 'x') { errno = EACCES; break; }
+        char *pp = path;
+        while (*pp == ' ' || *pp == '\t') pp++;
+        if (pp[0] != '/') { errno = ENOENT; break; }
+        size_t plen = strlen(pp);
+        if (plen >= 10 && !strcmp(pp + plen - 10, " (deleted)")) { errno = ENOENT; break; }
+        if (plen >= path_sz) { errno = ENAMETOOLONG; break; }
+        memcpy(path_out, pp, plen + 1);
+        *off_out = (uint64_t)pgoff + (vaddr - (uint64_t)lo);
+        found = 1;
+        break;
+    }
+    fclose(f);
+    if (!found && !errno) errno = ENOENT;
+    return found ? 0 : -1;
+}
+static int read_uprobe_pmu_type(void) {
+    int utype = 7;
+    FILE *f = fopen("/sys/bus/event_source/devices/uprobe/type", "r");
+    if (f) {
+        int v = 0;
+        if (fscanf(f, "%d", &v) == 1 && v > 0) utype = v;
+        fclose(f);
+    }
+    return utype;
+}
+static int read_uprobe_retprobe_bit(void) {
+    int bit = 0;
+    FILE *f = fopen("/sys/bus/event_source/devices/uprobe/format/retprobe", "r");
+    if (f) {
+        int v = 0;
+        if (fscanf(f, "config:%d", &v) == 1 && v >= 0 && v < 64) bit = v;
+        fclose(f);
+    }
+    return bit;
+}
+
+#define BPF_MAX_INSNS 2048
+#define BPF_MAX_LABELS 128
+#define BPF_MAX_FIXUPS 512
+
+struct bpf_builder {
+    struct bpf_insn insns[BPF_MAX_INSNS];
+    int n;
+    int label_pos[BPF_MAX_LABELS];
+    int label_cnt;
+    int fix_at[BPF_MAX_FIXUPS];
+    int fix_lbl[BPF_MAX_FIXUPS];
+    int fix_cnt;
+    int overflow;
+};
+static void bb_init(struct bpf_builder *b) {
+    memset(b, 0, sizeof(*b));
+    for (int i = 0; i < BPF_MAX_LABELS; i++) b->label_pos[i] = -1;
+}
+static void bb_emit(struct bpf_builder *b, struct bpf_insn ins) {
+    if (b->n >= BPF_MAX_INSNS) { b->overflow = 1; return; }
+    b->insns[b->n++] = ins;
+}
+static void bb_lddw(struct bpf_builder *b, uint8_t dst, uint64_t val) {
+    bb_emit(b, bpf_in(BPF_LD | BPF_DW | BPF_IMM, dst, 0, 0, (int32_t)(val & 0xffffffffULL)));
+    bb_emit(b, bpf_in(0, 0, 0, 0, (int32_t)((val >> 32) & 0xffffffffULL)));
+}
+static void bb_ld_map(struct bpf_builder *b, uint8_t dst, int fd) {
+    bb_emit(b, bpf_in(BPF_LD | BPF_DW | BPF_IMM, dst, BPF_PSEUDO_MAP_FD, 0, fd));
+    bb_emit(b, bpf_in(0, 0, 0, 0, 0));
+}
+static int bb_label(struct bpf_builder *b) {
+    if (b->label_cnt >= BPF_MAX_LABELS) { b->overflow = 1; return 0; }
+    return b->label_cnt++;
+}
+static void bb_bind(struct bpf_builder *b, int lbl) {
+    if (lbl >= 0 && lbl < BPF_MAX_LABELS) b->label_pos[lbl] = b->n;
+}
+static void bb_jmp(struct bpf_builder *b, uint8_t code, uint8_t dst, uint8_t src, int32_t imm, int lbl) {
+    if (b->fix_cnt >= BPF_MAX_FIXUPS) { b->overflow = 1; return; }
+    b->fix_at[b->fix_cnt] = b->n;
+    b->fix_lbl[b->fix_cnt] = lbl;
+    b->fix_cnt++;
+    bb_emit(b, bpf_in(code, dst, src, 0, imm));
+}
+static void bb_inc_ctrl(struct bpf_builder *b, int ctrl_fd, uint32_t key_idx) {
+    int lbl_skip = bb_label(b);
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 10, 0, -4, (int32_t)key_idx));
+    bb_ld_map(b, 1, ctrl_fd);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
+    bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_skip);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 1));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_ATOMIC, 0, 1, 0, BPF_ADD));
+    bb_bind(b, lbl_skip);
+}
+static int bb_finalize(struct bpf_builder *b) {
+    if (b->overflow) return -1;
+    for (int i = 0; i < b->label_cnt; i++) if (b->label_pos[i] < 0) return -1;
+    for (int i = 0; i < b->fix_cnt; i++) {
+        int j = b->fix_at[i];
+        int off = b->label_pos[b->fix_lbl[i]] - j - 1;
+        if (off < -32768 || off > 32767) return -1;
+        b->insns[j].off = (int16_t)off;
+    }
+    return 0;
+}
+
+static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
+                                      uint32_t target_pid, uint32_t expected_tid,
+                                      uint32_t bp_idx, int is_retprobe,
+                                      uint64_t maximum, uint32_t ring_slots,
+                                      const uint32_t *mem_data_off,
+                                      uint32_t stack_data_off, uint64_t stack_bytes,
+                                      int use_atomic_fetch, int log_on_fail) {
+    struct bpf_builder *b = (struct bpf_builder *)calloc(1, sizeof(*b));
+    if (!b) { errno = ENOMEM; return -1; }
+    bb_init(b);
+    int lbl_exit = bb_label(b);
+
+    // r6 = ctx (struct pt_regs *)
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 6, 1, 0, 0));
+
+    // Fetch current pid/tgid: low32 = tid -> [r10-8], high32 = pid -> [r10-12]
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_pid_tgid));
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 10, 0, -8, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_RSH | BPF_K, 1, 0, 0, 32));
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 10, 1, -12, 0));
+
+    // Defense-in-depth PID check
+    int lbl_pid_ok = bb_label(b);
+    bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 1, 0, (int32_t)target_pid, lbl_pid_ok);
+    bb_inc_ctrl(b, ctrl_fd, 4);
+    bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
+    bb_bind(b, lbl_pid_ok);
+
+    // Optional single-TID filter
+    if (expected_tid > 0) {
+        bb_emit(b, bpf_in(BPF_LDX | BPF_W | BPF_MEM, 2, 10, -8, 0));
+        bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 2, 0, (int32_t)expected_tid, lbl_exit);
+    }
+
+    // Optional exclude_main filter
+    if (g_exclude_main) {
+        int lbl_not_main = bb_label(b);
+        bb_emit(b, bpf_in(BPF_LDX | BPF_W | BPF_MEM, 2, 10, -8, 0));
+        bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 2, 0, (int32_t)target_pid, lbl_not_main);
+        bb_inc_ctrl(b, ctrl_fd, 2);
+        bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
+        bb_bind(b, lbl_not_main);
+    }
+
+    // Optional new_threads_only filter (skip TIDs that existed at arm time)
+    if (g_new_threads_only && known_tids_fd >= 0) {
+        int lbl_new_tid = bb_label(b);
+        bb_ld_map(b, 1, known_tids_fd);
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -8));
+        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
+        bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_new_tid);
+        bb_inc_ctrl(b, ctrl_fd, 3);
+        bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
+        bb_bind(b, lbl_new_tid);
+    }
+
+    // Optional in-kernel register filter (pt_regs->regs[reg] matches any value in set)
+    if (g_reg_filter.enabled) {
+        int lbl_reg_ok = bb_label(b);
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 6, (int16_t)(g_reg_filter.reg * 8), 0));
+        for (int fi = 0; fi < g_reg_filter.count; fi++) {
+            bb_lddw(b, 2, g_reg_filter.values[fi]);
+            bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_X, 1, 2, 0, lbl_reg_ok);
+        }
+        bb_inc_ctrl(b, ctrl_fd, 1);
+        bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
+        bb_bind(b, lbl_reg_ok);
+    }
+
+    // Reserve next sequence number from ctrl[0]
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 10, 0, -4, 0));
+    bb_ld_map(b, 1, ctrl_fd);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
+    bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_exit);
+    if (use_atomic_fetch) {
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 1));
+        bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_ATOMIC, 0, 1, 0, BPF_ADD | BPF_FETCH));
+    } else {
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 0, 0, 0));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 1));
+        bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_ATOMIC, 0, 2, 0, BPF_ADD));
+    }
+    // r1 = 0-based index; stop recording once r1 >= maximum (ctrl[0] retains exact total hits)
+    bb_jmp(b, BPF_JMP | BPF_JGE | BPF_K, 1, 0, (int32_t)maximum, lbl_exit);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 1, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, 1));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 10, 2, -24, 0)); // seq = idx + 1
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_AND | BPF_K, 1, 0, 0, (int32_t)(ring_slots - 1)));
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 10, 1, -16, 0)); // slot key
+
+    // Lookup ev_fd[slot]
+    bb_ld_map(b, 1, ev_fd);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -16));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
+    bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_exit);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0)); // r7 = ev_hdr *
+
+    // Clear seq while populating slot so readers never observe torn data
+    bb_emit(b, bpf_in(BPF_ST | BPF_DW | BPF_MEM, 7, 0, 0, 0));
+
+    // Header fields
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ktime_get_ns));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 0, 8, 0)); // time_ns
+    bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 6, 32 * 8, 0)); // pc
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 1, 16, 0));
+    bb_emit(b, bpf_in(BPF_LDX | BPF_W | BPF_MEM, 1, 10, -12, 0)); // pid
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 7, 1, 24, 0));
+    bb_emit(b, bpf_in(BPF_LDX | BPF_W | BPF_MEM, 1, 10, -8, 0)); // tid
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 7, 1, 28, 0));
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, 32, (int32_t)bp_idx));
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, 36, 0)); // stack_got
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, 40, is_retprobe ? 1 : 0)); // flags
+    bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, 44, 0));
+
+    // All 33 ARM64 registers (x0..x30, sp, pc) at pt_regs[0..32] -> ev_hdr.regs[0..32]
+    for (int r = 0; r < REGS; r++) {
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 6, (int16_t)(r * 8), 0));
+        bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 1, (int16_t)(48 + r * 8), 0));
+    }
+
+    // In-kernel mem= snapshots (up to 6 windows, up to 3 dereference hops each)
+    for (int i = 0; i < mem_count; i++) {
+        const struct memspec *m = &mems[i];
+        int lbl_next_mem = bb_label(b);
+        int16_t addr_off = (int16_t)(312 + i * 8);
+        int16_t st_off = (int16_t)(360 + i * 4);
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 6, (int16_t)(m->reg * 8), 0));
+        if (m->off[0] != 0) {
+            bb_lddw(b, 2, (uint64_t)m->off[0]);
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_X, 8, 2, 0, 0));
+        }
+        for (int d = 0; d < m->depth; d++) {
+            int lbl_deref_ok = bb_label(b);
+            int lbl_nonnull = bb_label(b);
+            bb_emit(b, bpf_in(BPF_ST | BPF_DW | BPF_MEM, 10, 0, -32, 0));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -32));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 8));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0));
+            bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_user));
+            bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_deref_ok);
+            bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 8, addr_off, 0));
+            bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, st_off, UPROBE_MEM_ERR_DEREF));
+            bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_next_mem);
+            bb_bind(b, lbl_deref_ok);
+            bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 10, -32, 0));
+            bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 8, 0, 0, lbl_nonnull);
+            bb_emit(b, bpf_in(BPF_ST | BPF_DW | BPF_MEM, 7, 0, addr_off, 0));
+            bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, st_off, UPROBE_MEM_ERR_NULL));
+            bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_next_mem);
+            bb_bind(b, lbl_nonnull);
+            if (m->off[d + 1] != 0) {
+                bb_lddw(b, 2, (uint64_t)m->off[d + 1]);
+                bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_X, 8, 2, 0, 0));
+            }
+        }
+        bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 8, addr_off, 0));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, (int32_t)mem_data_off[i]));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, (int32_t)m->len));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0));
+        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_user));
+        int lbl_read_fail = bb_label(b);
+        bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 0, 0, 0, lbl_read_fail);
+        bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, st_off, UPROBE_MEM_OK));
+        bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_next_mem);
+        bb_bind(b, lbl_read_fail);
+        bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, st_off, UPROBE_MEM_ERR_READ));
+        bb_bind(b, lbl_next_mem);
+    }
+
+    // Optional in-kernel user stack snapshot in <=1024B chunks
+    if (stack_bytes > 0) {
+        int lbl_stack_done = bb_label(b);
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 6, 31 * 8, 0)); // sp
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 9, 0, 0, 0)); // stack_got
+        for (uint64_t off = 0; off < stack_bytes; off += 1024) {
+            uint32_t chunk = (uint32_t)((stack_bytes - off) < 1024 ? (stack_bytes - off) : 1024);
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, (int32_t)(stack_data_off + off)));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, (int32_t)chunk));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0));
+            if (off > 0) bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, (int32_t)off));
+            bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_user));
+            bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 0, 0, 0, lbl_stack_done);
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 9, 0, 0, (int32_t)chunk));
+        }
+        bb_bind(b, lbl_stack_done);
+        bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 7, 9, 36, 0));
+    }
+
+    // Publish seq LAST so userspace never reads an in-progress slot
+    bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 10, -24, 0));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 1, 0, 0));
+
+    bb_bind(b, lbl_exit);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+
+    if (bb_finalize(b) != 0) {
+        free(b);
+        errno = EINVAL;
+        return -1;
+    }
+
+    union bpf_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    pa.prog_type = BPF_PROG_TYPE_KPROBE;
+    pa.insn_cnt = (uint32_t)b->n;
+    pa.insns = (uint64_t)(uintptr_t)b->insns;
+    pa.license = (uint64_t)(uintptr_t)"GPL";
+    int fd = bpf_sys(BPF_PROG_LOAD, &pa);
+    if (fd < 0 && log_on_fail) {
+        int saved_err = errno;
+        char *logbuf = (char *)calloc(1, 262144);
+        if (logbuf) {
+            pa.log_level = 1;
+            pa.log_buf = (uint64_t)(uintptr_t)logbuf;
+            pa.log_size = 262144;
+            int fd2 = bpf_sys(BPF_PROG_LOAD, &pa);
+            if (fd2 >= 0) {
+                fd = fd2;
+            } else {
+                fprintf(stderr, "ebpf verifier rejected uprobe prog (errno=%d insns=%d):\n%s\n",
+                        saved_err, b->n, logbuf);
+                errno = saved_err;
+            }
+            free(logbuf);
+        } else {
+            errno = saved_err;
+        }
+    }
+    free(b);
+    return fd;
+}
+
+static volatile uint64_t uprobe_test_val;
+static volatile uint64_t uprobe_test_ptr;
+
+__attribute__((naked, noinline)) static uint64_t uprobe_fixture_asm(volatile uint64_t *ptr_slot, uint64_t tag) {
+    __asm__ volatile(
+        "movz x0, #0xc0de\n"
+        "movk x0, #0x1337, lsl #16\n"
+        "ret\n");
+}
+
+static void emit_uprobe_event(const unsigned char *raw, uint64_t seq_out,
+                              const uint32_t *mem_data_off,
+                              uint32_t stack_data_off, uint64_t stack_bytes,
+                              int self_test_uprobe, uint64_t *self_ok) {
+    struct uprobe_ev_hdr hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    int is_ret = (hdr.flags & 1u) != 0;
+    printf("{\"seq\":%llu,\"bp\":%u,%s\"backend\":\"ebpf_uprobe\",\"ip\":\"0x%llx\",\"pid\":%u,\"tid\":%u,\"timeNs\":\"%llu\",\"addr\":\"0x%llx\",\"regs\":[",
+           (unsigned long long)seq_out, hdr.bp_idx,
+           is_ret ? "\"retprobe\":true," : "",
+           (unsigned long long)hdr.ip, hdr.pid, hdr.tid,
+           (unsigned long long)hdr.time_ns, (unsigned long long)hdr.ip);
+    for (int j = 0; j < REGS; j++) printf("%s\"0x%llx\"", j ? "," : "", (unsigned long long)hdr.regs[j]);
+    printf("],\"chain\":[],\"chainTruncated\":false");
+    if (mem_count > 0) {
+        printf(",\"mem\":[");
+        for (int i = 0; i < mem_count; i++) {
+            const struct memspec *m = &mems[i];
+            uint32_t st = hdr.mem_status[i];
+            printf("%s{\"spec\":\"%s\",\"addr\":\"0x%llx\",\"source\":\"ebpf-uprobe-in-kernel\",\"snapshotConsistent\":%s",
+                   i ? "," : "", m->text, (unsigned long long)hdr.mem_addr[i],
+                   st == UPROBE_MEM_OK ? "true" : "false");
+            if (st == UPROBE_MEM_OK) {
+                printf(",\"hex\":\"");
+                print_hex(raw + mem_data_off[i], m->len);
+                printf("\"}");
+            } else {
+                const char *err = st == UPROBE_MEM_ERR_DEREF ? "unreadable-pointer"
+                                : st == UPROBE_MEM_ERR_NULL ? "null-pointer"
+                                : "unreadable";
+                printf(",\"error\":\"%s\"}", err);
+            }
+        }
+        printf("]");
+    }
+    uint32_t got = hdr.stack_got <= stack_bytes ? hdr.stack_got : (uint32_t)stack_bytes;
+    printf(",\"stack\":{\"addr\":\"0x%llx\",\"requested\":%llu,\"got\":%u,\"hex\":\"",
+           (unsigned long long)hdr.regs[31], (unsigned long long)stack_bytes, got);
+    if (got > 0) print_hex(raw + stack_data_off, got);
+    puts("\"}}");
+    fflush(stdout);
+    if (ferror(stdout)) stopping = 1;
+
+    if (self_test_uprobe) {
+        if (!is_ret && hdr.bp_idx == 0 && hdr.regs[1] == UINT64_C(0x55aa55aa) &&
+            mem_count >= 1 && hdr.mem_status[0] == UPROBE_MEM_OK) {
+            uint64_t got_val = 0;
+            memcpy(&got_val, raw + mem_data_off[0], 8);
+            if (got_val == UINT64_C(0xfeedfacecafebeef)) *self_ok |= 1;
+        }
+        if (is_ret && hdr.bp_idx == 1 && hdr.regs[0] == UINT64_C(0x1337c0de)) {
+            *self_ok |= 2;
+        }
+    }
+}
+
+static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uint64_t maximum,
+                           uint64_t stack_bytes, const char *stop_file,
+                           int self_test_uprobe, int test_child, int *gate) {
+    struct rlimit rlim = { RLIM_INFINITY, RLIM_INFINITY };
+    (void)setrlimit(RLIMIT_MEMLOCK, &rlim);
+
+    // Resolve every configured uprobe virtual address to (backing file path, file offset)
+    static char uprobe_paths[MAX_BP_SPECS][600];
+    uint64_t uprobe_offs[MAX_BP_SPECS];
+    for (int i = 0; i < bp_cfg_count; i++) {
+        errno = 0;
+        if (resolve_uprobe_mapping(pid, bp_cfgs[i].addr, uprobe_paths[i], sizeof(uprobe_paths[i]), &uprobe_offs[i]) != 0) {
+            if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+            return fail("uprobe-not-file-backed");
+        }
+    }
+
+    // Compute exact dynamic record layout
+    uint32_t mem_data_off[MAX_MEM] = {0};
+    uint32_t cur_off = (uint32_t)sizeof(struct uprobe_ev_hdr);
+    for (int i = 0; i < mem_count; i++) {
+        mem_data_off[i] = cur_off;
+        cur_off += (mems[i].len + 7u) & ~7u;
+    }
+    uint32_t stack_data_off = cur_off;
+    uint32_t ev_vsz = stack_data_off + (uint32_t)stack_bytes;
+    ev_vsz = (ev_vsz + 7u) & ~7u;
+
+    // Choose power-of-2 ring_slots fitting inside <=32 MiB; prefer >= maximum so overwrites cannot occur
+    uint32_t ring_slots = 64;
+    while (ring_slots < maximum && ring_slots < 8192) ring_slots <<= 1;
+    while (ring_slots > 64 && (uint64_t)ring_slots * (uint64_t)ev_vsz > (32ULL << 20)) ring_slots >>= 1;
+
+    int ctrl_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 8);
+    int ev_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, ev_vsz, ring_slots);
+    int known_fd = -1;
+    if (g_new_threads_only) known_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 4, MAX_KNOWN_TIDS);
+    if (ctrl_fd < 0 || ev_fd < 0 || (g_new_threads_only && known_fd < 0)) {
+        int e = errno;
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        if (ev_fd >= 0) close(ev_fd);
+        if (known_fd >= 0) close(known_fd);
+        if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+        errno = e;
+        return fail("bpf-map-create");
+    }
+
+    if (g_new_threads_only && known_fd >= 0) {
+        snapshot_known_tids(pid);
+        for (int i = 0; i < g_known_tid_count; i++) {
+            (void)bpf_map_update_u32(known_fd, (uint32_t)g_known_tids[i], 1u);
+        }
+    }
+
+    int prog_fds[MAX_BP_SPECS];
+    int perf_fds[MAX_BP_SPECS];
+    void *perf_rings[MAX_BP_SPECS];
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    size_t pring_sz = page_sz * 17;
+    for (int i = 0; i < MAX_BP_SPECS; i++) { prog_fds[i] = -1; perf_fds[i] = -1; perf_rings[i] = MAP_FAILED; }
+
+    int use_atomic_fetch = 1;
+    int load_err = 0;
+    for (int i = 0; i < bp_cfg_count; i++) {
+        int is_ret = (bp_cfgs[i].type == HW_BREAKPOINT_RET);
+        int fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            (uint32_t)pid, (uint32_t)expected_tid,
+                                            (uint32_t)i, is_ret, maximum, ring_slots,
+                                            mem_data_off, stack_data_off, stack_bytes,
+                                            use_atomic_fetch, i == 0 && !use_atomic_fetch);
+        if (fd < 0 && i == 0 && use_atomic_fetch && (errno == EINVAL || errno == EACCES)) {
+            // Fallback for older pre-5.12 kernels lacking BPF_ATOMIC | BPF_FETCH
+            use_atomic_fetch = 0;
+            fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            (uint32_t)pid, (uint32_t)expected_tid,
+                                            (uint32_t)i, is_ret, maximum, ring_slots,
+                                            mem_data_off, stack_data_off, stack_bytes,
+                                            0, 1);
+        } else if (fd < 0) {
+            fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            (uint32_t)pid, (uint32_t)expected_tid,
+                                            (uint32_t)i, is_ret, maximum, ring_slots,
+                                            mem_data_off, stack_data_off, stack_bytes,
+                                            use_atomic_fetch, 1);
+        }
+        if (fd < 0) { load_err = errno; break; }
+        prog_fds[i] = fd;
+    }
+    if (load_err) {
+        for (int i = 0; i < bp_cfg_count; i++) if (prog_fds[i] >= 0) close(prog_fds[i]);
+        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+        if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+        errno = load_err;
+        return fail("bpf-prog-load");
+    }
+
+    int utype = read_uprobe_pmu_type();
+    int ret_bit = read_uprobe_retprobe_bit();
+    int attach_err = 0;
+    const char *attach_stage = "uprobe-perf-open";
+    for (int i = 0; i < bp_cfg_count; i++) {
+        int is_ret = (bp_cfgs[i].type == HW_BREAKPOINT_RET);
+        struct perf_event_attr pea;
+        memset(&pea, 0, sizeof(pea));
+        pea.type = (uint32_t)utype;
+        pea.size = sizeof(pea);
+        pea.config = is_ret ? (UINT64_C(1) << ret_bit) : 0;
+        pea.config1 = (uint64_t)(uintptr_t)uprobe_paths[i];
+        pea.config2 = uprobe_offs[i];
+        pea.sample_period = 1;
+        pea.sample_type = PERF_SAMPLE_IP;
+        pea.disabled = 1;
+        pea.exclude_kernel = 1;
+        pea.exclude_hv = 1;
+        int pfd = (int)syscall(__NR_perf_event_open, &pea, (int)pid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+        if (pfd < 0) { attach_err = errno; attach_stage = "uprobe-perf-open"; break; }
+        perf_fds[i] = pfd;
+        perf_rings[i] = mmap(NULL, pring_sz, PROT_READ | PROT_WRITE, MAP_SHARED, pfd, 0);
+        if (ioctl(pfd, PERF_EVENT_IOC_SET_BPF, prog_fds[i]) != 0) { attach_err = errno; attach_stage = "uprobe-set-bpf"; break; }
+    }
+    if (attach_err) {
+        for (int i = 0; i < bp_cfg_count; i++) {
+            if (perf_rings[i] != MAP_FAILED) munmap(perf_rings[i], pring_sz);
+            if (perf_fds[i] >= 0) close(perf_fds[i]);
+            if (prog_fds[i] >= 0) close(prog_fds[i]);
+        }
+        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+        if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+        errno = attach_err;
+        return fail(attach_stage);
+    }
+
+    signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
+    signal(SIGPIPE, on_signal); signal(SIGHUP, on_signal);
+    for (int i = 0; i < bp_cfg_count; i++) {
+        if (ioctl(perf_fds[i], PERF_EVENT_IOC_ENABLE, 0) != 0) {
+            int e = errno;
+            for (int j = 0; j < bp_cfg_count; j++) {
+                if (perf_fds[j] >= 0) { (void)ioctl(perf_fds[j], PERF_EVENT_IOC_DISABLE, 0); }
+                if (perf_rings[j] != MAP_FAILED) munmap(perf_rings[j], pring_sz);
+                if (perf_fds[j] >= 0) close(perf_fds[j]);
+                if (prog_fds[j] >= 0) close(prog_fds[j]);
+            }
+            close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+            if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+            errno = e;
+            return fail("uprobe-enable");
+        }
+    }
+
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%d,\"tid\":%d,\"scope\":\"%s\",\"backend\":\"ebpf_uprobe\",\"allThreads\":false,\"perCpu\":false,\"openedCpus\":0,\"possibleCpus\":0,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":false,\"regFilter\":%s,\"attachedThreads\":0,\"mode\":\"uprobe\",\"breakpoints\":%d,\"uprobes\":%d,\"mem\":%d,\"dynamicWatch\":false,\"ringSlots\":%u,\"evBytes\":%u,\"atomicFetch\":%s}\n",
+           VERSION, getpid(), (int)pid, (int)expected_tid,
+           expected_tid > 0 ? "uprobe-one-thread" : "uprobe-process",
+           g_exclude_main ? "true" : "false",
+           g_new_threads_only ? "true" : "false",
+           g_reg_filter.enabled ? "true" : "false",
+           bp_cfg_count, bp_cfg_count, mem_count,
+           ring_slots, ev_vsz, use_atomic_fetch ? "true" : "false");
+    fflush(stdout);
+
+    if (self_test_uprobe && gate[1] >= 0) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
+
+    unsigned char *rec_buf = (unsigned char *)calloc(1, ev_vsz);
+    uint64_t next_seq = 1, samples = 0, lost = 0, self_ok = 0;
+    int64_t until = millis() + (int64_t)duration;
+    int disabled = 0;
+    for (;;) {
+        if (stop_file && access(stop_file, F_OK) == 0) stopping = 1;
+        int64_t now = millis();
+        if (!disabled && (stopping || now >= until || samples >= maximum)) {
+            for (int i = 0; i < bp_cfg_count; i++) (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
+            disabled = 1;
+            usleep(2000); // allow in-flight kernel uprobe handlers to finish writing hdr->seq
+        }
+
+        uint64_t total_hits = 0;
+        (void)bpf_map_lookup(ctrl_fd, 0, &total_hits);
+        uint64_t cap_hits = total_hits < maximum ? total_hits : maximum;
+        int drained = 0;
+        while (rec_buf && next_seq <= cap_hits && samples < maximum && !stopping && drained < 512) {
+            uint32_t slot = (uint32_t)((next_seq - 1) & (ring_slots - 1));
+            if (bpf_map_lookup(ev_fd, slot, rec_buf) != 0) break;
+            uint64_t got_seq = 0;
+            memcpy(&got_seq, rec_buf, 8);
+            if (got_seq == 0 || got_seq < next_seq) break; // handler still writing this slot
+            if (got_seq > next_seq) {
+                lost += (got_seq - next_seq);
+                next_seq = got_seq;
+            }
+            emit_uprobe_event(rec_buf, next_seq, mem_data_off, stack_data_off, stack_bytes, self_test_uprobe, &self_ok);
+            samples++;
+            next_seq++;
+            drained++;
+        }
+
+        // Advance perf rings to keep kernel uprobe perf buffers clear
+        for (int i = 0; i < bp_cfg_count; i++) {
+            if (perf_rings[i] != MAP_FAILED) {
+                struct perf_event_mmap_page *meta = (struct perf_event_mmap_page *)perf_rings[i];
+                uint64_t head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&meta->data_tail, head, __ATOMIC_RELEASE);
+            }
+        }
+
+        if (self_test_uprobe && self_ok == 3 && !disabled) {
+            for (int i = 0; i < bp_cfg_count; i++) (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
+            disabled = 1;
+            usleep(2000);
+            continue;
+        }
+        if (disabled) break;
+        if (drained == 0) usleep(1000);
+    }
+
+    uint64_t ctrl_vals[5] = {0, 0, 0, 0, 0};
+    for (uint32_t k = 0; k < 5; k++) (void)bpf_map_lookup(ctrl_fd, k, &ctrl_vals[k]);
+
+    free(rec_buf);
+    for (int i = 0; i < bp_cfg_count; i++) {
+        (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
+        if (perf_rings[i] != MAP_FAILED) munmap(perf_rings[i], pring_sz);
+        close(perf_fds[i]);
+        close(prog_fds[i]);
+    }
+    close(ctrl_fd);
+    close(ev_fd);
+    if (known_fd >= 0) close(known_fd);
+    if (stop_file) (void)unlink(stop_file);
+
+    int child_status = 0;
+    if (test_child > 0) waitpid(test_child, &child_status, 0);
+    int capped = samples >= maximum || ctrl_vals[0] > maximum;
+    int st_pass = self_test_uprobe && self_ok == 3 && ctrl_vals[1] >= 1 &&
+                  WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+    printf("{\"done\":true,\"backend\":\"ebpf_uprobe\",\"samples\":%llu,\"totalMatchedHits\":%llu,\"lost\":%llu,\"throttles\":0,\"malformed\":0,\"attachedThreads\":0,\"openedCpus\":0,\"possibleCpus\":0,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":0,\"uprobes\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+           (unsigned long long)samples, (unsigned long long)ctrl_vals[0], (unsigned long long)lost,
+           (unsigned long long)ctrl_vals[4], (unsigned long long)ctrl_vals[2],
+           (unsigned long long)ctrl_vals[3], (unsigned long long)ctrl_vals[1],
+           bp_cfg_count,
+           !lost && !capped && !stopping ? "true" : "false",
+           stopping ? "stopped" : capped ? "event-limit" : "time-budget",
+           self_test_uprobe ? (st_pass ? "true" : "false") : "null");
+    fflush(stdout);
+    return self_test_uprobe && !st_pass ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     atexit(resume_target);
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(VERSION); return 0; }
@@ -809,6 +1587,7 @@ int main(int argc, char **argv) {
     int test_child = -1, gate[2] = {-1, -1};
     int self_test = argc == 2 && !strcmp(argv[1], "--self-test");
     int self_test_percpu = argc == 2 && !strcmp(argv[1], "--self-test-percpu");
+    int self_test_uprobe = argc == 2 && !strcmp(argv[1], "--self-test-uprobe");
     int self_test_read = 0;
     int first_extra = argc;
     if (self_test) {
@@ -855,19 +1634,44 @@ int main(int argc, char **argv) {
         if (!parse_mem("@x0:8")) return fail("self-test-percpu-mem");
         if (!parse_dyn("@x0:8:w")) return fail("self-test-percpu-dyn");
         first_extra = 2;
+    } else if (self_test_uprobe) {
+        uprobe_test_val = UINT64_C(0xfeedfacecafebeef);
+        uprobe_test_ptr = (uint64_t)(uintptr_t)&uprobe_test_val;
+        if (pipe(gate)) return fail("self-test-pipe");
+        test_child = fork();
+        if (test_child < 0) return fail("self-test-fork");
+        if (!test_child) {
+            close(gate[1]); char b;
+            if (read(gate[0], &b, 1) == 1) {
+                (void)uprobe_fixture_asm(&uprobe_test_ptr, UINT64_C(0x1111));     // filtered by regFilter
+                (void)uprobe_fixture_asm(&uprobe_test_ptr, UINT64_C(0x55aa55aa)); // captured entry + ret
+            }
+            close(gate[0]); usleep(100000); _exit(0);
+        }
+        close(gate[0]); gate[0] = -1;
+        pid = (uint64_t)test_child; tid = 0; addr = (uintptr_t)&uprobe_fixture_asm;
+        width = 4; duration = 2000; maximum = 8; stack_bytes = 256; type = HW_BREAKPOINT_X;
+        g_use_ebpf_uprobe = 1;
+        if (!parse_mem("@x0:8")) return fail("self-test-uprobe-mem");
+        if (!parse_reg_filter("x1=0x55aa55aa")) return fail("self-test-uprobe-filter");
+        first_extra = 2;
     } else {
         if (argc < 9 || !number(argv[1], &pid) || !number(argv[2], &tid) ||
             !number(argv[3], &addr) || !number(argv[4], &width) ||
             !number(argv[6], &duration) || !number(argv[7], &maximum) || !number(argv[8], &stack_bytes)) {
-            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE] [filter=REG=HEX1[,HEX2,...]] [scope=per-cpu] [exclude_main=1] [stop_on_hit=1]\n");
+            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|ret|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE] [filter=REG=HEX1[,HEX2,...]] [backend=perf|ebpf_uprobe] [scope=per-cpu] [exclude_main=1] [new_threads_only=1] [stop_on_hit=1]\n");
             return 2;
+        }
+        for (int i = 9; i < argc; i++) {
+            if (!strcmp(argv[i], "backend=ebpf_uprobe")) g_use_ebpf_uprobe = 1;
         }
         is_profile = !strcmp(argv[5], "profile");
         if (!is_profile) {
             type = !strcmp(argv[5], "w") ? HW_BREAKPOINT_W : !strcmp(argv[5], "r") ? HW_BREAKPOINT_R :
-                   !strcmp(argv[5], "rw") ? HW_BREAKPOINT_RW : !strcmp(argv[5], "x") ? HW_BREAKPOINT_X : 0;
+                   !strcmp(argv[5], "rw") ? HW_BREAKPOINT_RW : !strcmp(argv[5], "x") ? HW_BREAKPOINT_X :
+                   (!strcmp(argv[5], "ret") && g_use_ebpf_uprobe) ? HW_BREAKPOINT_RET : 0;
         }
-        uint64_t max_ev_cap = is_profile ? MAX_EVENTS_PROFILE : MAX_EVENTS_BP;
+        uint64_t max_ev_cap = is_profile ? MAX_EVENTS_PROFILE : (g_use_ebpf_uprobe ? MAX_EVENTS_UPROBE : MAX_EVENTS_BP);
         if (!pid || pid > INT32_MAX || tid > INT32_MAX ||
             duration < 1 || duration > 30000 ||
             maximum < 1 || maximum > max_ev_cap || stack_bytes > 16384 || stack_bytes % 8) {
@@ -877,10 +1681,15 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (is_profile) {
+            if (g_use_ebpf_uprobe) { fprintf(stderr, "backend=ebpf_uprobe cannot be used in profile mode\n"); return 2; }
             if (addr != 0 || width != 0) { fprintf(stderr, "profile mode requires addr=0x0 and width=0\n"); return 2; }
         } else {
+            if (g_use_ebpf_uprobe && type != HW_BREAKPOINT_X && type != HW_BREAKPOINT_RET) {
+                fprintf(stderr, "backend=ebpf_uprobe requires mode=x or mode=ret (got %s)\n", argv[5]);
+                return 2;
+            }
             if (!addr || !type || !(width == 1 || width == 2 || width == 4 || width == 8) || addr % width ||
-                (type == HW_BREAKPOINT_X && width != 4)) {
+                ((type == HW_BREAKPOINT_X || type == HW_BREAKPOINT_RET) && width != 4)) {
                 fprintf(stderr, "bad breakpoint spec: addr=0x%llx width=%llu mode=%s\n",
                         (unsigned long long)addr, (unsigned long long)width, argv[5]);
                 return 2;
@@ -889,8 +1698,9 @@ int main(int argc, char **argv) {
         int at = 9;
         if (argc > at && strncmp(argv[at], "bp=", 3) && strncmp(argv[at], "mem=", 4) &&
             strncmp(argv[at], "period=", 7) && strncmp(argv[at], "dyn=", 4) &&
-            strncmp(argv[at], "filter=", 7) && strncmp(argv[at], "scope=", 6) &&
-            strncmp(argv[at], "exclude_main=", 13) && strncmp(argv[at], "stop_on_hit=", 12)) {
+            strncmp(argv[at], "filter=", 7) && strncmp(argv[at], "backend=", 8) &&
+            strncmp(argv[at], "scope=", 6) && strncmp(argv[at], "exclude_main=", 13) &&
+            strncmp(argv[at], "new_threads_only=", 17) && strncmp(argv[at], "stop_on_hit=", 12)) {
             if (!valid_stop_file(argv[at])) {
                 fprintf(stderr, "bad stop_file (must be /.../<uuid>.stop or /data/local/tmp/adh-root-watch-stop-<uuid>): %s\n", argv[at]);
                 return 2;
@@ -914,8 +1724,12 @@ int main(int argc, char **argv) {
         if (self_test_read) {
             bp_cfgs[1].addr = (uintptr_t)&fixture_value; bp_cfgs[1].width = 8; bp_cfgs[1].type = HW_BREAKPOINT_R;
             bp_cfg_count = 2;
+        } else if (self_test_uprobe) {
+            bp_cfgs[1].addr = (uintptr_t)&uprobe_fixture_asm; bp_cfgs[1].width = 4; bp_cfgs[1].type = HW_BREAKPOINT_RET;
+            bp_cfg_count = 2;
         }
     }
+    int max_bp_limit = g_use_ebpf_uprobe ? MAX_BP_SPECS : MAX_BP_SPECS_PERF;
     for (int i = first_extra; i < argc; i++) {
         const char *arg = argv[i];
         if (!strncmp(arg, "mem=", 4)) {
@@ -925,23 +1739,30 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "bad period spec: %s\n", arg); return 2;
             }
         } else if (!strncmp(arg, "dyn=", 4)) {
-            if (is_profile || type != HW_BREAKPOINT_X || !parse_dyn(arg + 4)) {
-                fprintf(stderr, "bad dyn spec (requires mode=x): %s\n", arg); return 2;
+            if (is_profile || g_use_ebpf_uprobe || type != HW_BREAKPOINT_X || !parse_dyn(arg + 4)) {
+                fprintf(stderr, "bad dyn spec (requires perf backend with mode=x): %s\n", arg); return 2;
             }
         } else if (!strncmp(arg, "filter=", 7)) {
             if (!parse_reg_filter(arg + 7)) {
                 fprintf(stderr, "bad filter spec (expected filter=REG=0xHEX[,0xHEX,...]): %s\n", arg); return 2;
             }
+        } else if (!strcmp(arg, "backend=ebpf_uprobe")) {
+            g_use_ebpf_uprobe = 1;
+        } else if (!strcmp(arg, "backend=perf")) {
+            if (g_use_ebpf_uprobe) { fprintf(stderr, "conflicting backend specs\n"); return 2; }
         } else if (!strcmp(arg, "scope=per-cpu")) {
-            if (is_profile || tid != 0) { fprintf(stderr, "scope=per-cpu requires tid=0 and breakpoint mode\n"); return 2; }
+            if (is_profile || g_use_ebpf_uprobe || tid != 0) { fprintf(stderr, "scope=per-cpu requires tid=0 and perf breakpoint mode\n"); return 2; }
             g_per_cpu = 1;
         } else if (!strcmp(arg, "exclude_main=1")) {
             g_exclude_main = 1;
+        } else if (!strcmp(arg, "new_threads_only=1")) {
+            if (tid != 0) { fprintf(stderr, "new_threads_only=1 requires tid=0\n"); return 2; }
+            g_new_threads_only = 1;
         } else if (!strcmp(arg, "stop_on_hit=1")) {
-            if (is_profile) { fprintf(stderr, "stop_on_hit=1 is not allowed in profile mode\n"); return 2; }
+            if (is_profile || g_use_ebpf_uprobe) { fprintf(stderr, "stop_on_hit=1 is only allowed in perf breakpoint mode\n"); return 2; }
             g_stop_on_hit = 1;
         } else if (!strncmp(arg, "bp=", 3)) {
-            if (is_profile || bp_cfg_count >= MAX_BP_SPECS) { fprintf(stderr, "at most %d breakpoints (not allowed in profile mode)\n", MAX_BP_SPECS); return 2; }
+            if (is_profile || bp_cfg_count >= max_bp_limit) { fprintf(stderr, "at most %d breakpoints (not allowed in profile mode)\n", max_bp_limit); return 2; }
             char *p = (char *)arg + 3, *c1 = strchr(p, ':');
             if (!c1) { fprintf(stderr, "bad bp spec: %s\n", arg); return 2; }
             *c1 = 0; char *c2 = strchr(c1 + 1, ':');
@@ -950,13 +1771,22 @@ int main(int argc, char **argv) {
             uint64_t a2, w2;
             if (!number(p, &a2) || !number(c1 + 1, &w2)) return 2;
             uint32_t t2 = !strcmp(c2 + 1, "w") ? HW_BREAKPOINT_W : !strcmp(c2 + 1, "r") ? HW_BREAKPOINT_R :
-                          !strcmp(c2 + 1, "rw") ? HW_BREAKPOINT_RW : !strcmp(c2 + 1, "x") ? HW_BREAKPOINT_X : 0;
+                          !strcmp(c2 + 1, "rw") ? HW_BREAKPOINT_RW : !strcmp(c2 + 1, "x") ? HW_BREAKPOINT_X :
+                          (!strcmp(c2 + 1, "ret") && g_use_ebpf_uprobe) ? HW_BREAKPOINT_RET : 0;
+            if (g_use_ebpf_uprobe && t2 != HW_BREAKPOINT_X && t2 != HW_BREAKPOINT_RET) {
+                fprintf(stderr, "ebpf_uprobe breakpoints only support mode x or ret\n"); return 2;
+            }
             if (!a2 || !t2 || !(w2 == 1 || w2 == 2 || w2 == 4 || w2 == 8) || a2 % w2 ||
-                (t2 == HW_BREAKPOINT_X && w2 != 4)) { fprintf(stderr, "bad bp spec\n"); return 2; }
+                ((t2 == HW_BREAKPOINT_X || t2 == HW_BREAKPOINT_RET) && w2 != 4)) { fprintf(stderr, "bad bp spec\n"); return 2; }
             bp_cfgs[bp_cfg_count].addr = a2; bp_cfgs[bp_cfg_count].width = (uint32_t)w2; bp_cfgs[bp_cfg_count].type = t2;
             bp_cfg_count++;
         } else { fprintf(stderr, "unknown extra arg: %s\n", arg); return 2; }
     }
+    if (g_use_ebpf_uprobe) {
+        return run_ebpf_uprobe((pid_t)pid, (pid_t)tid, duration, maximum, stack_bytes,
+                               stop_file, self_test_uprobe, test_child, gate);
+    }
+    if (g_new_threads_only) snapshot_known_tids((pid_t)pid);
     all_threads = (!g_per_cpu && tid == 0);
     // Open perf FDs: per-CPU system-wide, allThreads (/proc/task), or single TID.
     if (g_per_cpu) {
@@ -987,12 +1817,13 @@ int main(int argc, char **argv) {
             for (int j = 0; j < slot_count; j++) close_perf_slot(&slots[j]);
             return fail("enable");
         }
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"backend\":\"perf\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
            VERSION, getpid(), (unsigned long long)pid, (unsigned long long)tid,
            g_per_cpu ? "per-cpu" : (all_threads ? "process-all-threads" : "one-existing-thread"),
            all_threads ? "true" : "false", g_per_cpu ? "true" : "false",
            g_opened_cpus, g_possible_cpus,
-           g_exclude_main ? "true" : "false", g_stop_on_hit ? "true" : "false",
+           g_exclude_main ? "true" : "false", g_new_threads_only ? "true" : "false",
+           g_stop_on_hit ? "true" : "false",
            g_reg_filter.enabled ? "true" : "false",
            tracked_tid_count,
            is_profile ? "profile" : "breakpoint",
@@ -1087,10 +1918,11 @@ int main(int argc, char **argv) {
     int percpu_pass = self_test_percpu && self_ok == 3 && g_main_thread_filtered >= 1 && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
     int st_any = self_test || self_test_percpu;
     int st_pass = self_test ? (self_ok == 3) : percpu_pass;
-    printf("{\"done\":true,\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    printf("{\"done\":true,\"backend\":\"perf\",\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)lost, (unsigned long long)throttles, (unsigned long long)malformed,
            tracked_tid_count, g_opened_cpus, g_possible_cpus,
            (unsigned long long)g_other_pid_filtered, (unsigned long long)g_main_thread_filtered,
+           (unsigned long long)g_known_thread_filtered,
            (unsigned long long)g_reg_filtered,
            dyn_arm_count,
            !lost && !throttles && !malformed && !capped && !stopping ? "true" : "false",

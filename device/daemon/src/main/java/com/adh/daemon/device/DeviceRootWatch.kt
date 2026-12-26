@@ -226,8 +226,11 @@ internal class DeviceRootWatch(
         if (dyn.isNotEmpty()) args.add(dyn)
         val regFilter = spec.optString("regFilter", "")
         if (regFilter.isNotEmpty()) args.add(regFilter)
+        val backend = spec.optString("backend", "perf")
+        if (backend == "ebpf_uprobe") args.add("backend=ebpf_uprobe")
         if (spec.optBoolean("perCpu", false)) args.add("scope=per-cpu")
         if (spec.optBoolean("excludeMainThread", false)) args.add("exclude_main=1")
+        if (spec.optBoolean("newThreadsOnly", false)) args.add("new_threads_only=1")
         if (spec.optBoolean("stopOnHit", false)) args.add("stop_on_hit=1")
         // Recheck immediately before fixed executable dispatch.
         val process = try { verify(target); requireOwner(principal, params); checkHelper(); launch(args) } catch (error: Exception) {
@@ -252,7 +255,9 @@ internal class DeviceRootWatch(
         }, "adh-root-watch-deadline").apply { isDaemon = true; start() }
         if (!run.ready.await(5000, TimeUnit.MILLISECONDS) || run.readyRecord == null) throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)
         try { verify(target) } catch (e: Exception) { stop.createNewFile(); throw DeviceFault("TARGET_CHANGED", "target changed during collector startup; exact run stop requested", true) }
-        val scopeLabel = if (spec.optBoolean("perCpu", false)) "per-cpu" else if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread"
+        val scopeLabel = if (backend == "ebpf_uprobe") {
+            if (spec.getInt("tid") > 0) "uprobe-one-thread" else "uprobe-process"
+        } else if (spec.optBoolean("perCpu", false)) "per-cpu" else if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread"
         status(run).put("ok", true).put("scope", scopeLabel).put("controllerOwner", owner)
     }
 
@@ -348,7 +353,13 @@ internal class DeviceRootWatch(
         private fun sameTarget(a: JSONObject, b: JSONObject) = listOf("package", "process", "pid", "uid", "starttimeTicks").all { a.opt(it)?.toString() == b.opt(it)?.toString() }
         private fun boundedLine(reader: Reader): String? { val out = StringBuilder(); while (true) { val c = reader.read(); if (c < 0) return if (out.isEmpty()) null else throw DeviceFault("HELPER_INVALID_REPLY", "partial collector record"); if (c == 10) return out.toString(); if (out.length >= 131072) throw DeviceFault("BYTE_LIMIT", "collector record exceeds budget"); out.append(c.toChar()) } }
         fun specification(spec: JSONObject) {
-            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "perCpu", "excludeMainThread", "stopOnHit", "periodUs", "dynamicWatch", "regFilter") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
+            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "backend", "allThreads", "perCpu", "excludeMainThread", "newThreadsOnly", "stopOnHit", "periodUs", "dynamicWatch", "regFilter") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
+            val backend = if (spec.has("backend")) {
+                val v = spec.get("backend")
+                if (v !is String || v !in setOf("perf", "ebpf_uprobe")) throw DeviceFault("INVALID_ARGUMENT", "backend must be perf or ebpf_uprobe")
+                v
+            } else "perf"
+            val isEbpfUprobe = backend == "ebpf_uprobe"
             val allThreads = if (spec.has("allThreads")) {
                 val v = spec.get("allThreads")
                 if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "allThreads must be boolean")
@@ -364,21 +375,32 @@ internal class DeviceRootWatch(
                 if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "excludeMainThread must be boolean")
                 v
             } else false
+            val newThreadsOnly = if (spec.has("newThreadsOnly")) {
+                val v = spec.get("newThreadsOnly")
+                if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "newThreadsOnly must be boolean")
+                v
+            } else false
             val stopOnHit = if (spec.has("stopOnHit")) {
                 val v = spec.get("stopOnHit")
                 if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "stopOnHit must be boolean")
                 v
             } else false
+            if (isEbpfUprobe && (allThreads || perCpu || stopOnHit)) throw DeviceFault("INVALID_ARGUMENT", "allThreads/perCpu/stopOnHit cannot be combined with ebpf_uprobe")
             if (allThreads && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be combined with allThreads")
-            val tid = integer(spec, "tid", -1, if (allThreads || perCpu) 0 else 1, Int.MAX_VALUE)
+            val tid = integer(spec, "tid", -1, if (isEbpfUprobe || allThreads || perCpu) 0 else 1, Int.MAX_VALUE)
             if ((allThreads || perCpu) && tid != 0) throw DeviceFault("INVALID_ARGUMENT", "allThreads/perCpu requires tid=0")
+            if (newThreadsOnly && (tid != 0 || (!isEbpfUprobe && !allThreads && !perCpu))) throw DeviceFault("INVALID_ARGUMENT", "newThreadsOnly requires process-wide scope with tid=0")
             val mode = spec.optString("mode")
             val isProfile = mode == "profile"
-            if (mode !in setOf("r", "w", "rw", "x", "profile")) throw DeviceFault("INVALID_ARGUMENT", "collector mode outside contract")
+            if (isEbpfUprobe) {
+                if (mode !in setOf("x", "ret")) throw DeviceFault("INVALID_ARGUMENT", "ebpf_uprobe mode must be x or ret")
+            } else if (mode !in setOf("r", "w", "rw", "x", "profile")) {
+                throw DeviceFault("INVALID_ARGUMENT", "collector mode outside contract")
+            }
             if (isProfile && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be used in profile mode")
             if (isProfile && stopOnHit) throw DeviceFault("INVALID_ARGUMENT", "stopOnHit cannot be used in profile mode")
             integer(spec, "durationMs", -1, 1, 30000)
-            integer(spec, "maxEvents", -1, 1, if (isProfile) 8192 else 2048)
+            integer(spec, "maxEvents", -1, 1, if (isProfile || isEbpfUprobe) 8192 else 2048)
             val stack = integer(spec, "stackBytes", -1, 0, 16384)
             if (stack % 8 != 0) throw DeviceFault("INVALID_ARGUMENT", "stackBytes must be multiple of 8")
             val addr = spec.optString("addr")
@@ -388,19 +410,21 @@ internal class DeviceRootWatch(
                 if (spec.has("periodUs") && !spec.isNull("periodUs")) integer(spec, "periodUs", 500, 100, 100000)
             } else {
                 if (spec.has("periodUs") && !spec.isNull("periodUs")) throw DeviceFault("INVALID_ARGUMENT", "periodUs applies only to profile mode")
-                if (!Regex("0x[0-9a-fA-F]{1,16}").matches(addr) || width !in setOf(1, 2, 4, 8) || (mode == "x" && width != 4)) throw DeviceFault("INVALID_ARGUMENT", "collector address/mode/alignment outside contract")
+                if (!Regex("0x[0-9a-fA-F]{1,16}").matches(addr) || width !in setOf(1, 2, 4, 8) || ((mode == "x" || mode == "ret") && width != 4)) throw DeviceFault("INVALID_ARGUMENT", "collector address/mode/alignment outside contract")
                 val value = java.math.BigInteger(addr.substring(2), 16)
                 if (value.signum() == 0 || value.mod(java.math.BigInteger.valueOf(width.toLong())).signum() != 0) throw DeviceFault("INVALID_ARGUMENT", "collector address is not aligned")
             }
             val bps = spec.optJSONArray("breakpoints") ?: JSONArray(); val mem = spec.optJSONArray("mem") ?: JSONArray()
             if (isProfile && bps.length() > 0) throw DeviceFault("INVALID_ARGUMENT", "breakpoints cannot be used in profile mode")
-            if (bps.length() > 3 || mem.length() > 6) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
-            for (i in 0 until bps.length()) if (!Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)").matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
+            val maxExtraBps = if (isEbpfUprobe) 15 else 3
+            if (bps.length() > maxExtraBps || mem.length() > 6) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
+            val bpRegex = if (isEbpfUprobe) Regex("bp=0x[0-9a-fA-F]{1,16}:4:(x|ret)") else Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)")
+            for (i in 0 until bps.length()) if (!bpRegex.matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
             val dyn = spec.optString("dynamicWatch", "")
             if (dyn.isNotEmpty()) {
                 val dynMatch = Regex("dyn=(@?)(x([0-9]|[12][0-9]|30)|sp|lr)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@[+-]?(0x[0-9a-fA-F]+|[0-9]+))?:[1248]:(r|w|rw)").matchEntire(dyn)
-                if (mode != "x" || dynMatch == null || (dynMatch.groupValues[1].isEmpty() && dynMatch.groupValues[6].isNotEmpty())) {
-                    throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires mode=x)")
+                if (isEbpfUprobe || mode != "x" || dynMatch == null || (dynMatch.groupValues[1].isEmpty() && dynMatch.groupValues[6].isNotEmpty())) {
+                    throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires perf backend with mode=x)")
                 }
             }
             val regFilter = spec.optString("regFilter", "")
