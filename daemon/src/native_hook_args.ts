@@ -486,3 +486,74 @@ export function nativeHookInstallPayload(opts: NativeHookInstallOptions): Record
     ...nativeTracePayload(opts.traceInsns, opts.traceFrom, opts.traceWatch),
   };
 }
+
+/** Validate native_hook(action="unhook") before sending to the agent so missing/zero hookId fails loudly. */
+export function validateNativeHookUnhookArgs(args: { hookId?: unknown }): { ok: true; hookId: number } | { ok: false; code: string; error: string } {
+  const raw = args?.hookId;
+  if (raw === undefined || raw === null || raw === '') {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      error: 'native_hook action:unhook requires a positive integer hookId (call native_hook(action="status") to inspect active hook IDs)',
+    };
+  }
+  const n = Number(raw);
+  if (typeof raw === 'boolean' || !Number.isSafeInteger(n) || n < 1) {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      error: `native_hook action:unhook requires a positive integer hookId, got ${JSON.stringify(raw)} (call native_hook(action="status") to inspect active hook IDs)`,
+    };
+  }
+  return { ok: true, hookId: n };
+}
+
+const CRITICAL_INLINE_SKIP_SYMBOLS = new Set([
+  'clock_gettime',
+  'gettimeofday',
+  'nanosleep',
+  'clock_nanosleep',
+  'futex',
+]);
+
+/** Guard against globally skipping critical libc timing/sync primitives via mode=inline without a filter or confirm:true. */
+export function validateNativeHookDangerGuard(args: {
+  action?: unknown;
+  mode?: unknown;
+  symbol?: unknown;
+  skipOriginal?: unknown;
+  confirm?: unknown;
+  tid?: unknown;
+  excludeMainThread?: unknown;
+  callerModule?: unknown;
+  returnAddress?: unknown;
+  returnAddressRange?: unknown;
+  filter?: unknown;
+  memFilter?: unknown;
+}): { ok: true } | { ok: false; code: string; error: string } {
+  if (args?.action !== 'hook' || args?.mode !== 'inline' || args?.skipOriginal !== true) return { ok: true };
+  const sym = String(args?.symbol ?? '').trim();
+  if (!sym || !CRITICAL_INLINE_SKIP_SYMBOLS.has(sym)) return { ok: true };
+  if (args?.confirm === true) return { ok: true };
+  const hasScope =
+    (Number(args?.tid) > 0) ||
+    args?.excludeMainThread === true ||
+    Boolean(String(args?.callerModule ?? '').trim()) ||
+    Boolean(String(args?.returnAddress ?? '').trim()) ||
+    Boolean(String(args?.returnAddressRange ?? '').trim()) ||
+    Boolean(String(args?.filter ?? '').trim()) ||
+    Boolean(String(args?.memFilter ?? '').trim());
+  if (hasScope) return { ok: true };
+  return {
+    ok: false,
+    code: 'UNSCOPED_CRITICAL_SKIP',
+    error: `refusing unscoped mode=inline skipOriginal:true on critical timing/sync symbol "${sym}" (global skip can freeze target timers/GC); scope with callerModule/tid/excludeMainThread/filter, prefer mode="got" on the target module, or pass confirm:true to force`,
+  };
+}
+
+/** Adaptive poll backoff for detached java_call_result waits: fast initial check, bounded steady poll. */
+export function nextJavaCallPollDelayMs(attempt: number): number {
+  if (attempt <= 0) return 50;
+  if (attempt === 1) return 100;
+  return 250;
+}

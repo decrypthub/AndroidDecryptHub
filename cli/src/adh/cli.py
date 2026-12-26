@@ -381,7 +381,7 @@ def _cmd_host(args: argparse.Namespace) -> int:
         timeout_ms = max(5000, int(args.timeout * 1000)) if args.timeout > 15.0 else 60000
         try:
             client = MCPHTTPClient(endpoint, timeout=max(30.0, timeout_ms / 1000.0 + 15.0), operator=bool(args.operator))
-            tool_args = {"package": pkg, "forceRestart": True, "autoScope": True, "timeoutMs": timeout_ms}
+            tool_args = {"package": pkg, "forceRestart": True, "autoScope": True, "triage": False, "timeoutMs": timeout_ms}
             snapshot = _operation_rpc(client, {"action": "snapshot", "tool": "analyze_app", "arguments": tool_args})
             if snapshot.get("ok") is False:
                 print(json.dumps(snapshot, ensure_ascii=False, indent=2))
@@ -404,11 +404,42 @@ def _cmd_host(args: argparse.Namespace) -> int:
             )
             text = (resp or {}).get("result", {}).get("content", [{}])[0].get("text", "")
             parsed = json.loads(text) if text else {"ok": False, "error": "empty analyze_app reply"}
-            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("session") and args.claim:
+            if not isinstance(parsed, dict):
+                parsed = {"ok": False, "error": str(parsed)}
+
+            warnings: list[str] = []
+            restart_ok = bool(parsed.get("ok"))
+            phases = parsed.get("phases") if isinstance(parsed.get("phases"), dict) else {}
+            if not restart_ok and parsed.get("session"):
+                launch_ok = isinstance(phases.get("launch"), dict) and phases["launch"].get("ok") is True
+                scope_ok = not isinstance(phases.get("scope"), dict) or phases["scope"].get("ok") is not False
+                failed_core = [k for k in ("scope", "launch") if isinstance(phases.get(k), dict) and phases[k].get("ok") is False]
+                if launch_ok and scope_ok and not failed_core:
+                    restart_ok = True
+                    non_fatal = [k for k, v in phases.items() if k not in ("scope", "launch") and isinstance(v, dict) and v.get("ok") is False]
+                    for name in non_fatal:
+                        detail = phases[name].get("error") or phases[name].get("detail")
+                        warnings.append(f"non-fatal {name} phase failed after target restart: {detail}")
+
+            steps: dict[str, dict] = {
+                "restart": {
+                    "ok": restart_ok,
+                    **({"session": parsed.get("session")} if parsed.get("session") else {}),
+                    **({"pid": parsed.get("pid")} if parsed.get("pid") is not None else {}),
+                    **({"process": parsed.get("process")} if parsed.get("process") else {}),
+                    **({"elapsedMs": parsed.get("elapsedMs")} if parsed.get("elapsedMs") is not None else {}),
+                    **({"error": parsed.get("error")} if not restart_ok and parsed.get("error") else {}),
+                }
+            }
+            claim_ok = True
+            if restart_ok and parsed.get("session") and args.claim:
                 sid = parsed["session"]
                 c_args = {"action": "claim", "session": sid}
                 c_snap = _operation_rpc(client, {"action": "snapshot", "tool": "capture_controls", "arguments": c_args})
-                if c_snap.get("ok") is not False:
+                if c_snap.get("ok") is False:
+                    parsed["claim"] = c_snap
+                    claim_ok = False
+                else:
                     c_resp = client.send(
                         {
                             "jsonrpc": "2.0",
@@ -428,7 +459,22 @@ def _cmd_host(args: argparse.Namespace) -> int:
                         }
                     )
                     ctext = (c_resp or {}).get("result", {}).get("content", [{}])[0].get("text", "")
-                    parsed["claim"] = json.loads(ctext) if ctext else {}
+                    claim_parsed = json.loads(ctext) if ctext else {"ok": False, "error": "empty claim reply"}
+                    parsed["claim"] = claim_parsed
+                    claim_ok = isinstance(claim_parsed, dict) and claim_parsed.get("ok") is True
+                steps["claim"] = {
+                    "ok": claim_ok,
+                    **({"error": parsed["claim"].get("error")} if isinstance(parsed.get("claim"), dict) and not claim_ok and parsed["claim"].get("error") else {}),
+                }
+            parsed["steps"] = steps
+            if warnings:
+                parsed["warnings"] = warnings
+            parsed["ok"] = bool(restart_ok and claim_ok)
+            if not parsed["ok"] and not parsed.get("error"):
+                if not restart_ok:
+                    parsed["error"] = steps["restart"].get("error") or "target restart failed"
+                elif not claim_ok:
+                    parsed["error"] = steps.get("claim", {}).get("error") or "controller claim failed after restart"
         except (MCPTransportError, json.JSONDecodeError) as exc:
             print(f"adh: {exc}", file=sys.stderr)
             return 1
@@ -439,9 +485,11 @@ def _cmd_host(args: argparse.Namespace) -> int:
                 f"adh: restarted {pkg} -> session={parsed.get('session')} "
                 f"pid={parsed.get('pid')} process={parsed.get('process')} ({parsed.get('elapsedMs')}ms)"
             )
+            for warn in parsed.get("warnings") or []:
+                print(f"  warning: {warn}", file=sys.stderr)
         else:
             err = parsed.get("error") if isinstance(parsed, dict) else str(parsed)
-            print(f"adh: restart-target failed for {pkg}: {err}", file=sys.stderr)
+            print(f"adh: restart-target failed for {pkg}: {err or 'unknown error'}", file=sys.stderr)
         return 0 if isinstance(parsed, dict) and parsed.get("ok") else 1
 
     if args.action == "logs":
@@ -655,6 +703,22 @@ def _cmd_operations(args: argparse.Namespace) -> int:
             if args.action not in ["create", "list"] and not (args.id or args.task_id):
                 raise ValueError("a task/operation id is required")
             value = _operation_rpc(client, values)
+            if (
+                args.action == "get"
+                and not args.task_id
+                and args.id
+                and value.get("ok") is False
+                and value.get("code") == "OPERATION_NOT_FOUND"
+                and "is a taskId" in str(value.get("error") or "")
+            ):
+                retry_values = {
+                    "action": "get",
+                    "taskId": args.id,
+                    "limit": args.limit,
+                    "offset": args.offset,
+                    "includeResult": args.include_result,
+                }
+                value = _operation_rpc(client, retry_values)
         print(json.dumps(value, ensure_ascii=False, indent=2 if args.json else None))
         # Queued/running acknowledges acceptance, never claims analysis succeeded.
         return 0 if value.get("ok") is not False else 1

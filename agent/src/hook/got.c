@@ -761,6 +761,7 @@ static int collect_symbol_slots_in_base(unsigned long long base, const char *sym
                     if (group_flags & 4) r_addend += group_addend_delta;
                     else r_addend += sleb128_decode(&ap, aend);
                 }
+                (void)r_addend;
                 group_index++;
                 unsigned int type = (unsigned int)(r_info & 0xffffffffu);
                 if (type != 1026u && type != 1025u && !(type == 257u && r_addend == 0)) continue;
@@ -1397,7 +1398,7 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
         else if (d[0] == 0x60000011ULL) android_rela = d[1];    // DT_ANDROID_RELA
         else if (d[0] == 0x60000012ULL) android_relasz = d[1];  // DT_ANDROID_RELASZ
     }
-    if (!symtab || !strtab || (!jmprel && !rela)) {
+    if (!symtab || !strtab || (!jmprel && !rela && !android_rela)) {
         snprintf(error, error_size, "dynamic relocation tables unavailable");
         return 0;
     }
@@ -1421,6 +1422,7 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
     int truncated = 0;
     int byte_truncated = 0;
     int stop_emitting = 0;
+    int packed_unsupported = 0;
     const unsigned long long regions[2][2] = { { jmprel, pltrelsz }, { rela, relasz } };
     for (int r = 0; r < 2; r++) {
         unsigned long long off = regions[r][0], sz = regions[r][1];
@@ -1467,6 +1469,81 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
             count++;
         }
     }
+    if (android_rela && android_relasz >= 4) {
+        unsigned long long ap_base = android_rela < base ? base + android_rela : android_rela;
+        unsigned char *ap = (unsigned char *)ap_base;
+        unsigned char *aend = ap + android_relasz;
+        if (memcmp(ap, "APS2", 4) == 0) {
+            ap += 4;
+            long long pcount = sleb128_decode(&ap, aend);
+            unsigned long long r_offset = (unsigned long long)sleb128_decode(&ap, aend);
+            long long group_size = 0, group_flags = 0, group_index = 0;
+            unsigned long long group_r_offset_delta = 0, group_r_info = 0, r_info = 0;
+            long long r_addend = 0, group_addend_delta = 0;
+            for (long long i = 0; i < pcount && ap <= aend; i++) {
+                if (group_index == group_size) {
+                    group_size = sleb128_decode(&ap, aend);
+                    group_flags = sleb128_decode(&ap, aend);
+                    group_r_offset_delta = (group_flags & 2) ? (unsigned long long)sleb128_decode(&ap, aend) : 0;
+                    if (group_flags & 1) group_r_info = (unsigned long long)sleb128_decode(&ap, aend);
+                    group_addend_delta = ((group_flags & 8) && (group_flags & 4)) ? sleb128_decode(&ap, aend) : 0;
+                    if (!(group_flags & 8)) r_addend = 0;
+                    group_index = 0;
+                }
+                if (group_flags & 2) r_offset += group_r_offset_delta;
+                else r_offset += (unsigned long long)sleb128_decode(&ap, aend);
+                if (group_flags & 1) r_info = group_r_info;
+                else r_info = (unsigned long long)sleb128_decode(&ap, aend);
+                if (group_flags & 8) {
+                    if (group_flags & 4) r_addend += group_addend_delta;
+                    else r_addend += sleb128_decode(&ap, aend);
+                }
+                (void)r_addend;
+                group_index++;
+                unsigned int sym_idx = (unsigned int)(r_info >> 32);
+                unsigned long long type = r_info & 0xffffffffULL;
+                if (sym_idx == 0) continue;
+                unsigned char *symrec = (unsigned char *)(symtab + (unsigned long long)sym_idx * 24);
+                unsigned int st_name = *(unsigned int *)symrec;
+                const char *name = (const char *)(strtab + st_name);
+                if (!name || !name[0]) continue;
+                if (!got_symbol_matches(name, filter, match_mode)) continue;
+                int idx = total++;
+                if (idx < offset) continue;
+                if (stop_emitting) continue;
+                if (count >= limit) {
+                    truncated = 1;
+                    stop_emitting = 1;
+                    continue;
+                }
+                unsigned long long slot_addr = r_offset < base ? base + r_offset : r_offset;
+                void *value = NULL;
+                if (adh_mem_read_direct(&value, sizeof(value), slot_addr) != sizeof(value)) value = NULL;
+                char name_escaped[512];
+                json_escape(name, name_escaped, sizeof(name_escaped));
+                char item[768];
+                int item_len = snprintf(item, sizeof(item),
+                                        "%s{\"slot\":\"0x%llx\",\"symbol\":\"%s\",\"value\":\"0x%llx\",\"type\":\"%s\",\"packed\":true}",
+                                        count ? "," : "", slot_addr, name_escaped,
+                                        (unsigned long long)(uintptr_t)value, reloc_type_name(type));
+                if (item_len <= 0 || (size_t)item_len >= sizeof(item)) continue;
+                if (elen + (size_t)item_len + 2 >= entries_cap) {
+                    truncated = 1;
+                    byte_truncated = 1;
+                    stop_emitting = 1;
+                    continue;
+                }
+                memcpy(entries + elen, item, (size_t)item_len);
+                elen += (size_t)item_len;
+                entries[elen] = 0;
+                count++;
+            }
+        } else {
+            packed_unsupported = 1;
+        }
+    } else if (android_rela) {
+        packed_unsupported = 1;
+    }
     entries[elen++] = ']';
     entries[elen] = 0;
     char module_escaped[256];
@@ -1487,7 +1564,7 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
              module_escaped, base, count, total, offset, limit, next_offset_buf,
              truncated ? "true" : "false", byte_truncated ? "true" : "false",
              android_rela ? "true" : "false", (unsigned long long)android_relasz, filter_escaped, entries,
-             android_rela ? "true" : "false");
+             packed_unsupported ? "true" : "false");
     free(entries);
     char *copy = strdup(out);
     free(out);

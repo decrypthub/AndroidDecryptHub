@@ -3,6 +3,20 @@
 #include "java_enum_internal.h"
 #include "../bootstrap/runtime_control.h"
 
+extern "C" int adh_raw_clock_gettime(clockid_t clk, struct timespec *ts);
+
+static long long jcall_wall_ms() {
+    struct timespec ts;
+    if (adh_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static long long jcall_mono_ns() {
+    struct timespec ts;
+    if (adh_raw_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
 // ---- active Java method invocation -----------------------------------------------------
 struct CallArg {
     int kind;          // 0 null, 1 string, 2 bool, 3 number, 4 array, 5 bytes
@@ -545,7 +559,12 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
 
     jmethodID invoke = env->GetMethodID(method_class, "invoke",
                                         "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+    long long enter_wall_ms = jcall_wall_ms();
+    long long enter_mono_ns = jcall_mono_ns();
     jobject result = env->CallObjectMethod(method, invoke, receiver, invoke_args);
+    long long exit_mono_ns = jcall_mono_ns();
+    long long exit_wall_ms = jcall_wall_ms();
+    long long invoke_elapsed_ms = (exit_mono_ns >= enter_mono_ns) ? ((exit_mono_ns - enter_mono_ns) / 1000000LL) : 0LL;
     if (adh_jni_exception_check(env)) {
         // Unwrap InvocationTargetException here too (this is the path java_call actually returns
         // through): the wrapper's own toString is "java.lang.reflect.InvocationTargetException",
@@ -600,7 +619,12 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
                       ",\"signature\":\"" + json_escape(signature) + "\"" +
                       ",\"static\":" + (method_is_static ? "true" : "false") +
                       ",\"returnType\":\"" + json_escape(return_type) + "\"" +
-                      ",\"result\":\"" + json_escape(result_text) + "\"}";
+                      ",\"result\":\"" + json_escape(result_text) + "\"" +
+                      ",\"targetEnterWallMs\":" + std::to_string(enter_wall_ms) +
+                      ",\"targetExitWallMs\":" + std::to_string(exit_wall_ms) +
+                      ",\"targetEnterMonoNs\":" + std::to_string(enter_mono_ns) +
+                      ",\"targetExitMonoNs\":" + std::to_string(exit_mono_ns) +
+                      ",\"invokeElapsedMs\":" + std::to_string(invoke_elapsed_ms) + "}";
     char *copy = strdup(out.c_str());
     if (!copy) {
         set_error(error, error_size, "out of memory");
@@ -628,9 +652,7 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
 // narrow: start returns an id, status returns running/done/failed. A call that never returns stays
 // running and costs one parked thread — it does not cost the session.
 static long long acall_now_ms() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    return jcall_mono_ns() / 1000000LL;
 }
 
 namespace {
@@ -641,6 +663,7 @@ struct AsyncCall {
     char *result = nullptr;         // owned JSON from adh_java_call_json
     char error[512] = {0};
     long long started_ms = 0, finished_ms = 0;
+    long long queued_wall_ms = 0, worker_enter_wall_ms = 0, finished_wall_ms = 0;
     std::string cls, method, params, field, args;
 };
 std::mutex g_acall_mu;
@@ -656,6 +679,10 @@ static void acall_free(AsyncCall *job) {
 
 static void *acall_worker(void *p) {
     AsyncCall *job = (AsyncCall *)p;
+    {
+        std::lock_guard<std::mutex> lk(g_acall_mu);
+        job->worker_enter_wall_ms = jcall_wall_ms();
+    }
     uint64_t previous=adh_controller_context_enter(job->controller_epoch);
     struct RuntimeWork {uint64_t epoch,previous;~RuntimeWork(){adh_controller_context_leave(previous);adh_controller_async_end(epoch);}} work{job->controller_epoch,previous};
     char error[512] = {0};
@@ -675,6 +702,7 @@ static void *acall_worker(void *p) {
     }
     std::lock_guard<std::mutex> lk(g_acall_mu);
     job->finished_ms = acall_now_ms();
+    job->finished_wall_ms = jcall_wall_ms();
     if (ok && json) {
         job->state = 1;
         job->result = json;
@@ -712,6 +740,7 @@ extern "C" int adh_java_call_async_start(const char *class_name, const char *met
     job->field = field_name ? field_name : "";
     job->args = args_json ? args_json : "[]";
     job->started_ms = acall_now_ms();
+    job->queued_wall_ms = jcall_wall_ms();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -748,6 +777,9 @@ extern "C" char *adh_java_call_async_status(int id) {
     std::string out = "{\"callId\":" + std::to_string(job->id) +
                       ",\"state\":\"" + acall_state_name(job->state) + "\"" +
                       ",\"elapsedMs\":" + std::to_string(end - job->started_ms) +
+                      ",\"queuedWallMs\":" + std::to_string(job->queued_wall_ms) +
+                      (job->worker_enter_wall_ms > 0 ? ",\"targetEnterWallMs\":" + std::to_string(job->worker_enter_wall_ms) : "") +
+                      (job->finished_wall_ms > 0 ? ",\"targetExitWallMs\":" + std::to_string(job->finished_wall_ms) : "") +
                       ",\"target\":\"" + json_escape(job->cls + "#" + job->method) + "\"";
     if (job->state == 1 && job->result) out += ",\"result\":" + std::string(job->result);
     if (job->state == 2) out += ",\"error\":\"" + json_escape(job->error) + "\"";

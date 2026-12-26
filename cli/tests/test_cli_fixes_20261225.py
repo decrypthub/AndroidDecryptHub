@@ -127,8 +127,106 @@ def test_host_restart_target_runs_analyze_app_and_optional_claim(monkeypatch, ca
     assert out["ok"] is True
     assert out["session"] == "s-new"
     assert out["claim"] == {"ok": True, "claimed": True}
+    assert out["steps"]["restart"]["ok"] is True
+    assert out["steps"]["claim"]["ok"] is True
     assert [c["params"]["name"] for c in calls] == ["operations", "analyze_app", "operations", "capture_controls"]
     assert calls[1]["params"]["arguments"]["forceRestart"] is True
+    assert calls[1]["params"]["arguments"]["triage"] is False
+
+
+def test_host_restart_target_treats_nonfatal_triage_failure_as_warning_and_still_claims(monkeypatch, capsys):
+    calls: list[dict] = []
+
+    class _LegacyHostClient:
+        def __init__(self, endpoint, timeout: float = 10.0, operator: bool = False) -> None:
+            self.endpoint = endpoint
+
+        def send(self, payload: dict) -> dict:
+            calls.append(payload)
+            name = payload["params"]["name"]
+            args = payload["params"]["arguments"]
+            if name == "operations" and args.get("action") == "snapshot":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "revision": 5, "epoch": 1, "hostEpoch": 2})}]},
+                }
+            if name == "analyze_app":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False,
+                        "package": args["package"],
+                        "session": "s-restarted",
+                        "pid": 9001,
+                        "process": args["package"],
+                        "elapsedMs": 3200,
+                        "phases": {
+                            "scope": {"ok": True},
+                            "launch": {"ok": True},
+                            "triage": {"ok": False, "detail": {"failedSteps": [{"step": "capture_on", "error": "NO_HOOKS_INSTALLED"}]}},
+                        },
+                    })}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "claimed": True})}]},
+            }
+
+    ep = HostEndpoint.from_url("http://127.0.0.1:8088")
+    monkeypatch.setattr(cli, "_resolve_saved", lambda override: ep)
+    monkeypatch.setattr(cli, "MCPHTTPClient", _LegacyHostClient)
+
+    rc = cli.main(["host", "restart-target", "--package", "com.example.hardened", "--claim", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["steps"]["restart"]["ok"] is True
+    assert out["steps"]["claim"]["ok"] is True
+    assert out["warnings"] and "triage" in out["warnings"][0]
+    assert [c["params"]["name"] for c in calls] == ["operations", "analyze_app", "operations", "capture_controls"]
+
+
+def test_tasks_get_auto_retries_with_task_id_when_given_positional_task_id(monkeypatch, capsys):
+    calls: list[dict] = []
+
+    class _TasksClient:
+        def __init__(self, endpoint, operator: bool = False) -> None:
+            self.endpoint = endpoint
+
+        def send(self, payload: dict) -> dict:
+            args = payload["params"]["arguments"]
+            calls.append(args)
+            if args.get("id") == "task-123":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False,
+                        "code": "OPERATION_NOT_FOUND",
+                        "error": 'operation does not exist (task-123 is a taskId; pass taskId="task-123" instead of id)',
+                    })}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "task": {"id": args.get("taskId"), "state": "completed"}})}]},
+            }
+
+    ep = HostEndpoint.from_url("http://127.0.0.1:8088")
+    monkeypatch.setattr(cli, "_resolve_saved", lambda override: ep)
+    monkeypatch.setattr(cli, "MCPHTTPClient", _TasksClient)
+
+    rc = cli.main(["tasks", "get", "task-123", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["task"]["id"] == "task-123"
+    assert len(calls) == 2
+    assert calls[0].get("id") == "task-123"
+    assert calls[1].get("taskId") == "task-123"
 
 
 def test_host_restart_target_requires_package(capsys):

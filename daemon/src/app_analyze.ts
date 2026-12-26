@@ -21,6 +21,8 @@ export interface AnalyzeOptions {
   launch?: boolean;
   /** Force-stop and relaunch even when the app already has an online agent. */
   forceRestart?: boolean;
+  /** Run the triage recipe (capabilities/maps/dex/capture window). Default: true. Pass false for fast restart/attach only. */
+  triage?: boolean;
   /** Triage observation window (ms) while capture is armed. Default 3000. */
   captureMs?: number;
   /** Dump every DEX into a stored bundle. Default: false (triage alone is the fast answer). */
@@ -131,17 +133,19 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
   const sid = main.sessionId;
 
   // 3) triage — the "what is this app doing" answer. A failed step is listed, not hidden.
-  try {
-    const triage = await runRecipe('triage', sid, { captureMs: opts.captureMs ?? 3000 });
-    phases.triage = {
-      ok: triage.ok,
-      detail: {
-        summary: triage.summary,
-        failedSteps: triage.steps.filter((s) => !s.ok).map((s) => ({ step: s.step, error: s.error })),
-      },
-    };
-  } catch (e) {
-    phases.triage = { ok: false, error: (e as Error).message };
+  if (opts.triage !== false) {
+    try {
+      const triage = await runRecipe('triage', sid, { captureMs: opts.captureMs ?? 3000 });
+      phases.triage = {
+        ok: triage.ok,
+        detail: {
+          summary: triage.summary,
+          failedSteps: triage.steps.filter((s) => !s.ok).map((s) => ({ step: s.step, error: s.error })),
+        },
+      };
+    } catch (e) {
+      phases.triage = { ok: false, error: (e as Error).message };
+    }
   }
 
   // 4) optional unpack — every DEX into the artifact store.
@@ -164,8 +168,21 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
     }
   }
 
+  const allOk = Object.values(phases).every((p) => p.ok);
+  const failedSummaries = Object.entries(phases)
+    .filter(([, p]) => !p.ok)
+    .map(([phaseName, p]) => {
+      if (p.error) return `${phaseName}: ${p.error}`;
+      const failedSteps = (p.detail as any)?.failedSteps;
+      if (Array.isArray(failedSteps) && failedSteps.length) {
+        return `${phaseName} (${failedSteps.map((s: any) => `${s.step}: ${s.error || 'failed'}`).join(', ')})`;
+      }
+      return `${phaseName}: failed`;
+    });
+
   return {
-    ok: Object.values(phases).every((p) => p.ok),
+    ok: allOk,
+    ...(allOk ? {} : { error: failedSummaries.join('; ') }),
     package: name,
     session: sid,
     process: main.process,
@@ -177,6 +194,8 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
     elapsedMs: Date.now() - started,
     processes: rows.map((r) => ({ process: r.process, pid: r.pid, session: r.sessionId })),
     phases,
-    hint: 'counts grow only while capture is armed; pass httpCaptureMs for a traffic window and unpack:true for all DEX',
+    hint: opts.triage === false
+      ? 'triage was skipped (triage:false); run recipe(name="triage") or capture_controls when ready'
+      : 'counts grow only while capture is armed; pass httpCaptureMs for a traffic window and unpack:true for all DEX',
   };
 }

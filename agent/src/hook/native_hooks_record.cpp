@@ -606,9 +606,15 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
         }
         int tl = adh_qbdi_summary_json(&sum, trace_json, sizeof(trace_json));
         if (tl > 0) joff = adh_json_append(json, sizeof(json), joff, ",\"trace\":%s", trace_json);
-        else joff = adh_json_append(json, sizeof(json), joff,
-                                    ",\"trace\":{\"insns\":%d,\"seen\":0,\"stopReason\":\"did-not-run\",\"clipped\":true}",
-                                    trace_insns);
+        else {
+            char terr[256] = "";
+            if (sum.error[0]) json_escape(sum.error, terr, sizeof(terr));
+            joff = adh_json_append(json, sizeof(json), joff,
+                                   ",\"trace\":{\"insns\":%d,\"seen\":0,\"stopReason\":\"%s\",\"clipped\":true,\"error\":\"%s\"}",
+                                   trace_insns,
+                                   (sum.stop_reason && sum.stop_reason[0]) ? sum.stop_reason : "did-not-run",
+                                   terr[0] ? terr : "QBDI trace summary JSON did not fit buffer");
+        }
         if (watch_cfg) {
             char wjson[640];
             int wl = adh_qbdi_watch_json(&watch, wjson, sizeof(wjson));

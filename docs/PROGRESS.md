@@ -1,5 +1,25 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-26 — v3.4.1 实战会话复盘与 8 项残余缺陷修复（本地验证，未发版/未刷机）
+
+- **Host MCP 与参数守卫（`daemon/src/native_hook_args.ts`、`daemon/src/mcp.ts`、`daemon/src/app_analyze.ts`、`daemon/src/runtime_gateway.ts`）**：
+  - `native_hook(action="unhook")` 缺少或传入非法 `hookId`（`0`/负数/非整数）时在 Host 侧即以 `INVALID_ARGUMENT` 显式拒绝，不再静默回落 `hookId=0`。
+  - `native_hook(action="hook", mode="inline", skipOriginal=true)` 针对关键定时/同步原语（`clock_gettime`/`gettimeofday`/`nanosleep`/`clock_nanosleep`/`futex`）未带作用域过滤（`tid`/`excludeMainThread`/`callerModule`/`returnAddress`/`returnAddressRange`/`filter`/`memFilter`）且未显式 `confirm:true` 时以 `UNSCOPED_CRITICAL_SKIP` 拦截，避免全局冻结目标定时器或 GC。
+  - `java_call` 新增可选 `waitMs`（0..30000），配合 `detach:true` 单次 MCP 往返内完成异步启动与 Host 侧自适应退避轮询（`50ms -> 100ms -> 250ms`），并补充 `hostStartWallMs`/`hostEndWallMs`/`hostElapsedMs` 字段与目标侧耗时区分；`java_call_result` 同步采用自适应轮询退避。
+  - `analyze_app` 新增可选 `triage?: boolean`（默认 `true`），冷启附着场景可显式跳过 `triage`/`capture_on`；阶段失败时顶层 `error` 汇总失败阶段详情，不再出现 `ok: false` 却 `error: undefined`。
+  - `clearResolvedRuntimeController` 对 `device:` / `app:` 资源键中的 `deviceId` 做大小写无关归一化。
+- **Agent 原生层修复（`agent/src/runtime/java_call.cpp`、`agent/src/hook/native_hooks.cpp`、`agent/src/hook/got.c`、`agent/src/trace/qbdi_trace.c`、`agent/src/hook/native_hooks_record.cpp`）**：
+  - `java_call` 同步与 detached 路径均使用 `adh_raw_clock_gettime` 记录目标侧 `targetEnterWallMs`/`targetExitWallMs`/`targetEnterMonoNs`/`targetExitMonoNs`/`invokeElapsedMs`（detached 另含 `queuedWallMs`），彻底区分 Host/RPC 排队与目标实际执行窗口。
+  - `adh_native_hook_unhook` 未命中 `hookId` 时在报错中列出当前活跃 `active ids: [...]`，便于立即自愈。
+  - `adh_got_enum_json_paged_ex` 补齐 `DT_ANDROID_RELA`（`APS2`）压缩重定位解码，使 `got_enum` 覆盖现代 Android 15/NDK 打包库（不再因缺普通 `.rela.dyn` 失败或标记 `packedUnsupported: true`）。
+  - `adh_qbdi_summary_json` 的 `compact` 分支与 `native_hooks_record.cpp` 溢出兜底均保留 `error` 诊断信息，消除裸 `did-not-run` 无原因输出。
+- **CLI 易用性修复（`cli/src/adh/cli.py`）**：
+  - `adh host restart-target` 显式传 `triage: false`，输出结构化 `steps: { restart, claim }`，并在连接旧版 Host 仅非核心 `triage`/`capture_on` 失败但目标已成功冷启拿到 `session` 时降级为 `warnings` 继续执行 `--claim`。
+  - `adh tasks get <id>` 传入位置参数为 `taskId` 时自动识别 `OPERATION_NOT_FOUND (... is a taskId)` 并回退按 `taskId` 查询（不改变 Host MCP 严格边界）。
+- **验证与状态边界（未重启运行中 `127.0.0.1:8088` Host、未刷机部署到测试机、未发版）**：
+  - 离线：`libadh_agent.so`（`2,294,696 B`）经 Git Bash `tools/build_agent.sh` 零警告编过；定向 `daemon` 测试 **98 passed / 0 failed / 0 skipped**（含新增 `daemon/test/v341_post_audit_20261226.test.ts`）；`tsc --noEmit` 0 错误；`cli` `pytest` **72 passed / 0 failed**；`verify_pick.mjs --run` 5/5 PASS；`generate_mcp_docs --check`（100 tools）、`check_docs_index`、`test_docs_index`（19/19）全绿。
+  - 架构观察记录（未在此批实现）：强 VMP 目标的短生命周期栈/堆内存快照在用户态 `root_watch` 环形缓冲 `pread` 仍存在竞态，长远建议作为独立立项评估 `perf_event` + eBPF uprobe 后端，本次仅记录不越界改动架构。
+
 ## 2026-12-19 — Grok 实战清单 9 项修复（长 String 产物、JAVA_HOOK hookId 过滤、partial 吞错、批量挂载与对象 toString）
 
 - **`JAVA_HOOK` 长 `String` 完整产物 + 有界 `toString()`**：`AdhJavaHookBridge.java`（重生成嵌入 DEX/头）对超 512 字符的 `String` / `CharSequence` / `org.json.*` 参数与返回值自动快照 UTF-8 写入 `JAVA_HOOK_BLOB`（上限 256 KiB）并在文本中注明原字符数、字节数与 `blob=jb_<hookId>_<seq>`；对覆写了 `toString()` 的业务对象（如 Kotlin data/sealed class）在重入守卫、框架类跳过表与异常隔离下安全输出 `<ClassName>: <toString>`（超长同样自动落盘为 blob）。

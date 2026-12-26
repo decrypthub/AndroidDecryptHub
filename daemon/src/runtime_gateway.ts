@@ -242,13 +242,15 @@ export function forgetRuntimeController(sid:string){const c=controllers.get(sid)
  * a fresh lease without killing the target process. Never clears healthy leases or replays writes. */
 export function clearResolvedRuntimeController(resource:string):number{
   let cleared=0;
+  const resLower=resource.toLowerCase();
   for(const [sid,current] of [...controllers.entries()]){
     if(!current.unknown)continue;
     const s=sessions.get(sid);
     const targetKey=s?`target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}`:`target:${sid}`;
     const route=s?.route?.kind==='device-runtime'?s.route:undefined;
+    const devLower=route?.target.deviceId.toLowerCase();
     const matches=resource==='host'||resource===targetKey||resource===`target:${sid}`||
-      (route!==undefined&&(resource===`device:${route.target.deviceId}`||resource===`app:${route.target.deviceId}:${route.target.package}`));
+      (route!==undefined&&(resLower===`device:${devLower}`||resLower===`app:${devLower}:${route.target.package.toLowerCase()}`));
     if(matches){forgetRuntimeController(sid);cleared++;}
   }
   return cleared;

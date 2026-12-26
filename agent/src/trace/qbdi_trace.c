@@ -787,6 +787,7 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
     }
     struct ThreadVM *tv = thread_vm(out->error, sizeof(out->error));
     if (!tv) {
+        if (!out->error[0]) snprintf(out->error, sizeof(out->error), "QBDI thread VM initialization failed");
         out->stop_reason = "did-not-run";
         return -1;
     }
@@ -1020,10 +1021,16 @@ int adh_qbdi_summary_json(const qbdi_summary_t *s, char *out, size_t cap) {
     return (int)off;
 compact:
     // The instruction list is the part worth showing even when the whole object does not fit: a
-    // clipped trace must arrive with the counts it kept, not as a broken record.
-    n = snprintf(out, cap, "{\"execution\":\"replay\",\"coverage\":\"instrumented-module\",\"contextComplete\":false,\"insns\":%d,\"seen\":%d,\"stopReason\":\"%s\",\"start\":\"0x%llx\","
-                           "\"stopPc\":\"0x%llx\",\"capped\":true,\"clipped\":true}",
-                 s->insns, s->seen, reason, (unsigned long long)s->start_pc, (unsigned long long)s->stop_pc);
+    // clipped trace must arrive with the counts it kept and any diagnostic error, not a bare stopReason.
+    if (errbuf[0]) {
+        n = snprintf(out, cap, "{\"execution\":\"replay\",\"coverage\":\"instrumented-module\",\"contextComplete\":false,\"insns\":%d,\"seen\":%d,\"stopReason\":\"%s\",\"start\":\"0x%llx\","
+                               "\"stopPc\":\"0x%llx\",\"capped\":true,\"clipped\":true,\"error\":\"%s\"}",
+                     s->insns, s->seen, reason, (unsigned long long)s->start_pc, (unsigned long long)s->stop_pc, errbuf);
+    } else {
+        n = snprintf(out, cap, "{\"execution\":\"replay\",\"coverage\":\"instrumented-module\",\"contextComplete\":false,\"insns\":%d,\"seen\":%d,\"stopReason\":\"%s\",\"start\":\"0x%llx\","
+                               "\"stopPc\":\"0x%llx\",\"capped\":true,\"clipped\":true}",
+                     s->insns, s->seen, reason, (unsigned long long)s->start_pc, (unsigned long long)s->stop_pc);
+    }
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 

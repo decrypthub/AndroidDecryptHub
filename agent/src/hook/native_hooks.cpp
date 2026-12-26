@@ -1009,8 +1009,24 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
     pthread_mutex_lock(&g_native_hooks_lock);
     NativeHookContext *ctx = find_hook_locked(hook_id);
     if (!ctx) {
+        char active_ids[160] = "";
+        size_t aoff = 0;
+        int active_n = 0;
+        for (int i = 0; i < ADH_NATIVE_MAX_HOOKS; i++) {
+            if (g_native_hooks[i].active == 1 && g_native_hooks[i].id > 0) {
+                if (active_n < 16 && aoff + 16 < sizeof(active_ids)) {
+                    aoff += (size_t)snprintf(active_ids + aoff, sizeof(active_ids) - aoff,
+                                             "%s%d", active_n ? "," : "", g_native_hooks[i].id);
+                }
+                active_n++;
+            }
+        }
         pthread_mutex_unlock(&g_native_hooks_lock);
-        return (set_error(error, error_size, "no native hook with id %d", hook_id), 0);
+        if (active_n > 0) {
+            return (set_error(error, error_size, "no native hook with id %d (active ids: [%s]%s)",
+                              hook_id, active_ids, active_n > 16 ? ",..." : ""), 0);
+        }
+        return (set_error(error, error_size, "no native hook with id %d (no active native hooks)", hook_id), 0);
     }
     if(ctx->controller_epoch!=adh_controller_current_epoch()) {
         pthread_mutex_unlock(&g_native_hooks_lock);return(set_error(error,error_size,"native hook controller epoch differs"),0);
