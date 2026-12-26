@@ -141,7 +141,10 @@ test('v3.4.1 C/C++/TS/Kotlin source contracts for per-CPU, GOT multi-slot, hard 
   assert.match(nhCpp, /exclude_main_thread/);
 
   const opHost = read('daemon/src/operation_host.ts');
-  assert.match(opHost, /a\.action==='resolve' \|\| a\.action==='release'/);
+  assert.match(opHost, /a\.action==='resolve'/);
+  assert.match(opHost, /clearResolvedRuntimeController/);
+  assert.match(opHost, /a\.action==='release'/);
+  assert.match(opHost, /inspectReleasedRuntimeControllers/);
 
   const devTs = read('daemon/src/devices.ts');
   assert.match(devTs, /lastStateRevision/);

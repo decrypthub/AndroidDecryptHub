@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-26 — ADH v3.5.0（code 53）与 `android-decrypt-hub 0.8.0` 正式发布
+
+- **版本统一升至 `v3.5.0 / versionCode 53`**（`module.prop` / `update.json` / `manager` / `daemon` / `AGENT_VER` / `daemon/package*.json`，配套 `cli/` `android-decrypt-hub 0.8.0`），新增 [RELEASE_3.5.0.md](RELEASE_3.5.0.md) 并同步 `README.md` / `README.en.md` / `cli/README*.md` / `docs/INDEX.md` / `docs/implementation/index.json`。
+- **聚合交付内容（三批共 20 项能力与深度修复）**：`root_watch` 零停顿内核态 `backend: "ebpf_uprobe"`（16 并发 uprobe/uretprobe、内核解引用快照、Linux 5.10 自动回退 `BPF_XADD`）+ 跨后端 `regFilter` / `newThreadsOnly` + `SIGPIPE`/`SIGHUP` 防冻结；`reconcile` 子 ID 崩溃修复、设备侧 `unresolvedOperations` 可见性、控制交接 `staleControllers` 恢复指引、`quick_triage` 路由刷新、`java_hook(batch)` 短路止损、`memory_search` `perm`/`anonOnly`/48K 帧上限、`memory_read` 1 MiB 分片读、`APS2 got_enum`、`java_call` 目标侧计时与 `waitMs`、`service.sh` 持续看护、REST `/api/jni/env_hook` 对齐，以及 CLI `0.8.0`（`call --unwrap`、`host restart-target --release`、`tasks get` 自动回退）。
+- **验证与发布记录**：`daemon` 全量 **1,093 passed / 0 failed / 0 skipped**、`tsc --noEmit` 0 错误、`cli` `pytest` **74 passed / 0 failed**、Gradle JVM 全绿、`check_release_versions`（`3.5.0 / code 53`）、`check_docs_index`、`test_docs_index`（19/19）、`test_module_scripts`（3/3）、`test_host_release`（5/5）、`generate_mcp_docs --check`（100 tools）、`verify_v87_mcp_operability`（`target-name hits=0`）及实机 `aa165071`（`Linux 5.10.236`）隔离内核自测（`--self-test` / `--self-test-percpu` / `--self-test-uprobe`）全部通过；编译打包 `adh-bundle-v3.5.0.zip`（含匹配签名）并按零 404 顺序发布 `v3.5.0`、`main` 与 `decrypthub-v0.8.0`。
+
 ## 2026-12-26 — v3.4.1 深度复盘第 3 批：`root_watch` 零停顿内核态 `ebpf_uprobe` 后端与 `newThreadsOnly`（本地 + 内核自测通过，未刷机/未发版）
 
 - **固定 SHA-pinned `adh-root-watch` 新增 `backend: "ebpf_uprobe"`（`tools/native/root_watch.c`、`device/daemon/.../DeviceRootWatch.kt`、`daemon/src/root_watch_model.ts`、`daemon/src/mcp.ts`）**：
