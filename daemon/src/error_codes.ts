@@ -67,10 +67,18 @@ export function classifyError(input: unknown): ErrorCode {
 export function errorHint(code: string, message = ''): string | undefined {
   switch (code) {
     case 'CONTROL_REQUIRED':
+      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
     case 'STALE_CONTROL':
+      if (/old runtime handle|before bulk authorization/i.test(message)) {
+        return 'Host control epoch changed after takeover/release, so the cached runtime handle cannot be silently reused. Call capture_controls(action="recover", session=..., disposition="retain") (or `adh control recover --session <sid> --disposition retain`) to establish a fresh controller epoch while keeping existing hooks, or disposition="cleanup" to remove prior hooks.';
+      }
       return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
     case 'CONTROL_HELD':
-      return 'An operator currently holds or paused control; do not retry writes until the operator releases/resumes.';
+      return 'An operator currently holds or paused control; do not retry writes until the operator releases/resumes (e.g. `adh control release --resource host --operator`).';
+    case 'AUTH_FAILED':
+      return 'Operator credential was missing or rejected. Set ADH_OPERATOR_TOKEN (or inspect <ADH_DATA_DIR>/operations/operator-access.json) and pass --operator.';
+    case 'DEVICE_REQUIRED':
+      return 'Pass an explicit verified deviceId from devices(action="list"), not an ADB serial.';
     case 'UNSUPPORTED_TRANSPORT':
       return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port); "usb" is not a valid transport name.';
     case 'NO_SESSION':
@@ -84,6 +92,9 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'CAPTURE_LOSS':
       return 'Capture ring dropped records; treat observed counts as partial and never conclude absence of traffic/calls.';
     case 'UNKNOWN_EXECUTION':
+      if (/device has unresolved side effects/i.test(message)) {
+        return 'Device ledger has unresolved unknown operation(s) blocking writes. Call devices(action="info", deviceId=...) to list unresolvedOperations, inspect them via devices(action="call", method="operations.get", params={operationId:...}), then resolve each via devices(action="call", method="operations.resolve", deviceId=..., bootId=..., daemonInstanceId=..., expectedDeviceRevision=..., params={operationId:..., acknowledge:true}) using the operator credential.';
+      }
       return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
     case 'CONTROLLER_EXPIRED':
       return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh control recover --session <sid>` to observe state and recover cleanly without killing the target process.';

@@ -129,13 +129,16 @@ daemon_pid=$(cat "$DAEMON_PID" 2>/dev/null)
 daemon_gen=$(generation "$daemon_pid")
 if ! daemon_process "$daemon_pid" "$daemon_gen"; then daemon_pid=; daemon_gen=; fi
 
-# Bounded boot supervision: at most six starts, exponential backoff capped at
-# 30 seconds, and at most 300 two-second health checks. Never restart a process
-# that is still alive but has not yet published readiness (unknown is not dead).
+# Ongoing bounded supervision: fast boot checks (2s for first 60s), then low-overhead
+# 10s steady-state checks for the lifetime of the enabled module. Crash-loops still stop
+# after 6 consecutive failed starts (exponential backoff capped at 30s), and 5 minutes of
+# sustained healthy uptime resets the restart budget so later LMKD kills recover cleanly.
+# Never restart a process that is still alive but has not yet published readiness.
 attempts=0
 checks=0
+healthy_ticks=0
 backoff=1
-while [ "$checks" -lt 300 ]; do
+while [ -d "$MODDIR" ] && [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
   if ! same_process "$daemon_pid" "$daemon_gen"; then
     [ -z "$daemon_pid" ] || wait "$daemon_pid" 2>/dev/null
     # Re-read the authoritative daemon PID before each launch, in case a
@@ -145,6 +148,7 @@ while [ "$checks" -lt 300 ]; do
     if daemon_process "$existing" "$existing_gen"; then
       daemon_pid=$existing; daemon_gen=$existing_gen
     else
+      healthy_ticks=0
       if [ "$attempts" -ge 6 ] || [ ! -r "$MODDIR/daemon.apk" ] || [ ! -x "$MODDIR/device-daemon" ]; then
         echo "ADH Device Daemon unavailable or restart budget exhausted" >>"$DAEMON_LOG"
         update_status
@@ -160,8 +164,19 @@ while [ "$checks" -lt 300 ]; do
       backoff=$((backoff * 2))
       [ "$backoff" -le 30 ] || backoff=30
     fi
+  else
+    healthy_ticks=$((healthy_ticks + 1))
+    if [ "$checks" -ge 30 ] && [ "$healthy_ticks" -ge 30 ] && [ "$attempts" -gt 0 ]; then
+      attempts=0
+      backoff=1
+      healthy_ticks=0
+    fi
   fi
   update_status
-  sleep 2
-  checks=$((checks + 1))
+  if [ "$checks" -lt 30 ]; then
+    sleep 2
+    checks=$((checks + 1))
+  else
+    sleep 10
+  fi
 done

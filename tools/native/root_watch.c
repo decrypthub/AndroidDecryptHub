@@ -51,13 +51,16 @@
 #define REGS 33 // Linux arm64 perf ABI: x0..x29, lr, sp, pc (not pstate).
 #define PAGES_SINGLE 256
 #define PAGES_MULTI 32
+#define PAGES_PERCPU 128
 #define MAX_BP_SPECS 4
 #define MAX_WATCH_SLOTS 256
 #define MAX_TRACKED_TIDS 256
 #define MAX_CPUS 128
 #define MAX_DYN_ARMS 16
-#define MAX_MEM 4
-#define MAX_MEM_BYTES 256
+#define MAX_MEM 6
+#define MAX_MEM_BYTES 1024
+#define MAX_MEM_TOTAL 4096
+#define MAX_REG_FILTER_VALS 16
 #define MAX_EVENTS_BP 2048
 #define MAX_EVENTS_PROFILE 8192
 
@@ -125,6 +128,16 @@ static uint64_t u64(const unsigned char *p) { uint64_t n; memcpy(&n, p, 8); retu
 struct memspec { char text[64]; int reg; int depth; unsigned len; int64_t off[4]; };
 static struct memspec mems[MAX_MEM];
 static int mem_count;
+static unsigned mem_total_bytes;
+
+struct reg_filter_spec {
+    int enabled;
+    int reg;
+    int count;
+    uint64_t values[MAX_REG_FILTER_VALS];
+};
+static struct reg_filter_spec g_reg_filter;
+static uint64_t g_reg_filtered = 0;
 
 static int reg_of(const char *s, size_t n) {
     if (n == 2 && s[0] == 'x' && s[1] >= '0' && s[1] <= '9') return s[1] - '0';
@@ -181,7 +194,39 @@ static int parse_mem(const char *text) {
         if (errno || !end || *end || v == 0 || v > MAX_MEM_BYTES) return 0;
         m.len = (unsigned)v;
     }
+    if (mem_total_bytes + m.len > MAX_MEM_TOTAL) return 0;
+    mem_total_bytes += m.len;
     mems[mem_count++] = m;
+    return 1;
+}
+
+static int parse_reg_filter(const char *text) {
+    if (!text || !*text || g_reg_filter.enabled) return 0;
+    const char *eq = strchr(text, '=');
+    if (!eq || eq == text || !eq[1]) return 0;
+    int reg = reg_of(text, (size_t)(eq - text));
+    if (reg < 0 || reg >= REGS) return 0;
+    const char *p = eq + 1;
+    int count = 0;
+    while (*p) {
+        if (count >= MAX_REG_FILTER_VALS) return 0;
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len < 3 || len > 18 || p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) return 0;
+        char buf[24];
+        memcpy(buf, p, len);
+        buf[len] = 0;
+        uint64_t v = 0;
+        if (!number(buf, &v)) return 0;
+        g_reg_filter.values[count++] = v;
+        if (!comma) break;
+        p = comma + 1;
+        if (!*p) return 0;
+    }
+    if (count == 0) return 0;
+    g_reg_filter.enabled = 1;
+    g_reg_filter.reg = reg;
+    g_reg_filter.count = count;
     return 1;
 }
 
@@ -422,7 +467,7 @@ static int attach_per_cpu(uint64_t stack_bytes, int *err_out) {
         for (int i = 0; i < bp_cfg_count; i++) {
             struct perf_slot s; memset(&s, 0, sizeof(s)); s.fd = -1;
             if (open_perf_slot(&s, (pid_t)-1, cpu, i, 0, 0,
-                               bp_cfgs[i].addr, bp_cfgs[i].width, bp_cfgs[i].type, 0, stack_bytes, PAGES_MULTI)) {
+                               bp_cfgs[i].addr, bp_cfgs[i].width, bp_cfgs[i].type, 0, stack_bytes, PAGES_PERCPU)) {
                 last_err = errno;
                 cpu_ok = 0;
                 break;
@@ -633,6 +678,17 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
     size_t regoff = hdr_size + (size_t)count * 8;
     if (regoff + 8 + REGS * 8 > n || u64(body + regoff) != PERF_SAMPLE_REGS_ABI_64) return 0;
     uint64_t regs[REGS]; memcpy(regs, body + regoff + 8, sizeof(regs));
+    if (g_reg_filter.enabled) {
+        uint64_t rv = regs[g_reg_filter.reg];
+        int matched = 0;
+        for (int fi = 0; fi < g_reg_filter.count; fi++) {
+            if (g_reg_filter.values[fi] == rv) { matched = 1; break; }
+        }
+        if (!matched) {
+            g_reg_filtered++;
+            return 0;
+        }
+    }
     size_t stackoff = regoff + 8 + sizeof(regs); uint64_t captured = 0, reserved = 0;
     if (stack_bytes) {
         if (stackoff + 8 > n) return 0;
@@ -708,6 +764,7 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
            (unsigned long long)regs[31], (unsigned long long)stack_bytes, (unsigned long long)captured);
     for (size_t j = 0; j < captured; j++) printf("%02x", body[stackoff + 8 + j]);
     puts("\"}}"); fflush(stdout);
+    if (ferror(stdout)) stopping = 1;
     if (self_test && regs[0] == addr && regs[1] == (uint64_t)(uintptr_t)&fixture_value) *self_ok |= 1;
     if (self_test && slot->bp_index == 1) *self_ok |= 2;
     if (self_test_percpu) {
@@ -802,7 +859,7 @@ int main(int argc, char **argv) {
         if (argc < 9 || !number(argv[1], &pid) || !number(argv[2], &tid) ||
             !number(argv[3], &addr) || !number(argv[4], &width) ||
             !number(argv[6], &duration) || !number(argv[7], &maximum) || !number(argv[8], &stack_bytes)) {
-            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE] [scope=per-cpu] [exclude_main=1] [stop_on_hit=1]\n");
+            fprintf(stderr, "usage: adh-root-watch PID TID ADDRESS WIDTH w|r|rw|x|profile DURATION_MS MAX_EVENTS STACK_BYTES [STOP_FILE] [bp=ADDR:WIDTH:MODE] [mem=SPEC] [period=US] [dyn=[@]REG[+/-OFF][@POST_OFF]:WIDTH:MODE] [filter=REG=HEX1[,HEX2,...]] [scope=per-cpu] [exclude_main=1] [stop_on_hit=1]\n");
             return 2;
         }
         is_profile = !strcmp(argv[5], "profile");
@@ -813,19 +870,31 @@ int main(int argc, char **argv) {
         uint64_t max_ev_cap = is_profile ? MAX_EVENTS_PROFILE : MAX_EVENTS_BP;
         if (!pid || pid > INT32_MAX || tid > INT32_MAX ||
             duration < 1 || duration > 30000 ||
-            maximum < 1 || maximum > max_ev_cap || stack_bytes > 16384 || stack_bytes % 8) return 2;
+            maximum < 1 || maximum > max_ev_cap || stack_bytes > 16384 || stack_bytes % 8) {
+            fprintf(stderr, "bad numeric bounds: pid=%llu tid=%llu duration=%llu maxEvents=%llu stackBytes=%llu\n",
+                    (unsigned long long)pid, (unsigned long long)tid, (unsigned long long)duration,
+                    (unsigned long long)maximum, (unsigned long long)stack_bytes);
+            return 2;
+        }
         if (is_profile) {
-            if (addr != 0 || width != 0) return 2;
+            if (addr != 0 || width != 0) { fprintf(stderr, "profile mode requires addr=0x0 and width=0\n"); return 2; }
         } else {
             if (!addr || !type || !(width == 1 || width == 2 || width == 4 || width == 8) || addr % width ||
-                (type == HW_BREAKPOINT_X && width != 4)) return 2;
+                (type == HW_BREAKPOINT_X && width != 4)) {
+                fprintf(stderr, "bad breakpoint spec: addr=0x%llx width=%llu mode=%s\n",
+                        (unsigned long long)addr, (unsigned long long)width, argv[5]);
+                return 2;
+            }
         }
         int at = 9;
         if (argc > at && strncmp(argv[at], "bp=", 3) && strncmp(argv[at], "mem=", 4) &&
             strncmp(argv[at], "period=", 7) && strncmp(argv[at], "dyn=", 4) &&
-            strncmp(argv[at], "scope=", 6) && strncmp(argv[at], "exclude_main=", 13) &&
-            strncmp(argv[at], "stop_on_hit=", 12)) {
-            if (!valid_stop_file(argv[at])) return 2;
+            strncmp(argv[at], "filter=", 7) && strncmp(argv[at], "scope=", 6) &&
+            strncmp(argv[at], "exclude_main=", 13) && strncmp(argv[at], "stop_on_hit=", 12)) {
+            if (!valid_stop_file(argv[at])) {
+                fprintf(stderr, "bad stop_file (must be /.../<uuid>.stop or /data/local/tmp/adh-root-watch-stop-<uuid>): %s\n", argv[at]);
+                return 2;
+            }
             stop_file = argv[at];
             at++;
         }
@@ -858,6 +927,10 @@ int main(int argc, char **argv) {
         } else if (!strncmp(arg, "dyn=", 4)) {
             if (is_profile || type != HW_BREAKPOINT_X || !parse_dyn(arg + 4)) {
                 fprintf(stderr, "bad dyn spec (requires mode=x): %s\n", arg); return 2;
+            }
+        } else if (!strncmp(arg, "filter=", 7)) {
+            if (!parse_reg_filter(arg + 7)) {
+                fprintf(stderr, "bad filter spec (expected filter=REG=0xHEX[,0xHEX,...]): %s\n", arg); return 2;
             }
         } else if (!strcmp(arg, "scope=per-cpu")) {
             if (is_profile || tid != 0) { fprintf(stderr, "scope=per-cpu requires tid=0 and breakpoint mode\n"); return 2; }
@@ -908,17 +981,19 @@ int main(int argc, char **argv) {
         }
     }
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
+    signal(SIGPIPE, on_signal); signal(SIGHUP, on_signal);
     for (int i = 0; i < slot_count; i++)
         if (ioctl(slots[i].fd, PERF_EVENT_IOC_ENABLE, 0)) {
             for (int j = 0; j < slot_count; j++) close_perf_slot(&slots[j]);
             return fail("enable");
         }
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"stopOnHit\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
            VERSION, getpid(), (unsigned long long)pid, (unsigned long long)tid,
            g_per_cpu ? "per-cpu" : (all_threads ? "process-all-threads" : "one-existing-thread"),
            all_threads ? "true" : "false", g_per_cpu ? "true" : "false",
            g_opened_cpus, g_possible_cpus,
            g_exclude_main ? "true" : "false", g_stop_on_hit ? "true" : "false",
+           g_reg_filter.enabled ? "true" : "false",
            tracked_tid_count,
            is_profile ? "profile" : "breakpoint",
            is_profile ? 0 : bp_cfg_count, mem_count, g_dyn.enabled ? "true" : "false");
@@ -941,7 +1016,7 @@ int main(int argc, char **argv) {
         }
         int rc = 0;
         if (!disabled && slot_count > 0) {
-            rc = poll(slot_pfds, (nfds_t)slot_count, (all_threads || g_per_cpu) ? 20 : 50);
+            rc = poll(slot_pfds, (nfds_t)slot_count, g_per_cpu ? 2 : (all_threads ? 10 : 50));
             if (rc < 0 && errno != EINTR) { malformed++; break; }
             for (int i = slot_count - 1; i >= 0; i--) {
                 if (slot_pfds[i].revents & (POLLHUP | POLLERR)) {
@@ -1012,10 +1087,11 @@ int main(int argc, char **argv) {
     int percpu_pass = self_test_percpu && self_ok == 3 && g_main_thread_filtered >= 1 && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
     int st_any = self_test || self_test_percpu;
     int st_pass = self_test ? (self_ok == 3) : percpu_pass;
-    printf("{\"done\":true,\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    printf("{\"done\":true,\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)lost, (unsigned long long)throttles, (unsigned long long)malformed,
            tracked_tid_count, g_opened_cpus, g_possible_cpus,
            (unsigned long long)g_other_pid_filtered, (unsigned long long)g_main_thread_filtered,
+           (unsigned long long)g_reg_filtered,
            dyn_arm_count,
            !lost && !throttles && !malformed && !capped && !stopping ? "true" : "false",
            stopping ? "stopped" : capped ? "event-limit" : thread_exited ? "thread-exited" : "time-budget",

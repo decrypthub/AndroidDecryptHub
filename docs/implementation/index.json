@@ -188,6 +188,10 @@
           "symbol": "clearResolvedRuntimeController"
         },
         {
+          "path": "daemon/src/runtime_gateway.ts",
+          "symbol": "inspectReleasedRuntimeControllers"
+        },
+        {
           "path": "device/core/src/main/java/com/adh/core/AgentControl.kt"
         }
       ],
@@ -197,6 +201,7 @@
         "daemon/test/runtime_lease_recover.test.ts",
         "daemon/test/operations.test.ts",
         "daemon/test/v341_post_audit_20261226.test.ts",
+        "daemon/test/v341_deep_audit_20261226.test.ts",
         "device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt",
         "daemon/test/runtime_capture_authorization_native.test.ts",
         "daemon/test/runtime_java_publication_native.test.ts"
@@ -215,6 +220,7 @@
         }
       ],
       "tests": [
+        "device/daemon/src/test/java/com/adh/daemon/device/DeviceDomainTest.kt",
         "device/daemon/src/test/java/com/adh/daemon/device/DeviceLedgerCapacityTest.kt",
         "device/daemon/src/test/java/com/adh/daemon/device/DeviceLiveReceiptTest.kt",
         "device/daemon/src/test/java/com/adh/daemon/device/Wave4BoundariesTest.kt"

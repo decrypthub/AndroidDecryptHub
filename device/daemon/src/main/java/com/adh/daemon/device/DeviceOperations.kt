@@ -122,7 +122,28 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         }
         if (method == "device.info") {
             principal?.authorize(method); authorize(); enabled(method)
-            val result = identity.descriptor().put("info", backend.execute(method, params)).put("stateRevision", revision())
+            val unresolvedSummary = synchronized(lock) {
+                val list = records().keys().asSequence()
+                    .map { records().getJSONObject(it) }
+                    .filter { it.optString("state") == "unknown" && !it.has("resolvedAt") }
+                    .sortedWith(compareBy<JSONObject>({ it.optLong("startedAt", 0L) }, { it.optString("operationId") }))
+                    .toList()
+                val arr = org.json.JSONArray()
+                for (rec in list.take(16)) {
+                    arr.put(JSONObject()
+                        .put("operationId", rec.optString("operationId"))
+                        .put("method", rec.optString("method"))
+                        .put("code", rec.optString("code", ""))
+                        .put("bootId", rec.optString("bootId", ""))
+                        .put("startedAt", rec.optLong("startedAt", 0L)))
+                }
+                list.size to arr
+            }
+            val result = identity.descriptor()
+                .put("info", backend.execute(method, params))
+                .put("unresolvedCount", unresolvedSummary.first)
+                .put("unresolvedOperations", unresolvedSummary.second)
+                .put("stateRevision", revision())
             principal?.authorize(method); authorize()
             return result
         }
@@ -198,9 +219,14 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
         }
         if ((System.nanoTime() - receivedAt) / 1_000_000 >= budgetMs) throw DeviceFault("DEADLINE_EXCEEDED", "expired before device dispatch")
         if (expectedRevision != revision()) throw DeviceFault("STALE_DEVICE_STATE", "device was modified (current stateRevision=${revision()}); observe again, do not retry old intent")
-        val unresolved = records().keys().asSequence().map { records().getJSONObject(it) }.filter { it.optString("state") == "unknown" && !it.has("resolvedAt") }.toList()
+        val unresolved = records().keys().asSequence().map { records().getJSONObject(it) }.filter { it.optString("state") == "unknown" && !it.has("resolvedAt") }
+            .sortedWith(compareBy<JSONObject>({ it.optLong("startedAt", 0L) }, { it.optString("operationId") })).toList()
         val securityOnly = method=="early.revoke"||method == "lan.configure" && params.opt("enabled") == false || method == "agent.controller.recover" || method == "rootWatch.stop"
-        if (unresolved.isNotEmpty() && method != "operations.resolve" && !securityOnly) throw DeviceFault("UNKNOWN_EXECUTION", "device has unresolved side effects")
+        if (unresolved.isNotEmpty() && method != "operations.resolve" && !securityOnly) {
+            val preview = unresolved.take(8).joinToString(", ") { "${it.optString("operationId")}(${it.optString("method")})" }
+            val extra = if (unresolved.size > 8) ", +${unresolved.size - 8} more" else ""
+            throw DeviceFault("UNKNOWN_EXECUTION", "device has unresolved side effects [${unresolved.size} unresolved: $preview$extra; resolve via operations.resolve with operator credential and acknowledge=true]")
+        }
         if (method == "operations.resolve") {
             // The authenticated context, never meta.actor, decides management authority.
             principal.authorize("operations.resolve")

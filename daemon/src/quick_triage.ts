@@ -39,6 +39,8 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
     })),
   );
 
+  const onlineDevices = connectedDevices.filter((d) => d.online);
+
   const allSessions = [...sessions.values()];
   const matchedSessions = allSessions.filter((s) => {
     if (sidFilter && s.sessionId !== sidFilter) return false;
@@ -94,7 +96,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
     .sort((a, b) => (b.capturedAt ?? 0) - (a.capturedAt ?? 0));
 
   const recommendedNextSteps: NextStep[] = [];
-  if (connectedDevices.length === 0 && onlineSessions.length === 0) {
+  if (onlineDevices.length === 0 && onlineSessions.length === 0) {
     recommendedNextSteps.push(
       {
         goal: 'Discover attached USB/ADB phones',
@@ -113,7 +115,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
       },
     );
   } else if (onlineSessions.length === 0) {
-    const dev = connectedDevices[0];
+    const dev = onlineDevices[0];
     recommendedNextSteps.push({
       goal: 'Check phone injection allowlist (only checked packages are injected)',
       tool: 'scope_list',
@@ -174,7 +176,8 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
       ...(warnings.length ? { warnings } : {}),
     },
     devices: {
-      connectedCount: connectedDevices.length,
+      connectedCount: onlineDevices.length,
+      totalConnections: connectedDevices.length,
       connections: connectedDevices,
     },
     sessions: {

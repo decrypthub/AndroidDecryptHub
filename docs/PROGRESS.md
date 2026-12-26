@@ -1,5 +1,25 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-26 — v3.4.1 深挖复盘第 2 批：11 项系统级缺陷与控制面死锁修复（本地验证，未发版/未刷机）
+
+- **Host 控制面、对账崩溃、感知盲区与批处理止损（`daemon/src/operations.ts`、`device_host.ts`、`error_codes.ts`、`runtime_gateway.ts`、`operation_host.ts`、`quick_triage.ts`、`mcp.ts`、`http/routes_runtime.ts`）**：
+  - 修复 `recordDeviceReconciliation` 与 `devices(action="reconcile")` 传入子 `deviceOperationId` 时按子 ID 索引 `data.operations[id]` 触发 `TypeError: Cannot read properties of undefined (reading 'reconciliations')` 的崩溃；`inferDeviceIdForOperations` 同步支持子 ID 反查，`device_host.ts` 对映射到同一父操作的多个 ID 去重。
+  - 修复操作员接管/释放 `host` 后 AI 遭遇 `STALE_CONTROL: Host control changed; the old runtime handle cannot be silently reused` 却被错误引导去调 `operations(action="snapshot")` 的控制交接死锁：`errorHint` 区分旧运行态句柄失效与快照陈旧，精准指向 `capture_controls(action="recover", disposition="retain"|"cleanup")`；`operations(action="release")` 经 `inspectReleasedRuntimeControllers` 清理离线/过期/unknown 句柄并显式回报仍在线的 `staleControllers` 及恢复提示；补齐 `AUTH_FAILED`、`DEVICE_REQUIRED` 以及设备侧 `device has unresolved side effects` 恢复指引。
+  - 修复 `quick_triage` 将已断开连接计入 `devices.connectedCount` 并在 `recommendedNextSteps` 推荐失效连接的问题，拆清 `connectedCount`（在线数）与 `totalConnections`；当传入 `package` 且存在在线设备时执行只读 `agent.routes` 刷新（可用 `refresh:false` 关闭），消除冷启/重连后会话列表陈旧盲区。
+  - `java_hook(action="batch")` 遇致命控制/会话/设备错误（`UNKNOWN_EXECUTION`/`STALE_CONTROL`/`CONTROL_HELD`/`CONTROLLER_EXPIRED`/`TARGET_OFFLINE` 等）立即短路止损，回报 `abortedRemaining`/`abortCode`/`abortError`，不再空转重试剩余目标。
+  - `memory_read` 在 `device-runtime` 上支持 `>64 KiB`（最高 `1 MiB`）自动顺序分片读取（单次仍严格遵守 `agent.bulk.read <= 65536 B` 契约，遇末段不可读安全返回已读前缀与 `short:true, complete:false`）。
+  - 修复 `/api/jni/env_hook` REST 路由遗漏透传 `tid`/`returnAddressRange`/`callerModule` 的 MCP/REST 契约漂移（由 `verify_v92_jni_field_digest.sh` 检出）。
+- **Device Daemon 与 Root Collector 强 VMP 能力加固（`device/daemon/.../DeviceOperations.kt`、`DeviceRootWatch.kt`、`tools/native/root_watch.c`、`daemon/src/root_watch_model.ts`）**：
+  - `DeviceOperations` 在 `"device has unresolved side effects"` 拒绝写入时直接列出最多 8 条阻塞 `operationId(method)`；`device.info` 同步暴露有界 `unresolvedCount` 与 `unresolvedOperations`（最多 16 条），彻底终结设备侧账本阻塞不可见死锁。
+  - `root_watch` 全栈（`mcp.ts` / `root_watch_model.ts` / `DeviceRootWatch.kt` / `tools/native/root_watch.c`）新增命中时寄存器白名单过滤 `regFilter`（`filter=REG=0xHEX1[,0xHEX2,...]`，最多 16 值，在 `SIGSTOP`/`dynamicWatch`/`mem`/配额前生效并统计 `regFiltered`）；扩大 `perCpu` 环形缓冲至 `PAGES_PERCPU=128`（512 KiB/CPU）并缩短 `poll()` 轮询至 `2ms`；放宽 `mem=` 窗口上限至 6 窗口、单窗口 `<=1024 B`、总计 `<=4096 B`；补齐 `SIGPIPE`/`SIGHUP` 信号 `resume_target()`（`SIGCONT`）与 `ferror(stdout)` 防护，消除管道断开触发目标进程永久 `SIGSTOP` 冻结隐患；所有 `return 2` 参数校验失败均打印明确 `stderr` 诊断。
+- **Agent 原生内存检索、模块看门狗与 CLI（`agent/src/bootstrap/mem.c`、`agent_cmds.c`、`injector/zygisk/module/service.sh`、`cli/src/adh/cli.py`）**：
+  - `memory_search`（`cmd_search`）新增 `perm`（如 `"rw"`/`"rx"`）与 `anonOnly:true`（仅扫匿名/Scudo/堆/栈映射，跳过框架 `.so`/`.odex`/`.apk`）过滤，并将序列化 `hits` 上限锁定在 `48 KiB`（`byteTruncated:true`），防止大结果撑爆 `runtime_control` 帧；`adh_cmd_bulk_memory` 在 `INVALID_MEMORY_RANGE` / `MEMORY_UNREADABLE` 报错中附带具体 `addr` 与 `size`。
+  - `injector/zygisk/module/service.sh` 移除“10 分钟（300×2s）后看门狗永久退出”限制：首启 60s 内 2s 快检、稳态转 10s 低开销持续守护，保留 6 次连续崩溃上限并在持续健康运行 5 分钟后重置退避计数，确保长时分析中 LMKD 杀后台可自动自愈。
+  - `adh call` 新增 `--unwrap` / `-u` 直接输出解包后的内层工具 JSON；`adh host restart-target` 新增 `--release`（配合 `--operator` 在 `--claim` 前先释放 `host` 控制权回 AI，随后以 AI 身份 claim，未传 `--release` 时给出明确告警）。
+- **验证与状态边界（未重启运行中 `127.0.0.1:8088` Host、未刷机部署到测试机、未发版）**：
+  - 离线：`libadh_agent.so`（`2,295,352 B`）与 `adh-root-watch`（`-Wall -Wextra -Werror`，`sha256=d0e2b277...`）均零警告编过；定向 `daemon` 测试 **66 passed / 0 failed / 0 skipped**（含新增 `daemon/test/v341_deep_audit_20261226.test.ts`）；`tsc --noEmit` 0 错误；Gradle `:daemon:testReleaseUnitTest`（含 `DeviceDomainTest`、`DeviceRootWatchVmpTest` 等）BUILD SUCCESSFUL；`cli` `pytest` **74 passed / 0 failed**；`test_module_scripts.mjs` 3/3 PASS；`generate_mcp_docs --check`（100 tools）、`check_docs_index`、`test_docs_index`（19/19）全绿；`verify_pick.mjs --run` host 门禁全部通过（含 `verify_v71`、`verify_v87` `target-name hits=0`、`verify_v86`、`verify_v92`）。
+  - 独立架构缺口保留（需另行立项）：高频 VMP 内层循环无停顿内核态采样/快照（`PERF_TYPE_UPROBE` + `BPF_PROG_TYPE_KPROBE` + `BPF_MAP_TYPE_ARRAY` + `bpf_probe_read_user`）作为下一阶段独立 RFC 提案，未在本批越界引入新内核子系统。
+
 ## 2026-12-26 — v3.4.1 实战会话复盘与 8 项残余缺陷修复（本地验证，未发版/未刷机）
 
 - **Host MCP 与参数守卫（`daemon/src/native_hook_args.ts`、`daemon/src/mcp.ts`、`daemon/src/app_analyze.ts`、`daemon/src/runtime_gateway.ts`）**：

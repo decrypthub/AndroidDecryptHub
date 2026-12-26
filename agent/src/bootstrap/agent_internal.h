@@ -102,7 +102,8 @@ static inline unsigned long long adh_untag(unsigned long long addr) {
 // reply echoes the window so a partial scan cannot read like a full one.
 void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned long long win_hi);
 void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
-                unsigned long long win_lo, unsigned long long win_hi);
+                unsigned long long win_lo, unsigned long long win_hi,
+                const char *perm_filter, int anon_only);
 void cmd_maps(int fd, const char *id, int offset, int limit,
               const char *path_filter, const char *perm_filter, const char *addr_hex);
 

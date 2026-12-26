@@ -136,4 +136,56 @@ class DeviceRootWatchVmpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun validatesAndForwardsRegFilterAndRaisedMemLimits() {
+        val valid = JSONObject().put("tid", 0).put("perCpu", true).put("addr", "0x70001000").put("width", 4).put("mode", "x")
+            .put("regFilter", "filter=x21=0x1000,0x2000")
+            .put("mem", org.json.JSONArray(listOf("x0:1024", "x1:512", "x2:512", "x3:512", "x4:512", "x5:512")))
+            .put("durationMs", 10).put("maxEvents", 16).put("stackBytes", 0)
+        DeviceRootWatch.specification(valid)
+
+        val badSpecs = listOf(
+            JSONObject(valid.toString()).put("regFilter", "filter=x99=0x1"),
+            JSONObject(valid.toString()).put("regFilter", "filter=x0=nothex"),
+            JSONObject(valid.toString()).put("mem", org.json.JSONArray(listOf("x0:1025"))),
+            JSONObject(valid.toString()).put("mem", org.json.JSONArray(listOf("x0:1024", "x1:1024", "x2:1024", "x3:1024", "x4:1"))),
+            JSONObject(valid.toString()).put("mem", org.json.JSONArray(listOf("x0", "x1", "x2", "x3", "x4", "x5", "x6"))),
+        )
+        for (bad in badSpecs) {
+            try {
+                DeviceRootWatch.specification(bad)
+                fail("expected INVALID_ARGUMENT for $bad")
+            } catch (e: DeviceFault) {
+                assertEquals("INVALID_ARGUMENT", e.code)
+            }
+        }
+
+        val dir = Files.createTempDirectory("adh-root-watch-filter-").toFile()
+        try {
+            val proc = File(dir, "proc").apply { mkdirs() }; val p = File(proc, "42").apply { mkdirs() }
+            File(p, "cmdline").writeText("com.adh.fixture\u0000")
+            File(p, "status").writeText("Uid:\t10001 10001 10001 10001\n")
+            File(p, "stat").writeText("42 (fixture) S " + (1..18).joinToString(" ") { "0" } + " 123 0")
+            val files = DeviceFiles(dir); val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+            scopes.replace("""{"version":2,"mode":"allowlist","packages":["com.adh.fixture"]}""")
+            val helper = File(dir, "helper").apply { writeText("fixture executable bytes"); setExecutable(true) }
+            val sha = MessageDigest.getInstance("SHA-256").digest(helper.readBytes()).joinToString("") { "%02x".format(it) }
+            val capturedArgs = mutableListOf<List<String>>()
+            val service = DeviceRootWatch(files, scopes, ProcessCatalog(proc), AgentPackageVerifier { _, _ -> }, sha,
+                { _, _ -> "controller:1" }, helper) { args ->
+                capturedArgs.add(args)
+                DoneProcess("""{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":0,"regFilter":true,"collectorPid":99}
+{"seq":1,"bp":0,"ip":"0x70001000","pid":42,"tid":99}
+{"done":true,"complete":true,"regFiltered":5}
+""")
+            }
+            val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
+            service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", valid), TEST_OPERATOR)
+            val argv = capturedArgs.single()
+            assertTrue(argv.contains("filter=x21=0x1000,0x2000"))
+            assertTrue(argv.contains("mem=x0:1024"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

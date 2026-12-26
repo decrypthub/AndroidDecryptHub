@@ -224,6 +224,8 @@ internal class DeviceRootWatch(
         if (spec.has("periodUs") && !spec.isNull("periodUs")) args.add("period=" + spec.getInt("periodUs"))
         val dyn = spec.optString("dynamicWatch", "")
         if (dyn.isNotEmpty()) args.add(dyn)
+        val regFilter = spec.optString("regFilter", "")
+        if (regFilter.isNotEmpty()) args.add(regFilter)
         if (spec.optBoolean("perCpu", false)) args.add("scope=per-cpu")
         if (spec.optBoolean("excludeMainThread", false)) args.add("exclude_main=1")
         if (spec.optBoolean("stopOnHit", false)) args.add("stop_on_hit=1")
@@ -346,7 +348,7 @@ internal class DeviceRootWatch(
         private fun sameTarget(a: JSONObject, b: JSONObject) = listOf("package", "process", "pid", "uid", "starttimeTicks").all { a.opt(it)?.toString() == b.opt(it)?.toString() }
         private fun boundedLine(reader: Reader): String? { val out = StringBuilder(); while (true) { val c = reader.read(); if (c < 0) return if (out.isEmpty()) null else throw DeviceFault("HELPER_INVALID_REPLY", "partial collector record"); if (c == 10) return out.toString(); if (out.length >= 131072) throw DeviceFault("BYTE_LIMIT", "collector record exceeds budget"); out.append(c.toChar()) } }
         fun specification(spec: JSONObject) {
-            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "perCpu", "excludeMainThread", "stopOnHit", "periodUs", "dynamicWatch") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
+            if (spec.keys().asSequence().any { it !in setOf("tid", "addr", "width", "mode", "durationMs", "maxEvents", "stackBytes", "breakpoints", "mem", "allThreads", "perCpu", "excludeMainThread", "stopOnHit", "periodUs", "dynamicWatch", "regFilter") }) throw DeviceFault("INVALID_ARGUMENT", "unknown collector specification field")
             val allThreads = if (spec.has("allThreads")) {
                 val v = spec.get("allThreads")
                 if (v !is Boolean) throw DeviceFault("INVALID_ARGUMENT", "allThreads must be boolean")
@@ -392,7 +394,7 @@ internal class DeviceRootWatch(
             }
             val bps = spec.optJSONArray("breakpoints") ?: JSONArray(); val mem = spec.optJSONArray("mem") ?: JSONArray()
             if (isProfile && bps.length() > 0) throw DeviceFault("INVALID_ARGUMENT", "breakpoints cannot be used in profile mode")
-            if (bps.length() > 3 || mem.length() > 4) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
+            if (bps.length() > 3 || mem.length() > 6) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
             for (i in 0 until bps.length()) if (!Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)").matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
             val dyn = spec.optString("dynamicWatch", "")
             if (dyn.isNotEmpty()) {
@@ -401,12 +403,23 @@ internal class DeviceRootWatch(
                     throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires mode=x)")
                 }
             }
+            val regFilter = spec.optString("regFilter", "")
+            if (regFilter.isNotEmpty()) {
+                if (regFilter.length > 320 || !Regex("filter=(x([0-9]|[12][0-9]|30)|sp|lr|pc)=0x[0-9a-fA-F]{1,16}(,0x[0-9a-fA-F]{1,16}){0,15}").matches(regFilter)) {
+                    throw DeviceFault("INVALID_ARGUMENT", "invalid regFilter specification")
+                }
+            }
             @Suppress("UNUSED_VARIABLE") val ignoredExcludeMain = excludeMainThread
-            for (i in 0 until mem.length()) if (mem.opt(i) !is String || mem.getString(i).length !in 1..60 || !Regex("@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@(0x[0-9a-fA-F]+|[0-9]+))*(:([1-9][0-9]*|0x[1-9a-fA-F][0-9a-fA-F]{0,2}))?").matches(mem.getString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
-            for (i in 0 until mem.length()) if (mem.getString(i).contains(':')) {
-                val length = mem.getString(i).substringAfterLast(':')
-                val size = try { if (length.startsWith("0x")) length.substring(2).toLong(16) else length.toLong() } catch (_: Exception) { 0 }
-                if (size !in 1..256) throw DeviceFault("INVALID_ARGUMENT", "memory window exceeds 256 bytes")
+            var totalMemBytes = 0L
+            for (i in 0 until mem.length()) if (mem.opt(i) !is String || mem.getString(i).length !in 1..60 || !Regex("@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@(0x[0-9a-fA-F]+|[0-9]+))*(:([1-9][0-9]*|0x[1-9a-fA-F][0-9a-fA-F]{0,3}))?").matches(mem.getString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
+            for (i in 0 until mem.length()) {
+                val size = if (mem.getString(i).contains(':')) {
+                    val length = mem.getString(i).substringAfterLast(':')
+                    try { if (length.startsWith("0x")) length.substring(2).toLong(16) else length.toLong() } catch (_: Exception) { 0L }
+                } else 16L
+                if (size !in 1..1024) throw DeviceFault("INVALID_ARGUMENT", "memory window exceeds 1024 bytes")
+                totalMemBytes += size
+                if (totalMemBytes > 4096L) throw DeviceFault("INVALID_ARGUMENT", "total memory windows exceed 4096 bytes")
             }
         }
     }

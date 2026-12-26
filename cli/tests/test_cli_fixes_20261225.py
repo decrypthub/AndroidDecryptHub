@@ -233,3 +233,86 @@ def test_host_restart_target_requires_package(capsys):
     rc = cli.main(["host", "restart-target"])
     assert rc == 2
     assert "--package" in capsys.readouterr().err
+
+
+def test_adh_call_unwrap_prints_inner_json_and_propagates_inner_error(monkeypatch, capsys):
+    class _UnwrapClient:
+        def __init__(self, endpoint, operator: bool = False) -> None:
+            self.endpoint = endpoint
+
+        def send(self, payload: dict) -> dict:
+            name = payload["params"]["name"]
+            if name == "ok_tool":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "value": 42})}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"ok": False, "code": "BAD_ARG", "error": "boom"})}]},
+            }
+
+    ep = HostEndpoint.from_url("http://127.0.0.1:8088")
+    monkeypatch.setattr(cli, "_resolve_saved", lambda override: ep)
+    monkeypatch.setattr(cli, "MCPHTTPClient", _UnwrapClient)
+
+    rc = cli.main(["call", "ok_tool", "--unwrap"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "value": 42}
+
+    rc2 = cli.main(["call", "bad_tool", "-u"])
+    assert rc2 == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "BAD_ARG"
+
+
+def test_host_restart_target_operator_release_hands_control_back_before_claim(monkeypatch, capsys):
+    events: list[tuple[bool, str, dict]] = []
+
+    class _ReleaseClient:
+        def __init__(self, endpoint, timeout: float = 10.0, operator: bool = False) -> None:
+            self.operator = operator
+
+        def send(self, payload: dict) -> dict:
+            name = payload["params"]["name"]
+            args = payload["params"]["arguments"]
+            events.append((self.operator, name, args))
+            if name == "operations" and args.get("action") == "snapshot":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "revision": 10, "epoch": 2, "hostEpoch": 3})}]}}
+            if name == "operations" and args.get("action") == "release":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "resource": "host", "owner": "ai", "paused": False})}]}}
+            if name == "analyze_app":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "package": args["package"], "session": "s-fresh", "pid": 5555, "process": args["package"], "elapsedMs": 800})}]}}
+            return {"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "claimed": True})}]}}
+
+    ep = HostEndpoint.from_url("http://127.0.0.1:8088")
+    monkeypatch.setattr(cli, "_resolve_saved", lambda override: ep)
+    monkeypatch.setattr(cli, "MCPHTTPClient", _ReleaseClient)
+
+    rc = cli.main(["host", "restart-target", "--package", "com.example.app", "--operator", "--release", "--claim", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["steps"]["restart"]["ok"] is True
+    assert out["steps"]["release"]["ok"] is True
+    assert out["steps"]["claim"]["ok"] is True
+    assert "warnings" not in out
+    # Restart & release used operator=True; subsequent claim used operator=False (AI)!
+    assert [(op, n, a.get("action")) for op, n, a in events] == [
+        (True, "operations", "snapshot"),
+        (True, "analyze_app", None),
+        (True, "operations", "snapshot"),
+        (True, "operations", "release"),
+        (False, "operations", "snapshot"),
+        (False, "capture_controls", "claim"),
+    ]
+
+    # Without --release, --operator emits a clear warning about paused host control
+    events.clear()
+    rc2 = cli.main(["host", "restart-target", "--package", "com.example.app", "--operator", "--json"])
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is True
+    assert any("--release" in w for w in out2.get("warnings", []))
+

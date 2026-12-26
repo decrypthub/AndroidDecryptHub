@@ -295,9 +295,13 @@ export class Operations {
   }
   inferDeviceIdForOperations(ids: string[]): string | undefined {
     const records = this.store.read().operations;
+    const allOps = Object.values(records);
     const found = new Set<string>();
     for (const id of ids) {
-      const op = Object.hasOwn(records, id) ? records[id] : undefined;
+      let op = Object.hasOwn(records, id) ? records[id] : undefined;
+      if (!op && typeof id === 'string' && id) {
+        op = allOps.find(candidate => candidate.effects?.some(e => e.deviceOperationId === id));
+      }
       if (!op) continue;
       for (const effect of op.effects ?? []) {
         if (typeof effect.deviceId === 'string' && effect.deviceId) found.add(effect.deviceId);
@@ -308,10 +312,11 @@ export class Operations {
     return found.size === 1 ? [...found][0] : undefined;
   }
   recordDeviceReconciliation(id:string,deviceId:string,evidence:any){
-    this.deviceSubOperations(id,deviceId);
-    const file=this.saveResult(`${id}.reconcile.${randomUUID()}`,evidence);
-    this.store.update(data=>{const current=data.operations[id];(current.reconciliations??=[]).push({at:Date.now(),deviceId,file});if(current.reconciliations.length>8)current.reconciliations.shift();current.updatedAt=Date.now();touchTask(data.tasks[current.taskId]);});
-    return this.getOperation(id,true); // preserve unknown/error/control history
+    const canonicalId=this.getOperation(id).id;
+    this.deviceSubOperations(canonicalId,deviceId);
+    const file=this.saveResult(`${canonicalId}.reconcile.${randomUUID()}`,evidence);
+    this.store.update(data=>{const current=data.operations[canonicalId];(current.reconciliations??=[]).push({at:Date.now(),deviceId,file});if(current.reconciliations.length>8)current.reconciliations.shift();current.updatedAt=Date.now();touchTask(data.tasks[current.taskId]);});
+    return this.getOperation(canonicalId,true); // preserve unknown/error/control history
   }
   /** Exact recorded Device intents, not guessed suffixes or a PID/serial join. */
   deviceSubOperations(id:string,deviceId:string):string[]{

@@ -237,23 +237,55 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
 }
 export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true,...(c?.maintenanceError?{maintenanceError:c.maintenanceError}:{})};}
 export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);for(const key of dataTickets.keys())if(JSON.parse(key)[0]===sid)dataTickets.delete(key);}
+function controllerMatchesResource(sid:string,resource:string):boolean{
+  const resLower=resource.toLowerCase();
+  const s=sessions.get(sid);
+  const targetKey=s?`target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}`:`target:${sid}`;
+  const route=s?.route?.kind==='device-runtime'?s.route:undefined;
+  const devLower=route?.target.deviceId.toLowerCase();
+  return resource==='host'||resource===targetKey||resource===`target:${sid}`||
+    (route!==undefined&&(resLower===`device:${devLower}`||resLower===`app:${devLower}:${route.target.package.toLowerCase()}`));
+}
 /** Clear in-memory unknown quarantine on controllers covered by an explicitly operator-resolved
  * control resource so the caller can subsequently run capture_controls(action="recover") or claim
  * a fresh lease without killing the target process. Never clears healthy leases or replays writes. */
 export function clearResolvedRuntimeController(resource:string):number{
   let cleared=0;
-  const resLower=resource.toLowerCase();
   for(const [sid,current] of [...controllers.entries()]){
     if(!current.unknown)continue;
-    const s=sessions.get(sid);
-    const targetKey=s?`target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}`:`target:${sid}`;
-    const route=s?.route?.kind==='device-runtime'?s.route:undefined;
-    const devLower=route?.target.deviceId.toLowerCase();
-    const matches=resource==='host'||resource===targetKey||resource===`target:${sid}`||
-      (route!==undefined&&(resLower===`device:${devLower}`||resLower===`app:${devLower}:${route.target.package.toLowerCase()}`));
-    if(matches){forgetRuntimeController(sid);cleared++;}
+    if(controllerMatchesResource(sid,resource)){forgetRuntimeController(sid);cleared++;}
   }
   return cleared;
+}
+/** After an explicit operator control release, drop offline/expired/unknown cached controllers
+ * covered by `resource` and report any live online controllers whose cached hostEpoch/controlEpoch
+ * is now stale so callers immediately know to run capture_controls(action="recover"). */
+export function inspectReleasedRuntimeControllers(resource:string,epochs:{hostEpoch?:number;controlEpoch?:number}):{cleared:number;staleControllers:Array<{session:string;package:string;pid:number;role:string;expiresInMs:number;hint:string}>}{
+  let cleared=0;
+  const staleControllers:Array<{session:string;package:string;pid:number;role:string;expiresInMs:number;hint:string}>=[];
+  const now=Date.now();
+  for(const [sid,current] of [...controllers.entries()]){
+    if(!controllerMatchesResource(sid,resource))continue;
+    const s=sessions.get(sid);
+    if(current.unknown||!s?.online||current.expiresAt<=now){
+      forgetRuntimeController(sid);
+      cleared++;
+      continue;
+    }
+    const hostStale=typeof epochs.hostEpoch==='number'&&current.hostEpoch!==epochs.hostEpoch;
+    const ctrlStale=resource!=='host'&&typeof epochs.controlEpoch==='number'&&current.controlEpoch!==epochs.controlEpoch;
+    if(hostStale||ctrlStale){
+      staleControllers.push({
+        session:sid,
+        package:s.package,
+        pid:s.pid,
+        role:current.role,
+        expiresInMs:Math.max(0,current.expiresAt-now),
+        hint:`Call capture_controls(action="recover", session="${sid}", disposition="retain") (or \`adh control recover --session ${sid} --disposition retain\`) before the next AI write on this session.`,
+      });
+    }
+  }
+  return {cleared,staleControllers};
 }
 /** Best-effort exact owned cleanup, never recovery/adoption and never a forced unknown clear. */
 export async function releaseRuntimeControllers():Promise<{session:string;released:boolean;code?:string}[]>{
@@ -340,6 +372,31 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
       if(op==='read'&&session.controller?.protocol==='adh.controller/1'){
           if(args.via!==undefined&&args.via!=='auto')throw new DeviceError('UNSUPPORTED_MEMORY_BACKEND','negotiated memory bulk does not advertise a per-read backend override; use an explicit controlled mem_backend intent instead of silently changing semantics');
         const base=getDevices().connectionFor({deviceId:route.target.deviceId,connectionId:route.connectionId});
+        const reqSize=Number(args.size);
+        if(Number.isInteger(reqSize)&&reqSize>65536&&reqSize<=1048576&&typeof args.addr==='string'&&/^(?:0[xX])?[a-fA-F0-9]{1,16}$/.test(args.addr)){
+          const startAddr=BigInt(args.addr.startsWith('0x')||args.addr.startsWith('0X')?args.addr:'0x'+args.addr);
+          const parts:Buffer[]=[];
+          let totalRead=0,chunks=0,firstAddrText=startAddr.toString(16);
+          const chunkMax=65536;
+          while(totalRead<reqSize){
+            checkpoint(session.sessionId);
+            const want=Math.min(chunkMax,reqSize-totalRead);
+            const curAddr='0x'+(startAddr+BigInt(totalRead)).toString(16);
+            try{
+              const part=checkedResponse(await callDeviceDataCapability('agent.bulk.read',{target:route.target,source:'memory',addr:curAddr,size:want},base,budget),route.target);
+              if(chunks===0&&typeof part.addr==='string'&&part.addr)firstAddrText=part.addr;
+              const buf=typeof part.b64==='string'?Buffer.from(part.b64,'base64'):Buffer.alloc(0);
+              if(buf.length===0)break;
+              parts.push(buf);totalRead+=buf.length;chunks++;
+              if(buf.length<want)break;
+            }catch(err:any){
+              if(chunks>0&&/MEMORY_UNREADABLE|unreadable/i.test(String(err?.message??err)))break;
+              throw err;
+            }
+          }
+          const combined=Buffer.concat(parts);
+          return {ok:true,source:'memory',op:'read',sourceOp:'bulk_read',addr:firstAddrText,read:combined.length,size:combined.length,requested:reqSize,short:combined.length<reqSize,complete:combined.length===reqSize,chunks,consistency:'live-nonatomic',b64:combined.toString('base64')};
+        }
         const reply=checkedResponse(await callDeviceDataCapability('agent.bulk.read',{target:route.target,source:'memory',addr:args.addr,size:args.size},base,budget),route.target);
         return {...reply,op:'read',sourceOp:'bulk_read'};
       }

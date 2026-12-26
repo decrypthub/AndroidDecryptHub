@@ -78,6 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     host.add_argument("--package", metavar="PKG", help="for `host restart-target`, package name to cold-restart and wait for injected session")
     host.add_argument("--endpoint", help="for `host restart-target`, override saved Host endpoint")
     host.add_argument("--operator", action="store_true", help="for `host restart-target`, send ADH_OPERATOR_TOKEN")
+    host.add_argument("--release", action="store_true", help="for `host restart-target --operator`, release host control back to AI after restart (before --claim)")
     host.add_argument("--claim", action="store_true", help="for `host restart-target`, also claim Runtime controller on the fresh session")
     host.add_argument("--timeout", type=float, default=15.0)
     host.add_argument("--lines", type=int, default=50, help="log lines for `host logs`")
@@ -97,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--arguments", default="{}", metavar="JSON")
     call.add_argument("--endpoint")
     call.add_argument("--json", action="store_true")
+    call.add_argument("--unwrap", "-u", action="store_true", help="unwrap MCP content[0].text and print the parsed tool JSON directly")
     call.add_argument("--operation", help="explicit operation control metadata as JSON")
     call.add_argument("--auto-control", action="store_true", help="fetch current control snapshot once and attach _operation automatically for write tools")
     call.add_argument("--operator", action="store_true", help="use ADH_OPERATOR_TOKEN explicitly")
@@ -431,16 +433,49 @@ def _cmd_host(args: argparse.Namespace) -> int:
                     **({"error": parsed.get("error")} if not restart_ok and parsed.get("error") else {}),
                 }
             }
+            release_ok = True
+            if restart_ok and args.operator and getattr(args, "release", False):
+                r_snap = _operation_rpc(client, {"action": "snapshot", "resource": "host"})
+                if r_snap.get("ok") is False:
+                    parsed["release"] = r_snap
+                    release_ok = False
+                else:
+                    rel = _operation_rpc(
+                        client,
+                        {
+                            "action": "release",
+                            "resource": "host",
+                            "_operation": {
+                                "expectedRevision": r_snap["revision"],
+                                "controlEpoch": r_snap["epoch"],
+                                "hostEpoch": r_snap["hostEpoch"],
+                            },
+                        },
+                    )
+                    parsed["release"] = rel
+                    release_ok = isinstance(rel, dict) and rel.get("ok") is True
+                steps["release"] = {
+                    "ok": release_ok,
+                    **({"error": parsed["release"].get("error")} if isinstance(parsed.get("release"), dict) and not release_ok and parsed["release"].get("error") else {}),
+                }
+            elif restart_ok and args.operator and not getattr(args, "release", False):
+                warnings.append("host control was taken over by --operator (paused for AI); pass --release or run `adh control release --resource host --operator` to resume AI writes")
+
             claim_ok = True
-            if restart_ok and parsed.get("session") and args.claim:
+            if restart_ok and release_ok and parsed.get("session") and args.claim:
                 sid = parsed["session"]
+                claim_client = (
+                    MCPHTTPClient(endpoint, timeout=max(30.0, timeout_ms / 1000.0 + 15.0), operator=False)
+                    if (args.operator and getattr(args, "release", False))
+                    else client
+                )
                 c_args = {"action": "claim", "session": sid}
-                c_snap = _operation_rpc(client, {"action": "snapshot", "tool": "capture_controls", "arguments": c_args})
+                c_snap = _operation_rpc(claim_client, {"action": "snapshot", "tool": "capture_controls", "arguments": c_args})
                 if c_snap.get("ok") is False:
                     parsed["claim"] = c_snap
                     claim_ok = False
                 else:
-                    c_resp = client.send(
+                    c_resp = claim_client.send(
                         {
                             "jsonrpc": "2.0",
                             "id": "adh-restart-claim",
@@ -469,10 +504,12 @@ def _cmd_host(args: argparse.Namespace) -> int:
             parsed["steps"] = steps
             if warnings:
                 parsed["warnings"] = warnings
-            parsed["ok"] = bool(restart_ok and claim_ok)
+            parsed["ok"] = bool(restart_ok and release_ok and claim_ok)
             if not parsed["ok"] and not parsed.get("error"):
                 if not restart_ok:
                     parsed["error"] = steps["restart"].get("error") or "target restart failed"
+                elif not release_ok:
+                    parsed["error"] = steps.get("release", {}).get("error") or "host control release failed after restart"
                 elif not claim_ok:
                     parsed["error"] = steps.get("claim", {}).get("error") or "controller claim failed after restart"
         except (MCPTransportError, json.JSONDecodeError) as exc:
@@ -613,12 +650,27 @@ def _cmd_call(args: argparse.Namespace) -> int:
     except MCPTransportError as exc:
         print(f"adh: {exc}", file=sys.stderr)
         return 1
+    result = response.get("result") if isinstance(response, dict) else None
+    if getattr(args, "unwrap", False):
+        unwrapped: object = result if result is not None else response
+        if isinstance(result, dict):
+            content = result.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+                text = content[0]["text"]
+                try:
+                    unwrapped = json.loads(text)
+                except json.JSONDecodeError:
+                    unwrapped = text
+        if isinstance(unwrapped, str):
+            print(unwrapped)
+        else:
+            print(json.dumps(unwrapped, ensure_ascii=False, indent=2))
+        inner_failed = isinstance(unwrapped, dict) and unwrapped.get("ok") is False
+        return 1 if not isinstance(result, dict) or result.get("isError") or inner_failed else 0
     if args.json:
         print(json.dumps(response, ensure_ascii=False, indent=2))
     else:
-        result = response.get("result") if isinstance(response, dict) else response
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    result = response.get("result") if isinstance(response, dict) else None
+        print(json.dumps(result if result is not None else response, ensure_ascii=False, indent=2))
     return 1 if not isinstance(result, dict) or result.get("isError") else 0
 
 

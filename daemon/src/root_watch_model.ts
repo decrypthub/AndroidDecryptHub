@@ -87,18 +87,38 @@ export function normalizeRootWatch(a: Record<string, any>) {
     const postStr = dwDeref && dwPostOff !== 0 ? `@${dwPostOff}` : '';
     dynamicWatch = `dyn=${dwDeref ? '@' : ''}${reg}${offStr}${postStr}:${dwWidth}:${dwMode}`;
   }
+  // Optional hit-time register filter: filter=REG=HEX1[,HEX2,...] (1..16 values).
+  // Checked before SIGSTOP / dynamicWatch / mem reads / maxEvents quota so hot loops only emit matching hits.
+  let regFilter: string | undefined;
+  if (a.regFilter !== undefined) {
+    const rf = a.regFilter;
+    if (!rf || typeof rf !== 'object') throw new Error('regFilter must be an object { reg, values }');
+    const reg = String(rf.reg ?? '').trim().toLowerCase();
+    if (!/^(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)$/.test(reg)) throw new Error('regFilter.reg must be x0..x30, sp, lr or pc');
+    const rawVals = Array.isArray(rf.values) ? rf.values : (typeof rf.value === 'string' ? [rf.value] : []);
+    if (!rawVals.length || rawVals.length > 16) throw new Error('regFilter.values must be an array of 1..16 hex values');
+    const vals = rawVals.map((v: unknown, idx: number) => {
+      if (typeof v !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(v)) throw new Error(`regFilter.values[${idx}] must be a hex value like 0x1234`);
+      return '0x' + BigInt(v).toString(16);
+    });
+    regFilter = `filter=${reg}=${vals.join(',')}`;
+  }
   // Memory windows are read by the collector at the moment of the hit; that is the only
   // time the sampled registers still describe the state the instruction operated on.
   const rawMem = a.mem === undefined ? [] : typeof a.mem === 'string' ? [a.mem] : a.mem;
-  if (!Array.isArray(rawMem) || rawMem.length > 4) throw new Error('mem must be a string or an array of at most 4 specs');
-  const MEM_SPEC = /^@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-f]+|\d+))?(@(0x[0-9a-f]+|\d+))*(:([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,2}))?$/i;
+  if (!Array.isArray(rawMem) || rawMem.length > 6) throw new Error('mem must be a string or an array of at most 6 specs');
+  const MEM_SPEC = /^@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-f]+|\d+))?(@(0x[0-9a-f]+|\d+))*(:([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,3}))?$/i;
+  let totalMemBytes = 0;
   const mem = rawMem.map((spec: unknown, index: number) => {
     if (typeof spec !== 'string' || spec.length === 0 || spec.length > 60 || !MEM_SPEC.test(spec))
       throw new Error(`mem[${index}] must look like [@[@]]REG[+/-OFFSET][:LEN] with REG=x0..x30, sp, lr or pc`);
+    let size = 16;
     if (spec.includes(':')) {
-      const size = Number(spec.slice(spec.lastIndexOf(':') + 1));
-      if (!Number.isInteger(size) || size < 1 || size > 256) throw new Error(`mem[${index}] length must be 1..256`);
+      size = Number(spec.slice(spec.lastIndexOf(':') + 1));
+      if (!Number.isInteger(size) || size < 1 || size > 1024) throw new Error(`mem[${index}] length must be 1..1024`);
     }
+    totalMemBytes += size;
+    if (totalMemBytes > 4096) throw new Error('total bytes across all mem windows must not exceed 4096');
     return spec;
   });
   return {
@@ -109,6 +129,7 @@ export function normalizeRootWatch(a: Record<string, any>) {
     ...(stopOnHit ? { stopOnHit: true } : {}),
     ...(periodUs !== undefined ? { periodUs } : {}),
     ...(dynamicWatch ? { dynamicWatch } : {}),
+    ...(regFilter ? { regFilter } : {}),
   };
 }
 
@@ -146,7 +167,7 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
     at = BigInt.asUintN(64, pointer.readBigUInt64LE() + (hops[i] ?? 0n));
   }
   const size = match[5] ? Number(match[5]) : 16;
-  if (!Number.isSafeInteger(size) || size < 1 || size > 256) return delayed;
+  if (!Number.isSafeInteger(size) || size < 1 || size > 1024) return delayed;
   const captured = read(at, size);
   if (!captured) return delayed;
   const { error: _error, ...original } = window;

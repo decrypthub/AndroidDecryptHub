@@ -998,12 +998,15 @@ static int dispatch_unlocked(int fd, const char *line) {
             char mb[32] = ""; json_get_str(line, "backend", mb, sizeof(mb));
             cmd_mem_backend(fd, id, mb);
         } else if (strcmp(op, "search") == 0) {
-            char pat[520] = "", lo[24] = "", hi[24] = "";
+            char pat[520] = "", lo[24] = "", hi[24] = "", perm[16] = "", anon_s[8] = "";
             json_get_str(line, "pat", pat, sizeof(pat));
             json_get_str(line, "minAddr", lo, sizeof(lo));
             json_get_str(line, "maxAddr", hi, sizeof(hi));
+            json_get_str(line, "perm", perm, sizeof(perm));
+            json_get_str(line, "anonOnly", anon_s, sizeof(anon_s));
+            int anon_only = (strcmp(anon_s, "true") == 0 || strcmp(anon_s, "1") == 0 || strstr(line, "\"anonOnly\":true") != NULL) ? 1 : 0;
             long long lim = json_get_num(line, "limit");
-            cmd_search(fd, id, pat, (int)lim, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16));
+            cmd_search(fd, id, pat, (int)lim, strtoull(lo, NULL, 16), strtoull(hi, NULL, 16), perm, anon_only);
         } else if (strcmp(op, "bulk_prepare") == 0) {
             adh_cmd_bulk_prepare(fd,id,line);
         } else if (strcmp(op, "bulk_release") == 0) {

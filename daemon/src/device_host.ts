@@ -22,7 +22,14 @@ export async function deviceAction(a:any){
       if(!Array.isArray(ids)||ids.length<1||ids.length>100||new Set(ids).size!==ids.length)return deviceFail('INVALID_ARGUMENT','select 1..100 distinct Host mutation ids');
       const deviceId=typeof a.deviceId==='string'&&a.deviceId.trim()?a.deviceId.trim():engine.inferDeviceIdForOperations(ids);
       if(!deviceId)return deviceFail('INVALID_ARGUMENT','deviceId is required for devices(action="reconcile"); pass the target deviceId from devices(action="list")');
-      const selected=ids.map(id=>({id,children:engine.deviceSubOperations(id,deviceId),partialSourceEvidence:(engine.getOperation(id).effectsDropped??0)>0}));
+      const seenParents=new Set<string>();
+      const selected:Array<{id:string;children:string[];partialSourceEvidence:boolean}>=[];
+      for(const id of ids){
+        const op=engine.getOperation(id);
+        if(seenParents.has(op.id))continue;
+        seenParents.add(op.id);
+        selected.push({id:op.id,children:engine.deviceSubOperations(op.id,deviceId),partialSourceEvidence:(op.effectsDropped??0)>0});
+      }
       const requested=[...new Set(selected.flatMap(row=>row.children))];
       if(requested.length>100)return deviceFail('INVALID_ARGUMENT','selected workflows contain more than 100 Device intents; reconcile fewer Host operations');
       const result=await service.reconcile(deviceId,requested,a.connectionId);

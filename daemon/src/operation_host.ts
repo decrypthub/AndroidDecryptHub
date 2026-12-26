@@ -116,10 +116,23 @@ export async function manageOperations(a:any,principal:Principal,lookup?:ToolLoo
   if(['takeover','release','resolve','hold'].includes(a.action)) {
     const resource=a.resource || (a.session?knownTargetResource(a.session):'host');
     const out=engine.control(a.action==='hold'?'pause':a.action,resource,principal,a._operation || {},a.acknowledge===true);
-    if(a.action==='resolve' || a.action==='release') {
+    if(a.action==='resolve') {
       const { clearResolvedRuntimeController } = await import('./runtime_gateway.ts');
       const clearedControllers=clearResolvedRuntimeController(resource);
       return {ok:true,...out,...(clearedControllers>0?{clearedControllers}:{})};
+    }
+    if(a.action==='release') {
+      const { inspectReleasedRuntimeControllers } = await import('./runtime_gateway.ts');
+      const { cleared, staleControllers } = inspectReleasedRuntimeControllers(resource, { hostEpoch: out.hostEpoch, controlEpoch: out.epoch });
+      return {
+        ok:true,
+        ...out,
+        ...(cleared>0?{clearedControllers:cleared}:{}),
+        ...(staleControllers.length?{
+          staleControllers,
+          hint:`${staleControllers.length} active runtime session(s) retain a cached handle from the previous control epoch; call capture_controls(action="recover", session=..., disposition="retain"|"cleanup") before the next AI write on those sessions.`,
+        }:{}),
+      };
     }
     return {ok:true,...out};
   }

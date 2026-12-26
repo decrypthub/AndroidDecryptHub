@@ -58,9 +58,18 @@ class DeviceDomainTest {
         val file = File(dir, "operations.json"); val stored = JSONObject(file.readText()); stored.getJSONObject("operations").getJSONObject("crashed").put("state", "running"); file.writeText(stored.toString())
         val restored = DeviceOperations(identity(dir), DeviceFiles(dir), backend)
         assertEquals("unknown", restored.read("operations.get", JSONObject().put("operationId", "crashed")).getString("state"))
-        assertEquals("UNKNOWN_EXECUTION", (runCatching { restored.write("certificates.put", JSONObject(), "new", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
+        val infoBefore = restored.read("device.info", JSONObject())
+        assertEquals(1, infoBefore.getInt("unresolvedCount"))
+        assertEquals("crashed", infoBefore.getJSONArray("unresolvedOperations").getJSONObject(0).getString("operationId"))
+        assertEquals("certificates.put", infoBefore.getJSONArray("unresolvedOperations").getJSONObject(0).getString("method"))
+        val blocked = runCatching { restored.write("certificates.put", JSONObject(), "new", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault
+        assertEquals("UNKNOWN_EXECUTION", blocked.code)
+        assertTrue(blocked.message.contains("crashed(certificates.put)"))
         assertEquals("OPERATOR_REQUIRED", (runCatching { restored.write("operations.resolve", JSONObject().put("operationId", "crashed").put("acknowledge", true), "ack-ai", 1, TEST_WRITER, 10000) }.exceptionOrNull() as DeviceFault).code)
         restored.write("operations.resolve", JSONObject().put("operationId", "crashed").put("acknowledge", true), "ack-human", 1, TEST_OPERATOR, 10000)
+        val infoAfter = restored.read("device.info", JSONObject())
+        assertEquals(0, infoAfter.getInt("unresolvedCount"))
+        assertEquals(0, infoAfter.getJSONArray("unresolvedOperations").length())
         val original = restored.read("operations.get", JSONObject().put("operationId", "crashed")); assertEquals("unknown", original.getString("state")); assertTrue(original.has("resolvedAt"))
     }
     @Test fun scopePatchRetainsFullPolicyAndRejectsAnExternalWriterOrMalformedArray() {

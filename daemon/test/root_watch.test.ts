@@ -29,9 +29,10 @@ test('extra hardware slots and memory windows are validated, not passed through'
     { breakpoints: [{ addr: '0x2000', width: 3 }] },
     { breakpoints: [1] },
     { breakpoints: [{ addr: '0x1000' }, { addr: '0x2000' }, { addr: '0x3000' }, { addr: '0x4000' }] },
-    { mem: ['r13:16'] }, { mem: ['x99:8'] }, { mem: ['x1:0'] }, { mem: ['x1:257'] },
+    { mem: ['r13:16'] }, { mem: ['x99:8'] }, { mem: ['x1:0'] }, { mem: ['x1:1025'] },
     { mem: ['x1+zz:8'] }, { mem: ['x1;id'] }, { mem: [1] },
-    { mem: ['x0', 'x1', 'x2', 'x3', 'x4'] },
+    { mem: ['x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6'] },
+    { mem: ['x0:1024', 'x1:1024', 'x2:1024', 'x3:1024', 'x4:1'] },
   ]) assert.throws(() => normalizeRootWatch({ tid: 42, addr: '0x1000', ...bad }));
 });
 
