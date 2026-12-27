@@ -232,10 +232,30 @@ def _pid_alive(pid: int | None) -> bool:
         except Exception:
             return False
     try:
+        wpid, _status = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # On Linux, an unreaped zombie process ('Z'/'X') still responds to kill(pid, 0)
+    try:
+        stat_p = Path(f"/proc/{pid}/stat")
+        if stat_p.is_file():
+            txt = stat_p.read_text(encoding="ascii", errors="ignore")
+            rparen = txt.rfind(")")
+            if rparen != -1:
+                fields = txt[rparen + 1:].split()
+                if fields and fields[0] in ("Z", "X", "x"):
+                    return False
+    except OSError:
+        pass
+    return True
 
 
 def _tail_log(lines: int = 20) -> str:

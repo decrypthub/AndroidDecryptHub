@@ -23,11 +23,11 @@ from adh.vmp_core import (
 WORKSPACE = Path(__file__).resolve().parents[4]
 BENCH_SO = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/build/libadhvmp_bench.so"
 BENCH_ORACLE = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/tools/vmp_cc.py"
-SYNC_SCRIPT = WORKSPACE / "ADH/AndroidDecryptHub/cli/scripts/sync_vmp_core.py"
+SYNC_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_vmp_core.py"
+IDH_VMP_DIR = WORKSPACE / "IDH/IOSDecryptHub/cli/src/idh/vmp_core"
 
 
 def _make_aes256_schedule_le(key32: bytes) -> bytes:
-    from Crypto.Cipher import AES  # noqa: F401
     from adh.vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
 
     words = list(struct.unpack(">8I", key32))
@@ -87,8 +87,9 @@ def mock_adh_host():
 
 
 def test_vmp_core_sync_parity_and_aes256_and_pac():
-    proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--check"], capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if SYNC_SCRIPT.is_file() and IDH_VMP_DIR.is_dir():
+        proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--check"], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
 
     assert strip_arm64_pac(0x0082_0001_0002_3456) == 0x0000_0001_0002_3456
 
