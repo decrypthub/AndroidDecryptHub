@@ -15,7 +15,7 @@ It injects a minimal native agent (`libadh_agent.so`) into explicitly selected a
 - **Current release**: **v3.5.0** (`versionCode 53`, Binder24, `adh.device/1` `lan-open`, **100 MCP tools**), paired with **`android-decrypt-hub 0.8.0`**.
 - **Agent-first positioning**: the browser workbench was removed in v3.0.0. On-device ADH Manager handles only injection scope, system CAs, the LAN switch, and module status; all analysis and hooking policies are driven by AI agents or the CLI through the shared Host operation layer.
 
-Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) ([iOS site](https://ios.decrypthub.com/) / [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore)) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) ([iOS site](https://ios.decrypthub.com/) / [TrollStore edition · Archived](https://github.com/decrypthub/IOSDecryptHubTrollStore)) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
 ---
 
@@ -327,7 +327,7 @@ docs/           Architecture, connectivity, state/operations, capture, MCP tools
 
 - [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam)
 - [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) (jailbreak edition) · [iOS site & signed APT repo](https://ios.decrypthub.com/)
-- [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) (TrollStore edition)
+- [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) (TrollStore edition, archived / unmaintained)
 - [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) (browser forensics & reverse-analysis MCP/CLI)
 
 ## License
