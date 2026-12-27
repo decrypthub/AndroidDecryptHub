@@ -51,17 +51,44 @@ static bool parse_json_string(const char *&p, std::string &out, std::string &err
                 case 'u': {
                     p++;
                     unsigned code = 0;
-                    for (int i = 0; i < 4 && isxdigit((unsigned char)*p); i++, p++) {
+                    for (int i = 0; i < 4; i++, p++) {
+                        if (!isxdigit((unsigned char)*p)) { error = "invalid \\uXXXX JSON escape"; return false; }
                         char c = *p;
                         code <<= 4;
                         code += (c >= '0' && c <= '9') ? (c - '0') :
                                 (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
                     }
-                    if (code < 0x80) out.push_back((char)code);
-                    else if (code < 0x800) {
+                    if (code >= 0xD800 && code <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                        const char *q = p + 2;
+                        unsigned low = 0;
+                        bool ok_low = true;
+                        for (int i = 0; i < 4; i++, q++) {
+                            if (!isxdigit((unsigned char)*q)) { ok_low = false; break; }
+                            char c = *q;
+                            low <<= 4;
+                            low += (c >= '0' && c <= '9') ? (c - '0') :
+                                   (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
+                        }
+                        if (ok_low && low >= 0xDC00 && low <= 0xDFFF) {
+                            code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            p = q;
+                        }
+                    }
+                    if (code < 0x80) {
+                        out.push_back((char)code);
+                    } else if (code < 0x800) {
                         out.push_back((char)(0xc0 | (code >> 6)));
                         out.push_back((char)(0x80 | (code & 0x3f)));
-                    } else out.push_back('?');
+                    } else if (code < 0x10000) {
+                        out.push_back((char)(0xe0 | (code >> 12)));
+                        out.push_back((char)(0x80 | ((code >> 6) & 0x3f)));
+                        out.push_back((char)(0x80 | (code & 0x3f)));
+                    } else {
+                        out.push_back((char)(0xf0 | (code >> 18)));
+                        out.push_back((char)(0x80 | ((code >> 12) & 0x3f)));
+                        out.push_back((char)(0x80 | ((code >> 6) & 0x3f)));
+                        out.push_back((char)(0x80 | (code & 0x3f)));
+                    }
                     break;
                 }
                 default: error = "unsupported JSON escape"; return false;
@@ -600,7 +627,12 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
                 if (i) joined += ", ";
                 if (!item) { joined += "null"; continue; }
                 jstring text = (jstring)env->CallStaticObjectMethod(string_class, value_of, item);
-                joined += text ? jstring_to_utf(env, text) : "";
+                if (adh_jni_exception_check(env)) {
+                    adh_jni_exception_clear(env);
+                    joined += "<toString-threw>";
+                } else {
+                    joined += text ? jstring_to_utf(env, text) : "";
+                }
                 if (text) env->DeleteLocalRef(text);
                 env->DeleteLocalRef(item);
             }
@@ -715,10 +747,10 @@ static void *acall_worker(void *p) {
 }
 
 // Caller must hold g_acall_mu.
-static void acall_prune_locked() {
+static void acall_prune_locked(int keep_id = -1) {
     if (g_acalls.size() <= ACALL_KEEP) return;
     for (auto it = g_acalls.begin(); it != g_acalls.end() && g_acalls.size() > ACALL_KEEP;) {
-        if (it->second->state == 0) { ++it; continue; }
+        if (it->first == keep_id || it->second->state == 0) { ++it; continue; }
         acall_free(it->second);
         it = g_acalls.erase(it);
     }
@@ -741,6 +773,16 @@ extern "C" int adh_java_call_async_start(const char *class_name, const char *met
     job->args = args_json ? args_json : "[]";
     job->started_ms = acall_now_ms();
     job->queued_wall_ms = jcall_wall_ms();
+    std::string log_cls = job->cls;
+    std::string log_method = job->method;
+    int id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_acall_mu);
+        job->id = g_acall_next++;
+        id = job->id;
+        g_acalls[id] = job;
+        acall_prune_locked(id);
+    }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -748,17 +790,16 @@ extern "C" int adh_java_call_async_start(const char *class_name, const char *met
     int rc = pthread_create(&th, &attr, acall_worker, job);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
+        {
+            std::lock_guard<std::mutex> lk(g_acall_mu);
+            g_acalls.erase(id);
+        }
         adh_controller_async_end(job->controller_epoch);
         delete job;
         set_error(error, error_size, "pthread_create failed: %d", rc);
         return -1;
     }
-    std::lock_guard<std::mutex> lk(g_acall_mu);
-    job->id = g_acall_next++;
-    g_acalls[job->id] = job;
-    acall_prune_locked();
-    int id = job->id;
-    LOGI("java_call detached #%d %s#%s", id, job->cls.c_str(), job->method.c_str());
+    LOGI("java_call detached #%d %s#%s", id, log_cls.c_str(), log_method.c_str());
     return id;
 }
 

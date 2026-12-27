@@ -7,6 +7,7 @@ import {sessions, eventPackage} from "./session_store.ts";
 import {freezeDeviceBinding, captureScopeKey, captureMatchesScope, captureMatchesDevice, type AgentDeviceBinding, deviceRequestScope} from "./agent_scope.ts";
 import {familyOf, captureStatusSemantics, hexToPreview} from "./capture_model.ts";
 import {appendCaptureLine, evictPackageFromMemory, appendCaptureLines, clearAllPersistedCaptures, clearPackagePersistedCaptures, listPackageCaptureStats, readPackageCapturesJsonl, enforcePerPackageRetain} from "./capture_persist.ts";
+import {captureMatchesHookKey, parseHookKey} from "./hook_observation.ts";
 import {events} from "./event_store.ts";
 // Imports remain pure: local USB observation validates its data root before host recovery.
 export const captureHistory=new Proxy({} as ReturnType<typeof captureHistoryFor>,{get(_target,key){const history=captureHistoryFor(DATA_DIR),value=Reflect.get(history,key,history);return typeof value==='function'?value.bind(history):value;}});
@@ -194,7 +195,7 @@ export function capturePackage(c: { package?: string; sessionId?: string }): str
  * after its process exits and the session is pruned.
  */
 export function filterLiveCaptures<T extends { category: string; func?: string; package?: string; sessionId: string; hookId?: number }>(
-  list: readonly T[], opts: { category?: string; session?: string; package?: string; hookId?: number; func?: string; kind?: string },
+  list: readonly T[], opts: { category?: string; session?: string; package?: string; hookId?: number; func?: string; kind?: string; hookKey?: string },
 ): T[] {
   let out = list.filter(entry=>captureMatchesDevice(entry as {deviceBinding?:Readonly<AgentDeviceBinding>})) as readonly T[];
   if (opts.category) out = out.filter((c) => c.category === opts.category);
@@ -222,6 +223,11 @@ export function filterLiveCaptures<T extends { category: string; func?: string; 
       }
       return false;
     });
+  }
+  if (opts.hookKey !== undefined && opts.hookKey !== null && String(opts.hookKey).trim() !== '') {
+    const parsedKey = parseHookKey(opts.hookKey);
+    if (parsedKey) out = out.filter((c) => captureMatchesHookKey(c, parsedKey));
+    else return [];
   }
   return out as T[];
 }

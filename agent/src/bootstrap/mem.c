@@ -535,6 +535,10 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
                 size_t remain = avail;
                 while ((found = (unsigned char *)memmem(base, remain, P[pi].pat, (size_t)P[pi].len)) != NULL) {
                     size_t pos = (size_t)(found - cbuf);
+                    if (carry > 0 && pos + (size_t)P[pi].len <= (size_t)carry) {
+                        base = found + 1; remain = avail - (size_t)(base - cbuf);
+                        continue;
+                    }
                     unsigned long long hitaddr = start + o - (unsigned long long)carry + pos;
                     char rec[900], epath[640]; json_escape(pp, epath, sizeof(epath));
                     int w = snprintf(rec, sizeof(rec),
@@ -548,8 +552,8 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
                     if (nhits >= MAXHITS) { truncated = 1; break; }
                 }
             }
-            // keep last 8 bytes as carry so patterns spanning chunk edges are caught
-            carry = (avail >= 8) ? 8 : (int)avail;
+            // keep last 5 bytes as carry so max 6-byte patterns spanning chunk edges are caught without dupes
+            carry = (avail >= 5) ? 5 : (int)avail;
             memmove(cbuf, cbuf + avail - carry, (size_t)carry);
             o += (unsigned long long)got;
         }
@@ -584,8 +588,9 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
     unsigned char pat[256];
     int patlen = hex2bytes(pat_hex, pat, sizeof(pat));
     if (patlen <= 0) {
-        char err[160];
-        snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"search\",\"ok\":false,\"error\":\"empty pattern\"}\n", idj);
+        char err[192];
+        snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"search\",\"ok\":false,\"error\":\"%s\"}\n",
+                 idj, (pat_hex && pat_hex[0]) ? "invalid hex pattern (must be 1..256 bytes of even-length hex)" : "empty pattern");
         send_line(fd, err); return;
     }
     if (limit <= 0 || limit > 4096) limit = 256;
@@ -636,7 +641,7 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
         // from a real one. Measured: a random 16-byte pattern that had never been sent anywhere
         // returned exactly one hit, always at the same address, across processes and restarts.
         {
-            static unsigned long long self_lo = 0, self_hi = 0;
+            static __thread unsigned long long self_lo = 0, self_hi = 0;
             if (!self_hi) {
                 pthread_attr_t ta;
                 if (pthread_getattr_np(pthread_self(), &ta) == 0) {
@@ -703,9 +708,11 @@ void cmd_mem_backend(int fd, const char *id, const char *backend) {
     char want[32] = "";
     snprintf(want, sizeof(want), "%s", backend ? backend : "");
     if (want[0] && strcmp(want, "auto") != 0 && strcmp(want, "proc") != 0 && strcmp(want, "direct") != 0) {
-        char err[220];
+        char wantj[96];
+        json_escape(want, wantj, sizeof(wantj));
+        char err[256];
         snprintf(err, sizeof(err), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"mem_backend\",\"ok\":false,"
-                 "\"error\":\"unknown backend '%s' (expected auto|direct|proc)\"}\n", idj, want);
+                 "\"error\":\"unknown backend '%s' (expected auto|direct|proc)\"}\n", idj, wantj);
         send_line(fd, err); return;
     }
     adh_mem_set_backend(want);

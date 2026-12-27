@@ -602,7 +602,7 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
                      (unsigned long long)tpc, patched_id, patched_active ? "active" : "soft-unhooked");
         } else {
             (void)adh_qbdi_run_from_watch(tpc, tgpr, trace_insns, ADH_QTRACE_INHOOK_TIME_MS, hint,
-                                          wlo, whi, &sum, watch_cfg ? &watch : NULL);
+                                          wlo, whi, &sum, (watch_cfg && !watch.error[0]) ? &watch : NULL);
         }
         int tl = adh_qbdi_summary_json(&sum, trace_json, sizeof(trace_json));
         if (tl > 0) joff = adh_json_append(json, sizeof(json), joff, ",\"trace\":%s", trace_json);
@@ -616,7 +616,7 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
                                    terr[0] ? terr : "QBDI trace summary JSON did not fit buffer");
         }
         if (watch_cfg) {
-            char wjson[640];
+            char wjson[1536];
             int wl = adh_qbdi_watch_json(&watch, wjson, sizeof(wjson));
             if (wl > 0) joff = adh_json_append(json, sizeof(json), joff, ",\"traceWatch\":%s", wjson);
             else joff = adh_json_append(json, sizeof(json), joff,

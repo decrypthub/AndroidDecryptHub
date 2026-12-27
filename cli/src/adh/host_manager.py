@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -201,10 +204,28 @@ def _pid_alive(pid: int | None) -> bool:
         return False
     if os.name == "nt":
         try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => process exists
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        try:
             r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
             )
             return f'"{pid}"' in r.stdout
@@ -234,7 +255,8 @@ def host_status(port: int = DEFAULT_PORT, *, timeout: float = 2.0) -> dict[str, 
     endpoint = HostEndpoint.from_url(f"http://127.0.0.1:{effective_port}")
     probed = probe_endpoint(endpoint, timeout=timeout)
     online = probed.properties.get("status") == "online"
-    managed_pid = state.get("pid") if state else None
+    state_matches_port = bool(state and (state.get("port") is None or state.get("port") == effective_port))
+    managed_pid = state.get("pid") if state_matches_port else None
     managed_alive = _pid_alive(managed_pid) if managed_pid else False
     return {
         "online": online,
@@ -245,9 +267,9 @@ def host_status(port: int = DEFAULT_PORT, *, timeout: float = 2.0) -> dict[str, 
         "mcpTools": probed.properties.get("mcp_tools") if online else None,
         "agents": probed.properties.get("agents") if online else None,
         "update": probed.properties.get("update") if online else None,
-        "managed": bool(state and managed_alive),
+        "managed": bool(state_matches_port and managed_alive),
         "managedPid": managed_pid if managed_alive else None,
-        "dataDir": state.get("dataDir") if state else str(default_data_dir()),
+        "dataDir": state.get("dataDir") if state_matches_port else str(default_data_dir()),
         "logFile": str(host_log_path()),
         "stateFile": str(host_state_path()),
     }
@@ -319,10 +341,23 @@ def start_host(
         popen_kwargs["stderr"] = subprocess.STDOUT
         proc = subprocess.Popen(cmd, **popen_kwargs)
 
+    state_payload = {
+        "pid": proc.pid,
+        "port": port,
+        "hostDir": str(layout.daemon_dir.parent),
+        "daemonDir": str(layout.daemon_dir),
+        "nodeBin": str(layout.node_bin),
+        "dataDir": str(resolved_data),
+        "logFile": str(log_file),
+        "startedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_state(state_payload)
+
     deadline = time.monotonic() + max(1.0, timeout)
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
+            _clear_state()
             return {
                 "ok": False,
                 "error": f"Host exited immediately with code {rc}",
@@ -331,18 +366,7 @@ def start_host(
             }
         probed = probe_endpoint(endpoint, timeout=1.0)
         if probed.properties.get("status") == "online":
-            _write_state(
-                {
-                    "pid": proc.pid,
-                    "port": port,
-                    "hostDir": str(layout.daemon_dir.parent),
-                    "daemonDir": str(layout.daemon_dir),
-                    "nodeBin": str(layout.node_bin),
-                    "dataDir": str(resolved_data),
-                    "logFile": str(log_file),
-                    "startedAt": datetime.now(timezone.utc).isoformat(),
-                }
-            )
+            _write_state(state_payload)
             _save_host_prefs(layout, resolved_data, port)
             return {
                 "ok": True,
@@ -368,21 +392,71 @@ def start_host(
     }
 
 
+def _find_listening_pid_win32(port: int) -> int | None:
+    """Query Win32 GetExtendedTcpTable (IPv4 + IPv6 listeners) without spawning netstat."""
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        iphlpapi.GetExtendedTcpTable.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_bool,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        iphlpapi.GetExtendedTcpTable.restype = ctypes.c_ulong
+    except Exception:
+        return None
+    TCP_TABLE_OWNER_PID_LISTENER = 3
+    ERROR_INSUFFICIENT_BUFFER = 122
+    for family, row_size, port_off, pid_off in (
+        (socket.AF_INET, 24, 8, 20),
+        (socket.AF_INET6, 56, 20, 52),
+    ):
+        size = ctypes.c_ulong(0)
+        rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc != ERROR_INSUFFICIENT_BUFFER or size.value < 4:
+            continue
+        buf = (ctypes.c_ubyte * size.value)()
+        rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc != 0:
+            continue
+        raw = bytes(buf)
+        count = struct.unpack_from("<I", raw, 0)[0]
+        offset = 4
+        for _ in range(count):
+            if offset + row_size > len(raw):
+                break
+            local_port_raw = struct.unpack_from("<I", raw, offset + port_off)[0]
+            local_port = socket.ntohs(local_port_raw & 0xFFFF)
+            if local_port == port:
+                pid = struct.unpack_from("<I", raw, offset + pid_off)[0]
+                if pid > 0:
+                    return int(pid)
+            offset += row_size
+    return None
+
+
 def _find_listening_pid(port: int) -> int | None:
     """Return the PID listening on TCP `port` on this machine, or None if unavailable."""
     if os.name == "nt":
+        win_pid = _find_listening_pid_win32(port)
+        if win_pid is not None:
+            return win_pid
         try:
             r = subprocess.run(
-                ["netstat", "-ano", "-p", "tcp"],
+                ["netstat", "-ano"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
                 check=False,
             )
             suffix = f":{port}"
             for line in r.stdout.splitlines():
                 parts = line.split()
-                if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                if len(parts) >= 5 and parts[0].upper() in ("TCP", "TCPV6") and parts[3].upper() == "LISTENING":
                     if parts[1].endswith(suffix):
                         try:
                             pid = int(parts[4])
@@ -412,7 +486,31 @@ def _terminate_pid(pid: int) -> str | None:
     """Terminate a process by PID. Returns error string on OS failure, or None."""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10, check=False)
+            r = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            if r.returncode != 0 and _pid_alive(pid):
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                PROCESS_TERMINATE = 0x0001
+                handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                if not handle:
+                    return (r.stderr or r.stdout or f"failed to terminate pid {pid}").strip()
+                try:
+                    if not kernel32.TerminateProcess(handle, 1):
+                        return f"TerminateProcess failed for pid {pid} (err={ctypes.get_last_error()})"
+                finally:
+                    kernel32.CloseHandle(handle)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _pid_alive(pid):
+                time.sleep(0.1)
+            if _pid_alive(pid):
+                return f"process {pid} is still alive after termination attempt"
         else:
             os.kill(pid, signal.SIGTERM)
             for _ in range(25):
@@ -421,6 +519,12 @@ def _terminate_pid(pid: int) -> str | None:
                 time.sleep(0.2)
             if _pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
+                for _ in range(15):
+                    if not _pid_alive(pid):
+                        break
+                    time.sleep(0.1)
+            if _pid_alive(pid):
+                return f"process {pid} is still alive after SIGKILL"
     except OSError as exc:
         return str(exc)
     return None
@@ -428,7 +532,8 @@ def _terminate_pid(pid: int) -> str | None:
 
 def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any]:
     state = _read_state()
-    if state and isinstance(state.get("pid"), int):
+    state_matches_port = bool(state and (state.get("port") is None or state.get("port") == port))
+    if state_matches_port and isinstance(state.get("pid"), int):
         pid = int(state["pid"])
         if _pid_alive(pid):
             err = _terminate_pid(pid)
@@ -467,12 +572,24 @@ def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any
         err = _terminate_pid(detected_pid)
         if err:
             return {"ok": False, "stopped": False, "unmanaged": True, "pid": detected_pid, "port": port, "error": err}
+        still_online = True
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if probe_endpoint(endpoint, timeout=0.5).properties.get("status") != "online":
+                still_online = False
                 break
             time.sleep(0.2)
-        _clear_state()
+        if still_online:
+            return {
+                "ok": False,
+                "stopped": False,
+                "unmanaged": True,
+                "pid": detected_pid,
+                "port": port,
+                "error": f"Host on :{port} remained online after terminating pid={detected_pid}",
+            }
+        if state_matches_port:
+            _clear_state()
         return {"ok": True, "stopped": True, "forced": True, "unmanaged": True, "pid": detected_pid, "port": port}
 
     return {"ok": True, "stopped": False, "message": "No managed Host process recorded"}

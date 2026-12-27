@@ -13,6 +13,18 @@ import {executionContext,checkpoint,detached} from './execution_context.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {callDeviceDataCapability,openDeviceDataConnection} from './device_data.ts';
 import {RuntimeLeaseStore,type LeaseIdentity,type LeaseMetadata} from './runtime_lease_store.ts';
+import {unknownExecutionHint,unknownExecutionNextSteps} from './recovery_guide.ts';
+
+function unknownControllerError(sid:string,deviceId?:string):DeviceError{
+  const s=sessions.get(sid);
+  const resource=s?`target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}`:`target:${sid}`;
+  const msg=`controller has unconfirmed effects (UNKNOWN_EXECUTION; fail-closed, never auto-replay). Resolve explicitly with operator credential: operations(action="snapshot", resource="${resource}") -> operations(action="resolve", resource="${resource}", acknowledge=true, _operation={expectedRevision:revision, controlEpoch:epoch, hostEpoch:hostEpoch} from snapshot), then fresh snapshot + operator operations(action="release", ...) (resolve keeps owner=operator) and capture_controls(action="recover", session="${sid}", disposition="retain"|"cleanup")`;
+  const err=new DeviceError('UNKNOWN_EXECUTION',msg,true);
+  Object.assign(err,{
+    nextSteps:unknownExecutionNextSteps({operationId:undefined,session:sid,resource,...(deviceId?{deviceId}:{})}),
+  });
+  return err;
+}
 
 type Controller={handle:string;epoch:string;version:string;renewalVersion:string;expiresAt:number;leaseMs:number;hostEpoch:number;controlEpoch:number;role:'ai'|'operator';unknown?:boolean;maintenanceError?:string;renewing?:Promise<boolean>;timer?:ReturnType<typeof setTimeout>};
 const controllers=new Map<string,Controller>(),queues=new Map<string,Promise<unknown>>();
@@ -110,7 +122,7 @@ async function contextVersions(session:AgentSession){
 export async function maintainRuntimeController(sid:string,budgetMs=15000):Promise<boolean>{
   const session=sessions.get(sid),route=session?.route,current=controllers.get(sid);
   if(controllerShutdown||!session?.online||route?.kind!=='device-runtime'||!current)return false;
-  if(current.unknown)throw new DeviceError('UNKNOWN_EXECUTION','unconfirmed controller effects cannot be automatically renewed',true);
+  if(current.unknown)throw unknownControllerError(sid,route.target.deviceId);
   if(current.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_EXPIRED','expired controller cannot be adopted or renewed');
   const windowMs=renewWindowMs(current.leaseMs);
   if(current.expiresAt-Date.now()>windowMs)return false;
@@ -171,7 +183,7 @@ async function ensureController(session:AgentSession,budget:number):Promise<Cont
   if(controllerShutdown)throw new DeviceError('HOST_CLOSED','Host is shutting down; no controller effects are accepted');
   const route=session.route;if(route?.kind!=='device-runtime')throw new DeviceError('TARGET_CHANGED','runtime route required');
   const version=await contextVersions(session);let current=controllers.get(session.sessionId);
-  if(current?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation, resolve via operations(action="resolve", resource=..., acknowledge=true) with operator credential, then call capture_controls(action="recover")',true);
+  if(current?.unknown)throw unknownControllerError(session.sessionId,route.target.deviceId);
   if(current&&(current.hostEpoch!==version.hostEpoch||current.controlEpoch!==version.epoch))throw new DeviceError('STALE_CONTROL','Host control changed; the old runtime handle cannot be silently reused');
   if(current&&current.expiresAt<=Date.now())throw new DeviceError('CONTROLLER_EXPIRED','controller lease expired; observe and explicitly recover via capture_controls(action="recover") without restarting the target');
   if(current&&current.expiresAt-Date.now()<=renewWindowMs(current.leaseMs)){
@@ -211,7 +223,7 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
   const s=sessions.get(sid),r=s?.route;if(!s||r?.kind!=='device-runtime')throw new DeviceError('TARGET_REQUIRED','select an authenticated Device runtime session');
   if(disposition!=='retain'&&disposition!=='cleanup')throw new DeviceError('INVALID_ARGUMENT','disposition must be retain or cleanup');
   const existing=controllers.get(sid);
-  if(existing?.unknown)throw new DeviceError('UNKNOWN_EXECUTION','controller has unconfirmed effects; inspect the original operation and resolve via operations(action="resolve", resource=..., acknowledge=true) with operator credential before calling capture_controls(action="recover")',true);
+  if(existing?.unknown)throw unknownControllerError(sid,r.target.deviceId);
   return withDeviceScope({deviceId:r.target.deviceId,connectionId:r.connectionId,package:s.package,session:sid,...(r.serial?{serial:r.serial}:{})},async()=>{
     await verifyAgentBinding(s);
     const version=await contextVersions(s);

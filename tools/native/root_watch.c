@@ -75,6 +75,8 @@
 #define MAX_MEM 6
 #define MAX_MEM_BYTES 1024
 #define MAX_MEM_TOTAL 4096
+#define MAX_MEM_BYTES_UPROBE 32768
+#define MAX_MEM_TOTAL_UPROBE 65536
 #define MAX_REG_FILTER_VALS 16
 #define MAX_EVENTS_BP 2048
 #define MAX_EVENTS_PROFILE 8192
@@ -129,6 +131,19 @@ static int valid_stop_file(const char *path) {
     char uuid[37]; memcpy(uuid, name, 36); uuid[36] = 0;
     return is_uuid(uuid);
 }
+static int valid_bin_out_file(const char *path) {
+    if (!path || path[0] != '/' || strstr(path, "..") != NULL) return 0;
+    size_t plen = strlen(path);
+    if (plen < 41 || plen > 240 || strcmp(path + plen - 4, ".bin") != 0) return 0;
+    const char *tmp_pref = "/data/local/tmp/adh-root-watch-";
+    if (!strncmp(path, tmp_pref, strlen(tmp_pref))) return 1;
+    const char *slash = strrchr(path, '/');
+    if (!slash) return 0;
+    const char *name = slash + 1;
+    if (strlen(name) != 40) return 0;
+    char uuid[37]; memcpy(uuid, name, 36); uuid[36] = 0;
+    return is_uuid(uuid);
+}
 static void ring_copy(void *out, const unsigned char *ring, size_t size, uint64_t at, size_t n) {
     size_t off = at % size, first = n < size - off ? n : size - off;
     memcpy(out, ring + off, first);
@@ -148,12 +163,50 @@ static unsigned mem_total_bytes;
 
 struct reg_filter_spec {
     int enabled;
+    int is_range;
     int reg;
     int count;
     uint64_t values[MAX_REG_FILTER_VALS];
+    uint64_t range_lo;
+    uint64_t range_hi;
 };
 static struct reg_filter_spec g_reg_filter;
 static uint64_t g_reg_filtered = 0;
+
+struct gate_spec {
+    int enabled;
+    uint64_t arm_addr;
+    uint64_t ttl_ms;
+};
+static struct gate_spec g_gate;
+enum post_filter_kind {
+    PF_NONE = 0,
+    PF_AES128 = 1,
+    PF_AES256 = 2,
+    PF_AES_ANY = 3,
+    PF_ZLIB = 4,
+    PF_MIN_ENTROPY = 5,
+    PF_ASCII_PREFIX = 6
+};
+static int g_post_filter = PF_NONE;
+static int g_use_ebpf_uprobe = 0;
+static int g_fallback_perf = 0;
+static int g_did_fallback_perf = 0;
+static const char *g_bin_out_path = NULL;
+static FILE *g_bin_out_fp = NULL;
+static uint64_t g_bin_out_offset = 0;
+
+static const char *post_filter_name(int pf) {
+    switch (pf) {
+        case PF_AES128: return "aes128_sched";
+        case PF_AES256: return "aes256_sched";
+        case PF_AES_ANY: return "aes_sched";
+        case PF_ZLIB: return "zlib_magic";
+        case PF_MIN_ENTROPY: return "min_entropy";
+        case PF_ASCII_PREFIX: return "ascii_prefix";
+        default: return NULL;
+    }
+}
 
 static int reg_of(const char *s, size_t n) {
     if (n == 2 && s[0] == 'x' && s[1] >= '0' && s[1] <= '9') return s[1] - '0';
@@ -204,13 +257,15 @@ static int parse_mem(const char *text) {
         seg_start = seg_end + 1;
     }
     m.len = 16;
+    unsigned max_win = g_use_ebpf_uprobe ? MAX_MEM_BYTES_UPROBE : MAX_MEM_BYTES;
+    unsigned max_tot = g_use_ebpf_uprobe ? MAX_MEM_TOTAL_UPROBE : MAX_MEM_TOTAL;
     if (colon) {
         char *end = NULL; errno = 0;
         unsigned long v = strtoul(colon + 1, &end, 0);
-        if (errno || !end || *end || v == 0 || v > MAX_MEM_BYTES) return 0;
+        if (errno || !end || *end || v == 0 || v > max_win) return 0;
         m.len = (unsigned)v;
     }
-    if (mem_total_bytes + m.len > MAX_MEM_TOTAL) return 0;
+    if (mem_total_bytes + m.len > max_tot) return 0;
     mem_total_bytes += m.len;
     mems[mem_count++] = m;
     return 1;
@@ -223,6 +278,25 @@ static int parse_reg_filter(const char *text) {
     int reg = reg_of(text, (size_t)(eq - text));
     if (reg < 0 || reg >= REGS) return 0;
     const char *p = eq + 1;
+    // Range form: filter=x21=0x6c80000000..0x6c80200000 (inclusive)
+    const char *dots = strstr(p, "..");
+    if (dots) {
+        size_t l1 = (size_t)(dots - p);
+        const char *p2 = dots + 2;
+        size_t l2 = strlen(p2);
+        if (l1 < 3 || l1 > 18 || l2 < 3 || l2 > 18 || p[0] != '0' || p2[0] != '0') return 0;
+        char b1[24], b2[24];
+        memcpy(b1, p, l1); b1[l1] = 0;
+        memcpy(b2, p2, l2); b2[l2] = 0;
+        uint64_t lo = 0, hi = 0;
+        if (!number(b1, &lo) || !number(b2, &hi) || lo > hi) return 0;
+        g_reg_filter.enabled = 1;
+        g_reg_filter.is_range = 1;
+        g_reg_filter.reg = reg;
+        g_reg_filter.range_lo = lo;
+        g_reg_filter.range_hi = hi;
+        return 1;
+    }
     int count = 0;
     while (*p) {
         if (count >= MAX_REG_FILTER_VALS) return 0;
@@ -241,8 +315,25 @@ static int parse_reg_filter(const char *text) {
     }
     if (count == 0) return 0;
     g_reg_filter.enabled = 1;
+    g_reg_filter.is_range = 0;
     g_reg_filter.reg = reg;
     g_reg_filter.count = count;
+    return 1;
+}
+
+static int parse_gate(const char *text) {
+    if (!text || !*text || g_gate.enabled) return 0;
+    const char *colon = strchr(text, ':');
+    if (!colon || colon == text || !colon[1]) return 0;
+    char abuf[32];
+    size_t alen = (size_t)(colon - text);
+    if (alen == 0 || alen >= sizeof(abuf)) return 0;
+    memcpy(abuf, text, alen); abuf[alen] = 0;
+    uint64_t arm = 0, ttl = 0;
+    if (!number(abuf, &arm) || !number(colon + 1, &ttl) || arm == 0 || (arm & 3u) != 0 || ttl < 1 || ttl > 10000) return 0;
+    g_gate.enabled = 1;
+    g_gate.arm_addr = arm;
+    g_gate.ttl_ms = ttl;
     return 1;
 }
 
@@ -365,7 +456,6 @@ static int dyn_arm_count;
 static int g_per_cpu = 0;
 static int g_exclude_main = 0;
 static int g_new_threads_only = 0;
-static int g_use_ebpf_uprobe = 0;
 static int g_stop_on_hit = 0;
 static int g_possible_cpus = 0;
 static int g_opened_cpus = 0;
@@ -483,12 +573,28 @@ static void close_perf_slot(struct perf_slot *s) {
     s->fd = -1;
 }
 static void remove_perf_slot(int idx) {
+    pid_t removed_tid = slots[idx].tid;
     close_perf_slot(&slots[idx]);
     if (idx < slot_count - 1) {
         slots[idx] = slots[slot_count - 1];
         slot_pfds[idx] = slot_pfds[slot_count - 1];
     }
     slot_count--;
+    if (removed_tid > 0) {
+        int still_used = 0;
+        for (int i = 0; i < slot_count; i++) {
+            if (slots[i].tid == removed_tid) { still_used = 1; break; }
+        }
+        if (!still_used) {
+            for (int i = 0; i < tracked_tid_count; i++) {
+                if (tracked_tids[i] == removed_tid) {
+                    tracked_tids[i] = tracked_tids[tracked_tid_count - 1];
+                    tracked_tid_count--;
+                    break;
+                }
+            }
+        }
+    }
 }
 static int tid_is_tracked(pid_t tid) {
     for (int i = 0; i < tracked_tid_count; i++) if (tracked_tids[i] == tid) return 1;
@@ -726,8 +832,12 @@ static int handle_sample(const struct perf_slot *slot, unsigned char *body, size
     if (g_reg_filter.enabled) {
         uint64_t rv = regs[g_reg_filter.reg];
         int matched = 0;
-        for (int fi = 0; fi < g_reg_filter.count; fi++) {
-            if (g_reg_filter.values[fi] == rv) { matched = 1; break; }
+        if (g_reg_filter.is_range) {
+            matched = (rv >= g_reg_filter.range_lo && rv <= g_reg_filter.range_hi);
+        } else {
+            for (int fi = 0; fi < g_reg_filter.count; fi++) {
+                if (g_reg_filter.values[fi] == rv) { matched = 1; break; }
+            }
         }
         if (!matched) {
             g_reg_filtered++;
@@ -867,8 +977,154 @@ struct uprobe_ev_hdr {
     uint64_t regs[REGS];
     uint64_t mem_addr[MAX_MEM];
     uint32_t mem_status[MAX_MEM];
+    uint32_t mem_got[MAX_MEM];
 };
-_Static_assert(sizeof(struct uprobe_ev_hdr) == 384, "uprobe_ev_hdr must be 384 bytes");
+_Static_assert(sizeof(struct uprobe_ev_hdr) == 408, "uprobe_ev_hdr must be 408 bytes");
+
+static const uint8_t RW_AES_SBOX[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+static const uint32_t RW_AES_RCON[10] = {
+    0x01000000u,0x02000000u,0x04000000u,0x08000000u,0x10000000u,
+    0x20000000u,0x40000000u,0x80000000u,0x1b000000u,0x36000000u,
+};
+static inline uint32_t rw_subword(uint32_t w) {
+    return ((uint32_t)RW_AES_SBOX[(w >> 24) & 0xffu] << 24) |
+           ((uint32_t)RW_AES_SBOX[(w >> 16) & 0xffu] << 16) |
+           ((uint32_t)RW_AES_SBOX[(w >> 8) & 0xffu] << 8) |
+           (uint32_t)RW_AES_SBOX[w & 0xffu];
+}
+static inline uint32_t rw_rotword(uint32_t w) { return (w << 8) | (w >> 24); }
+static inline uint32_t rw_rd32(const uint8_t *p, int be) {
+    if (!be) { uint32_t v; memcpy(&v, p, 4); return v; }
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static int find_aes128_sched_key(const uint8_t *buf, size_t n, uint8_t key_out[16]) {
+    if (!buf || n < 176) return 0;
+    for (int be = 0; be <= 1; be++) {
+        for (size_t off = 0; off + 176 <= n; off += 4) {
+            const uint8_t *p = buf + off;
+            uint32_t w0 = rw_rd32(p, be), w1 = rw_rd32(p + 4, be);
+            uint32_t w2 = rw_rd32(p + 8, be), w3 = rw_rd32(p + 12, be);
+            if ((w0 | w1 | w2 | w3) == 0) continue;
+            uint32_t w4 = rw_rd32(p + 16, be), w5 = rw_rd32(p + 20, be);
+            if (w4 != (w0 ^ rw_subword(rw_rotword(w3)) ^ RW_AES_RCON[0]) || w5 != (w1 ^ w4)) continue;
+            int ok = 1;
+            for (int i = 6; i < 44; i++) {
+                uint32_t xp = rw_rd32(p + (size_t)(i - 1) * 4, be);
+                uint32_t x4 = rw_rd32(p + (size_t)(i - 4) * 4, be);
+                uint32_t v  = rw_rd32(p + (size_t)i * 4, be);
+                uint32_t x  = ((i & 3) == 0) ? (rw_subword(rw_rotword(xp)) ^ RW_AES_RCON[i / 4 - 1]) : xp;
+                if (v != (x4 ^ x)) { ok = 0; break; }
+            }
+            if (ok) {
+                uint32_t kw[4] = { w0, w1, w2, w3 };
+                for (int k = 0; k < 4; k++) {
+                    key_out[k * 4 + 0] = (uint8_t)(kw[k] >> 24);
+                    key_out[k * 4 + 1] = (uint8_t)(kw[k] >> 16);
+                    key_out[k * 4 + 2] = (uint8_t)(kw[k] >> 8);
+                    key_out[k * 4 + 3] = (uint8_t)(kw[k] & 0xffu);
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int find_aes256_sched_key(const uint8_t *buf, size_t n, uint8_t key_out[32]) {
+    if (!buf || n < 240) return 0;
+    for (int be = 0; be <= 1; be++) {
+        for (size_t off = 0; off + 240 <= n; off += 4) {
+            const uint8_t *p = buf + off;
+            uint32_t kw[8];
+            uint32_t any = 0;
+            for (int k = 0; k < 8; k++) { kw[k] = rw_rd32(p + (size_t)k * 4, be); any |= kw[k]; }
+            if (any == 0) continue;
+            uint32_t w8 = rw_rd32(p + 32, be), w9 = rw_rd32(p + 36, be);
+            if (w8 != (kw[0] ^ rw_subword(rw_rotword(kw[7])) ^ RW_AES_RCON[0]) || w9 != (kw[1] ^ w8)) continue;
+            int ok = 1;
+            for (int i = 10; i < 60; i++) {
+                uint32_t xp = rw_rd32(p + (size_t)(i - 1) * 4, be);
+                uint32_t x8 = rw_rd32(p + (size_t)(i - 8) * 4, be);
+                uint32_t v  = rw_rd32(p + (size_t)i * 4, be);
+                uint32_t x = xp;
+                if ((i % 8) == 0) x = rw_subword(rw_rotword(xp)) ^ RW_AES_RCON[i / 8 - 1];
+                else if ((i % 8) == 4) x = rw_subword(xp);
+                if (v != (x8 ^ x)) { ok = 0; break; }
+            }
+            if (ok) {
+                for (int k = 0; k < 8; k++) {
+                    key_out[k * 4 + 0] = (uint8_t)(kw[k] >> 24);
+                    key_out[k * 4 + 1] = (uint8_t)(kw[k] >> 16);
+                    key_out[k * 4 + 2] = (uint8_t)(kw[k] >> 8);
+                    key_out[k * 4 + 3] = (uint8_t)(kw[k] & 0xffu);
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+static int match_zlib_magic(const uint8_t *buf, size_t n) {
+    if (!buf || n < 2) return 0;
+    size_t scan = n < 16 ? n - 1 : 15;
+    for (size_t i = 0; i < scan; i++) {
+        uint8_t b0 = buf[i], b1 = buf[i + 1];
+        if (b0 == 0x78 && (b1 == 0x01 || b1 == 0x5e || b1 == 0x9c || b1 == 0xda)) return 1;
+        if (b0 == 0x1f && b1 == 0x8b) return 1;
+    }
+    return 0;
+}
+static int match_ascii_prefix(const uint8_t *buf, size_t n) {
+    if (!buf || n < 8) return 0;
+    for (size_t i = 0; i < 8; i++) {
+        uint8_t c = buf[i];
+        if (!((c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\r' || c == '\n')) return 0;
+    }
+    return 1;
+}
+static double rw_approx_log2(double x) {
+    if (x <= 0.0) return 0.0;
+    int exp2 = 0;
+    while (x >= 2.0) { x *= 0.5; exp2++; }
+    while (x < 1.0) { x *= 2.0; exp2--; }
+    // x in [1, 2): fast Padé/polynomial ln(x)/ln(2) accurate to <0.002
+    double y = (x - 1.0) / (x + 1.0);
+    double y2 = y * y;
+    double ln_x = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0))));
+    return (double)exp2 + ln_x * 1.4426950408889634;
+}
+static int match_min_entropy(const uint8_t *buf, size_t n, double thresh) {
+    if (!buf || n < 64) return 0;
+    uint32_t counts[256];
+    memset(counts, 0, sizeof(counts));
+    size_t scan = n > 4096 ? 4096 : n;
+    for (size_t i = 0; i < scan; i++) counts[buf[i]]++;
+    double ent = 0.0, dn = (double)scan;
+    for (int i = 0; i < 256; i++) {
+        if (counts[i]) {
+            double p = (double)counts[i] / dn;
+            ent -= p * rw_approx_log2(p);
+        }
+    }
+    return ent >= thresh;
+}
 
 static int bpf_sys(enum bpf_cmd cmd, union bpf_attr *attr) {
     return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr));
@@ -953,9 +1209,9 @@ static int read_uprobe_retprobe_bit(void) {
     return bit;
 }
 
-#define BPF_MAX_INSNS 2048
-#define BPF_MAX_LABELS 128
-#define BPF_MAX_FIXUPS 512
+#define BPF_MAX_INSNS 4096
+#define BPF_MAX_LABELS 256
+#define BPF_MAX_FIXUPS 1024
 
 struct bpf_builder {
     struct bpf_insn insns[BPF_MAX_INSNS];
@@ -1021,7 +1277,42 @@ static int bb_finalize(struct bpf_builder *b) {
     return 0;
 }
 
+static int build_and_load_gate_prog(int gate_fd, uint32_t target_pid) {
+    struct bpf_builder *b = (struct bpf_builder *)calloc(1, sizeof(*b));
+    if (!b) { errno = ENOMEM; return -1; }
+    bb_init(b);
+    int lbl_exit = bb_label(b);
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_pid_tgid));
+    bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 10, 0, -8, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_RSH | BPF_K, 1, 0, 0, 32));
+    bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 1, 0, (int32_t)target_pid, lbl_exit);
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ktime_get_ns));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 10, 0, -16, 0));
+    bb_ld_map(b, 1, gate_fd);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -8));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -16));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, BPF_ANY));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_update_elem));
+    bb_bind(b, lbl_exit);
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+    if (bb_finalize(b) != 0) { free(b); errno = EINVAL; return -1; }
+    union bpf_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    pa.prog_type = BPF_PROG_TYPE_KPROBE;
+    pa.insn_cnt = (uint32_t)b->n;
+    pa.insns = (uint64_t)(uintptr_t)b->insns;
+    pa.license = (uint64_t)(uintptr_t)"GPL";
+    int fd = bpf_sys(BPF_PROG_LOAD, &pa);
+    free(b);
+    return fd;
+}
+
 static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
+                                      int gate_fd, uint64_t gate_ttl_ns,
                                       uint32_t target_pid, uint32_t expected_tid,
                                       uint32_t bp_idx, int is_retprobe,
                                       uint64_t maximum, uint32_t ring_slots,
@@ -1079,14 +1370,43 @@ static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
         bb_bind(b, lbl_new_tid);
     }
 
-    // Optional in-kernel register filter (pt_regs->regs[reg] matches any value in set)
+    // Optional temporal TID gate: only pass if arm uprobe fired on this tid within gate_ttl_ns
+    if (gate_fd >= 0 && gate_ttl_ns > 0) {
+        int lbl_gate_miss = bb_label(b);
+        int lbl_gate_ok = bb_label(b);
+        bb_ld_map(b, 1, gate_fd);
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -8));
+        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
+        bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_gate_miss);
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 0, 0, 0)); // r8 = armed_ns
+        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ktime_get_ns));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_SUB | BPF_X, 0, 8, 0, 0)); // r0 = now - armed_ns
+        bb_lddw(b, 2, gate_ttl_ns);
+        bb_jmp(b, BPF_JMP | BPF_JLE | BPF_X, 0, 2, 0, lbl_gate_ok);
+        bb_bind(b, lbl_gate_miss);
+        bb_inc_ctrl(b, ctrl_fd, 5);
+        bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
+        bb_bind(b, lbl_gate_ok);
+    }
+
+    // Optional in-kernel register filter (pt_regs->regs[reg] matches exact set or [range_lo..range_hi])
     if (g_reg_filter.enabled) {
         int lbl_reg_ok = bb_label(b);
+        int lbl_reg_miss = bb_label(b);
         bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 1, 6, (int16_t)(g_reg_filter.reg * 8), 0));
-        for (int fi = 0; fi < g_reg_filter.count; fi++) {
-            bb_lddw(b, 2, g_reg_filter.values[fi]);
-            bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_X, 1, 2, 0, lbl_reg_ok);
+        if (g_reg_filter.is_range) {
+            bb_lddw(b, 2, g_reg_filter.range_lo);
+            bb_jmp(b, BPF_JMP | BPF_JLT | BPF_X, 1, 2, 0, lbl_reg_miss);
+            bb_lddw(b, 2, g_reg_filter.range_hi);
+            bb_jmp(b, BPF_JMP | BPF_JLE | BPF_X, 1, 2, 0, lbl_reg_ok);
+        } else {
+            for (int fi = 0; fi < g_reg_filter.count; fi++) {
+                bb_lddw(b, 2, g_reg_filter.values[fi]);
+                bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_X, 1, 2, 0, lbl_reg_ok);
+            }
         }
+        bb_bind(b, lbl_reg_miss);
         bb_inc_ctrl(b, ctrl_fd, 1);
         bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_exit);
         bb_bind(b, lbl_reg_ok);
@@ -1146,12 +1466,14 @@ static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
         bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 1, (int16_t)(48 + r * 8), 0));
     }
 
-    // In-kernel mem= snapshots (up to 6 windows, up to 3 dereference hops each)
+    // In-kernel mem= snapshots (up to 6 windows, up to 3 deref hops, 1KB chunked reads up to 16KB/window)
     for (int i = 0; i < mem_count; i++) {
         const struct memspec *m = &mems[i];
         int lbl_next_mem = bb_label(b);
         int16_t addr_off = (int16_t)(312 + i * 8);
         int16_t st_off = (int16_t)(360 + i * 4);
+        int16_t got_off = (int16_t)(384 + i * 4);
+        bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, got_off, 0));
         bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 6, (int16_t)(m->reg * 8), 0));
         if (m->off[0] != 0) {
             bb_lddw(b, 2, (uint64_t)m->off[0]);
@@ -1183,13 +1505,23 @@ static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
             }
         }
         bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 7, 8, addr_off, 0));
-        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0));
-        bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, (int32_t)mem_data_off[i]));
-        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, (int32_t)m->len));
-        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0));
-        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_user));
+        bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 9, 0, 0, 0)); // r9 = bytes copied
+        int lbl_chunks_done = bb_label(b);
+        for (uint32_t coff = 0; coff < m->len; coff += 1024u) {
+            uint32_t chunk = (m->len - coff < 1024u) ? (m->len - coff) : 1024u;
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, (int32_t)(mem_data_off[i] + coff)));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, (int32_t)chunk));
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 8, 0, 0));
+            if (coff > 0) bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, (int32_t)coff));
+            bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_user));
+            bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 0, 0, 0, lbl_chunks_done);
+            bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 9, 0, 0, (int32_t)chunk));
+        }
+        bb_bind(b, lbl_chunks_done);
+        bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 7, 9, got_off, 0));
         int lbl_read_fail = bb_label(b);
-        bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 0, 0, 0, lbl_read_fail);
+        bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 9, 0, 0, lbl_read_fail);
         bb_emit(b, bpf_in(BPF_ST | BPF_W | BPF_MEM, 7, 0, st_off, UPROBE_MEM_OK));
         bb_jmp(b, BPF_JMP | BPF_JA, 0, 0, 0, lbl_next_mem);
         bb_bind(b, lbl_read_fail);
@@ -1272,18 +1604,99 @@ __attribute__((naked, noinline)) static uint64_t uprobe_fixture_asm(volatile uin
         "ret\n");
 }
 
-static void emit_uprobe_event(const unsigned char *raw, uint64_t seq_out,
-                              const uint32_t *mem_data_off,
-                              uint32_t stack_data_off, uint64_t stack_bytes,
-                              int self_test_uprobe, uint64_t *self_ok) {
+struct ebpf_v2_holder {
+    uint64_t pad0;
+    uint64_t pad1;
+    uint64_t data_plus_16; /* stored at offset +0x10; points to buf + 0x10 -> @@x0+0x10@-0x10 reads buf[0..4095] */
+};
+static struct ebpf_v2_holder ebpf_v2_box;
+static uint8_t ebpf_v2_bigbuf[4096];
+
+__attribute__((naked, noinline)) static void ebpf_v2_gate_arm_asm(void) {
+    __asm__ volatile("nop\nret\n");
+}
+__attribute__((naked, noinline)) static uint64_t ebpf_v2_capture_asm(volatile void *holder, uint64_t tag) {
+    __asm__ volatile(
+        "movz x0, #0x2222\n"
+        "ret\n");
+}
+
+static void build_test_aes128_sched(const uint8_t key16[16], uint8_t out176[176]) {
+    uint32_t w[44];
+    for (int i = 0; i < 4; i++) {
+        w[i] = ((uint32_t)key16[i * 4] << 24) | ((uint32_t)key16[i * 4 + 1] << 16)
+             | ((uint32_t)key16[i * 4 + 2] << 8) | (uint32_t)key16[i * 4 + 3];
+    }
+    for (int i = 4; i < 44; i++) {
+        uint32_t t = w[i - 1];
+        if ((i & 3) == 0) t = rw_subword(rw_rotword(t)) ^ RW_AES_RCON[i / 4 - 1];
+        w[i] = w[i - 4] ^ t;
+    }
+    memcpy(out176, w, 176);
+}
+
+static int emit_uprobe_event(const unsigned char *raw, uint32_t ev_vsz, uint64_t seq_out,
+                             const uint32_t *mem_data_off,
+                             uint32_t stack_data_off, uint64_t stack_bytes,
+                             int self_test_mode, uint64_t *self_ok) {
     struct uprobe_ev_hdr hdr;
     memcpy(&hdr, raw, sizeof(hdr));
+    uint8_t aes_key[32];
+    int aes_bits = 0;
+    const char *pf_matched = NULL;
+    if (g_post_filter != PF_NONE) {
+        int matched = 0;
+        for (int i = 0; i < mem_count && !matched; i++) {
+            uint32_t mlen = hdr.mem_got[i] <= mems[i].len ? hdr.mem_got[i] : mems[i].len;
+            if (hdr.mem_status[i] != UPROBE_MEM_OK || mlen == 0) continue;
+            const uint8_t *mb = raw + mem_data_off[i];
+            if ((g_post_filter == PF_AES128 || g_post_filter == PF_AES_ANY) && mlen >= 176 &&
+                find_aes128_sched_key(mb, mlen, aes_key)) {
+                aes_bits = 128; pf_matched = "aes128_sched"; matched = 1;
+            } else if ((g_post_filter == PF_AES256 || g_post_filter == PF_AES_ANY) && mlen >= 240 &&
+                       find_aes256_sched_key(mb, mlen, aes_key)) {
+                aes_bits = 256; pf_matched = "aes256_sched"; matched = 1;
+            } else if (g_post_filter == PF_ZLIB && match_zlib_magic(mb, mlen)) {
+                pf_matched = "zlib_magic"; matched = 1;
+            } else if (g_post_filter == PF_MIN_ENTROPY && match_min_entropy(mb, mlen, 7.2)) {
+                pf_matched = "min_entropy"; matched = 1;
+            } else if (g_post_filter == PF_ASCII_PREFIX && match_ascii_prefix(mb, mlen)) {
+                pf_matched = "ascii_prefix"; matched = 1;
+            }
+        }
+        if (!matched) return 0;
+    }
+
+    uint64_t bin_off = 0;
+    uint32_t bin_bytes = 0;
+    if (g_bin_out_fp) {
+        struct { uint32_t magic; uint32_t payload_len; uint64_t seq; } fh;
+        fh.magic = 0x42484441u; // "ADHB"
+        fh.payload_len = ev_vsz;
+        fh.seq = seq_out;
+        bin_off = g_bin_out_offset;
+        if (fwrite(&fh, sizeof(fh), 1, g_bin_out_fp) == 1 && fwrite(raw, 1, ev_vsz, g_bin_out_fp) == ev_vsz) {
+            bin_bytes = (uint32_t)sizeof(fh) + ev_vsz;
+            g_bin_out_offset += bin_bytes;
+        }
+    }
+
     int is_ret = (hdr.flags & 1u) != 0;
-    printf("{\"seq\":%llu,\"bp\":%u,%s\"backend\":\"ebpf_uprobe\",\"ip\":\"0x%llx\",\"pid\":%u,\"tid\":%u,\"timeNs\":\"%llu\",\"addr\":\"0x%llx\",\"regs\":[",
+    printf("{\"seq\":%llu,\"bp\":%u,%s\"backend\":\"ebpf_uprobe\",\"ip\":\"0x%llx\",\"pid\":%u,\"tid\":%u,\"timeNs\":\"%llu\",\"addr\":\"0x%llx\"",
            (unsigned long long)seq_out, hdr.bp_idx,
            is_ret ? "\"retprobe\":true," : "",
            (unsigned long long)hdr.ip, hdr.pid, hdr.tid,
            (unsigned long long)hdr.time_ns, (unsigned long long)hdr.ip);
+    if (aes_bits > 0) {
+        printf(",\"aesKeyBits\":%d,\"aesKeyHex\":\"", aes_bits);
+        print_hex(aes_key, (size_t)(aes_bits / 8));
+        printf("\"");
+    }
+    if (pf_matched) printf(",\"postFilterMatched\":\"%s\"", pf_matched);
+    if (bin_bytes > 0) {
+        printf(",\"binOffset\":%llu,\"binBytes\":%u", (unsigned long long)bin_off, bin_bytes);
+    }
+    printf(",\"regs\":[");
     for (int j = 0; j < REGS; j++) printf("%s\"0x%llx\"", j ? "," : "", (unsigned long long)hdr.regs[j]);
     printf("],\"chain\":[],\"chainTruncated\":false");
     if (mem_count > 0) {
@@ -1291,13 +1704,19 @@ static void emit_uprobe_event(const unsigned char *raw, uint64_t seq_out,
         for (int i = 0; i < mem_count; i++) {
             const struct memspec *m = &mems[i];
             uint32_t st = hdr.mem_status[i];
-            printf("%s{\"spec\":\"%s\",\"addr\":\"0x%llx\",\"source\":\"ebpf-uprobe-in-kernel\",\"snapshotConsistent\":%s",
-                   i ? "," : "", m->text, (unsigned long long)hdr.mem_addr[i],
-                   st == UPROBE_MEM_OK ? "true" : "false");
-            if (st == UPROBE_MEM_OK) {
-                printf(",\"hex\":\"");
-                print_hex(raw + mem_data_off[i], m->len);
-                printf("\"}");
+            uint32_t got_len = hdr.mem_got[i] <= m->len ? hdr.mem_got[i] : m->len;
+            printf("%s{\"spec\":\"%s\",\"addr\":\"0x%llx\",\"requested\":%u,\"got\":%u,\"source\":\"ebpf-uprobe-in-kernel\",\"snapshotConsistent\":%s",
+                   i ? "," : "", m->text, (unsigned long long)hdr.mem_addr[i], m->len,
+                   st == UPROBE_MEM_OK ? got_len : 0u,
+                   (st == UPROBE_MEM_OK && got_len == m->len) ? "true" : "false");
+            if (st == UPROBE_MEM_OK && got_len > 0) {
+                if (bin_bytes > 0) {
+                    printf(",\"binDataOff\":%u}", mem_data_off[i]);
+                } else {
+                    printf(",\"hex\":\"");
+                    print_hex(raw + mem_data_off[i], got_len);
+                    printf("\"}");
+                }
             } else {
                 const char *err = st == UPROBE_MEM_ERR_DEREF ? "unreadable-pointer"
                                 : st == UPROBE_MEM_ERR_NULL ? "null-pointer"
@@ -1310,12 +1729,12 @@ static void emit_uprobe_event(const unsigned char *raw, uint64_t seq_out,
     uint32_t got = hdr.stack_got <= stack_bytes ? hdr.stack_got : (uint32_t)stack_bytes;
     printf(",\"stack\":{\"addr\":\"0x%llx\",\"requested\":%llu,\"got\":%u,\"hex\":\"",
            (unsigned long long)hdr.regs[31], (unsigned long long)stack_bytes, got);
-    if (got > 0) print_hex(raw + stack_data_off, got);
+    if (got > 0 && bin_bytes == 0) print_hex(raw + stack_data_off, got);
     puts("\"}}");
     fflush(stdout);
     if (ferror(stdout)) stopping = 1;
 
-    if (self_test_uprobe) {
+    if (self_test_mode == 1) {
         if (!is_ret && hdr.bp_idx == 0 && hdr.regs[1] == UINT64_C(0x55aa55aa) &&
             mem_count >= 1 && hdr.mem_status[0] == UPROBE_MEM_OK) {
             uint64_t got_val = 0;
@@ -1325,12 +1744,23 @@ static void emit_uprobe_event(const unsigned char *raw, uint64_t seq_out,
         if (is_ret && hdr.bp_idx == 1 && hdr.regs[0] == UINT64_C(0x1337c0de)) {
             *self_ok |= 2;
         }
+    } else if (self_test_mode == 2) {
+        static const uint8_t want_key[16] = {
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+        };
+        if (!is_ret && hdr.bp_idx == 0 && hdr.regs[1] == UINT64_C(0x55aa1234) &&
+            mem_count >= 1 && hdr.mem_status[0] == UPROBE_MEM_OK && hdr.mem_got[0] == 4096 &&
+            aes_bits == 128 && memcmp(aes_key, want_key, 16) == 0) {
+            *self_ok |= 1;
+        }
     }
+    return 1;
 }
 
 static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uint64_t maximum,
                            uint64_t stack_bytes, const char *stop_file,
-                           int self_test_uprobe, int test_child, int *gate) {
+                           int self_test_mode, int test_child, int *gate) {
     struct rlimit rlim = { RLIM_INFINITY, RLIM_INFINITY };
     (void)setrlimit(RLIMIT_MEMLOCK, &rlim);
 
@@ -1340,8 +1770,22 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     for (int i = 0; i < bp_cfg_count; i++) {
         errno = 0;
         if (resolve_uprobe_mapping(pid, bp_cfgs[i].addr, uprobe_paths[i], sizeof(uprobe_paths[i]), &uprobe_offs[i]) != 0) {
+            if (g_fallback_perf && !self_test_mode && !g_gate.enabled && bp_cfg_count <= MAX_BP_SPECS_PERF) {
+                int any_ret = 0;
+                for (int k = 0; k < bp_cfg_count; k++) if (bp_cfgs[k].type == HW_BREAKPOINT_RET) any_ret = 1;
+                if (!any_ret) return -42; // caller seamlessly switches to perf per-CPU HW breakpoints
+            }
             if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
             return fail("uprobe-not-file-backed");
+        }
+    }
+    static char gate_path[600];
+    uint64_t gate_off = 0;
+    if (g_gate.enabled) {
+        errno = 0;
+        if (resolve_uprobe_mapping(pid, g_gate.arm_addr, gate_path, sizeof(gate_path), &gate_off) != 0) {
+            if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+            return fail("gate-not-file-backed");
         }
     }
 
@@ -1364,12 +1808,18 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     int ctrl_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 8);
     int ev_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, ev_vsz, ring_slots);
     int known_fd = -1;
+    int gate_fd = -1;
+    int gate_prog_fd = -1;
+    int gate_perf_fd = -1;
+    void *gate_perf_ring = MAP_FAILED;
     if (g_new_threads_only) known_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 4, MAX_KNOWN_TIDS);
-    if (ctrl_fd < 0 || ev_fd < 0 || (g_new_threads_only && known_fd < 0)) {
+    if (g_gate.enabled) gate_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 8, 4096);
+    if (ctrl_fd < 0 || ev_fd < 0 || (g_new_threads_only && known_fd < 0) || (g_gate.enabled && gate_fd < 0)) {
         int e = errno;
         if (ctrl_fd >= 0) close(ctrl_fd);
         if (ev_fd >= 0) close(ev_fd);
         if (known_fd >= 0) close(known_fd);
+        if (gate_fd >= 0) close(gate_fd);
         if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
         errno = e;
         return fail("bpf-map-create");
@@ -1391,9 +1841,15 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
 
     int use_atomic_fetch = 1;
     int load_err = 0;
-    for (int i = 0; i < bp_cfg_count; i++) {
+    uint64_t gate_ttl_ns = g_gate.enabled ? (g_gate.ttl_ms * 1000000ULL) : 0ULL;
+    if (g_gate.enabled) {
+        gate_prog_fd = build_and_load_gate_prog(gate_fd, (uint32_t)pid);
+        if (gate_prog_fd < 0) load_err = errno;
+    }
+    for (int i = 0; !load_err && i < bp_cfg_count; i++) {
         int is_ret = (bp_cfgs[i].type == HW_BREAKPOINT_RET);
         int fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            gate_fd, gate_ttl_ns,
                                             (uint32_t)pid, (uint32_t)expected_tid,
                                             (uint32_t)i, is_ret, maximum, ring_slots,
                                             mem_data_off, stack_data_off, stack_bytes,
@@ -1402,12 +1858,14 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             // Fallback for older pre-5.12 kernels lacking BPF_ATOMIC | BPF_FETCH
             use_atomic_fetch = 0;
             fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            gate_fd, gate_ttl_ns,
                                             (uint32_t)pid, (uint32_t)expected_tid,
                                             (uint32_t)i, is_ret, maximum, ring_slots,
                                             mem_data_off, stack_data_off, stack_bytes,
                                             0, 1);
         } else if (fd < 0) {
             fd = build_and_load_uprobe_prog(ctrl_fd, ev_fd, known_fd,
+                                            gate_fd, gate_ttl_ns,
                                             (uint32_t)pid, (uint32_t)expected_tid,
                                             (uint32_t)i, is_ret, maximum, ring_slots,
                                             mem_data_off, stack_data_off, stack_bytes,
@@ -1418,7 +1876,8 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     }
     if (load_err) {
         for (int i = 0; i < bp_cfg_count; i++) if (prog_fds[i] >= 0) close(prog_fds[i]);
-        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+        if (gate_prog_fd >= 0) close(gate_prog_fd);
+        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd); if (gate_fd >= 0) close(gate_fd);
         if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
         errno = load_err;
         return fail("bpf-prog-load");
@@ -1428,7 +1887,26 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     int ret_bit = read_uprobe_retprobe_bit();
     int attach_err = 0;
     const char *attach_stage = "uprobe-perf-open";
-    for (int i = 0; i < bp_cfg_count; i++) {
+    if (g_gate.enabled) {
+        struct perf_event_attr gpea;
+        memset(&gpea, 0, sizeof(gpea));
+        gpea.type = (uint32_t)utype;
+        gpea.size = sizeof(gpea);
+        gpea.config1 = (uint64_t)(uintptr_t)gate_path;
+        gpea.config2 = gate_off;
+        gpea.sample_period = 1;
+        gpea.sample_type = PERF_SAMPLE_IP;
+        gpea.disabled = 1;
+        gpea.exclude_kernel = 1;
+        gpea.exclude_hv = 1;
+        gate_perf_fd = (int)syscall(__NR_perf_event_open, &gpea, (int)pid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+        if (gate_perf_fd < 0) { attach_err = errno; attach_stage = "gate-perf-open"; }
+        else {
+            gate_perf_ring = mmap(NULL, pring_sz, PROT_READ | PROT_WRITE, MAP_SHARED, gate_perf_fd, 0);
+            if (ioctl(gate_perf_fd, PERF_EVENT_IOC_SET_BPF, gate_prog_fd) != 0) { attach_err = errno; attach_stage = "gate-set-bpf"; }
+        }
+    }
+    for (int i = 0; !attach_err && i < bp_cfg_count; i++) {
         int is_ret = (bp_cfgs[i].type == HW_BREAKPOINT_RET);
         struct perf_event_attr pea;
         memset(&pea, 0, sizeof(pea));
@@ -1454,7 +1932,10 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             if (perf_fds[i] >= 0) close(perf_fds[i]);
             if (prog_fds[i] >= 0) close(prog_fds[i]);
         }
-        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+        if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
+        if (gate_perf_fd >= 0) close(gate_perf_fd);
+        if (gate_prog_fd >= 0) close(gate_prog_fd);
+        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd); if (gate_fd >= 0) close(gate_fd);
         if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
         errno = attach_err;
         return fail(attach_stage);
@@ -1462,42 +1943,98 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
 
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
     signal(SIGPIPE, on_signal); signal(SIGHUP, on_signal);
+    if (gate_perf_fd >= 0 && ioctl(gate_perf_fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+        int e = errno;
+        for (int j = 0; j < bp_cfg_count; j++) {
+            if (perf_rings[j] != MAP_FAILED) munmap(perf_rings[j], pring_sz);
+            if (perf_fds[j] >= 0) close(perf_fds[j]);
+            if (prog_fds[j] >= 0) close(prog_fds[j]);
+        }
+        if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
+        close(gate_perf_fd); close(gate_prog_fd);
+        close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd); if (gate_fd >= 0) close(gate_fd);
+        if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+        errno = e;
+        return fail("gate-enable");
+    }
     for (int i = 0; i < bp_cfg_count; i++) {
         if (ioctl(perf_fds[i], PERF_EVENT_IOC_ENABLE, 0) != 0) {
             int e = errno;
+            if (gate_perf_fd >= 0) { (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0); }
             for (int j = 0; j < bp_cfg_count; j++) {
                 if (perf_fds[j] >= 0) { (void)ioctl(perf_fds[j], PERF_EVENT_IOC_DISABLE, 0); }
                 if (perf_rings[j] != MAP_FAILED) munmap(perf_rings[j], pring_sz);
                 if (perf_fds[j] >= 0) close(perf_fds[j]);
                 if (prog_fds[j] >= 0) close(prog_fds[j]);
             }
-            close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd);
+            if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
+            if (gate_perf_fd >= 0) close(gate_perf_fd);
+            if (gate_prog_fd >= 0) close(gate_prog_fd);
+            close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd); if (gate_fd >= 0) close(gate_fd);
             if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
             errno = e;
             return fail("uprobe-enable");
         }
     }
 
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%d,\"tid\":%d,\"scope\":\"%s\",\"backend\":\"ebpf_uprobe\",\"allThreads\":false,\"perCpu\":false,\"openedCpus\":0,\"possibleCpus\":0,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":false,\"regFilter\":%s,\"attachedThreads\":0,\"mode\":\"uprobe\",\"breakpoints\":%d,\"uprobes\":%d,\"mem\":%d,\"dynamicWatch\":false,\"ringSlots\":%u,\"evBytes\":%u,\"atomicFetch\":%s}\n",
+    if (g_bin_out_path) {
+        g_bin_out_fp = fopen(g_bin_out_path, "wb");
+        if (!g_bin_out_fp) {
+            int e = errno;
+            if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
+            for (int j = 0; j < bp_cfg_count; j++) {
+                if (perf_fds[j] >= 0) (void)ioctl(perf_fds[j], PERF_EVENT_IOC_DISABLE, 0);
+                if (perf_rings[j] != MAP_FAILED) munmap(perf_rings[j], pring_sz);
+                if (perf_fds[j] >= 0) close(perf_fds[j]);
+                if (prog_fds[j] >= 0) close(prog_fds[j]);
+            }
+            if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
+            if (gate_perf_fd >= 0) close(gate_perf_fd);
+            if (gate_prog_fd >= 0) close(gate_prog_fd);
+            close(ctrl_fd); close(ev_fd); if (known_fd >= 0) close(known_fd); if (gate_fd >= 0) close(gate_fd);
+            if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+            errno = e;
+            return fail("bin-out-open");
+        }
+        char spath[300];
+        snprintf(spath, sizeof(spath), "%s.schema.json", g_bin_out_path);
+        FILE *sf = fopen(spath, "wb");
+        if (sf) {
+            fprintf(sf, "{\"magic\":\"ADHB\",\"frameHeaderBytes\":16,\"evBytes\":%u,\"hdrBytes\":%zu,\"regsOff\":48,\"regCount\":%d,\"stackOff\":%u,\"stackBytes\":%llu,\"mem\":[",
+                    ev_vsz, sizeof(struct uprobe_ev_hdr), REGS, stack_data_off, (unsigned long long)stack_bytes);
+            for (int i = 0; i < mem_count; i++) {
+                fprintf(sf, "%s{\"spec\":\"%s\",\"off\":%u,\"len\":%u}", i ? "," : "", mems[i].text, mem_data_off[i], mems[i].len);
+            }
+            fprintf(sf, "]}\n");
+            fclose(sf);
+        }
+    }
+
+    const char *pf_name = post_filter_name(g_post_filter);
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%d,\"tid\":%d,\"scope\":\"%s\",\"backend\":\"ebpf_uprobe\",\"allThreads\":false,\"perCpu\":false,\"openedCpus\":0,\"possibleCpus\":0,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":false,\"regFilter\":%s,\"gate\":%s,\"postFilter\":%s%s%s,\"binOut\":%s%s%s,\"attachedThreads\":0,\"mode\":\"uprobe\",\"breakpoints\":%d,\"uprobes\":%d,\"mem\":%d,\"dynamicWatch\":false,\"ringSlots\":%u,\"evBytes\":%u,\"atomicFetch\":%s}\n",
            VERSION, getpid(), (int)pid, (int)expected_tid,
            expected_tid > 0 ? "uprobe-one-thread" : "uprobe-process",
            g_exclude_main ? "true" : "false",
            g_new_threads_only ? "true" : "false",
            g_reg_filter.enabled ? "true" : "false",
+           g_gate.enabled ? "true" : "false",
+           pf_name ? "\"" : "null", pf_name ? pf_name : "", pf_name ? "\"" : "",
+           g_bin_out_path ? "\"" : "null", g_bin_out_path ? g_bin_out_path : "", g_bin_out_path ? "\"" : "",
            bp_cfg_count, bp_cfg_count, mem_count,
            ring_slots, ev_vsz, use_atomic_fetch ? "true" : "false");
     fflush(stdout);
 
-    if (self_test_uprobe && gate[1] >= 0) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
+    if (self_test_mode && gate[1] >= 0) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
 
     unsigned char *rec_buf = (unsigned char *)calloc(1, ev_vsz);
-    uint64_t next_seq = 1, samples = 0, lost = 0, self_ok = 0;
+    uint64_t next_seq = 1, samples = 0, lost = 0, post_filtered = 0, self_ok = 0;
     int64_t until = millis() + (int64_t)duration;
     int disabled = 0;
     for (;;) {
         if (stop_file && access(stop_file, F_OK) == 0) stopping = 1;
         int64_t now = millis();
         if (!disabled && (stopping || now >= until || samples >= maximum)) {
+            if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
             for (int i = 0; i < bp_cfg_count; i++) (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
             disabled = 1;
             usleep(2000); // allow in-flight kernel uprobe handlers to finish writing hdr->seq
@@ -1507,7 +2044,7 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
         (void)bpf_map_lookup(ctrl_fd, 0, &total_hits);
         uint64_t cap_hits = total_hits < maximum ? total_hits : maximum;
         int drained = 0;
-        while (rec_buf && next_seq <= cap_hits && samples < maximum && !stopping && drained < 512) {
+        while (rec_buf && next_seq <= cap_hits && samples < maximum && !ferror(stdout) && (disabled || drained < 512)) {
             uint32_t slot = (uint32_t)((next_seq - 1) & (ring_slots - 1));
             if (bpf_map_lookup(ev_fd, slot, rec_buf) != 0) break;
             uint64_t got_seq = 0;
@@ -1517,13 +2054,21 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
                 lost += (got_seq - next_seq);
                 next_seq = got_seq;
             }
-            emit_uprobe_event(rec_buf, next_seq, mem_data_off, stack_data_off, stack_bytes, self_test_uprobe, &self_ok);
-            samples++;
+            if (emit_uprobe_event(rec_buf, ev_vsz, next_seq, mem_data_off, stack_data_off, stack_bytes, self_test_mode, &self_ok)) {
+                samples++;
+            } else {
+                post_filtered++;
+            }
             next_seq++;
             drained++;
         }
 
         // Advance perf rings to keep kernel uprobe perf buffers clear
+        if (gate_perf_ring != MAP_FAILED) {
+            struct perf_event_mmap_page *meta = (struct perf_event_mmap_page *)gate_perf_ring;
+            uint64_t head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&meta->data_tail, head, __ATOMIC_RELEASE);
+        }
         for (int i = 0; i < bp_cfg_count; i++) {
             if (perf_rings[i] != MAP_FAILED) {
                 struct perf_event_mmap_page *meta = (struct perf_event_mmap_page *)perf_rings[i];
@@ -1532,7 +2077,8 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             }
         }
 
-        if (self_test_uprobe && self_ok == 3 && !disabled) {
+        if (((self_test_mode == 1 && self_ok == 3) || (self_test_mode == 2 && self_ok == 1)) && !disabled) {
+            if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
             for (int i = 0; i < bp_cfg_count; i++) (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
             disabled = 1;
             usleep(2000);
@@ -1542,10 +2088,15 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
         if (drained == 0) usleep(1000);
     }
 
-    uint64_t ctrl_vals[5] = {0, 0, 0, 0, 0};
-    for (uint32_t k = 0; k < 5; k++) (void)bpf_map_lookup(ctrl_fd, k, &ctrl_vals[k]);
+    uint64_t ctrl_vals[6] = {0, 0, 0, 0, 0, 0};
+    for (uint32_t k = 0; k < 6; k++) (void)bpf_map_lookup(ctrl_fd, k, &ctrl_vals[k]);
 
     free(rec_buf);
+    if (g_bin_out_fp) { fflush(g_bin_out_fp); fclose(g_bin_out_fp); g_bin_out_fp = NULL; }
+    if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
+    if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
+    if (gate_perf_fd >= 0) close(gate_perf_fd);
+    if (gate_prog_fd >= 0) close(gate_prog_fd);
     for (int i = 0; i < bp_cfg_count; i++) {
         (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
         if (perf_rings[i] != MAP_FAILED) munmap(perf_rings[i], pring_sz);
@@ -1555,23 +2106,32 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     close(ctrl_fd);
     close(ev_fd);
     if (known_fd >= 0) close(known_fd);
+    if (gate_fd >= 0) close(gate_fd);
     if (stop_file) (void)unlink(stop_file);
 
     int child_status = 0;
     if (test_child > 0) waitpid(test_child, &child_status, 0);
     int capped = samples >= maximum || ctrl_vals[0] > maximum;
-    int st_pass = self_test_uprobe && self_ok == 3 && ctrl_vals[1] >= 1 &&
+    int st_pass = 0;
+    if (self_test_mode == 1) {
+        st_pass = self_ok == 3 && ctrl_vals[1] >= 1 &&
                   WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
-    printf("{\"done\":true,\"backend\":\"ebpf_uprobe\",\"samples\":%llu,\"totalMatchedHits\":%llu,\"lost\":%llu,\"throttles\":0,\"malformed\":0,\"attachedThreads\":0,\"openedCpus\":0,\"possibleCpus\":0,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":0,\"uprobes\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    } else if (self_test_mode == 2) {
+        st_pass = self_ok == 1 && ctrl_vals[1] >= 1 && ctrl_vals[5] >= 1 &&
+                  WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+    }
+    printf("{\"done\":true,\"backend\":\"ebpf_uprobe\",\"samples\":%llu,\"totalMatchedHits\":%llu,\"lost\":%llu,\"throttles\":0,\"malformed\":0,\"attachedThreads\":0,\"openedCpus\":0,\"possibleCpus\":0,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"gateFiltered\":%llu,\"postFiltered\":%llu,\"binBytesTotal\":%llu,\"dynamicArms\":0,\"uprobes\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)ctrl_vals[0], (unsigned long long)lost,
            (unsigned long long)ctrl_vals[4], (unsigned long long)ctrl_vals[2],
            (unsigned long long)ctrl_vals[3], (unsigned long long)ctrl_vals[1],
+           (unsigned long long)ctrl_vals[5], (unsigned long long)post_filtered,
+           (unsigned long long)g_bin_out_offset,
            bp_cfg_count,
            !lost && !capped && !stopping ? "true" : "false",
            stopping ? "stopped" : capped ? "event-limit" : "time-budget",
-           self_test_uprobe ? (st_pass ? "true" : "false") : "null");
+           self_test_mode ? (st_pass ? "true" : "false") : "null");
     fflush(stdout);
-    return self_test_uprobe && !st_pass ? 1 : 0;
+    return self_test_mode && !st_pass ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -1588,6 +2148,7 @@ int main(int argc, char **argv) {
     int self_test = argc == 2 && !strcmp(argv[1], "--self-test");
     int self_test_percpu = argc == 2 && !strcmp(argv[1], "--self-test-percpu");
     int self_test_uprobe = argc == 2 && !strcmp(argv[1], "--self-test-uprobe");
+    int self_test_ebpf_v2 = argc == 2 && !strcmp(argv[1], "--self-test-ebpf-v2");
     int self_test_read = 0;
     int first_extra = argc;
     if (self_test) {
@@ -1655,6 +2216,38 @@ int main(int argc, char **argv) {
         if (!parse_mem("@x0:8")) return fail("self-test-uprobe-mem");
         if (!parse_reg_filter("x1=0x55aa55aa")) return fail("self-test-uprobe-filter");
         first_extra = 2;
+    } else if (self_test_ebpf_v2) {
+        static const uint8_t test_key[16] = {
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+        };
+        memset(ebpf_v2_bigbuf, 0x3c, sizeof(ebpf_v2_bigbuf));
+        build_test_aes128_sched(test_key, ebpf_v2_bigbuf + 2048);
+        ebpf_v2_box.data_plus_16 = (uint64_t)(uintptr_t)(ebpf_v2_bigbuf + 16);
+        if (pipe(gate)) return fail("self-test-pipe");
+        test_child = fork();
+        if (test_child < 0) return fail("self-test-fork");
+        if (!test_child) {
+            close(gate[1]); char b;
+            if (read(gate[0], &b, 1) == 1) {
+                (void)ebpf_v2_capture_asm(&ebpf_v2_box, UINT64_C(0x55aa1234)); // before gate -> gateFiltered++
+                ebpf_v2_gate_arm_asm();                                        // arm temporal TID gate
+                (void)ebpf_v2_capture_asm(&ebpf_v2_box, UINT64_C(0x11110000)); // out-of-range -> regFiltered++
+                (void)ebpf_v2_capture_asm(&ebpf_v2_box, UINT64_C(0x55aa1234)); // in-range + gated -> captured (4KB + AES key)
+            }
+            close(gate[0]); usleep(100000); _exit(0);
+        }
+        close(gate[0]); gate[0] = -1;
+        pid = (uint64_t)test_child; tid = 0; addr = (uintptr_t)&ebpf_v2_capture_asm;
+        width = 4; duration = 2000; maximum = 8; stack_bytes = 256; type = HW_BREAKPOINT_X;
+        g_use_ebpf_uprobe = 1;
+        g_post_filter = PF_AES128;
+        g_gate.enabled = 1;
+        g_gate.arm_addr = (uintptr_t)&ebpf_v2_gate_arm_asm;
+        g_gate.ttl_ms = 500;
+        if (!parse_mem("@x0+0x10@-0x10:4096")) return fail("self-test-ebpf-v2-mem");
+        if (!parse_reg_filter("x1=0x55aa0000..0x55aaffff")) return fail("self-test-ebpf-v2-filter");
+        first_extra = 2;
     } else {
         if (argc < 9 || !number(argv[1], &pid) || !number(argv[2], &tid) ||
             !number(argv[3], &addr) || !number(argv[4], &width) ||
@@ -1698,7 +2291,9 @@ int main(int argc, char **argv) {
         int at = 9;
         if (argc > at && strncmp(argv[at], "bp=", 3) && strncmp(argv[at], "mem=", 4) &&
             strncmp(argv[at], "period=", 7) && strncmp(argv[at], "dyn=", 4) &&
-            strncmp(argv[at], "filter=", 7) && strncmp(argv[at], "backend=", 8) &&
+            strncmp(argv[at], "filter=", 7) && strncmp(argv[at], "gate=", 5) &&
+            strncmp(argv[at], "post_filter=", 12) && strncmp(argv[at], "bin_out=", 8) &&
+            strncmp(argv[at], "fallback_perf=", 14) && strncmp(argv[at], "backend=", 8) &&
             strncmp(argv[at], "scope=", 6) && strncmp(argv[at], "exclude_main=", 13) &&
             strncmp(argv[at], "new_threads_only=", 17) && strncmp(argv[at], "stop_on_hit=", 12)) {
             if (!valid_stop_file(argv[at])) {
@@ -1744,8 +2339,30 @@ int main(int argc, char **argv) {
             }
         } else if (!strncmp(arg, "filter=", 7)) {
             if (!parse_reg_filter(arg + 7)) {
-                fprintf(stderr, "bad filter spec (expected filter=REG=0xHEX[,0xHEX,...]): %s\n", arg); return 2;
+                fprintf(stderr, "bad filter spec (expected filter=REG=0xHEX[,0xHEX,...] or filter=REG=0xLO..0xHI): %s\n", arg); return 2;
             }
+        } else if (!strncmp(arg, "gate=", 5)) {
+            if (!g_use_ebpf_uprobe || !parse_gate(arg + 5)) {
+                fprintf(stderr, "bad gate spec (requires backend=ebpf_uprobe and gate=0xADDR:TTL_MS): %s\n", arg); return 2;
+            }
+        } else if (!strncmp(arg, "post_filter=", 12)) {
+            if (!g_use_ebpf_uprobe) { fprintf(stderr, "post_filter requires backend=ebpf_uprobe\n"); return 2; }
+            const char *v = arg + 12;
+            if (!strcmp(v, "aes128_sched")) g_post_filter = PF_AES128;
+            else if (!strcmp(v, "aes256_sched")) g_post_filter = PF_AES256;
+            else if (!strcmp(v, "aes_sched")) g_post_filter = PF_AES_ANY;
+            else if (!strcmp(v, "zlib_magic")) g_post_filter = PF_ZLIB;
+            else if (!strcmp(v, "min_entropy")) g_post_filter = PF_MIN_ENTROPY;
+            else if (!strcmp(v, "ascii_prefix")) g_post_filter = PF_ASCII_PREFIX;
+            else { fprintf(stderr, "unknown post_filter: %s\n", v); return 2; }
+        } else if (!strncmp(arg, "bin_out=", 8)) {
+            if (!g_use_ebpf_uprobe || !valid_bin_out_file(arg + 8)) {
+                fprintf(stderr, "invalid bin_out path (requires backend=ebpf_uprobe and safe .bin path): %s\n", arg); return 2;
+            }
+            g_bin_out_path = arg + 8;
+        } else if (!strcmp(arg, "fallback_perf=1")) {
+            if (!g_use_ebpf_uprobe) { fprintf(stderr, "fallback_perf=1 requires backend=ebpf_uprobe\n"); return 2; }
+            g_fallback_perf = 1;
         } else if (!strcmp(arg, "backend=ebpf_uprobe")) {
             g_use_ebpf_uprobe = 1;
         } else if (!strcmp(arg, "backend=perf")) {
@@ -1783,8 +2400,18 @@ int main(int argc, char **argv) {
         } else { fprintf(stderr, "unknown extra arg: %s\n", arg); return 2; }
     }
     if (g_use_ebpf_uprobe) {
-        return run_ebpf_uprobe((pid_t)pid, (pid_t)tid, duration, maximum, stack_bytes,
-                               stop_file, self_test_uprobe, test_child, gate);
+        int st_mode = self_test_ebpf_v2 ? 2 : (self_test_uprobe ? 1 : 0);
+        int rc = run_ebpf_uprobe((pid_t)pid, (pid_t)tid, duration, maximum, stack_bytes,
+                                 stop_file, st_mode, test_child, gate);
+        if (rc != -42) return rc;
+        // Seamless anonymous-heap fallback: switch to perf per-CPU ARM64 hardware breakpoints
+        g_use_ebpf_uprobe = 0;
+        g_did_fallback_perf = 1;
+        g_per_cpu = 1;
+        if (maximum > MAX_EVENTS_BP) maximum = MAX_EVENTS_BP;
+        for (int mi = 0; mi < mem_count; mi++) {
+            if (mems[mi].len > MAX_MEM_BYTES) mems[mi].len = MAX_MEM_BYTES;
+        }
     }
     if (g_new_threads_only) snapshot_known_tids((pid_t)pid);
     all_threads = (!g_per_cpu && tid == 0);
@@ -1814,12 +2441,15 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, on_signal); signal(SIGHUP, on_signal);
     for (int i = 0; i < slot_count; i++)
         if (ioctl(slots[i].fd, PERF_EVENT_IOC_ENABLE, 0)) {
+            int saved_err = errno;
             for (int j = 0; j < slot_count; j++) close_perf_slot(&slots[j]);
+            errno = saved_err;
             return fail("enable");
         }
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"backend\":\"perf\",\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"backend\":\"perf\",%s\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
            VERSION, getpid(), (unsigned long long)pid, (unsigned long long)tid,
            g_per_cpu ? "per-cpu" : (all_threads ? "process-all-threads" : "one-existing-thread"),
+           g_did_fallback_perf ? "\"fallbackFrom\":\"ebpf_uprobe\"," : "",
            all_threads ? "true" : "false", g_per_cpu ? "true" : "false",
            g_opened_cpus, g_possible_cpus,
            g_exclude_main ? "true" : "false", g_new_threads_only ? "true" : "false",
@@ -1846,7 +2476,16 @@ int main(int argc, char **argv) {
             disabled = 1;
         }
         int rc = 0;
-        if (!disabled && slot_count > 0) {
+        if (!disabled && slot_count == 0) {
+            char task_dir[64];
+            snprintf(task_dir, sizeof(task_dir), "/proc/%llu/task", (unsigned long long)pid);
+            if (access(task_dir, F_OK) != 0) {
+                thread_exited = 1;
+                disabled = 1;
+            } else {
+                usleep(10000);
+            }
+        } else if (!disabled && slot_count > 0) {
             rc = poll(slot_pfds, (nfds_t)slot_count, g_per_cpu ? 2 : (all_threads ? 10 : 50));
             if (rc < 0 && errno != EINTR) { malformed++; break; }
             for (int i = slot_count - 1; i >= 0; i--) {

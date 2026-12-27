@@ -36,6 +36,7 @@
 // (that header defines its own LOGI/TAG). Opening /proc/self/mem is the second choice: the
 // first choice, process_vm_readv, does not fault and does not install a SIGSEGV handler.
 extern "C" int adh_mem_fd(void);
+extern "C" void adh_mem_fd_release(void);
 extern "C" ssize_t adh_mem_read_direct(void *, size_t, unsigned long long);
 
 extern "C" int adh_agent_log_verbose(void);

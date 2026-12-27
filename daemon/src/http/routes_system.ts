@@ -135,7 +135,9 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       try {
         const out = await analyzePackage(pkg, {
           autoScope: body.autoScope !== false,
+          launch: body.launch !== false,
           forceRestart: body.forceRestart === true,
+          triage: body.triage !== false,
           captureMs: Number(body.captureMs) > 0 ? Number(body.captureMs) : undefined,
           unpack: body.unpack === true,
           httpCaptureMs: Number(body.httpCaptureMs) > 0 ? Number(body.httpCaptureMs) : 0,

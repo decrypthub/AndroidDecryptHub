@@ -19,8 +19,8 @@ const analysisTools = new Set([
 // Read intent is tool-specific: oracle diff/stability actively invoke the target;
 // native_hook_all and syscall_watch ignore arbitrary action fields and install hooks.
 const readActions: Record<string, readonly string[]> = {
-  jni_onload:['list','status'],jni_hook:['status'],jni_env_hook:['status'],java_hook:['status'],
-  native_hook:['status'],hw_watch:['status'],native_look:['read'],java_trace:['digest'],syscall_trace:['digest'],
+  jni_onload:['list','status'],jni_hook:['status'],jni_env_hook:['status'],java_hook:['status','list'],
+  native_hook:['status','list'],hw_watch:['status'],native_look:['read'],java_trace:['digest'],syscall_trace:['digest'],
   module_watch:['status','list'],root_watch:['status','read'],trace_session:['query','stats','slice','list'],
   oracle:['list'],stealth:['status'],
 };
@@ -74,6 +74,7 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
     if(name!=='process_list'&&(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId))throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','explicit device routing requires a matching authenticated Runtime session');
   }
   let mode: Mode = readTools.has(name) ? 'read' : analysisTools.has(name) ? 'analysis' : 'write';
+  if (name === 'runtime_diagnostics' && args.action === 'thaw') mode = 'write';
   if (Object.hasOwn(readActions,name) && readActions[name].includes(args.action)) mode = 'read';
   if (name === 'settings') mode = args.action === 'get' || args.action === 'maintenance' && args.dryRun !== false ? 'read' : 'write';
   if (name === 'recipe' && (!args.action || args.action === 'list') && !args.name) mode = 'read';

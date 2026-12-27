@@ -2,9 +2,9 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v3.5.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v3.6.0-1f6feb)
 ![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.8.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.9.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
@@ -15,14 +15,15 @@
 - **加密与网络明文**：按需观察 `Cipher` / `Mac` / `MessageDigest` / `Signature` 与 TLS 明文，重组 HTTP 请求并核验摘要/HMAC。
 - **Java / JNI / Native Hook**：支持 Java 方法（可选 LSPlant）、`RegisterNatives`、`JNI_OnLoad`、`JNIEnv` 以及 Native `got` / `inline` / `sites` / `vtable` Hook。
 - **内存、脱壳与静态分析**：支持 ASLR 指针链读取、可逆内存写入、DEX 脱壳与索引、SO 重建、Capstone 反汇编和魔改算法扫描。
-- **硬件观察点与指令 Trace**：`root_watch`（perf / eBPF uprobe）免 ptrace 监控读写与执行，可选 QBDI 做指令级追踪。
+- **硬件观察点与指令 Trace**：`root_watch`（perf / eBPF uprobe V2，支持 32KB/64KB 抓窗、范围过滤与内核态 AES 筛选）免 ptrace 监控读写与执行，支持 Mode-0 进程外只读观测与可选 QBDI 指令追踪。
+- **PC 侧 VMP 逆向与仿真闭环**：`adh mcp` 原生内置 9 项共享 `vmp_*` 工具（`x30`/白盒/重定位表静态分析与反汇编、Unicorn ARM64 混合仿真 + `hook_pcs` 精确断点、轨迹折叠与 Stage-4 随机向量 Oracle 自动验真）。
 - **隐蔽注入与脚本**：通过 `memfd` 加载避免路径暴露，内置受控 `quickjs-ng`（`script_eval`）方便在进程内探查结构。
 
 ## 快速开始
 
 ### 1. 手机端安装模块（已 root、开启 Zygisk 的 arm64-v8a）
 
-1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.5.0.zip`，在 KernelSU / SukiSU / Magisk 中刷入并**重启手机**。
+1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.6.0.zip`，在 KernelSU / SukiSU / Magisk 中刷入并**重启手机**。
 2. 打开 **ADH Manager**，勾选目标 App 并保存，然后**冷重启目标 App**。
 3. 切换到 **连接** 页，开启 **局域网调试**，记下手机显示的 IP 与端口（默认 `8762`）。
 
@@ -75,12 +76,12 @@ adh tasks get <OPERATION_ID> --include-result --json
 ## 说明与边界
 
 - **地址别混**：`adh connect` 连的是电脑 Host（默认 `127.0.0.1:8088`），手机 IP 通过 `devices` 工具连接。
-- **同版本配套**：当前 **v3.5.0**（`versionCode 53`）要求手机模块、Manager、Host 与 `adh 0.8.0` 配套升级；手机 OTA 不会更新电脑端。
+- **同版本配套**：当前 **v3.6.0**（`versionCode 54`）要求手机模块、Manager、Host 与 `adh 0.9.0` 配套升级；手机 OTA 不会更新电脑端。
 - **仅限授权与可信网络**：局域网调试开启后同一网段可直连，请用完即关，切勿暴露到公网；仅支持 `arm64-v8a`。
 
 ## 文档与开发
 
-- [文档总索引](docs/INDEX.md) · [100 项 MCP 工具清单](docs/mcp-tools.md) · [CLI 说明](cli/README.md) · [v3.5.0 更新说明](docs/RELEASE_3.5.0.md) · [安全说明](docs/SECURITY.md)
+- [文档总索引](docs/INDEX.md) · [100 项 MCP 工具清单](docs/mcp-tools.md) · [CLI 说明](cli/README.md) · [v3.6.0 更新说明](docs/RELEASE_3.6.0.md) · [安全说明](docs/SECURITY.md)
 - 从源码构建与测试：[docs/BUILDING.md](docs/BUILDING.md)（Host：`cd daemon && node --test test/*.test.ts`；CLI：`cd cli && python -m pytest`）。Windows 下运行 `tools/*.sh` 请使用 Git Bash。
 
 ## DecryptHub 生态

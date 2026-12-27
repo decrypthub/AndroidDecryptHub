@@ -10,7 +10,9 @@ import { traceDigest } from '../trace_digest.ts';
 import { syscallDigest } from '../syscall_digest.ts';
 import { javaTraceStart, javaTraceDigest, javaTraceStop } from '../java_trace.ts';
 import { nativeHookAll, nativeUnhookAll } from '../native_hook_all.ts';
-import { normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, parseMemWindows } from '../native_hook_args.ts';
+import { normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, parseMemWindows, validateNativeHookUnhookArgs } from '../native_hook_args.ts';
+import { normalizeJavaHookAction, normalizeNativeHookAction, validateJavaHookUnhookArgs, enrichHookStatusReply, activeHookIdsFromStatus, unhookAllActiveNativeHooks } from '../hook_observation.ts';
+import { validateJavaCallArgs } from '../java_call_args.ts';
 import { agentPing, hookEngineSelftest, protocolSelfTest } from '../agent_probe.ts';
 import { listDeviceDir, readDeviceFile } from '../fs_browse.ts';
 import { listDevicePath, listSandboxDir, pathInSandbox, readDevicePath, readSandboxFile, normalizeAbs } from '../sandbox_fs.ts';
@@ -108,13 +110,16 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const { session, className, method, params, field, args } = JSON.parse(body || '{}');
       const sid = pickSid(session);
       if (!sid || !className || !method) return send(400, { error: 'need session, className, method' });
+      const pre = validateJavaCallArgs({ params, args });
+      if ('error' in pre) return send(400, { ok: false, code: pre.code, error: pre.error, ...(pre.hint ? { hint: pre.hint } : {}), ...(pre.argIndex !== undefined ? { argIndex: pre.argIndex } : {}) });
       try {
         const r = await sendCmd(sid, 'java_call', {
           className, method, params: params ?? '', field: field ?? '', args: JSON.stringify(args ?? []),
         }, 20_000);
         return send(r.ok ? 200 : 502, r);
       } catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/native/got_enum', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/native/got_enum', handler: async () => {
       const body = await readBody(req);
       const { session, module, filter, offset, limit } = JSON.parse(body || '{}');
       const sid = pickSid(session);
@@ -127,10 +132,12 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         return send(r.ok ? 200 : 502, r);
       }
       catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/native/hook', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/native/hook', handler: async () => {
       const body = await readBody(req);
-      const { session, action, hookId, mode, module, symbol, addr, skipOriginal, returnValue, argIndex, argValue, confirm, hard, sites, scope, slotsWritable, backtrace, throttleMs, mem, maxEvents, sampleEvery, tid, returnAddress } = JSON.parse(body || '{}');
+      const { session, action, hookId, all, mode, module, symbol, addr, skipOriginal, returnValue, argIndex, argValue, confirm, hard, sites, scope, slotsWritable, backtrace, throttleMs, mem, maxEvents, sampleEvery, tid, returnAddress } = JSON.parse(body || '{}');
       const sid = pickSid(session);
+      const wireAction = normalizeNativeHookAction(action);
       if (!sid || !action) return send(400, { error: 'need session, action' });
       if (mode === 'inline' && addr && confirm !== true) return send(400, { error: 'native_hook inline addr requires confirm:true' });
       // v4.99: same coverage and normalization as the MCP tool - every raw-address hook mode
@@ -153,9 +160,27 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         try { observation = await ensureNativeObservationSupport(sid, { maxEvents, sampleEvery, tid, returnAddress }, sendCmd); }
         catch (e) { return send(400, { error: (e as Error).message }); }
       }
+      if (wireAction === 'unhook' && all === true) {
+        try {
+          const out = await unhookAllActiveNativeHooks((op, args, timeoutMs) => sendCmd(sid, op, args, timeoutMs), hard === true);
+          return send(out.ok ? 200 : 502, out);
+        } catch (e) { return send(502, { ok: false, code: (e as any)?.code || 'NATIVE_UNHOOK_ALL_FAILED', error: (e as Error).message }); }
+      }
+      if (wireAction === 'unhook') {
+        const check = validateNativeHookUnhookArgs({ hookId });
+        if ('error' in check) {
+          let activeHookIds: number[] | undefined;
+          try {
+            const st = await sendCmd(sid, 'native_hook', { action: 'status' }, 5_000);
+            const ids = activeHookIdsFromStatus(st);
+            if (ids.length) activeHookIds = ids;
+          } catch { /* best-effort active id listing never masks the argument error */ }
+          return send(400, { ok: false, code: check.code, error: check.error, ...(activeHookIds ? { activeHookIds } : {}) });
+        }
+      }
       try {
         const r = await sendCmd(sid, 'native_hook', {
-          action, hookId: Number(hookId ?? 0), mode: mode ?? '', module: module ?? '', symbol: symbol ?? '', addr: hookAddr,
+          action: wireAction, hookId: Number(hookId ?? 0), mode: mode ?? '', module: module ?? '', symbol: symbol ?? '', addr: hookAddr,
           skipOriginal: skipOriginal ? 'true' : 'false', returnValue: returnValue ?? '',
           backtrace: backtrace ? 'true' : 'false',
           throttleMs: throttle.ms,
@@ -166,9 +191,11 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
           scope: typeof scope === 'string' ? scope : '',
           slotsWritable: slotsWritable ? 'true' : 'false',
         }, 20_000);
-        return send(r.ok ? 200 : 502, r);
+        const out = wireAction === 'status' ? enrichHookStatusReply('native', r) : r;
+        return send(r?.ok ? 200 : 502, out);
       } catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/native/call', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/native/call', handler: async () => {
       const body = await readBody(req);
       const { session, module, symbol, addr, args, confirm } = JSON.parse(body || '{}');
       const sid = pickSid(session);
@@ -291,7 +318,8 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         const r = await watchSyscalls(sid, { module, limit, syscalls, throttleMs: throttle.ms });
         return send(200, r);
       } catch (e) { return send(502, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/jni/onload', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/jni/onload', handler: async () => {
       const body = await readBody(req);
       const { session, action, module, confirm, skipOriginal, returnValue } = JSON.parse(body || '{}');
       const sid = pickSid(session);
@@ -301,7 +329,8 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         const r = await sendCmd(sid, 'jni_onload', { action, module: module ?? '', skipOriginal: skipOriginal ? 'true' : 'false', returnValue: String(returnValue ?? 0) }, 30_000);
         return send(r.ok ? 200 : 502, r);
       } catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/jni/hook', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/jni/hook', handler: async () => {
       const body = await readBody(req);
       const { session, action } = JSON.parse(body || '{}');
       const sid = pickSid(session);
@@ -310,7 +339,8 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         const r = await sendCmd(sid, 'jni_hook', { action }, 20_000);
         return send(r.ok ? 200 : 502, r);
       } catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/jni/env_hook', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/jni/env_hook', handler: async () => {
       const body = await readBody(req);
       const { session, action, function: fn, setValue, tid, returnAddressRange, callerModule } = JSON.parse(body || '{}');
       const sid = pickSid(session);
@@ -335,26 +365,37 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       if (!sid || !className) return send(400, { error: 'need session, className' });
       try { const r = await sendCmd(sid, 'java_enum', { className }, 20_000); return send(r.ok ? 200 : 502, r); }
       catch (e) { return send(504, { error: (e as Error).message }); }
-    } },    { method: 'POST', path: '/api/java/hook', handler: async () => {
+    } },
+    { method: 'POST', path: '/api/java/hook', handler: async () => {
       const body = await readBody(req);
-      const { session, action, hookId, className, method, params, skipOriginal, returnValue, argIndex, argValue, stack, limit } = JSON.parse(body || '{}');
+      const b: any = JSON.parse(body || '{}');
+      const { session, action } = b;
       const sid = pickSid(session);
+      const wireAction = normalizeJavaHookAction(action);
       if (!sid || !action) return send(400, { error: 'need session, action' });
+      if (wireAction === 'unhook') {
+        const check = validateJavaHookUnhookArgs(b);
+        if ('error' in check) return send(400, { ok: false, code: check.code, error: check.error });
+      }
       try {
         const r = await sendCmd(sid, 'java_hook', {
-          action: action === 'hookAll' ? 'hook_all' : action,
-          limit: Number(limit ?? 0),
-          hookId: Number(hookId ?? 0),
-          className: className ?? '',
-          method: method ?? '',
-          params: params ?? '',
-          skipOriginal: skipOriginal ? 'true' : 'false',
-          returnValue: returnValue ?? '',
-          argIndex: Number(argIndex ?? -1),
-          argValue: argValue ?? '',
-          stack: stack ? 'true' : 'false',
+          action: wireAction,
+          limit: Number(b.limit ?? 0),
+          hookId: Number(b.hookId ?? 0),
+          className: b.className ?? '',
+          method: b.method ?? '',
+          params: b.params ?? '',
+          skipOriginal: b.skipOriginal ? 'true' : 'false',
+          returnValue: b.returnValue ?? '',
+          argIndex: Number(b.argIndex ?? -1),
+          argValue: b.argValue ?? '',
+          stack: b.stack ? 'true' : 'false',
+          filter: b.filter ?? '',
+          maxEvents: Number(b.maxEvents ?? 0) || 0,
+          throttleMs: Number(b.throttleMs ?? 0) || 0,
         }, 30_000);
-        return send(r.ok ? 200 : 502, r);
+        const out = wireAction === 'status' ? enrichHookStatusReply('java', r) : r;
+        return send(r?.ok ? 200 : 502, out);
       } catch (e) { return send(504, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/object/inspect', handler: async () => {

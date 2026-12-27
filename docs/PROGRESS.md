@@ -1,5 +1,76 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-27 — Claude Code / ACP 黑盒闭环自测体系与 `vmp_core` 工具链实测迭代（Trial 1 → 9 工具升级 → Trial 2 全绿 + ACP 真跑通）
+
+- **自动化 AI Agent 黑盒行为审计闭环（`vmp-benchmark/tools/run_claude_dogfood.py`、`cli/src/adh/vmp_core/stdio_server.py`、`cli/src/adh/stdio.py`）**：
+  - 新增可复用的闭环评测脚本 `run_claude_dogfood.py`：在隔离临时目录仅放入 stripped 二进制（无源码/无 Oracle）、严格禁用 `WebSearch`/`WebFetch`/`Bash` 并以 `--strict-mcp-config` 仅挂载本地 `adh-vmp`（支持 `--server offline-vmp|adh-mcp|idh-offline-vmp`），同时支持 `--transport stream-json` 与真实 **ACP JSON-RPC 2.0 协议**（`--transport acp`，经 `@zed-industries/claude-code-acp` + `pathToClaudeCodeExecutable` 驱动本机 `claude.exe`，自动审批 `adh-vmp`/沙盒文件工具并拦截 Shell/Web），全程记录每次调用、错误率、响应体大小、Oracle 一致率与 Agent 自述 `TOOL_FEEDBACK`。
+  - `cli/src/adh/stdio.py` 新增离线回退：`:8088` 不可达时 `adh mcp` 仍可独立响应 `initialize`/`tools/list`/`tools/call` 提供全部 PC 侧 `vmp_*` 工具。
+- **基于 Trial 1 & Trial 2a 真实 Claude Code 行为日志驱动的 2 轮工具缺口根治（同步至 IDH，`PARITY_OK files=8`）**：
+  1. 新增第 9 个共享工具 **`vmp_disasm`**（`disasm` 带符号/PLT/`adrp+add/ldr`/syscall 注释与 Unicorn PIE `0x100000000+` 地址自动归一、`bytes` 含 `.data.rel.ro` `R_AARCH64_RELATIVE` 重定位目标静态解析、`symbols`、`strings` 带 NUL 终止+词字符比过滤消除 151KB 白盒表误报）；
+  2. `vmp_analyze_binary` 增补 `sectionsDetail`/`symbols` 导出符号列表、`directSyscalls[*].syscallName`（ARM64 Linux + Darwin 系统调用表）与聚焦 `cluster_interpreter` 输出（`BinaryIndexCache.SCHEMA_VERSION` 升至 `2`）；
+  3. `vmp_emu_run` 增补零开销精确断点 **`hook_pcs`**（执行前触发，支持寄存器日志 + 指针解引用读内存，直接 dump 匿名堆解密字节码与 host bridge 调用）、`memoryMap`、`aesSchedules[*].region`（消除 `0x4000002a0` 堆地址被误判为 `.data`）、`syscalls[*].name`、轻量 `UC_HOOK_BLOCK` `executedInsns` 统计，并修复 `s_realloc` `self._alloc_sizes` 属性名缺陷；
+  4. `vmp_emu_dispatch` 增补 `handlerDisasm`；`vmp_analyze_trace` 过滤 `br x16/x17` PLT 噪声并引入 `max_preview` 控制输出体积（44.3KB → <15KB）；`vmp_probe_crypto` 增补 `extraArgSensitivity`（`ts`/`nonce`/`device_id`/`tracer_pid`）与 `silentAntiTamperDetected`。
+- **闭环对照实测结果（同一份 180KB stripped `libadhvmp_bench_stripped.so`，禁网禁 Shell）**：
+  - **Trial 1（升级前 8 工具）**：仅跑 4 次调用（1 次失败、25% 错误率），因缺少符号表与反汇编、syscall 无名字（白耗 ~1,500 thinking token 推算 56/63/57）、`0x4000002a0` 误判为 `.data`、`executedInsns:null` 而卡死超时。
+  - **Trial 2a（`triage_l2_l3`，9 工具）**：17/17 调用 **0% 错误率**（198s），大量使用 `vmp_disasm`（9 次）与 `hook_pcs`（4 次），完整还原 `x30`、151KB 白盒表、118 次 `br x13` 折叠 VM 流、`0x2963c` 静默反调试陷阱与双 AES-128 密钥，并产出 7 条高价值 `TOOL_FEEDBACK` 驱动第二轮修复（含 `.data.rel.ro` `R_AARCH64_RELATIVE` 补齐）。
+  - **Trial 2 ACP（`--transport acp`）**：**18.76 秒**完整走通真实 ACP JSON-RPC 2.0 协议（`initialize` → `session/new` → `session/prompt` → `session/request_permission` → `session/update`），零误判输出 `heap`/`stack` 双 AES-128 密钥与 `silentAntiTamperDetected: true`。
+  - **Trial 2d（`crack_l1`，纯黑盒算法还原）**：10/10 调用 **0% 错误率**（0 个超 20KB 响应），Claude Code 独立逆向写出 `candidate_l1.py`（3,394B），**首轮 `vmp_verify_oracle` 即命中 50/50（`parityRate: 1.0`）**！
+
+## 2026-12-27 — VMP 架构重构（M1–M5 全链路收口：统一 `vmp_core/` MCP 闭环 + eBPF V2 / Mode-0 + Android 15 真机 E2E + Layer-5 黑盒门禁；未触碰 `:8088` / 未刷机）
+
+- **M1 统一 PC 侧 `vmp_core/` 与 8 个原生 `vmp_*` MCP 工具（`cli/src/adh/vmp_core/`、`cli/src/adh/stdio.py`、`cli/scripts/sync_vmp_core.py`）**：
+  - 建立 `cli/src/adh/vmp_core/`（7 模块）并通过 `sync_vmp_core.py --check` 与 `IDH/IOSDecryptHub/cli/src/idh/vmp_core/` 保持 SHA-256 逐字节一致（`PARITY_OK files=7`）。
+  - 完整交付：`BinaryIndexCache` SQLite 缓存、多程序共享解释器聚类（支持 `BL` 与 `-O2` 尾调用 `B` + 1 跳 PLT 桩）、ARM64e PAC 感知、标准 `emu_bundle/` + Unicorn `UC_HOOK_MEM_*_UNMAPPED` Lazy Live-Fetch、232 槽 Android `JNIEnv` 桩、>8 参 AAPCS64 栈槽与 `completed`/`stopReason` 回报、`trace_dispatch` / `diff_calls` / `probe_crypto_oracle`、活体 AES-128 & AES-256 密钥表扫描、`vmStream` Handler 级逻辑折叠、Stage-4 `vmp_verify_oracle` N 向量校验，并原生挂载到 `adh mcp`（`TransparentProxy`）与 `idh mcp`。
+- **M2 ADH `root_watch.c` eBPF V2 全栈透传与 Mode-0 Agentless / Android 15 `cgroup.freeze` 解冻（`tools/native/root_watch.c`、`device/daemon/.../DeviceRootWatch.kt`、`DeviceRuntimeDiagnostics.kt`、`daemon/src/*`）**：
+  - `root_watch.c`：`ebpf_uprobe` 1KB 分块读提至单窗 32KB / 总计 64KB；新增 `post_filter=`（`aes128_sched`/`aes256_sched`/`aes_sched`/`zlib_magic`/`min_entropy`/`ascii_prefix`）、`bin_out=` 紧凑 `"ADHB"` 二进制帧 + `.schema.json`、`fallback_perf=1` 匿名堆/JIT 无缝降级 `perf` per-CPU 硬件断点与 `--self-test-ebpf-v2`；零警告编过（`-O2 -Wall -Wextra -Werror`）。
+  - 全栈透传至 Kotlin `DeviceRootWatch.kt` / `DeviceRuntimeDiagnostics.kt`（新增 `runtime.oopMaps`、`runtime.oopMemoryRead`、`runtime.thaw`）与 TypeScript `root_watch_model.ts` / `runtime_diagnostics.ts` / `mcp.ts`（保持 100 MCP 工具与 `docs/mcp-tools.md` 一致）。
+  - **真机实测发现并根治 Android 15 父 UID cgroup 冻结坑**：在 `aa165071`（Android 15）实测捕获 `CachedAppOptimizer` 冻结 `/sys/fs/cgroup/uid_<uid>/cgroup.freeze=1` 而叶节点 `pid_<pid>/cgroup.freeze=0`（进程卡 `do_freezer_trap`）；已升级 `DeviceRuntimeDiagnostics.freezerPaths()` 向上遍历子 cgroup 路径（不触及根挂载点）并补充单测。
+- **M3 / M5 L1–L4 编译型基准扩展、`vmpBench` APK、Android 15 真机 E2E 与 Layer-5 黑盒门禁（`vmp-benchmark/`、`sandbox-app/`）**：
+  - 扩展 `vmp-benchmark/` 至 L1–L4（新增 L2 3 程序共享解释器 + 真 ARMv8 `aese`/`aesmc` 加密页、L3 ~5k/s 后台噪声线程、L4 多跳会话令牌 + JNI 回调 `VmpBenchHost.getRuntimeSalt()` + `JNI_OnLoad RegisterNatives` + 131,072B >128KB 载荷链，并同步 `build/libadhvmp_bench_stripped.so`）。
+  - 构建隔离 `vmpBench` APK（`com.adh.sandbox.vmpbench`，`app-vmpBench.apk`）并在专用 root 机 `aa165071`（Linux `5.10.236`）跑通全部真机门禁（测试完即清空 `/data/local/tmp` 临时产物，未碰 `:8088` 或 `a22fecdd`）：
+    - 内核自测：`adh-root-watch --self-test` / `--self-test-uprobe` / `--self-test-ebpf-v2` 3/3 全过（`lost: 0, samples: 1, regFiltered: 1, gateFiltered: 1`，精确提取 AES-128 密钥）；
+    - 真机 E2E（`vmp-benchmark/tools/run_android_device_e2e.py`）：`com.adh.sandbox.vmpbench` 标准载荷与 131,072B 载荷 L1–L4 + `RegisterNatives` + JNI 回调 100% 逐字节对齐 Oracle 且 `tamper==0`；真实未注入进程 `adh_vmp_bench_cli --daemon` 上 Mode-0 `ebpf_uprobe` 捕获 3 次活体命中（`lost=0`，`ADHB` 1,368B 含 `live_iter_` + `.schema.json`）+ `/proc/<pid>/mem` 进程外快照生成 `emu_bundle` + PC `vmp_verify_oracle` 20/20 全绿；
+    - Layer-5 剥离符号黑盒门禁（`vmp-benchmark/tools/run_blackbox_gate.py`，仅经 `vmp_*` MCP 接口驱动 180KB `libadhvmp_bench_stripped.so`）：7/7 阶段 15.5s 全过（`x30` 4 状态 + 151KB 白盒表 + `br x13` + `svc` 56/63/57 + ARMv8 加密页 + 3 程序聚类 + SQLite `fromCache=True` + 85,973 指令折叠为 73 逻辑 VM 步 + 118 次 `br` 分发跨 12 Handler + 双 AES-128 活体密钥 + `TracerPid=4242` 静默投毒检出 + **300/300** 随机向量 L1/L2/L3 与 131,072B L4 100% 一致）。
+- **本机回归全绿汇总**：`sync_vmp_core.py --check` (`PARITY_OK files=7`)、`verify_vmp_benchmark.py` (L1–L4)、`run_blackbox_gate.py` (7/7)、`run_android_device_e2e.py --serial aa165071`、ADH CLI `pytest` **82 passed**（保护运行中 `:8088`）、Gradle `:core:testReleaseUnitTest :daemon:testReleaseUnitTest` BUILD SUCCESSFUL、Daemon `tsc --noEmit` 0 错误、`generate_mcp_docs.mjs --check`（100 tools）、`ebpf_v2_and_mode0.test.ts` + `runtime_diagnostics.test.ts` 全绿；运行中 `127.0.0.1:8088` Host 保持完好未受影响。
+
+## 2026-12-27 — 复杂 VMP 能力升级与跨平台编译型 L1–L3 基准套件（NDK 编译 + Unicorn/CLI/Daemon 验证，未刷机/未重启 `:8088`）
+
+- **跨平台真实编译型 VMP 基准套件（`vmp-benchmark/`，同步镜像至 `IDH/IOSDecryptHub/tests/vmp_benchmark/`）**：
+  - 新增 `tools/vmp_cc.py`（16B 对齐寄存器 VM 编译器 + 10 轮真实白盒 AES-128 生成器与标准 AES 逐字节自检 + AES-128-CTR 字节码加密器 + Python Ground-Truth Oracle）及 L1–L3 C99/ARM64 源码：`vmp_l1_obf.c`（控制流平坦化 + 魔改 RC4 `+0x1a` + 魔改 IV SHA-256 + XOR 串池 + 缓存函数指针绕过单槽 GOT）、`vmp_l2_x30_wb.c`（真实 ARM64 `x30`-相对内联跳转表分发器 `vmp_x30_dispatch` + 151,552 B 白盒 AES-128）、`vmp_l3_vm.c`（运行时 AES-128-CTR 解密至匿名 `mmap` 堆的字节码 + 每调用 Fisher-Yates 256 项动态 opcode 置换 + `br xN` 计算跳转分发器 + 统一 `vmp_l3_op_prologue` + CRC32 静默篡改投毒 `0xDEADBEEF` + 直调 `svc #0` `TracerPid` 检查 + `vmp_l3_sign_threaded` 短生命周期工作线程）。
+  - NDK `28.2.13676358` 编译产物 `vmp-benchmark/build/libadhvmp_bench.so`（266,808 B）+ `adh_vmp_bench_cli`（252,312 B）；端到端验证脚本 `vmp-benchmark/tools/verify_vmp_benchmark.py` 确认静态检测命中 `vmp_x30_dispatch`（4 states/4 blocks）、`br x13`、直调 `svc #0`（56/63/57）与 151,552 B 白盒 LUT（熵 `7.988`），Unicorn ARM64 仿真 **15/15 向量**与 Oracle 逐字节一致并自动恢复全部 2 把 L3 AES-128 密钥，同时实证 `TracerPid=4242` 与 16B Dobby 风格 inline-patch 均不崩溃且静默吐出精确 `l3_poisoned` 假签名。
+- **零停顿内核态 `ebpf_uprobe` V2 升级（`tools/native/root_watch.c`）**：
+  - 突破 1KB/4KB 窗口硬顶：`ebpf_uprobe` 模式支持单窗口 `<=16,384 B`、总计 `<=32,768 B` 的 1KB 分块 `bpf_probe_read_user`（事件头 `uprobe_ev_hdr` 记录 `mem_got[MAX_MEM]`），可直接零停顿抓取完整匿名堆 VM 字节码与运行时大状态对象；
+  - 跨后端范围过滤：`filter=REG=0xLO..0xHI` 闭区间范围过滤同时支持 `perf` 与 `ebpf_uprobe`；
+  - 跨探针时序门控：`gate=0xADDR:TTL_MS`（通过内核 BPF HASH Map 在入口 `ARM_ADDR` 按 TID 武装、在捕获 uprobe 检查 TTL 窗口，统计 `gateFiltered`），抑制高频内层 VMP 循环噪声；
+  - 采集器内实时加密密钥筛选：`post_filter=aes128_sched` 在 `adh-root-watch` 采集期直接做 FIPS-197 44-word AES-128 密钥调度表校验并输出 `"aesKeyHex"`（统计 `postFiltered`）。
+  - 注：当前改动落在 `tools/native/root_watch.c` 原生采集器并已零警告编过；将其透传至 `DeviceRootWatch.kt` / `root_watch_model.ts` / MCP 工具 Schema 留待二期与实机内核自测一并收口。
+- **PC 侧统一静态 VMP 分析、轨迹分析与 Unicorn 仿真工作台（`cli/src/adh/binary_vmp.py`、`emu_workbench.py`、`trace_analysis.py`、`cli.py`）**：
+  - 新增 `adh analyze-binary`、`adh analyze-trace`（含 `x30-ret-table`、512 KiB 白盒 LUT 合并、`--track-simd`）与 `adh emu-run`（含 `--scan-aes` 活体 AES-128 密钥表提取），与 IDH 共享同构 PC 侧引擎，确保后期深度 VMP 分析留在 `adh` 工具链内闭环。
+- **验证状态与边界（未触碰运行中 `:8088` Host、未刷机、未动连线手机）**：
+  - `tools/build_root_watch.sh`（`-O2 -Wall -Wextra -Werror`）零警告编出 `agent/build/adh-root-watch`；
+  - `vmp-benchmark/build.sh` + `verify_vmp_benchmark.py` 全部通过；
+  - `cli` `pytest`（`-k "not test_host_start_status_logs_stop_and_doctor"`，保护运行中 `:8088` Host）**79 passed / 0 failed**（含新增 `cli/tests/test_vmp_cli_20261227.py`）；
+  - `daemon` `root_watch.test.ts`（6/6）、`audit_fixes_20261227.test.ts`（5/5）、`tsc --noEmit`（0 错误）、`check_docs_index.mjs` 与 `test_docs_index.mjs`（19/19）全绿；
+  - **未验证边界**：`ebpf_uprobe` V2 新增 `gate=`/`post_filter=`/16KB 分块 `mem=` 的真机 Linux 5.10 eBPF verifier 实跑与 Kotlin/MCP 全链路透传待二期在专用测试机上隔离验证。
+
+## 2026-12-27 — ADH 全栈缺陷深度审计与集中修复（本地源码修复 + 离线验证，未刷机/未发版）
+
+- **Host Daemon / Device / CLI（`daemon/src/*`、`device/daemon/.../DeviceRootWatch.kt`、`cli/src/adh/*`）**：
+  - 修复 `devices.ts` 无条件提升 `ok:false` 错误字段破坏 M1 `agent.request.read` 契约的回归（`runtime_device.test.ts` 恢复全绿）。
+  - 修复 `operations.ts` + `task_store.ts` + `operation_host.ts` 在 `engine.execute()` 异常路径丢失 `nextSteps` / `currentStateRevision` / `bootId` / `daemonInstanceId` 与 `this.completions` Map 无界泄漏；补齐 `operations(action="resolve")` 仅传 `resource` 时提取 `session` 生成完整两步恢复指引。
+  - 修复 `mcp.ts` 同步写/分析工具绕过 `scopedCallback`（跳过 `assertSessionScope`/`verifyAgentBinding`/`withDeviceScope`）与 `live_captures(includeHookStatus=true)` 未调 `enrichHookStatusReply` 导致 `limitNote` 恒空；修复 `http/routes_runtime.ts` `unhook(all:true)` 失败仍返回 HTTP 200。
+  - 修复 `java_hook_blobs.ts` 跨会话/重启复用 `jb_<hookId>_<seq>` 导致新会话分片被静默丢弃并回传旧会话数据的碰撞缺陷；按 `sessionId` 隔离并在 `capture_detail` 透传 `c.sessionId`。
+  - 修复 `java_call_args.ts` `detectCppArrayShape` 遗漏 `[Z/[C/[S/[I/[J/[F/[D` 与多维数组导致 `$bytesHex` 绕过预检的问题；修复 `root_watch_model.ts` `mem` 大小写未归一化与 `DeviceRootWatch.kt` 校验不一致的问题。
+  - 修复 `DeviceRootWatch.kt` 将 `adh-root-watch` 显式启动拒绝（`ready:false`）误判为 `uncertain=true` 从而以 `UNKNOWN_EXECUTION` 锁死整机设备写账本的缺陷。
+  - 修复 `cli/src/adh/host_manager.py` Windows `_pid_alive` 依赖 `tasklist` 超时/编码脆弱（改为原生 Win32 `OpenProcess` + `GetExitCodeProcess`）、新增 Win32 `GetExtendedTcpTable` + IPv6 `netstat` 端口查 PID、`host_status`/`stop_host` 按端口匹配状态、慢启动提前写状态防孤儿进程与停机验证；修复 `cli/src/adh/stdio.py` 默认参数在导入期绑定旧 `sys.stdin`/`sys.stdout` 导致 UTF-8 重包装未生效。
+- **Native Agent / Root Watch / Zygisk（`agent/src/*`、`tools/native/root_watch.c`、`injector/zygisk/module/post-fs-data.sh`）**：
+  - 修复 `qbdi_trace.c` `adh_qbdi_summary_json` 未检 `(size_t)n >= cap` 引发 `cap - off` 下溢越界写、`qbdi_watch_cb` 每次命中泄漏 `free(ma)`、`trace_collect` 非分页 `stopPc` 恒 `0x0` 及截断修正 `seen` 错误与 `apierr` 未转义；修复 `native_hooks_record.cpp` 调用 `adh_qbdi_run_from_watch` 覆盖 `watch.error` 且 `wjson[640]` 装不下 8 条命中。
+  - 修复 `java_call.cpp` 异步 detached `java_call` 在 `pthread_create` 之后才入表导致的 UAF/竞态、`Object[]` 渲染循环未清 `toString()` JNI 异常引发 ART abort、以及 `parse_json_string` 将 `>= U+0800` 中文/Emoji Unicode 转义破坏为 `'?'`。
+  - 修复 `java_lsplant.cpp` `load_bridge_class` 字段未检完先缓存 `g_bridge_class` 与 `adh_javahook_hook_all`/`find_target_method`/`method_inspect_modifiers`/`adh_javahook_hook_method_owned` 及 `jni.c` 的 JNI 本地引用泄漏（超 512 触发 ART abort），并为 `adh_javahook_status_json` 补齐 JSON 长度预算守卫。
+  - 修复 `got.c` `adh_got_enum_json_paged_ex` 裸指针解引用 `*(void **)slot_addr`（改用 `adh_mem_read_direct`）及 `sleb128_decode` 移位 UB / `ap < aend`；修复 `native_hooks.cpp`/`native_hooks_spec.cpp` `memAfter`/`traceWatch` 静默忽略不支持的 `@`/`@#n`、`hook_mem_copy` 未去 ARM64 TBI 标签与 `EFAULT` 泄漏 `/proc/self/mem` fd、`installed_prologue`/`g_restored_targets` 锁外访问、多槽 GOT 回滚记录滞后与状态 JSON 转义/截断检查；修复 `util.c` `hex2bytes` 严格十六进制校验；修复 `mem.c` `cmd_search` `self_lo`/`self_hi` 改为 `static __thread`、`cmd_scan_magic` 1 MiB 边界重复命中及 `cmd_mem_backend` JSON 转义。
+  - 修复 `tools/native/root_watch.c` `ebpf_uprobe` 收到停采信号时跳过排空及 512 条上限截断却报 `complete:true`、`perf` 后端 `slot_count==0` 100% CPU 空转、`tracked_tids` 线程退出不释放与 `close_perf_slot` 覆写 `errno`；修复 `post-fs-data.sh` 启动时清理残留 `device_daemon.supervisor(.reap)` 防止断电后永久无法拉起 `device-daemon`。
+- **验证边界**：新增 `daemon/test/audit_fixes_20261227.test.ts`；已执行 `tsc --noEmit`、Daemon 定向/全量单测、`docs/mcp-tools.md` 同步校验、`check_docs_index`、`test_docs_index` 与 `test_module_scripts`；原生 `.so`/Kotlin/真机构建与验收待具备 NDK/Gradle/测试机环境后执行。
+
 ## 2026-12-26 — ADH v3.5.0（code 53）与 `android-decrypt-hub 0.8.0` 正式发布
 
 - **版本统一升至 `v3.5.0 / versionCode 53`**（`module.prop` / `update.json` / `manager` / `daemon` / `AGENT_VER` / `daemon/package*.json`，配套 `cli/` `android-decrypt-hub 0.8.0`），新增 [RELEASE_3.5.0.md](RELEASE_3.5.0.md) 并同步 `README.md` / `README.en.md` / `cli/README*.md` / `docs/INDEX.md` / `docs/implementation/index.json`。

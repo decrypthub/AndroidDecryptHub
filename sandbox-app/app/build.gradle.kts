@@ -33,6 +33,11 @@ android {
             applicationIdSuffix = ".filelab"
             matchingFallbacks += listOf("debug")
         }
+        create("vmpBench") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".vmpbench"
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {

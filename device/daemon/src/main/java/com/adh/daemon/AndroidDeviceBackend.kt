@@ -34,7 +34,7 @@ internal class AndroidDeviceBackend(
     private val diagnostics = DeviceRuntimeDiagnostics(scopes, processes, AndroidAgentPackageVerifier(context))
     override fun validate(method: String, params: JSONObject) {
         DeviceArguments.validate(method, params)
-        if (method in diagnostics.readMethods) diagnostics.validate(method, params)
+        if (method in diagnostics.readMethods || method in diagnostics.writeMethods) diagnostics.validate(method, params)
         if (method == "process.control") {
             val pkg = params.getString("package")
             val app = try { context.packageManager.getApplicationInfo(pkg, 0) } catch (_: android.content.pm.PackageManager.NameNotFoundException) { throw DeviceFault("TARGET_NOT_FOUND", "package no longer installed") }
@@ -47,7 +47,7 @@ internal class AndroidDeviceBackend(
         "device.metrics" -> metrics(params)
         "applications.metadata" -> metadata(params)
         in appFiles.readMethods, in appFiles.writeMethods -> appFiles.execute(method, params)
-        in diagnostics.readMethods -> diagnostics.execute(method, params)
+        in diagnostics.readMethods, in diagnostics.writeMethods -> diagnostics.execute(method, params)
         "module.status" -> JSONObject().put("present", isModulePresent()).put("loaderActive", isLoaderActive()).put("version", getModuleVersion())
         "scope.get" -> scopes.snapshot()
         "scope.patch" -> scopes.patch(params)

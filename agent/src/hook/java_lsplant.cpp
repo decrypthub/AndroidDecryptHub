@@ -728,18 +728,31 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     g_bridge_last_emit_ms = env->GetFieldID(bridge_class, "lastEmitMs", "J");
     g_bridge_set_enabled = env->GetMethodID(bridge_class, "setEnabled", "(Z)V");
     g_bridge_clear_crypto = env->GetStaticMethodID(bridge_class, "clearCryptoMemo", "()V");
-    g_bridge_class = (jclass)env->NewGlobalRef(bridge_class);
-    g_bridge_loader = env->NewGlobalRef(bridge_loader);
+    if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
 
-    if (!g_bridge_class || !g_bridge_backup || !g_bridge_is_static || !g_bridge_is_ctor || !g_bridge_hook_id ||
+    if (!g_bridge_backup || !g_bridge_is_static || !g_bridge_is_ctor || !g_bridge_hook_id ||
         !g_bridge_hits || !g_bridge_first_hit_ms || !g_bridge_last_this || !g_bridge_last_arg || !g_bridge_last_return || !g_bridge_last_error ||
         !g_bridge_capture_stack || !g_bridge_last_stack || !g_bridge_controller_epoch ||
         !g_bridge_event_filter || !g_bridge_max_events || !g_bridge_throttle_ms ||
         !g_bridge_emitted_events || !g_bridge_filtered_events || !g_bridge_limited_events || !g_bridge_throttled_events || !g_bridge_last_emit_ms ||
         !g_bridge_target || !g_bridge_skip_original || !g_bridge_override_return || !g_bridge_arg_index || !g_bridge_arg_value || !g_bridge_silent || !g_bridge_crypto || !g_bridge_ready || !g_bridge_active || !g_bridge_set_enabled || !g_bridge_clear_crypto) {
+        env->DeleteLocalRef(bridge_class);
+        env->DeleteLocalRef(bridge_loader);
         error = "AdhJavaHookBridge fields are missing";
         return nullptr;
     }
+    jclass global_class = (jclass)env->NewGlobalRef(bridge_class);
+    jobject global_loader = env->NewGlobalRef(bridge_loader);
+    env->DeleteLocalRef(bridge_class);
+    env->DeleteLocalRef(bridge_loader);
+    if (!global_class || !global_loader) {
+        if (global_class) env->DeleteGlobalRef(global_class);
+        if (global_loader) env->DeleteGlobalRef(global_loader);
+        error = "failed to retain AdhJavaHookBridge global references";
+        return nullptr;
+    }
+    g_bridge_class = global_class;
+    g_bridge_loader = global_loader;
     LLOGI("loaded embedded AdhJavaHookBridge with native event reporting");
     return g_bridge_class;
 }
@@ -789,12 +802,17 @@ static bool method_inspect_modifiers(JNIEnv *env, jobject method, bool &is_stati
     jmethodID is_static_method = modifier_class ? env->GetStaticMethodID(modifier_class, "isStatic", "(I)Z") : nullptr;
     jmethodID is_abstract_method = modifier_class ? env->GetStaticMethodID(modifier_class, "isAbstract", "(I)Z") : nullptr;
     if (!get_modifiers || !is_static_method || !is_abstract_method) {
+        if (method_class) env->DeleteLocalRef(method_class);
+        if (modifier_class) env->DeleteLocalRef(modifier_class);
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         error = "failed to inspect target method modifiers";
         return false;
     }
     jint modifiers = env->CallIntMethod(method, get_modifiers);
     is_static = env->CallStaticBooleanMethod(modifier_class, is_static_method, modifiers) == JNI_TRUE;
     is_abstract = env->CallStaticBooleanMethod(modifier_class, is_abstract_method, modifiers) == JNI_TRUE;
+    env->DeleteLocalRef(method_class);
+    env->DeleteLocalRef(modifier_class);
     return true;
 }
 
@@ -869,6 +887,9 @@ static jobject find_target_method(JNIEnv *env, jclass target_class, const std::s
     jmethodID ctor_set_accessible = env->GetMethodID(ctor_class, "setAccessible", "(Z)V");
     if (!get_declared_methods || !get_declared_ctors || !get_super || !get_name ||
         !method_get_params || !method_get_name || !ctor_get_params) {
+        if (class_class) env->DeleteLocalRef(class_class);
+        if (method_class) env->DeleteLocalRef(method_class);
+        if (ctor_class) env->DeleteLocalRef(ctor_class);
         error = "reflection methods unavailable";
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
         return nullptr;
@@ -898,7 +919,7 @@ static jobject find_target_method(JNIEnv *env, jclass target_class, const std::s
             env->DeleteLocalRef(cursor);
             cursor = parent;
         }
-        if (cursor && !found) env->DeleteLocalRef(cursor);
+        if (cursor) env->DeleteLocalRef(cursor);
     }
 
     if (!found) {
@@ -955,12 +976,18 @@ static jobject find_target_method(JNIEnv *env, jclass target_class, const std::s
             ccur = parent;
         }
         if (ccur) env->DeleteLocalRef(ccur);
+        env->DeleteLocalRef(class_class);
+        env->DeleteLocalRef(method_class);
+        env->DeleteLocalRef(ctor_class);
         error = std::string(want_ctor ? "target constructor not found: " : "target method not found: ") +
                 class_name + "." + method_name + "(" + params + ")";
         if (!candidates.empty()) error += "; available overloads: " + candidates;
         else if (!other_names.empty()) error += "; declared methods on class: " + other_names;
         return nullptr;
     }
+    env->DeleteLocalRef(class_class);
+    env->DeleteLocalRef(method_class);
+    env->DeleteLocalRef(ctor_class);
     if (matches > 1) {
         env->DeleteLocalRef(found);
         error = "ambiguous target (multiple overloads): " + class_name + "." + method_name;
@@ -1354,10 +1381,11 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     env->SetLongField(bridge, g_bridge_last_emit_ms, 0);
     jstring target_string = env->NewStringUTF(signature.c_str());
     env->SetObjectField(bridge, g_bridge_target, target_string);
+    if (target_string) env->DeleteLocalRef(target_string);
     env->SetBooleanField(bridge, g_bridge_is_static, is_static ? JNI_TRUE : JNI_FALSE);
     env->SetBooleanField(bridge, g_bridge_is_ctor, is_ctor ? JNI_TRUE : JNI_FALSE);
     env->SetObjectField(bridge, g_bridge_backup, nullptr);
-    if (!set_bridge_enabled(env, bridge, 0)) { env->DeleteGlobalRef(bridge); env->DeleteLocalRef(target); return fail_hook("failed to disable new Java bridge"); }
+    if (!set_bridge_enabled(env, bridge, 0)) { if (empty) env->DeleteLocalRef(empty); env->DeleteGlobalRef(bridge); env->DeleteLocalRef(target); return fail_hook("failed to disable new Java bridge"); }
     env->SetBooleanField(bridge, g_bridge_skip_original, skip_original ? JNI_TRUE : JNI_FALSE);
     jstring override_string = env->NewStringUTF(override_return ? override_return : "");
     env->SetObjectField(bridge, g_bridge_override_return, override_string);
@@ -1367,7 +1395,7 @@ extern "C" int adh_javahook_hook_method_owned(JNIEnv *env, int owner, const char
     if (arg_value_string) env->DeleteLocalRef(arg_value_string);
     env->SetBooleanField(bridge, g_bridge_capture_stack, capture_stack ? JNI_TRUE : JNI_FALSE);
     env->SetBooleanField(bridge, g_bridge_silent, quiet ? JNI_TRUE : JNI_FALSE);
-    if (empty) env->SetObjectField(bridge, g_bridge_last_stack, empty);
+    if (empty) { env->SetObjectField(bridge, g_bridge_last_stack, empty); env->DeleteLocalRef(empty); }
 
     jmethodID callback_id = env->GetMethodID(g_bridge_class, "callback",
                                              "([Ljava/lang/Object;)Ljava/lang/Object;");
@@ -1564,20 +1592,18 @@ extern "C" int adh_javahook_hook_all(JNIEnv *env, const char *class_name, const 
     int failed = 0;
     int first_error_kept = 0;
     char first_error[192] = "";
+    const bool collecting_ctors_here = want_ctor;
+    jclass method_class = env->FindClass(collecting_ctors_here ? "java/lang/reflect/Constructor" : "java/lang/reflect/Method");
+    jmethodID get_params = method_class ? env->GetMethodID(method_class, "getParameterTypes", "()[Ljava/lang/Class;") : nullptr;
+    jmethodID get_name = (!collecting_ctors_here && method_class) ? env->GetMethodID(method_class, "getName", "()Ljava/lang/String;") : nullptr;
+    jclass class_class = env->FindClass("java/lang/Class");
+    jmethodID class_get_name = class_class ? env->GetMethodID(class_class, "getName", "()Ljava/lang/String;") : nullptr;
     for (int i = 0; i < install_count && installed < hook_ids_cap; i++) {
         jobject method = methods[(size_t)i];
         // Build the exact parameter list of THIS overload so the single-method resolver selects it
         // unambiguously, and read the real method name when the caller asked for "any name".
         std::string param_list;
         std::string actual_name = method_name ? method_name : "";
-        // Constructors live in java.lang.reflect.Constructor: asking THAT object for Method.getName()
-        // throws and the exception would be swallowed, leaving the name to a lucky fallback.
-        const bool collecting_ctors_here = want_ctor;
-        jclass method_class = env->FindClass(collecting_ctors_here ? "java/lang/reflect/Constructor" : "java/lang/reflect/Method");
-        jmethodID get_params = method_class ? env->GetMethodID(method_class, "getParameterTypes", "()[Ljava/lang/Class;") : nullptr;
-        jmethodID get_name = (!collecting_ctors_here && method_class) ? env->GetMethodID(method_class, "getName", "()Ljava/lang/String;") : nullptr;
-        jclass class_class = env->FindClass("java/lang/Class");
-        jmethodID class_get_name = class_class ? env->GetMethodID(class_class, "getName", "()Ljava/lang/String;") : nullptr;
         if (actual_name.empty() && get_name) {
             jstring jname = (jstring)env->CallObjectMethod(method, get_name);
             actual_name = jstring_to_utf(env, jname);
@@ -1611,6 +1637,8 @@ extern "C" int adh_javahook_hook_all(JNIEnv *env, const char *class_name, const 
             }
         }
     }
+    if (method_class) env->DeleteLocalRef(method_class);
+    if (class_class) env->DeleteLocalRef(class_class);
     for (jobject m : methods) env->DeleteLocalRef(m);
     env->DeleteLocalRef(target_class);
     if (installed <= 0) {
@@ -1741,8 +1769,9 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
         const bool stale = !owned_by_current || !epoch_active;
         const char *verdict = (hits > 0 || first_hit_ms > 0) ? "fired" : "installed-never-fired";
         if (stale) stale_count++; else owned_count++;
-        if (active_count) hooks += ",";
-        hooks += "{\"id\":" + std::to_string(hook.id) +
+        const size_t json_budget = out_size > 1024 ? (out_size - 768) : 0;
+        std::string entry = std::string(hooks.size() > 1 ? "," : "") +
+                 "{\"id\":" + std::to_string(hook.id) +
                  ",\"owner\":\"" + std::string(hook.owner == ADH_JAVA_OWNER_CAPTURE ? "capture" : "manual") + "\"" +
                  ",\"controllerEpoch\":\"" + std::to_string((unsigned long long)hook_epoch) + "\"" +
                  ",\"epochActive\":" + std::string(epoch_active ? "true" : "false") +
@@ -1760,6 +1789,8 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                  ",\"throttledEvents\":" + std::to_string(throttled_events) +
                  ",\"filter\":\"" + json_escape(event_filter) + "\"" +
                  ",\"maxEvents\":" + std::to_string(max_events) +
+                 ",\"eventCount\":" + std::to_string(emitted_events) +
+                 ",\"stoppedByLimit\":" + std::string(max_events > 0 && emitted_events >= max_events ? "true" : "false") +
                  ",\"throttleMs\":" + std::to_string(throttle_ms) +
                  ",\"lastThis\":\"" + json_escape(last_this) + "\"" +
                  ",\"lastArg\":\"" + json_escape(last_arg) + "\"" +
@@ -1767,8 +1798,12 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                  ",\"lastError\":\"" + json_escape(last_error) + "\"" +
                  ",\"stackCapture\":" + std::string(capture_stack ? "true" : "false") +
                  ",\"lastStack\":\"" + json_escape(last_stack) + "\"}";
+        if (hooks.size() + entry.size() < json_budget) {
+            hooks += entry;
+        }
         active_count++;
     }
+    const bool status_truncated = (hooks.size() <= 1 && active_count > 0) || (out_size > 1024 && hooks.size() + 768 >= out_size);
     hooks += "]";
     std::string json = "{\"available\":true,\"returnOverride\":true,\"argRewrite\":true,\"stackCapture\":true,"
                        "\"maxHooks\":" + std::to_string(ADH_JAVA_MAX_HOOKS) + ",\"initOk\":" + std::string(g_init_ok ? "true" : "false") +
@@ -1778,6 +1813,7 @@ extern "C" int adh_javahook_status_json(JNIEnv *env, char *out, size_t out_size)
                        ",\"count\":" + std::to_string(active_count) +
                        ",\"ownedCount\":" + std::to_string(owned_count) +
                        ",\"staleCount\":" + std::to_string(stale_count) +
+                       ",\"statusTruncated\":" + std::string(status_truncated ? "true" : "false") +
                        ",\"currentControllerEpoch\":\"" + std::to_string((unsigned long long)current_epoch) + "\"" +
                        ",\"patched\":" + std::to_string(patched_count) +
                        ",\"hooks\":" + hooks + "}";

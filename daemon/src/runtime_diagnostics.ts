@@ -136,3 +136,37 @@ export async function diagnoseRuntime(target:RuntimeTarget,a:Record<string,any>=
     if(!raw?.before||!raw.after||!Array.isArray(raw.threads)||raw.threads.length>spec.limit||!Array.isArray(raw.freezer)||raw.freezer.length>16||!Array.isArray(raw.errors)||!raw.page)throw new DeviceError('INVALID_REPLY','invalid bounded kernel snapshot');
     return {session:target.sessionId,via:'device',observedAt:new Date(raw.observedAtMs).toISOString(),...classifyRuntime(target,raw.before,raw.after,raw.threads,raw.freezer),earlyPlan:(target as any).earlyPlan??null,errors:raw.errors,page:raw.page};
 }
+
+function targetDescriptor(target: RuntimeTarget) {
+  const processName = target.process || target.package;
+  if (!target.starttimeTicks) throw new DeviceError('TARGET_REQUIRED', 'Mode-0 kernel observation requires an observed process generation');
+  return { package: target.package, process: processName, pid: target.pid, uid: target.uid, starttimeTicks: target.starttimeTicks };
+}
+
+export async function thawRuntime(target: RuntimeTarget, a: Record<string, any> = {}) {
+  assertRequestedTarget(a.serial);
+  const t = targetDescriptor(target);
+  const state = await callDeviceCapability('device.state', {}, a.serial);
+  const raw = await callDeviceCapability('runtime.thaw', { target: t }, a.serial, { expectedRevision: state.stateRevision, budgetMs: 15000 });
+  return { session: target.sessionId, via: 'device', ...(raw?.result ?? raw) };
+}
+
+export async function readOopMaps(target: RuntimeTarget, a: Record<string, any> = {}) {
+  assertRequestedTarget(a.serial);
+  const t = targetDescriptor(target);
+  const filter = typeof a.filter === 'string' ? a.filter : '';
+  const offset = int(a.offset, 0, 0, 65536, 'offset');
+  const limit = int(a.limit, 128, 1, 512, 'limit');
+  const raw = await callDeviceCapability('runtime.oopMaps', { target: t, filter, offset, limit }, a.serial);
+  return { session: target.sessionId, via: 'device-oop', ...raw };
+}
+
+export async function readOopMemory(target: RuntimeTarget, a: Record<string, any> = {}) {
+  assertRequestedTarget(a.serial);
+  const t = targetDescriptor(target);
+  if (typeof a.addr !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(a.addr)) throw new Error('addr must be a hex address');
+  const size = int(a.size, 64, 1, 65536, 'size');
+  const raw = await callDeviceCapability('runtime.oopMemoryRead', { target: t, addr: a.addr, size }, a.serial);
+  const buf = typeof raw?.base64 === 'string' ? Buffer.from(raw.base64, 'base64') : Buffer.alloc(0);
+  return { session: target.sessionId, via: 'device-oop', ...raw, hex: buf.toString('hex') };
+}

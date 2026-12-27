@@ -674,7 +674,10 @@ static VMAction qbdi_watch_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, vo
     if (!c || !c->watch || !c->api || !c->api->getInstMemoryAccess) return QBDI_CONTINUE;
     size_t n = 0;
     MemoryAccess *ma = c->api->getInstMemoryAccess(vm, &n);
-    if (!ma || !n) return QBDI_CONTINUE;
+    if (!ma || !n) {
+        if (ma) free(ma);
+        return QBDI_CONTINUE;
+    }
     for (size_t i = 0; i < n; i++) {
         if (!(ma[i].type & QBDI_MEMORY_WRITE)) continue;
         uint64_t address = (uint64_t)ma[i].accessAddress;
@@ -699,6 +702,7 @@ static VMAction qbdi_watch_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, vo
         }
         sanitize_text(c->watch->hits[k].insn, sizeof(c->watch->hits[k].insn), text);
     }
+    free(ma);
     return QBDI_CONTINUE;
 }
 
@@ -999,6 +1003,7 @@ int adh_qbdi_summary_json(const qbdi_summary_t *s, char *out, size_t cap) {
                      s->stack_shadow ? "shadow-copy" : "virtual", s->stack_bytes, s->stack_truncated ? "true" : "false");
     }
     if (n < 0) return -1;
+    if ((size_t)n >= cap) goto compact;
     off = (size_t)n;
     for (int i = 0; i < s->mnem_n && off + 1 < cap; i++) {
         n = snprintf(out + off, cap - off, "%s{\"mnemonic\":\"%s\",\"count\":%d}",
@@ -1073,7 +1078,9 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     struct QbdiApi api;
     char apierr[128];
     if (!api_load(&api, "libQBDI.so", apierr, sizeof(apierr))) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"%s\"", apierr);
+        char safe_err[128];
+        sanitize_text(safe_err, sizeof(safe_err), apierr);
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"%s\"", safe_err);
         return -1;
     }
     struct RunCtx ctx;
@@ -1187,10 +1194,11 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     int o = snprintf(out, outsz,
                      "\"ok\":true,\"retval\":%llu,\"retvalValid\":%s,\"stopReason\":\"%s\","
                      "\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,\"execRanges\":%d,"
-                     "\"count\":%d,\"seen\":%d,\"cap\":%d,\"truncated\":%s,\"insns\":[",
+                     "\"count\":%d,\"seen\":%llu,\"cap\":%d,\"truncated\":%s,\"insns\":[",
                      (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
-                     ctx.runaway_pc, ADH_QTRACE_BUDGET, ADH_QTRACE_TIME_MS, map ? map->n : 0,
-                     fits, (int)ctx.seen, QTRACE_MAX, truncated ? "true" : "false");
+                     (unsigned long long)(ctx.runaway ? ctx.runaway_pc : ctx.last_pc),
+                     ADH_QTRACE_BUDGET, ADH_QTRACE_TIME_MS, map ? map->n : 0,
+                     fits, (unsigned long long)ctx.seen, QTRACE_MAX, truncated ? "true" : "false");
     if (o < 0 || o >= outsz) {
         snprintf(out, (size_t)(outsz > 0 ? outsz : 0), "\"ok\":false,\"error\":\"trace reply buffer too small for the header\"");
         return -1;
@@ -1205,8 +1213,8 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         if (at) {
             char *list = strstr((char *)at, "\"insns\":[");
             if (list) {
-                int flen = snprintf(fix, sizeof(fix), "\"count\":%d,\"seen\":%d,\"cap\":%d,\"truncated\":true,\"insns\":[",
-                                    emitted, n, QTRACE_MAX);
+                int flen = snprintf(fix, sizeof(fix), "\"count\":%d,\"seen\":%llu,\"cap\":%d,\"truncated\":true,\"insns\":[",
+                                    emitted, (unsigned long long)ctx.seen, QTRACE_MAX);
                 size_t after = (size_t)(list - out) + strlen("\"insns\":[");
                 memmove(out + (size_t)(at - out) + (size_t)flen, out + after, strlen(out + after) + 1);
                 memcpy(out + (size_t)(at - out), fix, (size_t)flen);

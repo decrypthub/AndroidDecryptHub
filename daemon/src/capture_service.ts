@@ -41,6 +41,43 @@ function selectedFamilyFlags(families: ReturnType<typeof captureSettingsForPacka
   return parts.join(',');
 }
 
+export const TLS_ONLY_POLICY = 'd=0,h=0,s=0,a=0,t=1,e=0,y=0';
+
+type CaptureFamilyFlagsInput = ReturnType<typeof captureSettingsForPackage>['families'];
+
+/**
+ * Pure decision for which capture_policy (key `families`, never `flags`) must be applied before
+ * capture_start. Agent `capture_policy` updates g_families used by every subsequent capture_start;
+ * a `tls:true` run must therefore be restored on the next normal start instead of sticking forever.
+ */
+export function resolveCapturePolicyArm(opts: {
+  tlsOnly: boolean;
+  currentPolicy?: string | null;
+  savedPriorPolicy?: string | null;
+  families: CaptureFamilyFlagsInput;
+}): { apply: boolean; families?: string; savePrior?: string | null; clearSavedPrior?: boolean } {
+  if (opts.tlsOnly) {
+    const changed = opts.currentPolicy !== TLS_ONLY_POLICY;
+    return {
+      apply: true,
+      families: TLS_ONLY_POLICY,
+      // undefined = keep an already-saved prior policy from an earlier tls:true run in the same session.
+      ...(changed ? { savePrior: opts.currentPolicy ?? null } : {}),
+    };
+  }
+  if (opts.currentPolicy === TLS_ONLY_POLICY) {
+    const systemBit = policySystemOn(opts.savedPriorPolicy ?? undefined);
+    return {
+      apply: true,
+      families: selectedFamilyFlags(opts.families, systemBit),
+      clearSavedPrior: true,
+    };
+  }
+  return { apply: false };
+}
+
+const priorPolicyBeforeTls = new Map<string, string | null>();
+
 
 interface CaptureSettingsScope {
   packageName?: string;
@@ -394,14 +431,20 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
   }
   const drained = await drainSession(sid);
   try { await sendCmd(sid, 'capture_stop', {}, 8_000); } catch { /* not armed: nothing to restore */ }
-  if (tlsOnly) {
-    const tlsPolicy = 'd=0,h=0,s=0,a=0,t=1,e=0,y=0';
-    const policyReply = await sendCmd(sid, 'capture_policy', { families: tlsPolicy }, 8_000);
+  const s = sessions.get(sid);
+  const policyPlan = resolveCapturePolicyArm({
+    tlsOnly,
+    currentPolicy: s?.policy,
+    savedPriorPolicy: priorPolicyBeforeTls.get(sid),
+    families: captureSettingsForPackage(s?.package ?? '').families,
+  });
+  if (policyPlan.apply && policyPlan.families) {
+    const policyReply = await sendCmd(sid, 'capture_policy', { families: policyPlan.families }, 8_000);
     if (policyReply?.ok !== true) {
-      const msg = String(policyReply?.error || 'agent refused TLS-only capture_policy');
+      const msg = String(policyReply?.error || (tlsOnly ? 'agent refused TLS-only capture_policy' : 'agent refused capture_policy restore after tls:true'));
       return {
         ok: false, on: false, session: sid,
-        installed: 0, attempted: 2, notInstalled: ['sslWrite', 'sslRead'],
+        installed: 0, attempted: 2, notInstalled: tlsOnly ? ['sslWrite', 'sslRead'] : [],
         partial: false, complete: false,
         drainLoop: captureTimers.has(sid) ? 'armed' : 'none',
         rearmed: false, drainedBeforeRearm: Number(drained.response?.count ?? 0) || 0,
@@ -411,8 +454,9 @@ async function armCaptureHooks(sid: string, mods: { cryptoModule: string; fileMo
         reply: policyReply,
       };
     }
-    const s = sessions.get(sid);
-    if (s) s.policy = tlsPolicy;
+    if (policyPlan.savePrior !== undefined) priorPolicyBeforeTls.set(sid, policyPlan.savePrior);
+    if (policyPlan.clearSavedPrior) priorPolicyBeforeTls.delete(sid);
+    if (s) s.policy = policyPlan.families;
   }
   const sysModule = exactSystemModule ? (policySystemOn(sessions.get(sid)?.policy)?mods.sysModule:'') : await resolveSysModuleForArm(sid, mods.sysModule);
   const armedMods = { ...mods, sysModule };
@@ -500,7 +544,7 @@ export async function drainSession(sid: string): Promise<DrainOutcome> {
 }
 
 
-export function forgetCaptureSession(sid: string) { captureDrainers.delete(sid);runtimeReceivers.get(sid)?.close();runtimeReceivers.delete(sid); }
+export function forgetCaptureSession(sid: string) { captureDrainers.delete(sid);priorPolicyBeforeTls.delete(sid);runtimeReceivers.get(sid)?.close();runtimeReceivers.delete(sid); }
 
 
 

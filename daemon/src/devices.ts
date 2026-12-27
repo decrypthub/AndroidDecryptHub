@@ -8,6 +8,8 @@ import type {DeviceConnection} from './transport/device_transport.ts';
 import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,DEVICE_DATA_METHODS,type DevicePeer} from './device_protocol.ts';
 import {checkpoint,executionContext,detached} from './execution_context.ts';
 import {log} from './host_environment.ts';
+import {errorHint} from './error_codes.ts';
+import {unknownExecutionNextSteps} from './recovery_guide.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;lanEndpoint?:{address:string;port:number}}
 interface BaseHeartbeat {timer?:ReturnType<typeof setInterval>;inFlight:boolean;stopped:boolean}
@@ -255,10 +257,26 @@ export class Devices {
       if(data&&(data.peer.capabilities.deniedMethods?.includes(args.method)||data.peer.capabilities.methods[args.method]!=='read'))deviceFail('PERMISSION_DENIED','independent data connection does not grant this read');
       const result=await (data?.rpc??c.rpc).request(args.method,args.params||{},target,meta,budget);
       const uncertain=result.state==='unknown'||result.uncertain===true;
+      const failed=result.state==='failed'||result.ok===false;
+      const shouldLift=uncertain||result.state==='failed'||(args.method==='agent.events.read'&&result.ok===false);
       if(mode==='write')ctx?.acknowledged(uncertain,effect,result.state==='failed');
-      return {ok:!uncertain&&result.state!=='failed'&&result.ok!==false,deviceId:c.peer.deviceId,bootId:c.peer.bootId,connectionId:c.id,result,
-        ...(args.method==='agent.events.read'&&result.ok===false?{...(typeof result.code==='string'?{code:result.code}:{}),...(typeof result.error==='string'?{error:result.error}:{})}:{}),
-        ...(uncertain?{code:'UNKNOWN_EXECUTION',uncertain:true}:{}),...(result.state==='failed'?{code:result.code||'DEVICE_OPERATION_FAILED'}:{})};
+      const rawErr=(result as any).error;
+      const errMsg=typeof rawErr==='string'&&rawErr?rawErr:typeof rawErr?.message==='string'?rawErr.message:typeof (result as any).message==='string'?(result as any).message:'';
+      const errCode=typeof (result as any).code==='string'&&(result as any).code? (result as any).code
+        :typeof rawErr?.code==='string'&&rawErr.code?rawErr.code
+        :uncertain?'UNKNOWN_EXECUTION':result.state==='failed'?'DEVICE_OPERATION_FAILED':undefined;
+      const effectiveCode=uncertain?'UNKNOWN_EXECUTION':errCode;
+      const topHint=effectiveCode?errorHint(String(effectiveCode),errMsg):undefined;
+      const failureFields=shouldLift?{
+        ...(effectiveCode?{code:effectiveCode}:{}),
+        ...(errMsg?{error:errMsg}:{}),
+        ...(topHint?{hint:topHint}:{}),
+        ...(Number.isSafeInteger((result as any).currentStateRevision)?{currentStateRevision:(result as any).currentStateRevision}:{}),
+        ...((uncertain||errCode==='UNKNOWN_EXECUTION')?{nextSteps:unknownExecutionNextSteps({operationId:ctx?.operationId??(typeof args.params?.operationId==='string'?args.params.operationId:undefined),deviceId:c.peer.deviceId,...(errCode==='UNKNOWN_EXECUTION'&&/unresolved side effects/i.test(errMsg)?{deviceUnresolved:true}:{})})}:{}),
+      }:{};
+      return {ok:!uncertain&&!failed,deviceId:c.peer.deviceId,bootId:c.peer.bootId,connectionId:c.id,result,
+        ...failureFields,
+        ...(uncertain?{code:'UNKNOWN_EXECUTION',uncertain:true}:{})};
     }catch(error){if(mode==='write')ctx?.acknowledged((error as any).uncertain===true,effect,true);throw error;}
   }
   async closeAll(){

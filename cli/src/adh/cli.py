@@ -137,7 +137,36 @@ def build_parser() -> argparse.ArgumentParser:
     control.add_argument("--acknowledge", action="store_true")
     control.add_argument("--endpoint")
     control.add_argument("--operator", action="store_true")
+    control.add_argument("--release", action="store_true",
+                         help="for `control recover --operator`: after recover completes, release target control back to AI and establish a fresh AI recover lease (avoids CONTROL_HELD then STALE_CONTROL)")
     control.add_argument("--json", action="store_true")
+
+    analyze_bin = sub.add_parser("analyze-binary", help="run local PC-side offline ELF/Mach-O VMP & crypto static indexer (x30 dispatchers, white-box LUTs, syscalls)")
+    analyze_bin.add_argument("path", help="local ELF (.so) or Mach-O ARM64 binary path")
+    analyze_bin.add_argument("--json", action="store_true")
+
+    analyze_trace = sub.add_parser("analyze-trace", help="run local PC-side VMP trace analysis (dispatcher/LUT folding, memory-aware backward slice, or diff)")
+    analyze_trace.add_argument("path", help="local JSONL/JSON trace path")
+    analyze_trace.add_argument("--mode", choices=["vmp", "slice", "diff"], default="vmp")
+    analyze_trace.add_argument("--other", dest="other_path", help="second trace path for --mode diff")
+    analyze_trace.add_argument("--register", help="seed register (x0..x30/sp or v0..v31 with --track-simd) for --mode slice")
+    analyze_trace.add_argument("--mem-addr", help="seed memory address (hex) for --mode slice")
+    analyze_trace.add_argument("--mem-size", type=int, default=8)
+    analyze_trace.add_argument("--before-seq", type=int)
+    analyze_trace.add_argument("--max-scan", type=int, default=16384)
+    analyze_trace.add_argument("--include-address-deps", action="store_true")
+    analyze_trace.add_argument("--track-simd", action="store_true", help="track NEON/ARMv8-crypto vector registers in --mode slice")
+    analyze_trace.add_argument("--json", action="store_true")
+
+    emu_run = sub.add_parser("emu-run", help="execute an ARM64 function offline in Unicorn with optional VMP trace & live AES key-schedule scanning")
+    emu_run.add_argument("path", help="local ELF (.so) or Mach-O ARM64 binary path")
+    emu_run.add_argument("target", help="symbol name or hex address to invoke")
+    emu_run.add_argument("--args", default="[]", help="JSON list of integer register args x0..x7")
+    emu_run.add_argument("--max-insns", type=int, default=2000000)
+    emu_run.add_argument("--trace-out", help="optional JSONL output path for recorded instructions")
+    emu_run.add_argument("--record-mem", action="store_true", help="record memory reads/writes in --trace-out")
+    emu_run.add_argument("--tracer-pid", type=int, default=0)
+    emu_run.add_argument("--json", action="store_true")
     return parser
 
 
@@ -674,6 +703,31 @@ def _cmd_call(args: argparse.Namespace) -> int:
     return 1 if not isinstance(result, dict) or result.get("isError") else 0
 
 
+def _tool_call(client: MCPHTTPClient, name: str, arguments: dict) -> dict:
+    """Direct synchronous tools/call (Host waits for execute() to settle) returning the inner tool dict."""
+    response = client.send({"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments}})
+    if not isinstance(response, dict):
+        return {"ok": False, "code": "MCP_ERROR", "error": "invalid Host MCP response"}
+    if "error" in response:
+        err = response["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        return {"ok": False, "code": "MCP_ERROR", "error": msg or "Host rejected tool call", "mcpError": err}
+    result = response.get("result", {})
+    content = result.get("content") if isinstance(result, dict) else None
+    text = content[0].get("text", "") if isinstance(content, list) and content and isinstance(content[0], dict) else ""
+    try:
+        value = json.loads(text) if text else None
+    except json.JSONDecodeError:
+        value = None
+    is_err = isinstance(result, dict) and result.get("isError") is True
+    if isinstance(value, dict):
+        if is_err and value.get("ok") is not False:
+            return {**value, "ok": False}
+        return value
+    return {"ok": not is_err, "value": value if value is not None else text}
+
+
 def _operation_rpc(client: MCPHTTPClient, arguments: dict) -> dict:
     response = client.send({"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "tools/call",
                             "params": {"name": "operations", "arguments": arguments}})
@@ -723,9 +777,94 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     "expectedRevision": snapshot["revision"] if snapshot else args.revision,
                     "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
                     "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch,
-                    "idempotencyKey": uuid.uuid4().hex,
                 }
-                value = _operation_rpc(client, {"action": "submit", "tool": "capture_controls", "arguments": tool_args, "_operation": metadata})
+                # Synchronous direct call (Host engine.execute waits until recover settles), never an
+                # unwaited async submit that reports ok:true while recover is still queued or later fails.
+                first = _tool_call(client, "capture_controls", {**tool_args, "_operation": metadata})
+                first_ok = isinstance(first, dict) and first.get("ok") is True
+                steps: dict[str, dict] = {
+                    "recover": {
+                        "ok": first_ok,
+                        **({"error": first.get("error")} if not first_ok and isinstance(first, dict) and first.get("error") else {}),
+                    },
+                }
+                parsed: dict = {
+                    **(first if isinstance(first, dict) else {"value": first}),
+                    "ok": first_ok,
+                    "action": "recover",
+                    "session": args.session,
+                    "disposition": args.disposition,
+                    "steps": steps,
+                }
+                if not first_ok and not parsed.get("error"):
+                    parsed["error"] = "capture_controls recover failed"
+                warnings: list[str] = []
+                release_ok = True
+                ai_recover_ok = True
+                if first_ok and args.operator and getattr(args, "release", False):
+                    r_snap = _operation_rpc(client, {"action": "snapshot", "session": args.session})
+                    if r_snap.get("ok") is False:
+                        parsed["release"] = r_snap
+                        release_ok = False
+                        steps["release"] = {"ok": False, **({"error": r_snap.get("error")} if r_snap.get("error") else {})}
+                    else:
+                        rel_resource = r_snap.get("resource")
+                        rel_args = {
+                            "action": "release",
+                            **({"resource": rel_resource} if rel_resource else {"session": args.session}),
+                            "_operation": {
+                                "expectedRevision": r_snap["revision"],
+                                "controlEpoch": r_snap["epoch"],
+                                "hostEpoch": r_snap["hostEpoch"],
+                            },
+                        }
+                        rel = _operation_rpc(client, rel_args)
+                        parsed["release"] = rel
+                        release_ok = isinstance(rel, dict) and rel.get("ok") is True
+                        steps["release"] = {
+                            "ok": release_ok,
+                            **({"error": rel.get("error")} if isinstance(rel, dict) and not release_ok and rel.get("error") else {}),
+                        }
+                    if release_ok:
+                        # release bumped controlEpoch, invalidating the operator-bound cached runtime handle;
+                        # recover again as AI (non-operator client) so the final lease belongs to AI and current epoch.
+                        ai_client = MCPHTTPClient(endpoint, timeout=120.0, operator=False)
+                        rebind_args = {"action": "recover", "session": args.session, "disposition": "retain"}
+                        ai_snap = _operation_rpc(ai_client, {"action": "snapshot", "tool": "capture_controls", "arguments": rebind_args})
+                        if ai_snap.get("ok") is False:
+                            ai_rec = ai_snap
+                            ai_recover_ok = False
+                        else:
+                            ai_rec = _tool_call(ai_client, "capture_controls", {
+                                **rebind_args,
+                                "_operation": {
+                                    "expectedRevision": ai_snap["revision"],
+                                    "controlEpoch": ai_snap["epoch"],
+                                    "hostEpoch": ai_snap["hostEpoch"],
+                                },
+                            })
+                            ai_recover_ok = isinstance(ai_rec, dict) and ai_rec.get("ok") is True
+                        parsed["aiRecover"] = ai_rec
+                        steps["aiRecover"] = {
+                            "ok": ai_recover_ok,
+                            **({"error": ai_rec.get("error")} if isinstance(ai_rec, dict) and not ai_recover_ok and ai_rec.get("error") else {}),
+                        }
+                elif first_ok and args.operator and not getattr(args, "release", False):
+                    warnings.append(
+                        f"target control is held by operator after --operator recover (AI writes stay paused); pass --release for automatic handoff, "
+                        f"or run `adh control release --session {args.session} --operator` followed by AI `capture_controls(action='recover', session='{args.session}', disposition='retain')` "
+                        "(release bumps controlEpoch, so an AI-side recover/claim is required afterwards)"
+                    )
+                if warnings:
+                    parsed["warnings"] = warnings
+                if not (first_ok and release_ok and ai_recover_ok):
+                    parsed["ok"] = False
+                    if not parsed.get("error"):
+                        if not release_ok:
+                            parsed["error"] = steps.get("release", {}).get("error") or "release after recover failed"
+                        else:
+                            parsed["error"] = steps.get("aiRecover", {}).get("error") or "AI controller recover after release failed"
+                value = parsed
             else:
                 target = {key: val for key, val in {"session": args.session, "resource": args.resource}.items() if val}
                 values = {"action": args.action, **target}
@@ -771,11 +910,90 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     "includeResult": args.include_result,
                 }
                 value = _operation_rpc(client, retry_values)
+        if args.command == "control" and args.action == "recover" and isinstance(value, dict):
+            for warn in value.get("warnings") or []:
+                print(f"adh: warning: {warn}", file=sys.stderr)
+            if value.get("ok") is False:
+                print(f"adh: control recover failed: {value.get('error') or value.get('code') or 'unknown error'}", file=sys.stderr)
         print(json.dumps(value, ensure_ascii=False, indent=2 if args.json else None))
         # Queued/running acknowledges acceptance, never claims analysis succeeded.
         return 0 if value.get("ok") is not False else 1
     except (MCPTransportError, ValueError, KeyError) as exc:
         print(f"adh: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_analyze_binary(args: argparse.Namespace) -> int:
+    try:
+        from .binary_vmp import analyze_binary_vmp
+        res = {"ok": True, **analyze_binary_vmp(args.path)}
+        print(json.dumps(res, ensure_ascii=False, indent=2 if args.json else None))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+
+
+def _cmd_analyze_trace(args: argparse.Namespace) -> int:
+    try:
+        from .trace_analysis import analyze_vmp_rows, diff_trace_rows, load_trace_file, slice_trace_rows
+        rows = load_trace_file(args.path)
+        if args.mode == "vmp":
+            res = {"ok": True, "mode": "vmp", "path": str(args.path), **analyze_vmp_rows(rows)}
+        elif args.mode == "slice":
+            res = {
+                "ok": True,
+                "mode": "slice",
+                "path": str(args.path),
+                **slice_trace_rows(
+                    rows,
+                    register=args.register,
+                    mem_addr=args.mem_addr,
+                    mem_size=args.mem_size,
+                    before_seq=args.before_seq,
+                    max_scan=args.max_scan,
+                    include_address_deps=bool(args.include_address_deps),
+                    track_simd=bool(args.track_simd),
+                ),
+            }
+        else:
+            if not args.other_path:
+                raise ValueError("mode='diff' requires --other <path>")
+            rows_b = load_trace_file(args.other_path)
+            res = {"ok": True, "mode": "diff", "path": str(args.path), "otherPath": str(args.other_path), **diff_trace_rows(rows, rows_b)}
+        print(json.dumps(res, ensure_ascii=False, indent=2 if args.json else None))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+
+
+def _cmd_emu_run(args: argparse.Namespace) -> int:
+    try:
+        from pathlib import Path
+        from .emu_workbench import Arm64EmuWorkbench
+        parsed_args = json.loads(args.args)
+        if not isinstance(parsed_args, list):
+            raise ValueError("--args must be a JSON array of integers")
+        emu = Arm64EmuWorkbench(args.path, tracer_pid=args.tracer_pid)
+        res = emu.run_call(
+            args.target,
+            [int(x, 0) if isinstance(x, str) else int(x) for x in parsed_args],
+            max_insns=args.max_insns,
+            record_trace=bool(args.trace_out),
+            record_mem=bool(args.record_mem),
+        )
+        rows = res.pop("traceRows", [])
+        if args.trace_out:
+            out_p = Path(args.trace_out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+            res["tracePath"] = str(out_p)
+            res["traceCount"] = len(rows)
+        print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2 if args.json else None))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
 
 
@@ -799,5 +1017,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "run": _cmd_operations,
         "tasks": _cmd_operations,
         "control": _cmd_operations,
+        "analyze-binary": _cmd_analyze_binary,
+        "analyze-trace": _cmd_analyze_trace,
+        "emu-run": _cmd_emu_run,
     }
     return commands[args.command](args)

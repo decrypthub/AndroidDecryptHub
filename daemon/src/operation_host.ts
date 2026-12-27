@@ -6,8 +6,9 @@ import { Operations, operationFailure, type OperationMeta, type Principal } from
 import { describeTool, runtimeEffectTools, type OperationSpec } from './operation_registry.ts';
 import { initializeOperatorAccess } from './access_context.ts';
 import { OperationError } from './execution_context.ts';
+import { postResolveNextSteps, sessionFromTargetResource, unknownExecutionHint, unknownExecutionNextSteps } from './recovery_guide.ts';
 
-function scopedCallback(spec:OperationSpec,fn:()=>Promise<any>):()=>Promise<any>{
+export function scopedCallback(spec:OperationSpec,fn:()=>Promise<any>):()=>Promise<any>{
   const target=spec.session?sessions.get(spec.session):undefined;
   if(target)assertSessionScope(target);
   const inherited=deviceRequestScope();
@@ -60,6 +61,11 @@ export function resolveSpec(spec: OperationSpec, args: any) {
 export function responseForOperation(op: any,transport:'mcp'|'http'='mcp') {
   const metadata={ id:op.id,taskId:op.taskId,state:op.state,resource:op.resource,mayHaveExecuted:op.mayHaveExecuted,
     cancelRequested:op.cancelRequested,inFlight:op.inFlight,revision:op.appliedRevision,controlEpoch:op.controlEpoch };
+  const opDeviceId=Array.isArray(op.effects)?op.effects.find((e:any)=>typeof e?.deviceId==='string')?.deviceId:undefined;
+  const unknownRecovery=op.state==='unknown'?{
+    hint:unknownExecutionHint(''),
+    nextSteps:unknownExecutionNextSteps({operationId:op.id,resource:op.resource,session:sessionFromTargetResource(op.resource),...(opDeviceId?{deviceId:opDeviceId}:{})}),
+  }:{};
   if(op.result!==undefined) {
     const stored=op.result;
     // Older ledgers may already contain an 8 MiB omission marker. Never present
@@ -68,18 +74,33 @@ export function responseForOperation(op: any,transport:'mcp'|'http'='mcp') {
       const unknown=op.state==='unknown';
       const body={ok:false,code:unknown?'UNKNOWN_EXECUTION':'RESULT_OMITTED',
         error:'full result was not retained; inspect the operation size and hash; do not replay automatically',
-        resultOmitted:true,bytes:stored.bytes,sha256:stored.sha256};
+        resultOmitted:true,bytes:stored.bytes,sha256:stored.sha256,...unknownRecovery};
       return {...(transport==='http'?{httpStatus:unknown?504:422,body,contentType:'application/json'}:body),_operation:metadata};
     }
     const envelope=stored && typeof stored==='object' && typeof stored.httpStatus==='number' && Object.hasOwn(stored,'body');
     const result=transport==='http' ? envelope?stored:{httpStatus:stored?.ok===false?400:200,body:stored,contentType:'application/json'} : envelope?stored.body:stored;
-    const failure=op.state==='unknown'?{ok:false,code:'UNKNOWN_EXECUTION',error:'some effects remain unconfirmed; inspect the durable operation'}:{};
+    const failure=op.state==='unknown'?{ok:false,code:'UNKNOWN_EXECUTION',error:'some effects remain unconfirmed; inspect the durable operation and follow nextSteps (never auto-replay)',...unknownRecovery}:{};
     return result && typeof result==='object' && !Array.isArray(result) ? {...result,...failure,_operation:metadata}
-      : {ok:op.state==='succeeded',value:result,_operation:metadata};
+      : {ok:op.state==='succeeded',value:result,...unknownRecovery,_operation:metadata};
   }
-  const errExtra: Record<string, unknown> = {};
+  const isUnknownFailure = op.state === 'unknown' || op.error?.code === 'UNKNOWN_EXECUTION';
+  const errExtra: Record<string, unknown> = { ...unknownRecovery };
   if (Number.isSafeInteger(op.error?.currentRevision)) errExtra.currentRevision = op.error.currentRevision;
   if (typeof op.error?.currentRuntimeToken === 'string' && op.error.currentRuntimeToken) errExtra.currentRuntimeToken = op.error.currentRuntimeToken;
+  if (Number.isSafeInteger(op.error?.currentStateRevision)) errExtra.currentStateRevision = op.error.currentStateRevision;
+  if (typeof op.error?.bootId === 'string' && op.error.bootId) errExtra.bootId = op.error.bootId;
+  if (typeof op.error?.daemonInstanceId === 'string' && op.error.daemonInstanceId) errExtra.daemonInstanceId = op.error.daemonInstanceId;
+  if (Array.isArray(op.error?.nextSteps) && op.error.nextSteps.length) {
+    errExtra.nextSteps = op.error.nextSteps;
+  } else if (isUnknownFailure && !errExtra.nextSteps) {
+    errExtra.nextSteps = unknownExecutionNextSteps({
+      operationId: op.id,
+      resource: op.resource,
+      session: sessionFromTargetResource(op.resource),
+      ...(opDeviceId ? { deviceId: opDeviceId } : {}),
+    });
+  }
+  if (isUnknownFailure && op.error?.message && !errExtra.hint) errExtra.hint = unknownExecutionHint(String(op.error.message));
   return {ok:false,code:op.error?.code || (op.state==='unknown'?'UNKNOWN_EXECUTION':'OPERATION_PENDING'),
     error:op.error?.message || 'operation has not completed',...errExtra,_operation:metadata};
 }
@@ -119,7 +140,13 @@ export async function manageOperations(a:any,principal:Principal,lookup?:ToolLoo
     if(a.action==='resolve') {
       const { clearResolvedRuntimeController } = await import('./runtime_gateway.ts');
       const clearedControllers=clearResolvedRuntimeController(resource);
-      return {ok:true,...out,...(clearedControllers>0?{clearedControllers}:{})};
+      const postSteps=postResolveNextSteps(resource,out?.owner,a.session ?? sessionFromTargetResource(resource));
+      return {
+        ok:true,
+        ...out,
+        ...(clearedControllers>0?{clearedControllers}:{}),
+        ...(out?.owner==='operator'?{hint:postSteps[0]?.title,nextSteps:postSteps}:{}),
+      };
     }
     if(a.action==='release') {
       const { inspectReleasedRuntimeControllers } = await import('./runtime_gateway.ts');

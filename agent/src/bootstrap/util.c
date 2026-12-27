@@ -159,11 +159,16 @@ size_t b64_encode(const unsigned char *in, size_t len, char *out) {
 }
 
 int hex2bytes(const char *hex, unsigned char *out, int maxlen) {
+    if (!hex || !out || maxlen <= 0) return -1;
+    size_t slen = strlen(hex);
+    if (slen == 0) return 0;
+    if ((slen & 1u) != 0 || slen / 2 > (size_t)maxlen) return -1;
     int n = 0;
-    while (hex[0] && hex[1] && n < maxlen) {
-        char b[3] = { hex[0], hex[1], 0 };
-        out[n++] = (unsigned char)strtol(b, NULL, 16);
-        hex += 2;
+    for (size_t i = 0; i < slen; i += 2) {
+        int hi = hex_nibble(hex[i]);
+        int lo = hex_nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[n++] = (unsigned char)((hi << 4) | lo);
     }
     return n;
 }

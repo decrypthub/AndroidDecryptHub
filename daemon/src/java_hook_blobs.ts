@@ -55,10 +55,28 @@ const MAX_RETAINED_BLOBS = 512;
 const MAX_RETAINED_BYTES = 16 * 1024 * 1024;
 const MAX_CHUNKS_PER_BLOB = 64;
 const DEFAULT_SLICE_LIMIT = 65536;
-const MAX_SLICE_LIMIT = 262144;
+export const MAX_SLICE_LIMIT = 262144;
 
 const blobs = new Map<string, BlobRecord>();
+const latestBlobKeyById = new Map<string, string>();
 let retainedBytes = 0;
+
+function blobStoreKey(sessionId: string, blobId: string): string {
+  return sessionId ? `${sessionId}:${blobId}` : blobId;
+}
+
+function lookupBlobRecord(blobId: string, sessionId?: string): BlobRecord | undefined {
+  if (sessionId) {
+    const exact = blobs.get(blobStoreKey(sessionId, blobId));
+    if (exact) return exact;
+  }
+  const latestKey = latestBlobKeyById.get(blobId);
+  if (latestKey) {
+    const latest = blobs.get(latestKey);
+    if (latest) return latest;
+  }
+  return blobs.get(blobId);
+}
 
 function recordBytes(r: BlobRecord): number {
   if (r.assembled) return r.assembled.length;
@@ -67,13 +85,14 @@ function recordBytes(r: BlobRecord): number {
   return total;
 }
 
-function evictIfNeeded(protectId?: string): void {
+function evictIfNeeded(protectKey?: string): void {
   if (blobs.size <= MAX_RETAINED_BLOBS && retainedBytes <= MAX_RETAINED_BYTES) return;
-  for (const [id, rec] of blobs) {
+  for (const [key, rec] of blobs) {
     if (blobs.size <= MAX_RETAINED_BLOBS && retainedBytes <= MAX_RETAINED_BYTES) break;
-    if (id === protectId) continue;
+    if (key === protectKey) continue;
     retainedBytes = Math.max(0, retainedBytes - recordBytes(rec));
-    blobs.delete(id);
+    blobs.delete(key);
+    if (latestBlobKeyById.get(rec.blobId) === key) latestBlobKeyById.delete(rec.blobId);
   }
 }
 
@@ -127,7 +146,13 @@ export function ingestJavaHookBlobChunk(
   if (typeof hex !== 'string' || hex.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(hex)) return null;
   const buf = Buffer.from(hex, 'hex');
 
-  let rec = blobs.get(meta.blobId);
+  const storeKey = blobStoreKey(sessionId, meta.blobId);
+  let rec = blobs.get(storeKey);
+  if (rec && (rec.sessionId !== sessionId || rec.package !== pkg)) {
+    retainedBytes = Math.max(0, retainedBytes - recordBytes(rec));
+    blobs.delete(storeKey);
+    rec = undefined;
+  }
   if (!rec) {
     rec = {
       blobId: meta.blobId,
@@ -140,13 +165,14 @@ export function ingestJavaHookBlobChunk(
       chunks: new Map(),
       updatedAt: Date.now(),
     };
-    blobs.set(meta.blobId, rec);
+    blobs.set(storeKey, rec);
   } else {
     // Refresh LRU position.
-    blobs.delete(meta.blobId);
-    blobs.set(meta.blobId, rec);
+    blobs.delete(storeKey);
+    blobs.set(storeKey, rec);
     rec.updatedAt = Date.now();
   }
+  latestBlobKeyById.set(meta.blobId, storeKey);
 
   if (!rec.assembled && !rec.chunks.has(meta.chunkIdx)) {
     rec.chunks.set(meta.chunkIdx, buf);
@@ -180,7 +206,7 @@ export function ingestJavaHookBlobChunk(
     });
   }
 
-  evictIfNeeded(meta.blobId);
+  evictIfNeeded(storeKey);
   return summarizeRecord(rec);
 }
 
@@ -216,40 +242,48 @@ function summarizeRecord(rec: BlobRecord): JavaHookBlobSummary {
   };
 }
 
-export async function resolveJavaHookBlob(blobId: string): Promise<JavaHookBlobSummary | null> {
-  const rec = blobs.get(blobId);
+export async function resolveJavaHookBlob(blobId: string, sessionId?: string): Promise<JavaHookBlobSummary | null> {
+  const rec = lookupBlobRecord(blobId, sessionId);
   if (rec) {
     if (rec.persistPromise) await rec.persistPromise;
     return summarizeRecord(rec);
   }
   // Fallback: look up persisted artifact by tag (survives memory eviction or daemon restart).
+  // Prefer an exact sessionId match, otherwise pick the newest captured artifact for this blobId.
+  let best: (typeof dumps extends Map<any, infer V> ? V : never) | undefined;
   for (const meta of dumps.values()) {
-    if (meta.source === 'java-hook-blob' && meta.tag === blobId) {
-      const totalBytes = meta.requestedSize ?? meta.size;
-      return {
-        blobId,
-        hookId: Number(/^jb_(\d+)_/.exec(blobId)?.[1] ?? 0),
-        sessionId: meta.sessionId,
-        package: meta.package,
-        totalBytes,
-        capturedBytes: meta.size,
-        size: meta.size,
-        totalChunks: 1,
-        receivedChunks: 1,
-        complete: meta.complete ?? meta.size === totalBytes,
-        truncated: meta.size < totalBytes,
-        sha256: meta.sha256,
-        artifactPath: meta.path,
-        kind: meta.kind,
-      };
+    if (meta.source !== 'java-hook-blob' || meta.tag !== blobId) continue;
+    if (sessionId && meta.sessionId === sessionId) {
+      if (!best || best.sessionId !== sessionId || (meta.capturedAt ?? 0) >= (best.capturedAt ?? 0)) best = meta;
+    } else if (!best || (best.sessionId !== sessionId && (meta.capturedAt ?? 0) >= (best.capturedAt ?? 0))) {
+      best = meta;
     }
+  }
+  if (best) {
+    const totalBytes = best.requestedSize ?? best.size;
+    return {
+      blobId,
+      hookId: Number(/^jb_(\d+)_/.exec(blobId)?.[1] ?? 0),
+      sessionId: best.sessionId,
+      package: best.package,
+      totalBytes,
+      capturedBytes: best.size,
+      size: best.size,
+      totalChunks: 1,
+      receivedChunks: 1,
+      complete: best.complete ?? best.size === totalBytes,
+      truncated: best.size < totalBytes,
+      sha256: best.sha256,
+      artifactPath: best.path,
+      kind: best.kind,
+    };
   }
   return null;
 }
 
 export async function readArtifactOrBlobSlice(
-  ref: { blobId?: string; sha?: string },
-  opts: { offset?: number; limit?: number; format?: 'hex' | 'base64' | 'utf8' } = {},
+  ref: { blobId?: string; sha?: string; sessionId?: string },
+  opts: { offset?: number; limit?: number; length?: number; format?: 'hex' | 'base64' | 'utf8' } = {},
 ): Promise<{
   ok: true;
   blobId?: string;
@@ -270,7 +304,9 @@ export async function readArtifactOrBlobSlice(
   const format: 'hex' | 'base64' | 'utf8' =
     opts.format === 'base64' || opts.format === 'utf8' ? opts.format : 'hex';
   const offset = Math.max(0, Math.floor(Number(opts.offset ?? 0) || 0));
-  const rawLimit = opts.limit === undefined ? DEFAULT_SLICE_LIMIT : Math.floor(Number(opts.limit) || 0);
+  const rawLimitSource = opts.limit !== undefined ? opts.limit : opts.length;
+  const numericLimit = rawLimitSource === undefined ? DEFAULT_SLICE_LIMIT : Number(rawLimitSource);
+  const rawLimit = Number.isFinite(numericLimit) ? Math.floor(numericLimit) : DEFAULT_SLICE_LIMIT;
   const limit = Math.max(1, Math.min(MAX_SLICE_LIMIT, rawLimit));
 
   let buf: Buffer | null = null;
@@ -283,7 +319,7 @@ export async function readArtifactOrBlobSlice(
   let missingChunks: number[] | undefined;
 
   if (blobId) {
-    const rec = blobs.get(blobId);
+    const rec = lookupBlobRecord(blobId, ref.sessionId);
     if (rec) {
       if (rec.persistPromise) await rec.persistPromise;
       const summary = summarizeRecord(rec);
@@ -305,7 +341,7 @@ export async function readArtifactOrBlobSlice(
         buf = Buffer.concat(ordered);
       }
     } else {
-      const resolved = await resolveJavaHookBlob(blobId);
+      const resolved = await resolveJavaHookBlob(blobId, ref.sessionId);
       if (resolved?.sha256) sha256 = resolved.sha256;
     }
   }
@@ -350,7 +386,9 @@ export async function readArtifactOrBlobSlice(
     offset: start,
     length: slice.length,
     nextOffset: end,
-    more: end < buf.length,
+    // Still incomplete upstream assembly also counts as "more data may follow" so callers polling
+    // an out-of-order blob do not stop paging just because the contiguous prefix is exhausted.
+    more: end < buf.length || (missingChunks !== undefined && missingChunks.length > 0),
     format,
     data,
     ...(artifactPath ? { artifactPath } : {}),
@@ -360,5 +398,6 @@ export async function readArtifactOrBlobSlice(
 
 export function clearJavaHookBlobs(): void {
   blobs.clear();
+  latestBlobKeyById.clear();
   retainedBytes = 0;
 }

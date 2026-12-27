@@ -419,20 +419,17 @@ int adh_capture_got_replace_excluding(const char *module, const char *exclude_mo
 // finds nothing even though the symbol is genuinely imported. Fix: resolve the slot from the
 // module's OWN relocation table by symbol NAME (r_info -> that module's .dynsym/.dynstr),
 // which is correct whether or not the slot has been bound yet.
+static int read_sleb_checked(const unsigned char **cursor, const unsigned char *end, long long *out);
+
 static long long sleb128_decode(unsigned char **pp, unsigned char *end) {
-    unsigned char *p = *pp;
-    unsigned long long result = 0;
-    int shift = 0;
-    unsigned char byte;
-    do {
-        if (p >= end) { *pp = p; return 0; }
-        byte = *p++;
-        result |= ((unsigned long long)(byte & 0x7f)) << shift;
-        shift += 7;
-    } while (byte & 0x80);
-    if (shift < 64 && (byte & 0x40)) result |= (~0ULL << shift);
-    *pp = p;
-    return (long long)result;
+    const unsigned char *p = *pp;
+    long long out = 0;
+    if (!read_sleb_checked(&p, end, &out)) {
+        *pp = end;
+        return 0;
+    }
+    *pp = (unsigned char *)p;
+    return out;
 }
 
 // The value matcher must validate packed GLOB_DAT imports too; skipping APS2 would
@@ -1448,7 +1445,8 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
                 continue;
             }
             unsigned long long slot_addr = r_offset < base ? base + r_offset : r_offset;
-            void *value = *(void **)slot_addr;
+            void *value = NULL;
+            if (adh_mem_read_direct(&value, sizeof(value), slot_addr) != sizeof(value)) value = NULL;
             char name_escaped[512];
             json_escape(name, name_escaped, sizeof(name_escaped));
             char item[768];
@@ -1480,7 +1478,7 @@ int adh_got_enum_json_paged_ex(const char *module, const char *filter, const cha
             long long group_size = 0, group_flags = 0, group_index = 0;
             unsigned long long group_r_offset_delta = 0, group_r_info = 0, r_info = 0;
             long long r_addend = 0, group_addend_delta = 0;
-            for (long long i = 0; i < pcount && ap <= aend; i++) {
+            for (long long i = 0; i < pcount && ap < aend; i++) {
                 if (group_index == group_size) {
                     group_size = sleb128_decode(&ap, aend);
                     group_flags = sleb128_decode(&ap, aend);

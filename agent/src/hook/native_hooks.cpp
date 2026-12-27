@@ -356,6 +356,10 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         const char *wp = trace_watch;
         while (*wp == ' ') wp++;
         if (!parse_window(&wp, ADH_WATCH_LEN_MAX, "traceWatch", &w, error, error_size)) return 0;
+        if (w.deref == 2) {
+            set_error(error, error_size, "traceWatch does not support @#n window references; use x0:32 or @x0:32");
+            return 0;
+        }
         while (*wp == ' ') wp++;
         if (*wp) {
             set_error(error, error_size, "traceWatch must be exactly one window, e.g. x0:32");
@@ -462,6 +466,10 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         if (!parse_window(&p, ADH_MEM_AFTER_MAX, "memAfter", &w, error, error_size)) return 0;
         if (w.absolute) {
             set_error(error, error_size, "memAfter starts at a register (x0:256); an absolute address is only accepted by traceWatch");
+            return 0;
+        }
+        if (w.deref != 0) {
+            set_error(error, error_size, "memAfter does not support @ pointer dereference or @#n window references; pass a direct register window like x0:256");
             return 0;
         }
         while (*p == ' ') p++;
@@ -610,10 +618,11 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                 pending.patches_restored = all_restored;
                 return fail("GOT publication failed; exposed slot retained for process lifetime");
             }
-            got_patched_slots[got_slots_patched++] = (uintptr_t)eligible_slots[k];
+            got_patched_slots[got_slots_patched] = (uintptr_t)eligible_slots[k];
+            pending.got_slots[got_slots_patched] = (uintptr_t)eligible_slots[k];
+            got_slots_patched++;
+            pending.got_slots_patched = got_slots_patched;
         }
-        for (int k = 0; k < got_slots_patched; k++) pending.got_slots[k] = got_patched_slots[k];
-        pending.got_slots_patched = got_slots_patched;
     } else if (strcmp(mode, "inline") == 0) {
         if (addr && addr[0]) {
             target = (void *)(uintptr_t)strtoull(addr, nullptr, 0);
@@ -756,10 +765,11 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             if(g_native_hooks[i].active==1)existing_active=1;
             if(g_native_hooks[i].retired&&g_native_hooks[i].mode==1)existing_retired=1;
         }
+        int was_restored = target_was_hard_restored(target);
         pthread_mutex_unlock(&g_native_hooks_lock);
         if(existing_active)return fail("target already hooked; no second inline patch was attempted");
         if(existing_retired)return fail("target was hard-unhooked earlier in this process; its retired backend cannot be reinstalled");
-        if (target_was_hard_restored(target)) {
+        if (was_restored) {
             return fail("target was hard-unhooked earlier in this process: its backend state is stale, restart the target before hooking it again");
         }
         // Snapshot the original prologue so a hard unhook can write it back without asking Dobby
@@ -1134,16 +1144,16 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
         return 0;
     }
     pthread_mutex_lock(&g_native_hooks_lock);
-    unsigned char prologue[24];
+    unsigned char prologue[24], installed[24], live[24];
     int prologue_len = ctx->prologue_len;
+    int installed_len = ctx->installed_prologue_len;
     memcpy(prologue, ctx->prologue, sizeof(prologue));
+    memcpy(installed, ctx->installed_prologue, sizeof(installed));
     pthread_mutex_unlock(&g_native_hooks_lock);
     if (prologue_len <= 0) {
         set_error(error, error_size, "no captured prologue for id=%d (cannot restore safely)", hook_id);
         return 0;
     }
-    unsigned char installed[24],live[24];int installed_len=ctx->installed_prologue_len;
-    memcpy(installed,ctx->installed_prologue,sizeof(installed));
     if(installed_len!=prologue_len||adh_mem_read_direct(live,(size_t)prologue_len,(unsigned long long)(uintptr_t)target)!=prologue_len||memcmp(live,installed,(size_t)prologue_len)) {
         set_error(error,error_size,"ownership-lost: current inline patch differs; saved bytes were not written");return 0;
     }
@@ -1155,8 +1165,8 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
         set_error(error, error_size, "failed to restore the original prologue for id=%d target=%p (hook stays patched)", hook_id, target);
         return 0;
     }
-    remember_hard_restored(target);
     pthread_mutex_lock(&g_native_hooks_lock);
+    remember_hard_restored(target);
     void *stale_stub = ctx->replacement;
     unsigned long long stale_id = (unsigned long long)ctx->id;
     ctx->retired=1;ctx->patches_restored=1;ctx->unhook_pending=0;ctx->patched=0;
@@ -1197,6 +1207,9 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
             // empty `hooks` list). `inactive` also reports permanently retired physical contexts,
             // including restored bytes, retained resources and an idempotent unhook handle.
             if (ctx.used) {
+                char mod_esc[256], sym_esc[256];
+                json_escape(ctx.module, mod_esc, sizeof(mod_esc));
+                json_escape(ctx.symbol, sym_esc, sizeof(sym_esc));
                 char item[1536];
                 int item_len = snprintf(item, sizeof(item),
                          "%s{\"id\":%d,\"mode\":\"%s\",\"module\":\"%s\",\"symbol\":\"%s\","
@@ -1207,7 +1220,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                          dormant_count ? "," : "",
                          ctx.id,
                          ctx.mode == 0 ? "got" : (ctx.mode == 1 ? "inline" : (ctx.mode == 2 ? "sites" : "vtable")),
-                         ctx.module, ctx.symbol,
+                         mod_esc, sym_esc,
                          (unsigned long long)ctx.address,
                          (unsigned long long)(uintptr_t)ctx.target,
                          ctx.patched ? "true" : "false",
@@ -1215,7 +1228,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                          ctx.trace_insns, ctx.trace_from, ctx.watch_spec,
                          ctx.unhook_pending ? "unhook-pending" : ctx.retired ? "retired" : ctx.patched ? "soft-unhooked" : "reserved",
                          adh_native_hook_inflight(i), patches_restored?"true":"false", ctx.retired?pages:0, ctx.retired?pages*4096:0);
-                if (item_len > 0 && hooks.size() + dormant.size() + (size_t)item_len < json_budget) {
+                if (item_len > 0 && (size_t)item_len < sizeof(item) && hooks.size() + dormant.size() + (size_t)item_len < json_budget) {
                     dormant += item;
                     dormant_count++;
                 } else {
@@ -1227,13 +1240,15 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
         if (ctx.mode >= 0 && ctx.mode < 4) by_mode[ctx.mode]++;
         unsigned long long hits = g_native_hook_hits[i].load(std::memory_order_relaxed);
         char sitebuf[1400] = "";
+        char scope_esc[256] = "";
+        if (ctx.mode == 2 || ctx.mode == 3) json_escape(ctx.sites_scope, scope_esc, sizeof(scope_esc));
         if (ctx.mode == 3) {
-            size_t used = snprintf(sitebuf, sizeof(sitebuf), ",\"sitesScope\":\"%s\"", ctx.sites_scope);
-            if (used >= sizeof(sitebuf)) used = 0;
+            int su = snprintf(sitebuf, sizeof(sitebuf), ",\"sitesScope\":\"%s\"", scope_esc);
+            size_t used = (su > 0 && (size_t)su < sizeof(sitebuf)) ? (size_t)su : 0;
             adh_slot_hook_slots_json(i, sitebuf, sizeof(sitebuf), &used);
         } else if (ctx.mode == 2) {
-            size_t used = snprintf(sitebuf, sizeof(sitebuf), ",\"sitesScope\":\"%s\"", ctx.sites_scope);
-            if (used >= sizeof(sitebuf)) used = 0;
+            int su = snprintf(sitebuf, sizeof(sitebuf), ",\"sitesScope\":\"%s\"", scope_esc);
+            size_t used = (su > 0 && (size_t)su < sizeof(sitebuf)) ? (size_t)su : 0;
             adh_site_hook_sites_json(i, sitebuf, sizeof(sitebuf), &used);
         }
         // At quiescence: hits = filtered + selected, selected = sampledOut + throttled +
@@ -1248,30 +1263,38 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
         char caller_extra[512] = "";
         size_t cextra = 0;
         if (ctx.caller_lo && ctx.caller_hi) {
+            int cw = 0;
             if (ctx.caller_module[0]) {
-                cextra = (size_t)snprintf(caller_extra, sizeof(caller_extra),
+                char cmod_esc[256];
+                json_escape(ctx.caller_module, cmod_esc, sizeof(cmod_esc));
+                cw = snprintf(caller_extra, sizeof(caller_extra),
                          ",\"returnAddressRange\":\"0x%llx-0x%llx\",\"callerModule\":\"%s\"",
-                         (unsigned long long)ctx.caller_lo, (unsigned long long)ctx.caller_hi, ctx.caller_module);
+                         (unsigned long long)ctx.caller_lo, (unsigned long long)ctx.caller_hi, cmod_esc);
             } else {
-                cextra = (size_t)snprintf(caller_extra, sizeof(caller_extra),
+                cw = snprintf(caller_extra, sizeof(caller_extra),
                          ",\"returnAddressRange\":\"0x%llx-0x%llx\"",
                          (unsigned long long)ctx.caller_lo, (unsigned long long)ctx.caller_hi);
             }
+            if (cw > 0 && (size_t)cw < sizeof(caller_extra)) cextra = (size_t)cw;
+            else { caller_extra[0] = 0; cextra = 0; }
         }
         if (ctx.mem_filter_spec[0] && cextra + 32 < sizeof(caller_extra)) {
             char mfj[256];
             json_escape(ctx.mem_filter_spec, mfj, sizeof(mfj));
-            snprintf(caller_extra + cextra, sizeof(caller_extra) - cextra, ",\"memFilter\":\"%s\"", mfj);
+            int mw = snprintf(caller_extra + cextra, sizeof(caller_extra) - cextra, ",\"memFilter\":\"%s\"", mfj);
+            if (mw < 0 || (size_t)mw >= sizeof(caller_extra) - cextra) caller_extra[cextra] = 0;
         }
         char budgetbuf[1024];
         snprintf(budgetbuf, sizeof(budgetbuf),
                  ",\"maxEvents\":%d,\"sampleEvery\":%d,\"tid\":%d%s,\"returnAddress\":\"0x%llx\"%s,"
                  "\"selected\":%llu,\"filtered\":%llu,\"sampledOut\":%llu,\"limited\":%llu,\"emitted\":%llu,"
+                 "\"eventCount\":%llu,\"stoppedByLimit\":%s,"
                  "\"budgetReached\":%s,\"observationSuppressed\":%s,\"emittedMeaning\":\"submitted-to-capture-ring\",\"inFlight\":%llu",
                  ctx.max_events, ctx.sample_every, ctx.tid_filter,
                  ctx.exclude_main_thread ? ",\"excludeMainThread\":true" : "",
                  (unsigned long long)ctx.return_address, caller_extra,
                  selected, filtered, sampled_out, limited, emitted,
+                 (unsigned long long)emitted, ctx.max_events > 0 && emitted >= (unsigned)ctx.max_events ? "true" : "false",
                  ctx.max_events > 0 && emitted >= (unsigned)ctx.max_events ? "true" : "false",
                  filtered || sampled_out || limited || throttled ? "true" : "false", adh_native_hook_inflight(i));
         // mode 0 mechanism facts. address/target/original are all the slot's pre-patch VALUE for a
@@ -1311,6 +1334,9 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
         if (ctx.write_len > 0) {
             snprintf(writebuf, sizeof(writebuf), "x%d+%d:%d", ctx.write_arg, ctx.write_off, ctx.write_len);
         }
+        char mod_esc[256], sym_esc[256];
+        json_escape(ctx.module, mod_esc, sizeof(mod_esc));
+        json_escape(ctx.symbol, sym_esc, sizeof(sym_esc));
         char item[4096];   // sitebuf is 1400 and gotbuf 640; keep generous headroom
         int item_len = snprintf(item, sizeof(item),
                  "%s{\"id\":%d,\"mode\":\"%s\",\"module\":\"%s\",\"symbol\":\"%s\","
@@ -1319,7 +1345,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                  ",\"slotsPatched\":%d,\"installedAtMs\":%llu,\"firstHitMs\":%llu,\"verdict\":\"%s\""
                  "%s%s%s}",
                  count ? "," : "",
-                 ctx.id, ctx.mode == 0 ? "got" : (ctx.mode == 1 ? "inline" : (ctx.mode == 2 ? "sites" : "vtable")), ctx.module, ctx.symbol,
+                 ctx.id, ctx.mode == 0 ? "got" : (ctx.mode == 1 ? "inline" : (ctx.mode == 2 ? "sites" : "vtable")), mod_esc, sym_esc,
                  (unsigned long long)ctx.address, (unsigned long long)(uintptr_t)ctx.target,
                  (unsigned long long)(uintptr_t)ctx.original,
                  (unsigned long long)(uintptr_t)ctx.replacement, hits, ctx.arg_index,
@@ -1330,7 +1356,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                  ctx.trace_insns, ctx.trace_from, ctx.watch_spec,
                  slots_patched, (unsigned long long)ctx.installed_at_ms, (unsigned long long)first_hit,
                  verdict, gotbuf, sitebuf, budgetbuf);
-        if (item_len > 0 && hooks.size() + dormant.size() + (size_t)item_len < json_budget) {
+        if (item_len > 0 && (size_t)item_len < sizeof(item) && hooks.size() + dormant.size() + (size_t)item_len < json_budget) {
             hooks += item;
             count++;
         } else {

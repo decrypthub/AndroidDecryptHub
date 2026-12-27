@@ -127,10 +127,14 @@ jobject adh_jni_app_class_loader(JNIEnv *env) {
         jmethodID cur = (*env)->GetStaticMethodID(env, at, "currentApplication",
                                                   "()Landroid/app/Application;");
         jobject app = cur ? (*env)->CallStaticObjectMethod(env, at, cur) : NULL;
-        jclass ctx = (*env)->FindClass(env, "android/content/Context");
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); app = NULL; }
+        jclass ctx = app ? (*env)->FindClass(env, "android/content/Context") : NULL;
         jmethodID gcl = ctx ? (*env)->GetMethodID(env, ctx, "getClassLoader",
                                                   "()Ljava/lang/ClassLoader;") : NULL;
         if (app && gcl) result = (*env)->CallObjectMethod(env, app, gcl);
+        if (ctx) (*env)->DeleteLocalRef(env, ctx);
+        if (app) (*env)->DeleteLocalRef(env, app);
+        (*env)->DeleteLocalRef(env, at);
     }
     if (!result) {
         if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
@@ -138,9 +142,12 @@ jobject adh_jni_app_class_loader(JNIEnv *env) {
         jmethodID current = thread ? (*env)->GetStaticMethodID(env, thread, "currentThread",
                                                                "()Ljava/lang/Thread;") : NULL;
         jobject t = current ? (*env)->CallStaticObjectMethod(env, thread, current) : NULL;
+        if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); t = NULL; }
         jmethodID get = t ? (*env)->GetMethodID(env, thread, "getContextClassLoader",
                                                 "()Ljava/lang/ClassLoader;") : NULL;
         if (get) result = (*env)->CallObjectMethod(env, t, get);
+        if (t) (*env)->DeleteLocalRef(env, t);
+        if (thread) (*env)->DeleteLocalRef(env, thread);
         if (!result && adh_jni_exception_check(env)) adh_jni_exception_clear(env);
     }
     adh_jni_ours_leave(ours);
@@ -230,7 +237,7 @@ static void add_loader_chain(JNIEnv *env, jobject *list, int *count, int cap, jo
         if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); parent = NULL; }
         cur = parent;
     }
-    if (cur && *count >= cap) (*env)->DeleteLocalRef(env, cur);
+    if (cur) (*env)->DeleteLocalRef(env, cur);
 }
 
 static void collect_map_loaded_apk_loaders(JNIEnv *env, jobject map, jobject *list, int *count, int cap, jmethodID get_parent) {

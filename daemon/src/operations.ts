@@ -54,6 +54,12 @@ export function operationFailure(error: unknown) {
   if (typeof (error as any)?.currentRuntimeToken === 'string' && (error as any).currentRuntimeToken) {
     extra.currentRuntimeToken = (error as any).currentRuntimeToken;
   }
+  if (Array.isArray((error as any)?.nextSteps) && (error as any).nextSteps.length) {
+    extra.nextSteps = (error as any).nextSteps;
+  }
+  if (Number.isSafeInteger((error as any)?.currentStateRevision)) extra.currentStateRevision = (error as any).currentStateRevision;
+  if (typeof (error as any)?.bootId === 'string' && (error as any).bootId) extra.bootId = (error as any).bootId;
+  if (typeof (error as any)?.daemonInstanceId === 'string' && (error as any).daemonInstanceId) extra.daemonInstanceId = (error as any).daemonInstanceId;
   return { ok: false, code: (error as any)?.code || 'OPERATION_FAILED', error: (error as Error)?.message || String(error), ...extra };
 }
 
@@ -424,7 +430,7 @@ export class Operations {
       ? { omitted: true, bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') } : value ?? null);
     return file;
   }
-  private notify(id: string) { this.waiters.get(id)?.(undefined); this.waiters.delete(id); }
+  private notify(id: string) { this.waiters.get(id)?.(undefined); this.waiters.delete(id); this.completions.delete(id); }
   private finish(id: string, state: Operation['state'], result?: any, error?: Operation['error']) {
     let file: string | undefined;
     try { if (result !== undefined) file = this.saveResult(id,result); }
@@ -550,6 +556,10 @@ export class Operations {
           message: (error as Error).message,
           ...(Number.isSafeInteger((error as any)?.currentRevision) ? { currentRevision: (error as any).currentRevision } : {}),
           ...(typeof (error as any)?.currentRuntimeToken === 'string' && (error as any).currentRuntimeToken ? { currentRuntimeToken: (error as any).currentRuntimeToken } : {}),
+          ...(Number.isSafeInteger((error as any)?.currentStateRevision) ? { currentStateRevision: (error as any).currentStateRevision } : {}),
+          ...(typeof (error as any)?.bootId === 'string' && (error as any).bootId ? { bootId: (error as any).bootId } : {}),
+          ...(typeof (error as any)?.daemonInstanceId === 'string' && (error as any).daemonInstanceId ? { daemonInstanceId: (error as any).daemonInstanceId } : {}),
+          ...(Array.isArray((error as any)?.nextSteps) && (error as any).nextSteps.length ? { nextSteps: (error as any).nextSteps } : {}),
         };
         this.finish(op.id,current.uncertainEffect || current.inFlight?'unknown':current.cancelRequested?'cancelled':'failed',undefined,errObj);
       } else if (!this.closed) {

@@ -381,6 +381,7 @@ int parse_mem_filter(const char *spec, int *reg_out, int *off_out, int *deref_ou
 // target's own crash handler.
  int hook_mem_copy(uint64_t addr, unsigned char *dst, int n) {
     if (!dst || n <= 0) return -1;
+    addr &= 0x00ffffffffffffffull;
     if (addr < 0x1000) return -1;
     if (addr > ~0ull - (uint64_t)n) return -1;
     struct iovec local;
@@ -391,9 +392,11 @@ int parse_mem_filter(const char *spec, int *reg_out, int *off_out, int *deref_ou
     remote.iov_len = (size_t)n;
     ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
     if (got > 0) return (int)got;
+    if (errno == EFAULT) return -1;
     int fd = adh_mem_fd();
     if (fd < 0) return -1;
     ssize_t via_fd = pread(fd, dst, (size_t)n, (off_t)addr);
+    adh_mem_fd_release();
     if (via_fd > 0) return (int)via_fd;
     return -1;
 }

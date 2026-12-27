@@ -12,6 +12,12 @@ from typing import Any, Callable, TextIO
 
 from .endpoint import HostEndpoint
 from .http_mcp import MCPHTTPClient, MCPTransportError
+from .vmp_core.mcp_tools import (
+    LiveBridge,
+    VMP_TOOL_NAMES,
+    dispatch_vmp_tool,
+    vmp_tool_definitions,
+)
 
 
 def _request_id(message: Any) -> Any:
@@ -63,6 +69,7 @@ class TransparentProxy:
         "crypto_evidence",
         "batch_ops",
         "operations",
+        *VMP_TOOL_NAMES,
     )
 
     _FIND_TOOLS_DEF: dict[str, Any] = {
@@ -137,10 +144,82 @@ class TransparentProxy:
         reply = self._client.send({"jsonrpc": "2.0", "id": "adh-proxy-tools-cache", "method": "tools/list", "params": {}})
         tools = reply.get("result", {}).get("tools") if isinstance(reply, dict) else None
         if isinstance(tools, list):
+            merged = self._merge_vmp_tools(tools)
             with self._tools_lock:
-                self._cached_tools = list(tools)
-            return list(tools)
-        return []
+                self._cached_tools = list(merged)
+            return list(merged)
+        return list(vmp_tool_definitions())
+
+    @staticmethod
+    def _merge_vmp_tools(host_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        existing = {t.get("name") for t in host_tools if isinstance(t, dict)}
+        out = list(host_tools)
+        for vtool in vmp_tool_definitions():
+            if vtool["name"] not in existing:
+                out.append(vtool)
+        return out
+
+    def _build_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
+        session_id = tool_args.get("session")
+
+        def _read_mem(va: int, size: int) -> bytes | None:
+            call_args: dict[str, Any] = {"addr": hex(va), "size": int(size)}
+            if isinstance(session_id, str) and session_id:
+                call_args["session"] = session_id
+            req = {
+                "jsonrpc": "2.0",
+                "id": f"adh-vmp-mem-{va:x}",
+                "method": "tools/call",
+                "params": {"name": "memory_read", "arguments": call_args},
+            }
+            try:
+                resp = self._client.send(req)
+            except Exception:
+                return None
+            payload = self._parse_tool_payload(resp)
+            if not payload or payload.get("ok") is False:
+                return None
+            hex_str = payload.get("hex") or payload.get("dataHex") or (payload.get("data") if isinstance(payload.get("data"), str) else None)
+            if isinstance(hex_str, str) and hex_str:
+                try:
+                    return bytes.fromhex(hex_str.replace(" ", "").replace("\n", ""))
+                except ValueError:
+                    return None
+            return None
+
+        return LiveBridge(platform="android", read_mem=_read_mem)
+
+    def _handle_vmp_tool(self, message: dict[str, Any], name: str) -> dict[str, Any]:
+        args = message.get("params", {}).get("arguments") or {}
+        if not isinstance(args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": _request_id(message),
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}], "isError": True},
+            }
+        try:
+            payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
+            is_err = payload.get("ok") is False
+            return {
+                "jsonrpc": "2.0",
+                "id": _request_id(message),
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                    "structuredContent": payload,
+                    "isError": is_err,
+                },
+            }
+        except Exception as exc:
+            err_payload = {"ok": False, "error": str(exc)}
+            return {
+                "jsonrpc": "2.0",
+                "id": _request_id(message),
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                    "structuredContent": err_payload,
+                    "isError": True,
+                },
+            }
 
     def _handle_find_tools(self, message: dict[str, Any]) -> dict[str, Any]:
         args = message.get("params", {}).get("arguments") or {}
@@ -270,16 +349,46 @@ class TransparentProxy:
             if isinstance(message, dict):
                 method = message.get("method")
                 if method == "tools/call" and isinstance(message.get("params"), dict):
-                    if message["params"].get("name") == "adh_find_tools":
+                    tname = message["params"].get("name")
+                    if tname == "adh_find_tools":
                         return self._handle_find_tools(message)
-                response = self._client.send(message)
+                    if isinstance(tname, str) and tname in VMP_TOOL_NAMES:
+                        return self._handle_vmp_tool(message, tname)
+                try:
+                    response = self._client.send(message)
+                except MCPTransportError:
+                    # Graceful offline fallback: allow PC-side VMP tools even when Host :8088 is offline
+                    if method == "initialize":
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": _request_id(message),
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "adh-vmp-offline", "version": "1.0.0"},
+                                "instructions": (
+                                    "ADH Host daemon is currently unreachable; offline PC-side VMP analysis & Unicorn "
+                                    "emulation tools (vmp_*) remain available."
+                                ),
+                            },
+                        }
+                    if method == "tools/list":
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": _request_id(message),
+                            "result": {"tools": vmp_tool_definitions()},
+                        }
+                    if method == "notifications/initialized":
+                        return None
+                    raise
                 if method == "tools/list" and isinstance(response, dict):
                     tools = response.get("result", {}).get("tools")
                     if isinstance(tools, list):
+                        merged = self._merge_vmp_tools(tools)
                         with self._tools_lock:
-                            self._cached_tools = list(tools)
+                            self._cached_tools = list(merged)
                         if self._profile == "focused":
-                            by_name = {t.get("name"): t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+                            by_name = {t.get("name"): t for t in merged if isinstance(t, dict) and isinstance(t.get("name"), str)}
                             focused: list[dict[str, Any]] = []
                             for core_name in self.FOCUSED_CORE_TOOLS:
                                 item = by_name.get(core_name)
@@ -291,6 +400,7 @@ class TransparentProxy:
                                 })
                             focused.append(self._FIND_TOOLS_DEF)
                             return {**response, "result": {**response["result"], "tools": focused}}
+                        return {**response, "result": {**response["result"], "tools": merged}}
                 elif method == "initialize" and isinstance(response, dict) and isinstance(response.get("result"), dict):
                     notes: list[str] = []
                     if self._profile == "focused":
@@ -346,8 +456,8 @@ def configure_stdio_utf8() -> None:
 def serve_stdio(
     handler: Callable[[Any], Any | None],
     *,
-    input_stream: TextIO = sys.stdin,
-    output_stream: TextIO = sys.stdout,
+    input_stream: TextIO | None = None,
+    output_stream: TextIO | None = None,
     max_workers: int = 8,
 ) -> None:
     """Keep reading while HTTP runs; cancellation has its own bounded lane.
@@ -356,8 +466,12 @@ def serve_stdio(
     EOF drains accepted work. Cancelling only forwards the notification: it does
     not prove that the Host/target stopped and never replays the original call.
     """
-    if input_stream is sys.stdin or output_stream is sys.stdout:
+    if input_stream is None or output_stream is None or input_stream is sys.stdin or output_stream is sys.stdout:
         configure_stdio_utf8()
+    if input_stream is None:
+        input_stream = sys.stdin
+    if output_stream is None:
+        output_stream = sys.stdout
     if max_workers < 1:
         raise ValueError("max_workers must be positive")
     output_lock = Lock()

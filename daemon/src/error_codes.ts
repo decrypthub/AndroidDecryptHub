@@ -10,6 +10,8 @@
 // module adds a stable enum on top without pretending to be a typed error hierarchy. A client that
 // gets UNKNOWN still has the message; a client that gets a code can branch.
 
+import { staleDeviceStateHint, unknownExecutionHint } from './recovery_guide.ts';
+
 export type ErrorCode =
   | 'BAD_ARG'
   | 'NO_SESSION'
@@ -19,6 +21,7 @@ export type ErrorCode =
   | 'TARGET_CRASHED'
   | 'CAPTURE_LOSS'
   | 'NO_HOOKS_INSTALLED'
+  | 'UNKNOWN_EXECUTION'
   | 'CONTROLLER_EXPIRED'
   | 'CONTROLLER_BUSY'
   | 'RESOURCE_OWNERSHIP'
@@ -43,6 +46,7 @@ const RULES: Rule[] = [
   { code: 'AMBIGUOUS_METHOD', re: /ambiguous target|multiple overloads/i },
   { code: 'ABSTRACT_METHOD', re: /ABSTRACT_METHOD|cannot hook abstract or interface method/i },
   { code: 'NO_HOOKS_INSTALLED', re: /0\/\d+ capture hooks installed|0 capture hooks installed|no hooks installed/i },
+  { code: 'UNKNOWN_EXECUTION', re: /UNKNOWN_EXECUTION|controller has unconfirmed effects|unconfirmed controller effects|device has unresolved side effects|resource has unresolved side effects/i },
   { code: 'CONTROLLER_EXPIRED', re: /CONTROLLER_EXPIRED|controller lease expired|expired controller/i },
   { code: 'CONTROLLER_BUSY', re: /CONTROLLER_BUSY|runtime controller (?:is busy|cannot be claimed)/i },
   { code: 'RESOURCE_OWNERSHIP', re: /RESOURCE_OWNERSHIP|Java method already owned|Java bridge belongs to unrevoked old controller/i },
@@ -92,10 +96,12 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'CAPTURE_LOSS':
       return 'Capture ring dropped records; treat observed counts as partial and never conclude absence of traffic/calls.';
     case 'UNKNOWN_EXECUTION':
-      if (/device has unresolved side effects/i.test(message)) {
-        return 'Device ledger has unresolved unknown operation(s) blocking writes. Call devices(action="info", deviceId=...) to list unresolvedOperations, inspect them via devices(action="call", method="operations.get", params={operationId:...}), then resolve each via devices(action="call", method="operations.resolve", deviceId=..., bootId=..., daemonInstanceId=..., expectedDeviceRevision=..., params={operationId:..., acknowledge:true}) using the operator credential.';
-      }
-      return 'Query the original operation via operations(action="get", id=...) or devices(action="reconcile"); never replay an uncertain write.';
+      return unknownExecutionHint(message);
+    case 'STALE_DEVICE_STATE':
+      return staleDeviceStateHint(message);
+    case 'STALE_REVISION':
+      if (/stateRevision|device|expectedRevision/i.test(message)) return staleDeviceStateHint(message);
+      return undefined;
     case 'CONTROLLER_EXPIRED':
       return 'Controller lease expired. Call capture_controls(action="recover", session=...) or `adh control recover --session <sid>` to observe state and recover cleanly without killing the target process.';
     case 'CONTROLLER_BUSY':

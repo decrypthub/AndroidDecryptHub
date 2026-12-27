@@ -84,7 +84,7 @@ function validateCapability(c:DeviceConnection,method:string){
 
 /** Host operation context is mandatory for mutations. */
 export async function callDeviceCapability(method:string,params:any,serial?:string,options:{expectedRevision?:number;budgetMs?:number;connectionId?:string}={}):Promise<any>{
-  if(method.startsWith('files.')||method==='process.control'||method==='runtime.diagnostics'||method==='rootWatch.start')
+  if(method.startsWith('files.')||method==='process.control'||method.startsWith('runtime.')||method==='rootWatch.start')
     assertRequestedTarget(serial,typeof params?.package==='string'?params.package:params?.target?.package);
   const c=await requireDeviceConnection(serial);const mode=validateCapability(c,method);
   if(options.connectionId!==undefined&&c.id!==options.connectionId)throw new DeviceError('TARGET_CHANGED','分块传输的设备连接已变化；未重绑');

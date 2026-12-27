@@ -247,4 +247,48 @@ class DeviceRootWatchVmpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun validatesAndForwardsEbpfUprobeV2GatePostFilterBinAnd32kMem() {
+        val v2 = JSONObject().put("backend", "ebpf_uprobe").put("tid", 0)
+            .put("addr", "0x70001000").put("width", 4).put("mode", "x")
+            .put("durationMs", 5000).put("maxEvents", 4096).put("stackBytes", 0)
+            .put("regFilter", "filter=x21=0x6c80000000..0x6c80200000")
+            .put("gate", "gate=0x70000800:250")
+            .put("postFilter", "aes128_sched")
+            .put("fallbackPerf", true)
+            .put("outputFormat", "bin")
+            .put("mem", org.json.JSONArray(listOf("@@x25+0xc0@-0x28:16384", "x0:32768")))
+        DeviceRootWatch.specification(v2)
+
+        val dir = Files.createTempDirectory("adh-root-watch-v2-").toFile()
+        try {
+            val proc = File(dir, "proc").apply { mkdirs() }; val p = File(proc, "42").apply { mkdirs() }
+            File(p, "cmdline").writeText("com.adh.fixture\u0000")
+            File(p, "status").writeText("Uid:\t10001 10001 10001 10001\n")
+            File(p, "stat").writeText("42 (fixture) S " + (1..18).joinToString(" ") { "0" } + " 123 0")
+            val files = DeviceFiles(dir); val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+            scopes.replace("""{"version":2,"mode":"allowlist","packages":["com.adh.fixture"]}""")
+            val helper = File(dir, "helper").apply { writeText("fixture executable bytes"); setExecutable(true) }
+            val sha = MessageDigest.getInstance("SHA-256").digest(helper.readBytes()).joinToString("") { "%02x".format(it) }
+            val capturedArgs = mutableListOf<List<String>>()
+            val service = DeviceRootWatch(files, scopes, ProcessCatalog(proc), AgentPackageVerifier { _, _ -> }, sha,
+                { _, _ -> "controller:1" }, helper) { args ->
+                capturedArgs.add(args)
+                DoneProcess("""{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":0,"backend":"ebpf_uprobe","collectorPid":99}
+{"seq":1,"bp":0,"backend":"ebpf_uprobe","ip":"0x70001000","pid":42,"tid":99,"aesKeyHex":"00112233445566778899aabbccddeeff"}
+{"done":true,"backend":"ebpf_uprobe","complete":true}
+""")
+            }
+            val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
+            service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", v2), TEST_OPERATOR)
+            val argv = capturedArgs.single()
+            assertTrue(argv.contains("gate=0x70000800:250"))
+            assertTrue(argv.contains("post_filter=aes128_sched"))
+            assertTrue(argv.contains("fallback_perf=1"))
+            assertTrue(argv.any { it.startsWith("bin_out=") && it.endsWith(".bin") })
+            assertTrue(argv.contains("mem=@@x25+0xc0@-0x28:16384"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -111,39 +111,76 @@ export function normalizeRootWatch(a: Record<string, any>) {
     const postStr = dwDeref && dwPostOff !== 0 ? `@${dwPostOff}` : '';
     dynamicWatch = `dyn=${dwDeref ? '@' : ''}${reg}${offStr}${postStr}:${dwWidth}:${dwMode}`;
   }
-  // Optional hit-time register filter: filter=REG=HEX1[,HEX2,...] (1..16 values).
-  // Checked before SIGSTOP / dynamicWatch / mem reads / maxEvents quota so hot loops only emit matching hits.
+  // Optional hit-time register filter: exact values OR inclusive range { reg, min, max }.
   let regFilter: string | undefined;
   if (a.regFilter !== undefined) {
     const rf = a.regFilter;
-    if (!rf || typeof rf !== 'object') throw new Error('regFilter must be an object { reg, values }');
+    if (!rf || typeof rf !== 'object') throw new Error('regFilter must be an object { reg, values } or { reg, min, max }');
     const reg = String(rf.reg ?? '').trim().toLowerCase();
     if (!/^(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)$/.test(reg)) throw new Error('regFilter.reg must be x0..x30, sp, lr or pc');
-    const rawVals = Array.isArray(rf.values) ? rf.values : (typeof rf.value === 'string' ? [rf.value] : []);
-    if (!rawVals.length || rawVals.length > 16) throw new Error('regFilter.values must be an array of 1..16 hex values');
-    const vals = rawVals.map((v: unknown, idx: number) => {
-      if (typeof v !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(v)) throw new Error(`regFilter.values[${idx}] must be a hex value like 0x1234`);
-      return '0x' + BigInt(v).toString(16);
-    });
-    regFilter = `filter=${reg}=${vals.join(',')}`;
+    if (rf.min !== undefined || rf.max !== undefined) {
+      if (typeof rf.min !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(rf.min) || typeof rf.max !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(rf.max)) {
+        throw new Error('regFilter.min and regFilter.max must be hex values like 0x1000');
+      }
+      const lo = BigInt(rf.min), hi = BigInt(rf.max);
+      if (lo > hi) throw new Error('regFilter.min must be <= regFilter.max');
+      regFilter = `filter=${reg}=0x${lo.toString(16)}..0x${hi.toString(16)}`;
+    } else {
+      const rawVals = Array.isArray(rf.values) ? rf.values : (typeof rf.value === 'string' ? [rf.value] : []);
+      if (!rawVals.length || rawVals.length > 16) throw new Error('regFilter.values must be an array of 1..16 hex values');
+      const vals = rawVals.map((v: unknown, idx: number) => {
+        if (typeof v !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(v)) throw new Error(`regFilter.values[${idx}] must be a hex value like 0x1234`);
+        return '0x' + BigInt(v).toString(16);
+      });
+      regFilter = `filter=${reg}=${vals.join(',')}`;
+    }
   }
-  // Memory windows are read by the collector at the moment of the hit; that is the only
-  // time the sampled registers still describe the state the instruction operated on.
+  // eBPF V2: temporal TID gate, collector-side postFilter, anon-heap fallbackPerf, and compact bin outputFormat.
+  let gate: string | undefined;
+  if (a.gate !== undefined) {
+    if (!isEbpfUprobe) throw new Error('gate is only supported with backend="ebpf_uprobe"');
+    const g = a.gate;
+    if (!g || typeof g !== 'object') throw new Error('gate must be an object { armAddr, ttlMs }');
+    const arm = address(g.armAddr, 'gate.armAddr');
+    if (arm % 4n !== 0n) throw new Error('gate.armAddr must be 4-byte aligned');
+    const ttlMs = integer(g.ttlMs, 50, 1, 10000, 'gate.ttlMs');
+    gate = `gate=0x${arm.toString(16)}:${ttlMs}`;
+  }
+  let postFilter: string | undefined;
+  if (a.postFilter !== undefined) {
+    if (!isEbpfUprobe) throw new Error('postFilter is only supported with backend="ebpf_uprobe"');
+    const validPf = ['aes128_sched', 'aes256_sched', 'aes_sched', 'zlib_magic', 'min_entropy', 'ascii_prefix'];
+    if (typeof a.postFilter !== 'string' || !validPf.includes(a.postFilter)) {
+      throw new Error(`postFilter must be one of ${validPf.join(', ')}`);
+    }
+    postFilter = a.postFilter;
+  }
+  const fallbackPerf = a.fallbackPerf === true;
+  if (a.fallbackPerf !== undefined && typeof a.fallbackPerf !== 'boolean') throw new Error('fallbackPerf must be a boolean');
+  if (fallbackPerf && !isEbpfUprobe) throw new Error('fallbackPerf is only supported with backend="ebpf_uprobe"');
+  const outputFormat = a.outputFormat ?? 'json';
+  if (outputFormat !== 'json' && outputFormat !== 'bin') throw new Error('outputFormat must be json or bin');
+  if (outputFormat === 'bin' && !isEbpfUprobe) throw new Error('outputFormat="bin" is only supported with backend="ebpf_uprobe"');
+
+  // Memory windows are read by the collector at the moment of the hit; ebpf_uprobe V2 supports
+  // 1KB-chunked reads up to 32 KiB per window / 64 KiB total and signed per-hop offsets (@-0x28).
   const rawMem = a.mem === undefined ? [] : typeof a.mem === 'string' ? [a.mem] : a.mem;
   if (!Array.isArray(rawMem) || rawMem.length > 6) throw new Error('mem must be a string or an array of at most 6 specs');
-  const MEM_SPEC = /^@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-f]+|\d+))?(@(0x[0-9a-f]+|\d+))*(:([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,3}))?$/i;
+  const MEM_SPEC = /^@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-f]+|\d+))?(@[+-]?(0x[0-9a-f]+|\d+))*(:([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,4}))?$/i;
+  const maxWin = isEbpfUprobe ? 32768 : 1024;
+  const maxTotal = isEbpfUprobe ? 65536 : 4096;
   let totalMemBytes = 0;
   const mem = rawMem.map((spec: unknown, index: number) => {
     if (typeof spec !== 'string' || spec.length === 0 || spec.length > 60 || !MEM_SPEC.test(spec))
-      throw new Error(`mem[${index}] must look like [@[@]]REG[+/-OFFSET][:LEN] with REG=x0..x30, sp, lr or pc`);
+      throw new Error(`mem[${index}] must look like [@[@]]REG[+/-OFFSET][@+/-HOP][:LEN] with REG=x0..x30, sp, lr or pc`);
     let size = 16;
     if (spec.includes(':')) {
       size = Number(spec.slice(spec.lastIndexOf(':') + 1));
-      if (!Number.isInteger(size) || size < 1 || size > 1024) throw new Error(`mem[${index}] length must be 1..1024`);
+      if (!Number.isInteger(size) || size < 1 || size > maxWin) throw new Error(`mem[${index}] length must be 1..${maxWin}`);
     }
     totalMemBytes += size;
-    if (totalMemBytes > 4096) throw new Error('total bytes across all mem windows must not exceed 4096');
-    return spec;
+    if (totalMemBytes > maxTotal) throw new Error(`total bytes across all mem windows must not exceed ${maxTotal}`);
+    return spec.toLowerCase();
   });
   return {
     tid, addr: addrHex, width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem,
@@ -156,6 +193,10 @@ export function normalizeRootWatch(a: Record<string, any>) {
     ...(periodUs !== undefined ? { periodUs } : {}),
     ...(dynamicWatch ? { dynamicWatch } : {}),
     ...(regFilter ? { regFilter } : {}),
+    ...(gate ? { gate } : {}),
+    ...(postFilter ? { postFilter } : {}),
+    ...(fallbackPerf ? { fallbackPerf: true } : {}),
+    ...(outputFormat === 'bin' ? { outputFormat: 'bin' } : {}),
   };
 }
 
