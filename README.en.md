@@ -6,6 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-Android%20arm64--v8a-3ddc84)
 ![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.8.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+[![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
 **AndroidDecryptHub (ADH)** is an **Agent-first Android runtime forensics and reverse-analysis platform**.
 
@@ -14,7 +15,7 @@ It injects a minimal native agent (`libadh_agent.so`) into explicitly selected a
 - **Current release**: **v3.5.0** (`versionCode 53`, Binder24, `adh.device/1` `lan-open`, **100 MCP tools**), paired with **`android-decrypt-hub 0.8.0`**.
 - **Agent-first positioning**: the browser workbench was removed in v3.0.0. On-device ADH Manager handles only injection scope, system CAs, the LAN switch, and module status; all analysis and hooking policies are driven by AI agents or the CLI through the shared Host operation layer.
 
-Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) ([iOS site](https://ios.decrypthub.com/) / [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore)) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+Ecosystem: [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) ([iOS site](https://ios.decrypthub.com/) / [TrollStore edition](https://github.com/decrypthub/IOSDecryptHubTrollStore)) · [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
 ---
 
@@ -324,7 +325,7 @@ docs/           Architecture, connectivity, state/operations, capture, MCP tools
 
 ## DecryptHub Ecosystem
 
-- [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub)
+- [DecryptHub](https://decrypthub.com/) · [GitHub org](https://github.com/decrypthub) · [Telegram Group](https://t.me/decrypthubteam)
 - [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub) (jailbreak edition) · [iOS site & signed APT repo](https://ios.decrypthub.com/)
 - [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore) (TrollStore edition)
 - [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub) (browser forensics & reverse-analysis MCP/CLI)

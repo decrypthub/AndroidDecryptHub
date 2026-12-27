@@ -6,6 +6,7 @@
 ![Platform](https://img.shields.io/badge/platform-Android%20arm64--v8a-3ddc84)
 ![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.8.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+[![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
 **AndroidDecryptHub（ADH）** 是面向 AI Agent 的 Android 运行时取证与逆向分析平台。
 
@@ -14,7 +15,7 @@
 - **当前版本**：**v3.5.0**（`versionCode 53`，Binder24，`adh.device/1` `lan-open`，**100 项 MCP 工具**），配套 CLI **`android-decrypt-hub 0.8.0`**。
 - **Agent-First 定位**：浏览器工作台已于 v3.0.0 移除；手机端 ADH Manager 专注注入范围、系统 CA、局域网开关与模块状态，所有分析与 Hook 策略由 AI Agent 或 CLI 通过共享操作层驱动。
 
-同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（[iOS 官网](https://ios.decrypthub.com/) / [巨魔版](https://github.com/decrypthub/IOSDecryptHubTrollStore)）· [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
+同家族项目：[DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam) · [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（[iOS 官网](https://ios.decrypthub.com/) / [巨魔版](https://github.com/decrypthub/IOSDecryptHubTrollStore)）· [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)
 
 ---
 
@@ -324,7 +325,7 @@ docs/           架构、连接、状态操作、采集、MCP 工具、安全与
 
 ## DecryptHub 生态
 
-- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub)
+- [DecryptHub 官网](https://decrypthub.com/) · [GitHub 组织](https://github.com/decrypthub) · [Telegram 交流群](https://t.me/decrypthubteam)
 - [IOSDecryptHub (IDH)](https://github.com/decrypthub/IOSDecryptHub)（iOS 越狱版）· [iOS 官网与 APT 源](https://ios.decrypthub.com/)
 - [IOSDecryptHubTrollStore](https://github.com/decrypthub/IOSDecryptHubTrollStore)（iOS 巨魔版）
 - [WebDecryptHub (WDH)](https://github.com/decrypthub/WebDecryptHub)（浏览器取证与逆向分析 MCP/CLI）
