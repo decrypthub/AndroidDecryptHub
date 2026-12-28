@@ -138,8 +138,9 @@ export class ModuleAmbiguousError extends Error {
  * libc.so / libc++.so / libcutils.so the map order happened to hit first; ambiguity is an error.
  */
 export function resolveModule(modules: any[], name: string): any {
-  const exact = modules.find((m) => m.name === name || m.path === name);
-  if (exact) return exact;
+  const exact = modules.filter((m) => m.name === name || m.path === name);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) throw new ModuleAmbiguousError(name, exact.map((m) => String(m.path || m.name)));
   const suffix = modules.filter((m) => String(m.path ?? '').endsWith(`/${name}`));
   if (suffix.length === 1) return suffix[0];
   if (suffix.length > 1) throw new ModuleAmbiguousError(name, suffix.map((m) => m.name));

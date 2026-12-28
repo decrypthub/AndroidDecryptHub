@@ -59,3 +59,9 @@ test('the address handed to the agent is the one the guard checked', () => {
   assert.throws(() => normalizeAddressForAgent('0x7000000000garbage'));
   assert.throws(() => normalizeAddressForAgent('-1'));
 });
+
+test('duplicate exact module basenames are ambiguous instead of picking the first mapping', () => {
+  const mods = [mod('libfoo.so', '/data/app/com.a/lib/arm64/libfoo.so'), mod('libfoo.so', '/system/lib64/libfoo.so')];
+  assert.throws(() => resolveModule(mods, 'libfoo.so'), (e: any) => e instanceof ModuleAmbiguousError && e.candidates.length === 2);
+  assert.equal(resolveModule(mods, '/system/lib64/libfoo.so')?.path, '/system/lib64/libfoo.so');
+});

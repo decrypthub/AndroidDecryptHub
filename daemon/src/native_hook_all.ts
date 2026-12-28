@@ -6,7 +6,7 @@
 // agent's 16 physical native slots, reporting matched vs installed so truncation is visible.
 import {sendCmd} from "./runtime_commands.ts";
 import { nativeHookInstallPayload, normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, type NativeObservationOptions } from './native_hook_args.ts';
-import { loadModuleTable, parseHex, hex } from './module_symbols.ts';
+import { loadModuleTable, parseHex, hex, resolveModule as resolveTableModule } from './module_symbols.ts';
 import { parseDynSymbols, type DynSymbol } from './backtrace.ts';
 import {reconstructSo} from "./dump_service.ts";
 
@@ -145,9 +145,7 @@ export async function nativeHookAll(session: string, opts: NativeObservationOpti
 }): Promise<NativeHookAllResult> {
   if (!opts.module) throw new Error('need module');
   const table = await loadModuleTable(session);
-  const mod = table.modules.find((m) => m.name === opts.module || m.path === opts.module)
-    ?? table.modules.find((m) => String(m.path ?? '').endsWith(`/${opts.module}`))
-    ?? table.modules.find((m) => String(m.path ?? '').includes(opts.module));
+  const mod = resolveTableModule(table.modules, opts.module);
   if (!mod) throw new Error(`module not found: ${opts.module}`);
   const buf = await reconstructSo(session, String(mod.base));
   const symbols = parseDynSymbols(buf);
