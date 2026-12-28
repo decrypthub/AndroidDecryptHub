@@ -1,69 +1,69 @@
-# P1：统一操作、持久任务与控制权（2026-11-16）
+# P1: Unified Operations, Persistent Tasks, and Control (2026-11-16)
 
-后续 P2 已补齐人类工作台，并增补 task revision、结果/副作用查看和配置冲突核对，见 [P2_WORKBENCH.md](P2_WORKBENCH.md)。下文保留 P1 实施边界；P2 的新增可选字段兼容旧账本和 CLI，不自动重写历史。
+Later P2 has completed the human workbench and added task revision, result/side-effect viewing, and configuration conflict checks, see [P2_WORKBENCH.md](P2_WORKBENCH.md). The following retains P1 implementation boundaries; P2's new optional fields are compatible with old ledgers and the CLI, and do not automatically rewrite history.
 
-本次交付是 Host 源码与 CLI 源码，未部署到当前分析现场。没有更改 agent、设备 APK、TCP 线协议或 USB/LAN 传输。AI 仍自主规划，recipe 是可选工具；人类面板可以查看任务、提交修改、接管和释放。
+This delivery is Host source and CLI source, not deployed to the current analysis scene. No changes to agent, device APK, TCP wire protocol, or USB/LAN transport. AI still plans autonomously; recipe is an optional tool; the human panel can view tasks, submit modifications, take over, and release.
 
-配套 `adh-cli` 本地提交：`f086459`（未推送、未发布）。
+Companion `adh-cli` local commit: `f086459` (not pushed, not released).
 
-## 一个执行层
+## One Execution Layer
 
-MCP `/mcp`、包固定 MCP、REST `/api/*`、浏览器面板、公共 Python `adh` CLI、仓库开发 CLI 均进入 `Operations`。普通查询保持轻量；显式携带 taskId 的查询、离线分析与所有写操作有持久 operation。原业务 handler 是内部原语，直接 import handler、ADB 或操作系统管理员脚本不属于此协调边界。
+MCP `/mcp`, package-fixed MCP, REST `/api/*`, browser panel, public Python `adh` CLI, and repo dev CLI all enter `Operations`. Normal queries stay lightweight; queries explicitly carrying taskId, offline analysis, and all write operations have persistent operations. Original business handlers are internal primitives; directly importing handlers, ADB, or OS admin scripts does not belong to this coordination boundary.
 
-| 模块 | 职责 |
+| Module | Responsibility |
 |---|---|
-| `operation_registry.ts` | 工具/REST 的效果分类、别名、Host 或目标作用域；未分类 MCP 工具和 POST 默认受写保护 |
-| `operations.ts` | 提交、去重、队列、控制权、版本检查、deadline、取消、恢复 |
-| `task_store.ts` | 权威 SQLite 事务账本，显式初始化，损坏报错，不自动重建 |
-| `execution_context.ts` | 跨 await 的执行上下文；实际命令/文件写入前 checkpoint，分辨已发送和已确认 |
-| `operation_host.ts` | 当前 Host 单例、目标代际解析、响应封装、自动策略的 epoch 约束 |
-| `access_context.ts` | 人类 operator 凭据；请求 JSON 自称 human/operator 不生效 |
-| `http/routes_operations.ts` / `mcp.ts` | 相同任务与控制 API 的两个前门 |
-| `public/operations.js` | 面板版本缓存、冲突反馈、任务/控制权对话框 |
+| `operation_registry.ts` | Effect classification, aliases, Host or target scope for tools/REST; unclassified MCP tools and POST default to write-protected |
+| `operations.ts` | Submission, deduplication, queue, control, version checks, deadline, cancel, recovery |
+| `task_store.ts` | Authoritative SQLite transaction ledger, explicit initialization, errors on corruption, no auto-rebuild |
+| `execution_context.ts` | Execution context across await; checkpoint before actual command/file write, distinguishing sent vs acknowledged |
+| `operation_host.ts` | Current Host singleton, target generation resolution, response wrapping, epoch constraints for automatic policy |
+| `access_context.ts` | Human operator credentials; request JSON self-claiming human/operator has no effect |
+| `http/routes_operations.ts` / `mcp.ts` | Two front doors for the same task and control API |
+| `public/operations.js` | Panel version cache, conflict feedback, task/control dialog |
 
-Host 整体修改与所有目标写串行；同目标写串行，不同目标可以并行。提交和真正执行前都检查版本；接管或取消以后，已经运行的多步任务在下一次副作用边界停止。启动延迟策略也绑定原 controlEpoch/hostEpoch，接管再释放不会使旧定时指令复活。
+Host global modifications and all target writes are serialized; same-target writes are serial, and different targets can run in parallel. Version is checked both at submission and before actual execution; after takeover or cancel, an already-running multi-step task stops at the next side-effect boundary. Startup delayed policy is also bound to the original controlEpoch/hostEpoch; takeover then release will not resurrect old scheduled instructions.
 
-## 版本与人类修改
+## Versioning and Human Modification
 
-受保护写入必须附加 `_operation`：`expectedRevision`、`controlEpoch`、`hostEpoch`。通过 `operations(action=snapshot, tool, arguments)` 观察后，原样提交；版本冲突 `STALE_CONTROL` 必须重新观察和规划，不自动替换旧版本重试。
+Protected writes must attach `_operation`: `expectedRevision`, `controlEpoch`, `hostEpoch`. Observe via `operations(action=snapshot, tool, arguments)` then submit as-is; version conflict `STALE_CONTROL` requires re-observation and planning, no automatic retry replacing the old version.
 
-- revision 在接管、释放、显式核对与写入开始时递增，即使写入失败，也不复用原版本。
-- 目标 resource 包含 session、PID、UID、进程 starttime；旧 agent 没有 starttime 时显式标为 legacy。这是 Host 会话代际，不是后续 P3 的稳定设备身份。
-- 认证的人类第一次修改自动接管；人类接管使该作用域排队的旧 AI 操作失效，暂停其所属 task。运行中的旧操作后续副作用被拒绝。人类写等待已有命令确认，保证旧命令不会在面板修改之后由 Host 再发出。
-- operator 持有目标时，AI 对该目标和 Host 全局的写入都被阻止；Host 接管阻止所有 AI 写。查询可继续。释放必须显式执行；释放 Host 不会顺带释放独立接管的目标。
-- 控制权切换不修改现有 Hook 配置，不重启目标。API 不接受 JSON 中的 owner/state/resource 覆盖持久操作身份。
+- revision increments on takeover, release, explicit reconcile, and write start; even if the write fails, the original version is not reused.
+- Target resource includes session, PID, UID, and process starttime; old agents lacking starttime are explicitly marked legacy. This is Host session generation, not P3's stable device identity.
+- First modification by an authenticated human automatically takes over; human takeover invalidates queued old AI operations in that scope and pauses their task. Subsequent side effects of running old operations are rejected. Human write waits for existing command confirmation, ensuring old commands will not be re-sent by Host after panel modification.
+- When operator holds the target, AI writes to that target and Host global are blocked; Host takeover blocks all AI writes. Queries can continue. Release must be explicit; releasing Host does not release independently taken-over targets.
+- Control switch does not modify existing Hook configuration or restart the target. API does not accept JSON owner/state/resource overriding persistent operation identity.
 
-`idempotencyKey` 表示一次意图；同角色、同键、同规范业务参数和目标返回原 operation，跨 REST/MCP 不重复执行；同键不同参数报 `IDEMPOTENCY_CONFLICT`。为新意图生成新键。不得为绕过失败而自动更换键或版本。
+`idempotencyKey` denotes one intent; same role, same key, same canonical business parameters and target return the original operation, no duplicate execution across REST/MCP; same key with different params reports `IDEMPOTENCY_CONFLICT`. Generate a new key for a new intent. Must not automatically swap key or version to bypass failure.
 
-## 任务、超时和取消的真实含义
+## Real Meaning of Tasks, Timeouts, and Cancellation
 
-Task 是持久分析目标；operation 是一次调用。任务可 active/paused/cancel_requested/cancelled/completed/unknown，操作可 queued/running/cancel_requested/succeeded/failed/cancelled/unknown。`submit` 成功只表示已接受，必须查询 operation 的终态与结果。
+Task is a persistent analysis goal; operation is one call. Task can be active/paused/cancel_requested/cancelled/completed/unknown, operation can be queued/running/cancel_requested/succeeded/failed/cancelled/unknown. `submit` success only means accepted; one must query the operation's terminal state and result.
 
-| 情况 | 持久反馈 |
+| Situation | Persistent feedback |
 |---|---|
-| 排队时取消 | cancelled，未派发，`mayHaveExecuted=false` |
-| 运行时请求取消 | cancel_requested；拒绝后续步骤，不能宣称目标已停止 |
-| 请求取消时命令已经完成 | succeeded + `cancelRequested=true`，如实保留结果 |
-| 已完成部分步骤后停止 | cancelled/failed + `partialEffects=true`，没有自动回滚 |
-| deadline 前未派发 | failed + DEADLINE_EXCEEDED |
-| 派发后 deadline 或断连 | unknown，目标是否执行未确认，写作用域隔离，禁止自动重试 |
-| 超时后收到成功或失败 | 保留 lateResult；原 unknown 不改写为 succeeded |
-| Host 退出后恢复 | 排队未发送项 cancelled；运行项 unknown，不自动重放 |
+| Cancel while queued | cancelled, not dispatched, `mayHaveExecuted=false` |
+| Cancel requested while running | cancel_requested; rejects subsequent steps, cannot claim the target has stopped |
+| Command already completed when cancel requested | succeeded + `cancelRequested=true`, faithfully preserve the result |
+| Stop after some steps completed | cancelled/failed + `partialEffects=true`, no automatic rollback |
+| Not dispatched before deadline | failed + DEADLINE_EXCEEDED |
+| Deadline or disconnect after dispatch | unknown, whether the target executed is unconfirmed, write scope isolated, automatic retry forbidden |
+| Success or failure received after timeout | preserve lateResult; original unknown not rewritten to succeeded |
+| Recovery after Host exit | queued unsent items cancelled; running items unknown, no automatic replay |
 
-命令进度 `cmd.done` 的 state/targetStopped 明确表达 unknown 与 `targetStopped=false`。HTTP 504、MCP isError、持久任务反馈一致。单个 operation 的 cancel 不取消整个具名 task；通过 taskId 取消整项任务。AI 也不能通过整任务 pause/cancel 干扰其中尚未完成或未核对的 operator 操作。人类暂停具名 task 后保留 heldByOperator，只有人类显式 resume 才恢复，旧 AI 不能自行恢复或取消。unknown 不能经任务取消伪装成已确认 cancelled。
+Command progress `cmd.done` state/targetStopped explicitly expresses unknown and `targetStopped=false`. HTTP 504, MCP isError, and persistent task feedback are consistent. Cancelling a single operation does not cancel the entire named task; cancel the entire task via taskId. AI also cannot use whole-task pause/cancel to interfere with unfinished or unreconciled operator operations in it. After a human pauses a named task, heldByOperator is kept; only explicit human resume restores it, and old AI cannot resume or cancel on its own. unknown cannot be disguised as confirmed cancelled via task cancellation.
 
-unknown 写入必须由 operator 检查实际目标后 `resolve(acknowledge=true)`。Host handler 仍在等待时禁止解除隔离；已停 Host 的遗留状态允许人工核对。resolve 只记核对与新 epoch，保留 unknown 原记录、晚到结果和 resolvedAt；它不证明旧目标命令停止或已回滚。若旧进程/命令仍可能运行，操作者必须先在目标侧处理，Host 无法撤回已上线路由的旧 agent 命令。
+unknown writes must be checked by the operator against the actual target and then `resolve(acknowledge=true)`. Clearing isolation is forbidden while the Host handler is still waiting; legacy state of a stopped Host allows manual reconciliation. resolve only records the reconciliation and new epoch, preserving the original unknown record, late results, and resolvedAt; it does not prove the old target command stopped or rolled back. If an old process/command may still be running, the operator must handle the target side first; Host cannot retract old agent commands already routed on the wire.
 
-## API 与命令行
+## API and Command Line
 
-新增第 **92** 个 MCP 工具 `operations`，actions：snapshot、create、list、get、submit、pause、resume、cancel、complete、takeover、release、resolve、hold。所有旧工具 schema 公布可选 `_operation`，写入在执行时强制校验。`notifications/cancelled` 按 X-Adh-Client-Id 与 requestId 找到对应 operation。
+The new **92nd** MCP tool `operations`, actions: snapshot, create, list, get, submit, pause, resume, cancel, complete, takeover, release, resolve, hold. All old tool schemas expose optional `_operation`, enforced at execution for writes. `notifications/cancelled` locates the corresponding operation by X-Adh-Client-Id and requestId.
 
-`POST /api/operations` 使用相同 action；`POST /api/operations/prepare` 接收 path/method/arguments，只返回分类与版本，不执行。REST 可在 body `_operation` 或 `X-Adh-Operation` JSON 头传版本；回复 `X-Adh-Control`。旧的不带版本写入返回 CONTROL_REQUIRED，普通查询兼容。面板沿用此前读取到的 revision，不在提交时静默刷新旧编辑；409 要求刷新检查。
+`POST /api/operations` uses the same actions; `POST /api/operations/prepare` accepts path/method/arguments and returns only classification and version, without executing. REST can pass version in body `_operation` or `X-Adh-Operation` JSON header; response `X-Adh-Control`. Old versionless writes return CONTROL_REQUIRED, normal queries are compatible. Panel reuses the previously read revision and does not silently refresh old edits on submit; 409 requires refresh and recheck.
 
-公共 `adh-cli` 需使用同次 P1 源码；未发布到 PyPI，也未替换本机已安装 CLI：
+Public `adh-cli` must use the same P1 source; not published to PyPI, and does not replace the installed CLI:
 
 ```text
-adh tasks create --title "分析目标请求" --endpoint 127.0.0.1:18088 --json
+adh tasks create --title "Analyze target request" --endpoint 127.0.0.1:18088 --json
 adh run TOOL --arguments JSON --task-id TASK_ID --idempotency-key INTENT_ID --endpoint 127.0.0.1:18088 --json
 adh tasks get OPERATION_ID --include-result --endpoint 127.0.0.1:18088 --json
 adh tasks cancel OPERATION_ID --endpoint 127.0.0.1:18088
@@ -71,18 +71,18 @@ adh tasks cancel --task-id TASK_ID --endpoint 127.0.0.1:18088
 adh control snapshot --session SESSION --endpoint 127.0.0.1:18088
 ```
 
-`adh run` 只观察一次并异步提交，适合超过 MCP HTTP 请求生命周期的操作；`adh call --operation JSON` 保留 AI 事先观察的版本。任务列表支持 limit/offset；completed/cancelled task 不重新打开，应创建新任务。原开发 CLI 是同一服务的 HTTP 客户端，为自身新命令观察一次版本，不自动重试。
+`adh run` observes once and submits asynchronously, suitable for operations exceeding the MCP HTTP request lifetime; `adh call --operation JSON` preserves the version AI observed beforehand. Task list supports limit/offset; completed/cancelled tasks are not reopened, create a new task. The original dev CLI is an HTTP client of the same service, observes the version once for its own new command, and does not automatically retry.
 
-## 凭据与持久化边界
+## Credentials and Persistence Boundaries
 
-显式 `initializeOperations()` 在监听前创建 `ADH_DATA_DIR/operations/` 下的 SQLite 与私有 `operator-access.json`，也可在 Host 环境指定 `ADH_OPERATOR_TOKEN`。面板“任务与控制权”使用密码框接入；密钥只在页面内存中。CLI 只有显式 `--operator` 才从当前进程的 ADH_OPERATOR_TOKEN 读取凭据，stdio AI 代理忽略继承的 operator 密钥。凭据不会嵌入公开 HTML、API 响应、提交和示例。
+Explicit `initializeOperations()` before listening creates SQLite and private `operator-access.json` under `ADH_DATA_DIR/operations/`, or `ADH_OPERATOR_TOKEN` can be specified in the Host environment. Panel "Tasks and Control" connects via a password box; the key stays only in page memory. CLI only reads the credential from the current process's ADH_OPERATOR_TOKEN with explicit `--operator`; the stdio AI proxy ignores the inherited operator key. Credentials are never embedded in public HTML, API responses, commits, or examples.
 
-operator 证明请求意图，不构成本机 OS 管理员权限隔离，也不是完整 LAN 配对/TLS 认证。稳定设备身份、USB/LAN 统一 RPC、目标侧撤销协议仍待后续阶段。已有监听与数据文件未在本轮升级。
+operator proves request intent; it does not constitute local OS admin permission isolation, nor full LAN pairing/TLS authentication. Stable device identity, USB/LAN unified RPC, and target-side revocation protocol still await later phases. Existing listeners and data files were not upgraded this round.
 
-账本 schemaVersion=1，元数据最多 32 MiB / 10000 operations；满时拒绝新增，不自动删历史。结果与 lateResult 原子保存到 results/，超过64 MiB的响应以omitted/bytes/sha256摘要保存（2026-11-17由8 MiB调整，包含HTTP envelope）。省略结果明确返回RESULT_OMITTED/HTTP422；unknown仍504，不改变已执行/未知状态、不自动重放。历史已省略输出不能恢复。实测见[LARGE_ARTIFACT_ACCEPTANCE_2026-11-17.md](LARGE_ARTIFACT_ACCEPTANCE_2026-11-17.md)。结果可能包含私有分析材料，目录不得提交或公开；备份应包含整个 operations/。权威 SQLite 损坏时停止写入并报告，不能按 DEX 缓存逻辑删库重建。当前没有自动归档、跨机 HA 或任意分析代码的持久续跑。
+Ledger schemaVersion=1, metadata max 32 MiB / 10000 operations; rejects new entries when full, does not automatically delete history. Results and lateResult are atomically saved to results/; responses over 64 MiB are saved as omitted/bytes/sha256 digest (adjusted from 8 MiB on 2026-11-17, includes HTTP envelope). Omitted results explicitly return RESULT_OMITTED/HTTP422; unknown remains 504, does not change executed/unknown state, and is not automatically replayed. Historical omitted output cannot be recovered. Measurements see [LARGE_ARTIFACT_ACCEPTANCE_2026-11-17.md](LARGE_ARTIFACT_ACCEPTANCE_2026-11-17.md). Results may contain private analysis material; the directory must not be committed or made public; backups should include the entire operations/. When authoritative SQLite is corrupt, stop writes and report; cannot delete/rebuild the DB using DEX cache logic. Currently there is no auto archiving, cross-machine HA, or persistent resumption of arbitrary analysis code.
 
-后台 Hook/collector 的 start 操作成功表示配置/启动确认，并不表示后台采集已经结束；停止仍走原工具 stop。取消 start operation 不是自动停止已启动的 collector。
+Background Hook/collector start operation success means configuration/start confirmation, not that background capture has ended; stop still uses the original tool stop. Cancelling a start operation does not automatically stop an already started collector.
 
-## 隔离验证
+## Isolated Verification
 
-`npm run typecheck`、`npm test` 通过；回归覆盖角色伪造、跨入口去重、旧版本拒绝、具名任务取消、局部副作用、超时晚到成功/失败、断连、持久恢复、共享 SQLite 控制与损坏保护。测试先禁止设备子进程，再建立 loopback 临时 Host + 合成 agent；公共 Python CLI、开发 CLI 实际调用该 Host。面板用 `test/fixtures/p1_panel.ts` 的随机端口、临时存储和合成数据完成操作验证。没有启动正式 index、运行 dev_up/真机门禁、修改 adb reverse、停止目标或重启服务。具体计数记录在 PROGRESS.md。
+`npm run typecheck` and `npm test` passed; regression covers role forgery, cross-entry dedup, old version rejection, named task cancellation, partial side effects, timeout late success/failure, disconnect, persistent recovery, shared SQLite control and corruption protection. Tests first forbid device subprocesses, then create a loopback temp Host + synthetic agent; public Python CLI and dev CLI actually call this Host. Panel completed operation verification with `test/fixtures/p1_panel.ts` random port, temp storage and synthetic data. Did not start formal index, run dev_up/real-device gates, modify adb reverse, stop the target, or restart the service. Specific counts are recorded in PROGRESS.md.

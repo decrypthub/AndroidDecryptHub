@@ -1,61 +1,61 @@
-# 2.0.0 本机候选：验收范围与交付记录
+# 2.0.0 local candidate: acceptance scope and delivery record
 
-日期：2026-11-28。本机候选已完成本文限定范围的验证；独立冷体验结论为 **PASS_SCOPED**。本文区分生产代码夹具、Android 真机、独立浏览器体验和未测边界；不把某一路径的通过扩大成全产品保证。迁移入口见 [MIGRATION.md](MIGRATION.md)，控制与数据契约分别见 [CONTROL.md](CONTROL.md)、[DATA.md](DATA.md)。
+Date: 2026-11-28. The local candidate has completed verification within the scope defined in this document; the independent cold experience conclusion is **PASS_SCOPED**. This document distinguishes production-code fixtures, physical Android devices, independent browser experience, and untested boundaries; a pass on one path is not expanded into a whole-product guarantee. For the migration entry see [MIGRATION.md](MIGRATION.md); for the control and data contracts see [CONTROL.md](CONTROL.md) and [DATA.md](DATA.md) respectively.
 
-## 已观察到的结果
+## Observed results
 
-| 层面 | 实际证据 | 范围 |
+| Layer | Actual evidence | Scope |
 |---|---|---|
-| Host | 最终完整 runner **1070 pass / 0 fail / 0 skip**，TypeScript typecheck exit 0 | 包含 Runtime 原生生产夹具、认证/代际、控制权、未知操作、独立数据面、真实 SQLite 磁盘配额失败及默认重连不夹带旧 reverse/断拨 |
-| 面板 | 最终生产源码 **228 pass / 0 fail / 0 skip**，Vite 生产构建 exit 0 | 设备/连接身份、旧历史、设置、采集状态、文件失败恢复及在途回包隔离；不以测试替代实际浏览器体验 |
-| Android JVM | 已有候选记录 147 tests，0 failures / 0 errors / 1 skipped | `DeviceRootWatchScratchTest` 一项跳过；不是 147 项全部执行通过，也不是所有 Android/SELinux 分支已实测 |
-| 真机统一候选 | 一台 PGP110、API 35、arm64；同一 Agent ELF 的本地 SDK 与电脑 MCP/Python CLI 读/写/续租/交还闭环 | 没有电脑 Host 的手机本地 SDK 已实际调用；完整手机 AI/分析 UI 不在本次范围 |
-| 真正采集 | 已有统一部署记录同时产生 crypto/system/file/net 新记录；Java/TLS/系统/文件源均非合成记录 | 只覆盖自有 `com.adh.sandbox`；不等于所有目标、协议、算法或 ROM 都支持 |
-| 生命周期 | 原连接真实采集中→根侧断开→独立页面显示连接已断开；同机重连不自动切换选择、不自动恢复采集 | 其它在线连接未被删除；没有启停其它 APP。未取得权威 Runtime 快照时，应显示状态未确认，不能显示未采集 |
-| 数据保全 | 原 SQLite **657127** 行中缺失/变化 **0**，`quick_check=ok`；51 个原备份共 **6498926547 bytes** 的 SHA 全部吻合 | 原 JSONL 前缀保留；历史来源不被重写成当前连接。快照总行数会增加，不作固定值约定 |
+| Host | Final full runner **1070 pass / 0 fail / 0 skip**, TypeScript typecheck exit 0 | Includes Runtime native production fixtures, authentication/generation, control, unknown operations, independent data plane, real SQLite disk quota failure, and default reconnect not carrying old reverse/disconnect dialing |
+| Panel | Final production source **228 pass / 0 fail / 0 skip**, Vite production build exit 0 | Device/connection identity, old history, settings, capture status, file failure recovery, and in-flight response isolation; tests do not replace actual browser experience |
+| Android JVM | Existing candidate record 147 tests, 0 failures / 0 errors / 1 skipped | One `DeviceRootWatchScratchTest` skipped; not all 147 executed and passed, nor have all Android/SELinux branches been tested on hardware |
+| Physical-device unified candidate | One PGP110, API 35, arm64; local SDK and desktop MCP/Python CLI read/write/renew/hand-back closed loop on the same Agent ELF | Phone-local SDK without desktop Host has actually been called; full phone AI/analysis UI is out of scope this time |
+| Real capture | Existing unified deployment record simultaneously produced new crypto/system/file/net records; Java/TLS/system/file sources are all non-synthetic records | Only covers own `com.adh.sandbox`; not equal to support for all targets, protocols, algorithms, or ROMs |
+| Lifecycle | Real capture on original connection → root side disconnect → independent page shows connection disconnected; reconnect on same device does not automatically switch selection or resume capture | Other online connections were not deleted; no other APP was started/stopped. Without an authoritative Runtime snapshot, status should show unconfirmed, not not-capturing |
+| Data preservation | Among original SQLite **657127** rows, missing/changed **0**, `quick_check=ok`; SHA of 51 original backups totaling **6498926547 bytes** all match | Original JSONL prefix preserved; historical sources are not rewritten to the current connection. Total snapshot rows increase, with no fixed-value convention |
 
-## 本次收尾修复与反例
+## Closeout fixes and counterexamples in this round
 
-1. `store.appSessions`、`BoardCaptureControl.connectionLost`：已确认关闭的连接不再借用旧在线 Agent 快照；旧记录保留，不静默切换到同机另一连接。设备行明确标注连接/已断开连接及短 ID。
-2. `FilesPanel.failDirectory/load/readSeq`：读目录失败回退到上次成功路径，明确指出失败请求与保留内容的来源；重试仍请求原失败路径；旧目录在途预览不能落入成功切换后的目录。
-3. `BoardCaptureControl.unconfirmed`：没有权威 Runtime 快照时显示状态未确认并禁用开关；连接在线、保存了配置、保留了旧回执均不等于正在/停止采集。
-4. `reconnectDevice` 的 `legacyCompatibility` 分支：只有可信的显式 legacy 选项才执行旧 reverse/Agent 断拨；默认新协议只报告 Device 通道成败。此补丁原先留在复核工作树，本次已承接到主线。
+1. `store.appSessions`, `BoardCaptureControl.connectionLost`: a connection confirmed closed no longer borrows the old online Agent snapshot; old records are retained, and it does not silently switch to another connection on the same device. Device rows explicitly label connection/disconnected connection and short ID.
+2. `FilesPanel.failDirectory/load/readSeq`: directory read failure falls back to the last successful path, explicitly indicating the failed request and the source of retained content; retry still requests the original failed path; an in-flight preview of the old directory cannot land in the directory after a successful switch.
+3. `BoardCaptureControl.unconfirmed`: without an authoritative Runtime snapshot, show status unconfirmed and disable the toggle; connection online, saved configuration, and retained old receipt all do not mean capturing/stopped capturing.
+4. `legacyCompatibility` branch of `reconnectDevice`: only a trusted explicit legacy option executes old reverse/Agent disconnect-dial; the default new protocol only reports Device channel success/failure. This patch was previously left in the review worktree and has now been carried into mainline.
 
-同输入反证：面板新 9 项原版 **2 pass / 7 fail，exit 1**，修改后 **9/9，exit 0**，独立副本执行原有 `ROLLBACK.sh --panel-recovery` 后恢复 **2/7，exit 1**，重新施加目标后 **9/9**。重连 12 项原版 **10/2，exit 1**，修改后 **12/0**，同一回滚入口的 `--device-actions-recovery` 模式恢复 **10/2**，重新施加后 **12/0**。两套还原文件 SHA 均等于各自原始字节。
+Counterevidence with the same input: panel new 9 items original **2 pass / 7 fail, exit 1**, after fix **9/9, exit 0**, independent copy running original `ROLLBACK.sh --panel-recovery` restores **2/7, exit 1**, re-applying target **9/9**. Reconnect 12 items original **10/2, exit 1**, after fix **12/0**, same rollback entry's `--device-actions-recovery` mode restores **10/2**, after re-applying **12/0**. Both restore-file SHAs equal their respective original bytes.
 
-累计主回滚仍验证：缺少认证 Device 通道时，旧版会发 ADB/`pidof`，新版明确 `DEVICE_CAPABILITY_REQUIRED` 且 ADB 调用数 0；独立副本回滚重现旧行为，重新施加目标后再次拒绝旁路。回滚绝不对真实 Git 工作树或没有所属标记的目录执行。
+Cumulative main rollback still verifies: when the authenticated Device channel is missing, the old version would issue ADB/`pidof`, while the new version explicitly returns `DEVICE_CAPABILITY_REQUIRED` with ADB call count 0; independent copy rollback reproduces old behavior, and after re-applying the target it again rejects bypass. Rollback never executes against the real Git worktree or directories without an ownership marker.
 
-## 身份与恢复边界
+## Identity and recovery boundaries
 
-- Host、面板、Android 载荷分开核对：Android bundle/实际 ELF 来自 `8350548` 的统一构建；后续 Host 默认重连修复与面板状态修复没有改变该 ELF，不为这两项重刷手机。
-- 本轮权限反例先观察到 `CONTROLLER_BUSY` 和 `OPERATOR_REQUIRED`，没有当成功。对自有 Demo 的已到期、0 in-flight、非 unknown 控制，仅用现有本机 operator 鉴权与 controller/resource 双版本显式 cleanup 恢复，再交还 Runtime/Host 维护权；成功回执继续使用，不重放已执行恢复。
-- 原失败断连操作仍为 unknown；新断连的 succeeded 不覆盖、洗白或自动重放旧操作。重连后的权威只读观测为 expired、in-flight 0，独立 journal headSeq 在 2500ms 内保持 8339；这只证明该观察窗口无新出版，不声称所有历史增量都是实时采集。
-- 成品 HTML 必须与当前 `daemon/public/index.html` 字节一致；Host 进程还必须在源码更新后明确加载当前代码，不能以磁盘文件已更新冒称运行版本已更新。
+- Host, panel, and Android payload are verified separately: Android bundle/actual ELF come from the unified build `8350548`; subsequent Host default-reconnect fix and panel status fix did not change that ELF, and the phone was not reflashed for these two items.
+- This round's permission counterexample first observed `CONTROLLER_BUSY` and `OPERATOR_REQUIRED`, not treated as success. For the own Demo's expired, 0 in-flight, non-unknown control, recovery used only existing local operator authentication and explicit cleanup of both controller/resource versions, then handed Runtime/Host maintenance back; the success receipt is reused, and the executed recovery is not replayed.
+- The original failed disconnect operation remains unknown; the new disconnect's succeeded does not overwrite, whitewash, or automatically replay the old operation. Authoritative read-only observation after reconnect is expired, in-flight 0, and the independent journal headSeq stays at 8339 for 2500ms; this only proves no new publication in that observation window and does not claim all historical increments were real-time captures.
+- Final HTML must be byte-identical to current `daemon/public/index.html`; the Host process must also explicitly load current code after source updates, and disk file updates cannot masquerade as running version updates.
 
-## 独立冷体验与未测边界
+## Independent cold experience and untested boundaries
 
-独立验收者未继承实现上下文，使用实际浏览器查看真实加解密/系统/网络详情、Demo 文件预览、历史搜索、设置及 390px 页面；根侧独占执行控制/断连，验收者只观察。文件 P2、断连选择和无权威快照的未知状态标签均已复验，F1/F2 已关闭，最终结论 PASS_SCOPED。额外详情截图两次工具超时如实保留；对应详情使用成功的语义快照/字节断言，未虚构截图。
+The independent acceptor did not inherit implementation context and used an actual browser to view real crypto/system/network details, Demo file previews, history search, settings, and the 390px page; the root side exclusively performed control/disconnect, and the acceptor only observed. File P2, disconnect selection, and the unknown-status label without an authoritative snapshot were all re-verified, F1/F2 are closed, and the final conclusion is PASS_SCOPED. Two tool timeouts for extra detail screenshots were truthfully retained; the corresponding details used successful semantic snapshot/byte assertions, and no screenshot was fabricated.
 
-根侧随后仅刷新 Host 进程使漏合入的默认重连围栏真正载入：未启停手机/APP，重新认证相同 device/boot/daemon；再次确认原 Demo 进程、同一映射 ELF、历史 unknown 不变，服务端 HTML 与已冷验的 `60fa61d429a73acae8aca17cc396e42c71037dae1f7f1ebdc12cf8acef286515` 完全一致（1467929 bytes）。此段是根侧证据，不冒称独立验收者重新执行。
+The root side then only refreshed the Host process so the missed default-reconnect fence was actually loaded: the phone/APP were not started/stopped, and the same device/boot/daemon were re-authenticated; the original Demo process, the same mapped ELF, and historical unknown were confirmed unchanged, and the server HTML exactly matches the cold-verified `60fa61d429a73acae8aca17cc396e42c71037dae1f7f1ebdc12cf8acef286515` (1467929 bytes). This section is root-side evidence and does not claim the independent acceptor re-executed it.
 
-本次不承诺双真机、任意 ROM、多进程竞争全部组合、长期持续压力、无限离线无损、所有分析/DEX/SO/trace 操作都在真机上完整验过。独立冷体验未自行执行控制写、真实脱壳/转储、安装/刷机、删除/清空或公网发布；底层写能力的真机/夹具结果单独归档，不挪用为其浏览器实测。
+This round does not promise dual physical devices, arbitrary ROMs, all combinations of multi-process contention, long-term sustained stress, lossless infinite offline, or that all analysis/DEX/SO/trace operations were fully verified on a physical device. The independent cold experience did not itself perform control writes, real unpacking/dumping, install/flashing, deletion/clearing, or public release; physical-device/fixture results for underlying write capabilities are archived separately and are not repurposed as its browser test results.
 
-本轮是本机候选交付，未自动推送主线、发布 GitHub Release 或上传 PyPI。
+This round is a local candidate delivery; mainline was not automatically pushed, no GitHub Release was published, and nothing was uploaded to PyPI.
 
-## 证据与复现
+## Evidence and reproduction
 
-### 后续用户反馈：沙盒一键脱壳（2026-11-28）
+### Follow-up user feedback: sandbox one-click unpacking (2026-11-28)
 
-在上述收尾后追加验证，不倒填为原独立冷验收者执行。Root 在实际浏览器复现了 `CONTROLLER_BUSY` 被通用“无 DEX”提示掩盖的问题；本次只改面板调用与反馈，没有修改 Runtime 控制权围栏或默默恢复/抢占旧控制。
+Additional verification after the above closeout, not backfilled as executed by the original independent cold acceptor. Root reproduced in an actual browser the issue where `CONTROLLER_BUSY` was masked by the generic "no DEX" message; this time only panel calls and feedback were changed, without modifying the Runtime control fence or silently recovering/preempting old control.
 
-新版保留真实错误和操作回执、执行中状态、部分失败与 unknown；显式“重启此 APP 并脱壳”需确认且冻结设备/连接/包，取消不派发，unknown 不允许自动重放。仅重启自有沙盒后实际导出 4 个 DEX，再用普通按钮复用在线进程成功导出；没有重启手机或其他 APP。浏览器下载、ZIP CRC/清单与逐 DEX SHA、头签名/校验和均已核对。这里仍是已加载 DEX 导出，不声称自动恢复未加载、抽取或虚拟化的方法体。
+The new version retains real errors and operation receipts, in-progress state, partial failure, and unknown; the explicit "restart this APP and unpack" requires confirmation and freezes device/connection/package, cancel does not dispatch, and unknown is not allowed to replay automatically. After restarting only the own sandbox, 4 DEX files were actually exported, then the normal button reused the online process and exported successfully; the phone or other APPs were not restarted. Browser download, ZIP CRC/manifest and per-DEX SHA, header signature/checksum were all verified. This is still export of loaded DEX; it does not claim automatic recovery of unloaded, extracted, or virtualized method bodies.
 
-本次 10 项定向回归、238 项完整面板及构建通过；独立副本回滚重现原 9 项失败后重新施加通过。未把原 1070 项 Host 记录冒称本次重跑，未单独新增一轮独立 Agent 冷审。追加证据见 `<local-artifacts>/decoupling-closeout-20261128/unpack-feedback/REPORT.md`，四角色仍使用下述原路径。
+This time 10 targeted regressions, 238 full panel tests, and the build passed; independent copy rollback reproduced the original 9 failures, then re-application passed. The original 1070 Host records were not passed off as a rerun this time, and no separate new round of independent Agent cold review was added. See `<local-artifacts>/decoupling-closeout-20261128/unpack-feedback/REPORT.md` for additional evidence; the four roles still use the original paths below.
 
-本机累计证据：`<local-artifacts>/decoupling-closeout-20261128/`。最终同一四角色位于 `<local-artifacts>/overnight-20261127/analysis-view-transaction/`：`MODIFIED_FILE.tar`、`DIFF_FILE.patch`、`VERIFICATION.txt`、可执行 `ROLLBACK.sh`；基线 tar 为同目录补充依赖，不能单独搬走脚本。最终重开/哈希/补丁重建/回滚结果登记在该证据目录 `RESULT.json`，不在本文硬编码会漂移的进程 ID 或在线连接 ID。
+Cumulative local evidence: `<local-artifacts>/decoupling-closeout-20261128/`. The final same four roles are at `<local-artifacts>/overnight-20261127/analysis-view-transaction/`: `MODIFIED_FILE.tar`, `DIFF_FILE.patch`, `VERIFICATION.txt`, executable `ROLLBACK.sh`; the baseline tar is a supplementary dependency in the same directory, and the script cannot be moved alone. Final reopen/hash/patch-rebuild/rollback results are recorded in that evidence directory's `RESULT.json`; drifting process IDs or online connection IDs are not hardcoded in this document.
 
 ```powershell
-# 从 ADH 主仓执行；原生夹具所需前置按仓内文档配置。
+# Run from the ADH main repo; prerequisites for native fixtures are configured per repo documentation.
 Set-Location ./daemon
 npm run typecheck
 node test/run.mjs 'test/*.test.ts'

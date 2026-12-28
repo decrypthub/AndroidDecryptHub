@@ -1,43 +1,43 @@
-# 2.0.0：调用与使用入口
+# 2.0.0: invocation and usage entry points
 
-当前合同：[控制权](CONTROL.md)、[独立数据面](DATA.md)、[迁移表](MIGRATION.md)。运行范围与未验证项以 [FINAL_ACCEPTANCE.md](FINAL_ACCEPTANCE.md) 为准；M1 的 ACCEPTANCE.md 是历史切片，不再代表写能力被禁用。
+Current contracts: [Control](CONTROL.md), [Independent data plane](DATA.md), [Migration table](MIGRATION.md). Runtime scope and unverified items are governed by [FINAL_ACCEPTANCE.md](FINAL_ACCEPTANCE.md); M1's ACCEPTANCE.md is a historical slice and no longer means write capability is disabled.
 
-## 面板
+## Panel
 
-1. 启动配套电脑 Host，打开 `http://127.0.0.1:8088/`；选择明确的设备、APP，再打开目标 APP。
-2. 当前板块的总开关控制实际采集，不是显示过滤；设置按功能／方法两级配置。普通设置不会替用户重启 APP。
-3. 实时更新可暂停；历史记录来自电脑归档。搜索／筛选只影响查看，不改变手机的 Hook。详情和导出使用已固定的设备／APP 归属。
-4. 离线连接必须明确重连。未确认的写入不会自动重放、切到旧 TCP、切另一台手机或用 ADB shell 兜底。未知／残留要先核对原操作，不是点“重试”猜结果。
+1. Start the companion desktop Host, open `http://127.0.0.1:8088/`; select an explicit device and APP, then open the target APP.
+2. The current board's master switch controls actual capture, not display filtering; settings are configured in two levels: feature/method. Ordinary settings do not restart the APP on the user's behalf.
+3. Live updates can be paused; history comes from desktop archives. Search/filter only affects viewing and does not change the phone's Hook. Details and export use the already fixed device/APP ownership.
+4. Offline connections must be explicitly reconnected. Unconfirmed writes are not automatically replayed, switched to old TCP, switched to another phone, or covered by an ADB fallback shell. For unknown/residual, first check the original operation; do not click "retry" to guess the result.
 
-手机 Manager 只管理 APP 注入范围、连接／授权及模块维护，不处理算法日志。Agent 默认启用本地 Runtime、禁用旧 TCP；无需为默认新协议配置 Agent `adb reverse`。自有 Demo 的 HTTPS 测试服务器反向映射是测试夹具，不是产品传输依赖。
+Phone Manager only manages APP injection scope, connection/authorization, and module maintenance, and does not handle algorithm logs. Agent enables local Runtime by default and disables old TCP; there is no need to configure Agent `adb reverse` for the default new protocol. The own Demo's HTTPS test server reverse mapping is a test fixture, not a product transport dependency.
 
 ## CLI / MCP
 
-断连后先区分“设备安装身份”与“本次连接”：设备窗口会保留已选旧连接并明确标记断开，新连接需要显式选择；不会借用同机另一连接、重放未知操作或恢复采集。没有当前进程的权威 Runtime 快照时，顶栏显示“状态未确认”且总开关禁用；这不等于已经停采。到设置核查/取得当前进程控制后，才能读取和操作真实采集状态。已到期且留有资源的控制权须按 CONTROL.md 显式恢复，不能靠反复点连接或换通道解决。
+After disconnect, first distinguish "device installation identity" from "this connection": the device window keeps the selected old connection and clearly marks it disconnected; a new connection requires explicit selection; it does not borrow another connection on the same device, replay unknown operations, or resume capture. When there is no authoritative Runtime snapshot for the current process, the top bar shows "status unconfirmed" and the master switch is disabled; this does not mean capture has stopped. Only after checking in settings/obtaining current process control can real capture status be read and operated. Expired control with residual resources must be explicitly recovered per CONTROL.md and cannot be resolved by repeatedly clicking connect or switching channels.
 
-电脑 CLI 是薄代理；MCP 由 `adh mcp` 提供，编排仍在 Host，不复制进 Python。使用与本轮配套的 CLI；本机 0.2.1 已验证，但不意味着本轮自动上传了 PyPI。
+The desktop CLI is a thin proxy; MCP is provided by `adh mcp`, orchestration remains in Host, and is not copied into Python. Use the CLI paired with this round; local 0.2.1 is verified, but that does not mean this round automatically uploaded to PyPI.
 
 ```powershell
 adh --version
 adh call devices --arguments '{"action":"discover"}' --endpoint http://127.0.0.1:8088
 adh call devices --arguments '{"action":"list"}' --endpoint http://127.0.0.1:8088
-# 将发现结果中明确选定的 SERIAL / TRANSPORT_ID 填入；run 进入共享任务／操作层。
+# Fill in the SERIAL / TRANSPORT_ID explicitly selected in the discovery result; run enters the shared task/operation layer.
 adh run devices --arguments '{"action":"connect","serial":"SERIAL","transportId":"TRANSPORT_ID","usbMode":"stdio"}' --endpoint http://127.0.0.1:8088
 adh tasks get OPERATION_ID --endpoint http://127.0.0.1:8088
 adh mcp --endpoint http://127.0.0.1:8088
 ```
 
-连接返回的 `deviceId` 是安装身份，`connectionId` 是当前连接；不能互换为 ADB serial/transport-id。进程还必须绑定 boot、PID、UID、starttime 和 Agent 实例。MCP 能力目录返回实际可用项，拒绝不支持的调用，不暗中扩权。
+The `deviceId` returned by connect is the installation identity, and `connectionId` is the current connection; they cannot be interchanged with ADB serial/transport-id. A process must also bind boot, PID, UID, starttime, and Agent instance. The MCP capability catalog returns actually available items, rejects unsupported calls, and does not secretly escalate privileges.
 
-## 没有电脑 Host 的可信手机 SDK
+## Trusted phone SDK without desktop Host
 
-以下代码在已授权的可信 root 环境中运行，直接使用 `device/core` 的同一 Device 服务。普通 APP 并不因此获得 root 令牌；未来普通手机 UI 需要自己的认证接入，不能放宽现有端点。
+The following code runs in an authorized trusted root environment and directly uses the same Device service from `device/core`. Ordinary APPs do not thereby obtain a root token; future ordinary phone UI needs its own authenticated access and cannot relax existing endpoints.
 
 ```kotlin
 TrustedLocalDeviceClient.connect().use { client ->
     val routes = client.read("agent.routes", JSONObject().put("package", "com.example.target"))
         .getJSONArray("routes")
-    check(routes.length() == 1) // 多进程由调用方明确选，不取“第一台/第一个”。
+    check(routes.length() == 1) // Multiple processes are explicitly selected by the caller; do not take the "first device/first one".
     val target = routes.getJSONObject(0).getJSONObject("target")
     val ping = client.read("agent.request.read", JSONObject()
         .put("target", target).put("op", "ping").put("args", JSONObject()))
@@ -45,13 +45,13 @@ TrustedLocalDeviceClient.connect().use { client ->
 }
 ```
 
-写入用 `RuntimeController.claim / write / renew / release`，每次携带已观察版本和唯一 operationId。获取失败或结果 unknown 时查询原记录，不重复发写。`RuntimeController.recover` 还要求明确 controller/resource 双版本及处理残留的决定；租约到期不代表旧效果已清理。
+Writes use `RuntimeController.claim / write / renew / release`, each carrying the observed version and a unique operationId. When acquisition fails or the result is unknown, query the original record and do not resend the write. `RuntimeController.recover` also requires explicit controller/resource dual versions and a decision on handling residual; lease expiry does not mean old effects are cleaned up.
 
-大数据由第二条认证 DeviceClient 的 DATA 连接读取。每 chunk 最多 64KiB；file/trace 先取得固定来源和有界授权，再用 `RuntimeBulkGrant.read`。票据不等于认证，也不能带到别的设备、来源或连接代际。
+Large data is read from the DATA connection of a second authenticated DeviceClient. Each chunk is at most 64KiB; file/trace first obtains a fixed source and bounded authorization, then uses `RuntimeBulkGrant.read`. A ticket is not authentication and cannot be carried to another device, source, or connection generation.
 
-## 维护验证
+## Maintenance verification
 
-Windows 必须显式用 Git Bash，PATH 上的 `bash` 可能是 WSL。下列命令不安装、不重启手机；设备夹具是生产 Kotlin 协议实现的隔离 JVM 测试，不等于真机验收。
+Windows must explicitly use Git Bash; `bash` on PATH may be WSL. The following commands do not install or restart the phone; device fixtures are isolated JVM tests of the production Kotlin protocol implementation and are not equal to physical-device acceptance.
 
 ```powershell
 $Repo = (Get-Location).Path
@@ -68,4 +68,4 @@ try {
 } finally { Pop-Location }
 ```
 
-改什么测什么；仅大规模协议迁移／交付才跑完整 Host 门禁。真实部署必须核对映射 ELF、APK、当前服务来源和原数据目录，不能以 `/health` 的版本号或 HTTP 200 代替功能验收。
+Test what you change; run the full Host gate only for large-scale protocol migration/delivery. Real deployment must verify the mapped ELF, APK, current service source, and original data directory; a version number from `/health` or HTTP 200 cannot replace functional acceptance.

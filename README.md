@@ -1,62 +1,60 @@
 # AndroidDecryptHub (ADH)
 
-**中文** | [English](README.en.md)
-
 ![Version](https://img.shields.io/badge/version-v3.6.0-1f6feb)
 ![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)
 ![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.9.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
-面向 **AI Agent** 的 Android 运行时分析平台。手机端通过 Zygisk 注入轻量 Agent，电脑端 Host Daemon 提供存储、反汇编、索引与 **100 项 MCP 工具**，通过 `adh` 接入 Claude Code、Codex 或 Cursor。
+An **AI-Agent-first** Android runtime analysis platform. A lightweight Zygisk agent runs inside selected apps while the desktop Host Daemon handles storage, indexing, disassembly, and **100 Host MCP tools** bridged into Claude Code, Codex, or Cursor via `adh`.
 
-## 能做什么
+## What it does
 
-- **加密与网络明文**：按需观察 `Cipher` / `Mac` / `MessageDigest` / `Signature` 与 TLS 明文，重组 HTTP 请求并核验摘要/HMAC。
-- **Java / JNI / Native Hook**：支持 Java 方法（可选 LSPlant）、`RegisterNatives`、`JNI_OnLoad`、`JNIEnv` 以及 Native `got` / `inline` / `sites` / `vtable` Hook。
-- **内存、脱壳与静态分析**：支持 ASLR 指针链读取、可逆内存写入、DEX 脱壳与索引、SO 重建、Capstone 反汇编和魔改算法扫描。
-- **硬件观察点与指令 Trace**：`root_watch`（perf / eBPF uprobe V2，支持 32KB/64KB 抓窗、范围过滤与内核态 AES 筛选）免 ptrace 监控读写与执行，支持 Mode-0 进程外只读观测与可选 QBDI 指令追踪。
-- **PC 侧 VMP 逆向与仿真闭环**：`adh mcp` 原生内置 9 项共享 `vmp_*` 工具（`x30`/白盒/重定位表静态分析与反汇编、Unicorn ARM64 混合仿真 + `hook_pcs` 精确断点、轨迹折叠与 Stage-4 随机向量 Oracle 自动验真）。
-- **隐蔽注入与脚本**：通过 `memfd` 加载避免路径暴露，内置受控 `quickjs-ng`（`script_eval`）方便在进程内探查结构。
+- **Crypto & TLS plaintext**: On-demand capture of `Cipher` / `Mac` / `MessageDigest` / `Signature` and native TLS streams, with HTTP reassembly and digest/HMAC verification.
+- **Java / JNI / Native hooks**: Java methods (optional LSPlant), `RegisterNatives`, `JNI_OnLoad`, `JNIEnv`, and native `got` / `inline` / `sites` / `vtable` hooks.
+- **Memory, unpacking & static analysis**: ASLR-safe pointer chains, reversible memory writes, DEX unpacking and indexing, SO reconstruction, Capstone disassembly, and modified-crypto scanning.
+- **Hardware watchpoints & tracing**: `root_watch` (perf / eBPF uprobe V2 with 32KB/64KB reads, range filters, and in-collector AES schedule filters) watches reads/writes/exec without `ptrace`, paired with Mode-0 agentless observation and optional QBDI tracing.
+- **PC-side VMP analysis & Unicorn workbench**: `adh mcp` includes 9 shared `vmp_*` tools (`x30`/white-box/relocation static analysis & disassembler, Unicorn ARM64 emulation with `hook_pcs`, trace folding, and automated Stage-4 Oracle verification).
+- **Stealth & scripting**: `memfd` injection keeps paths out of `/proc/self/maps`, and embedded `quickjs-ng` (`script_eval`) supports bounded in-process inspection.
 
-## 快速开始
+## Quick start
 
-### 1. 手机端安装模块（已 root、开启 Zygisk 的 arm64-v8a）
+### 1. Install the phone module (rooted `arm64-v8a` with Zygisk)
 
-1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.6.0.zip`，在 KernelSU / SukiSU / Magisk 中刷入并**重启手机**。
-2. 打开 **ADH Manager**，勾选目标 App 并保存，然后**冷重启目标 App**。
-3. 切换到 **连接** 页，开启 **局域网调试**，记下手机显示的 IP 与端口（默认 `8762`）。
+1. Download `adh-bundle-v3.6.0.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest), flash it in KernelSU / SukiSU / Magisk, and **reboot**.
+2. Open **ADH Manager**, check your target apps, save, and **cold-restart the target app**.
+3. Open **Connections**, enable **LAN debugging**, and note the IP and port shown (default `8762`).
 
-### 2. 启动电脑端 Host 并连接手机
+### 2. Start the desktop Host and connect
 
-安装 CLI（Python 3.10+）并启动 Host（Node.js 24+）：
+Install the CLI (Python 3.10+) and start the Host (Node.js 24+):
 
 ```bash
 pip install -U android-decrypt-hub
 
-# 在仓库目录启动 Host（默认监听 127.0.0.1:8088）
+# Start Host from a repo checkout (defaults to 127.0.0.1:8088)
 cd daemon
 npm ci
 npm start
 ```
 
-另开终端保存 Host 地址并连接手机：
+In another terminal, point the CLI at your local Host and connect the phone:
 
 ```bash
-# 注意：这里填的是电脑 Host 地址，不是手机 IP
+# This is the PC Host address, NOT the phone IP
 adh connect 127.0.0.1:8088
 adh doctor --mcp-config --focused
 
-# 局域网直连手机（把 PHONE_IP 换成 Manager 显示的 IP）
+# Connect over direct LAN (replace PHONE_IP with the address from Manager)
 adh run devices --arguments '{"action":"connect","transport":"lan","address":"PHONE_IP","port":8762}' --json
 adh tasks get <OPERATION_ID> --include-result --json
 ```
 
-也可走 USB：先 `adh call devices --arguments '{"action":"discover"}' --json`，再用返回的 `serial` 与 `transportId` 连接。
+For USB, run `adh call devices --arguments '{"action":"discover"}' --json` first and connect with the returned `serial` and `transportId`.
 
-### 3. 接入 AI 客户端
+### 3. Add to your MCP client
 
-推荐开启 **`--focused`**（暴露 28 个高频核心工具 + `adh_find_tools` 按需检索，避免一次性塞进 100 个 schema）：
+**`--focused`** is recommended (28 core tools + `adh_find_tools` on-demand discovery across all 100 Host tools; the 9 shared PC-side `vmp_*` tools are exposed by `adh mcp` as well):
 
 ```json
 {
@@ -69,25 +67,25 @@ adh tasks get <OPERATION_ID> --include-result --json
 }
 ```
 
-需要全量 100 个工具时把 `args` 改为 `["mcp"]`。接好后直接提问即可，例如：
+Use `"args": ["mcp"]` to expose all 100 Host tools and the 9 shared `vmp_*` tools up front. Example prompt:
 
-> “先调用 `quick_triage` 确认目标应用在线，开启 Java 加密和 TLS 明文捕获。我操作登录后，帮我定位 `X-Sign` 的生成位置并做证据核验。”
+> “Run `quick_triage` to confirm the target app is online, enable Java crypto and native TLS capture, then after I log in correlate how `X-Sign` is computed and verify it.”
 
-## 说明与边界
+## Notes & limits
 
-- **地址别混**：`adh connect` 连的是电脑 Host（默认 `127.0.0.1:8088`），手机 IP 通过 `devices` 工具连接。
-- **同版本配套**：当前 **v3.6.0**（`versionCode 54`）要求手机模块、Manager、Host 与 `adh 0.9.0` 配套升级；手机 OTA 不会更新电脑端。
-- **仅限授权与可信网络**：局域网调试开启后同一网段可直连，请用完即关，切勿暴露到公网；仅支持 `arm64-v8a`。
+- **Two different addresses**: `adh connect` targets the PC Host (`127.0.0.1:8088`); connect the phone via the `devices` tool.
+- **Matched versions**: Keep the phone module, Manager, Host (**v3.6.0** / `versionCode 54`), and `adh 0.9.0` updated together; phone OTA does not update desktop components.
+- **Authorized use & trusted LAN**: LAN debugging allows any reachable host on that network to debug the phone—turn it off when done. Supported ABI is `arm64-v8a` only.
 
-## 文档与开发
+## Docs & development
 
-- [文档总索引](docs/INDEX.md) · [100 项 MCP 工具清单](docs/mcp-tools.md) · [CLI 说明](cli/README.md) · [v3.6.0 更新说明](docs/RELEASE_3.6.0.md) · [安全说明](docs/SECURITY.md)
-- 从源码构建与测试：[docs/BUILDING.md](docs/BUILDING.md)（Host：`cd daemon && node --test test/*.test.ts`；CLI：`cd cli && python -m pytest`）。Windows 下运行 `tools/*.sh` 请使用 Git Bash。
+- [Docs Index](docs/INDEX.md) · [100 MCP Tools](docs/mcp-tools.md) · [CLI Reference](cli/README.md) · [v3.6.0 Release Notes](docs/RELEASE_3.6.0.md) · [Security](docs/SECURITY.md)
+- Building & tests: [docs/BUILDING.md](docs/BUILDING.md) (Host: `cd daemon && node --test test/*.test.ts`; CLI: `cd cli && python -m pytest`). On Windows, run `tools/*.sh` with Git Bash.
 
-## DecryptHub 生态
+## DecryptHub Ecosystem
 
-[DecryptHub 官网](https://decrypthub.com/) · [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub) · [WebDecryptHub](https://github.com/decrypthub/WebDecryptHub)
+[DecryptHub](https://decrypthub.com/) · [IOSDecryptHub](https://github.com/decrypthub/IOSDecryptHub) · [WebDecryptHub](https://github.com/decrypthub/WebDecryptHub)
 
-## 许可证
+## License
 
-自有源码采用 [MIT](LICENSE) 许可证；第三方依赖声明见 [NOTICE](NOTICE)（含 LSPlant 的 LGPL-3.0）。
+Own source code is licensed under [MIT](LICENSE); third-party dependency notices are in [NOTICE](NOTICE) (including LSPlant under LGPL-3.0).

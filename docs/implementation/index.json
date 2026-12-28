@@ -338,7 +338,7 @@
     {
       "id": "release-and-checks",
       "status": "current",
-      "summary": "Selective checks and matched Binder24 phone/Host local candidate packaging; no publication or device acceptance implied.",
+      "summary": "Selective checks and matched phone/Host packaging (Binder24; v3.6.0); no publication or device acceptance implied.",
       "doc": "docs/implementation/DEVELOPMENT.md",
       "sources": [
         {

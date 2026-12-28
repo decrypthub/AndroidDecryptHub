@@ -1,32 +1,32 @@
-# 开发、验证与文档维护
+# Development, verification, and documentation maintenance
 
-> 强制工作流，2026-11-30 用户明确要求。入口：[文档索引](../INDEX.md)。可移植规则在 [AGENTS](../../AGENTS.md)。
+> Mandatory workflow, explicitly requested by the user on 2026-11-30. Entry: [Documentation index](../INDEX.md). Portable rules are in [AGENTS](../../AGENTS.md).
 
-## 1. 每次先读索引，不重复考古
+## 1. Read the index first each time; do not re-excavate
 
-1. 仓库规则 / 本机记忆索引 → `docs/INDEX.md` → 命中的专题和分层 MAP。
-2. 按 `implementation/index.json` 的文件 / 字面符号定位，只检查与任务相关的实现、测试和最新进度。
-3. 文档不足：定向查找并补入口，不先遍历全部仓库、依赖、产物或整份 `PROGRESS.md`。
-4. 实际操作前核对当前 Git 和运行状态；路径 / 版本 / 端口等历史快照不能直接当事实。
-5. 改完回写**原专题与同一索引**，同一提交交付实现、测试、文档。没有语义变化时说明原因，不机械制造无意义文档 diff。
+1. Repo rules / local memory index → `docs/INDEX.md` → the matching topic and layer MAP.
+2. Use the files / literal symbols in `implementation/index.json` to inspect only implementation, tests, and latest progress relevant to the task.
+3. If docs are insufficient: search in a targeted way and add an entry; do not first traverse the whole repo, dependencies, artifacts, or the entire `PROGRESS.md`.
+4. Before acting, verify current Git and runtime state; historical snapshots of paths / versions / ports are not facts.
+5. After the change, write back to the **original topic and the same index**; deliver implementation, tests, and documentation in the same commit. When there is no semantic change, say so; do not mechanically create meaningless doc diffs.
 
-不是禁止看代码：文档负责缩小定位范围；代码和实际执行证据负责核真。发现矛盾当轮修正，不复制第二份“新方案”长期并存。
+Reading code is not forbidden: docs narrow down where to look; code and actual execution evidence decide what is true. Fix contradictions in the same round instead of keeping a second long-lived "new plan" side by side.
 
-## 2. 哪种变化更新哪里
+## 2. What to update for which change
 
-| 变化 | 必须回写 |
+| Change | Must write back |
 |---|---|
-| 层职责 / 模块移动 / 公共符号改名 | `architecture.md`、相应 MAP、机器索引 sources / symbols |
-| 跨层调用、状态、权限、失败 / 恢复语义 | 连接 / 状态 / 采集专题及对应测试入口 |
-| 新功能 / 未实现要求 | `REQUIREMENTS.md`；索引状态标 gap / current，不能提前把验收写成通过 |
-| 新命令 / 测试 / 打包或发布入口 | 本页、`tools/MAP.md`、相关交付说明 |
-| 验证 / 发布边界变化 | `PROGRESS.md` 最新条目、`FEATURE_STATUS.md` 当前摘要、对应 Release 说明 |
-| 会话经验 | 本机 `MEMORY.md` / 模块记忆，只追加可复用且有证据的结论；不复制凭据 |
+| Layer responsibility / module move / public symbol rename | `architecture.md`, the matching MAP, machine-index sources / symbols |
+| Cross-layer call, state, permission, failure / recovery semantics | Connections / state / capture topics and matching test entries |
+| New feature / unimplemented requirement | `REQUIREMENTS.md`; index status marks gap / current; do not mark acceptance as passed in advance |
+| New command / test / packaging or release entry | This page, `tools/MAP.md`, matching delivery notes |
+| Verification / release boundary change | Latest entry in `PROGRESS.md`, current summary in `FEATURE_STATUS.md`, matching Release notes |
+| Session lessons | Local `MEMORY.md` / module memory; append only reusable, evidence-backed conclusions; do not copy credentials |
 
-一条事实只留一个维护位置，其他地方链接。历史报告不重写其当时结果；在入口明确标历史和替代位置。
-纯 LAN 首次接入要求见 [连接专题](CONNECTIONS.md)，主仓已实现、正式发布另标；禁止用“已配对无线成功”替换这个验收目标。
+One fact has one maintained home; link to it elsewhere. Historical reports do not rewrite what they found at the time; mark them historical at the entry point and link to the replacement.
+For the first-contact pure-LAN requirement see the [connections topic](CONNECTIONS.md): the main repo implements it, while formal release is marked separately; do not replace that acceptance goal with "paired wireless worked".
 
-## 3. 最短检查（从仓根运行）
+## 3. Shortest checks (run from the repository root)
 
 ```bash
 node tools/check_docs_index.mjs
@@ -34,25 +34,24 @@ node --test tools/test_docs_index.mjs
 node tools/verify_pick.mjs
 ```
 
-前两项仅本地文件读取 / 临时夹具，不访问网络、ADB、Host 或用户数据；CI 在依赖安装前也运行。
-校验 JSON schema、条目 ID、文档/代码/测试存在性、字面符号、当前入口链接与站内链接/标题锚点。
-负例覆盖缺失路径、重复 ID、逃逸/软链接、错误符号/锚点、历史冒充当前；**它不证明代码语义与文档承诺一致**。
-`verify_pick` 默认仅推荐，不执行，不因没有定向规则而自动跑全量。
+The first two only read local files / temp fixtures; they do not access the network, ADB, Host, or user data; CI runs them before installing dependencies.
+They validate JSON schema, entry IDs, existence of documents / code / tests, literal symbols, current entry-point links, and in-site links / heading anchors.
+Negative cases cover missing paths, duplicate IDs, escapes / symlinks, wrong symbols / anchors, and historical masquerading as current; **they do not prove that code semantics match what the documentation promises**.
+`verify_pick` only recommends by default and does not execute; it does not run everything just because there is no targeted rule.
 
-### 按影响选择验证，不默认全量
+### Choose verification by impact; do not run everything by default
 
-| 本次变化 | 命中验证 | 不应顺带执行 |
+| Change this time | Matching verification | Do not run along with it |
 |---|---|---|
-| 纯文档 / 规则 / 记忆 | 文档索引检查及 19 个现有负例；核对规则没有互相冲突 | Panel 构建、Host 全量、设备安装/重启 |
-| 可执行导航 / 测试工具 | 文档索引、该工具及负例；涉及 TS 时追加类型检查 | 未涉及的业务套件、真机全量 |
-| 局部调用面 / 文案 | 受影响模块编译/相关测试、实际 CLI/API/MCP 返回；按本次差异保留恢复证据 | 无关通信/授权重构、全套刷机发布 |
-| Host / Device / Agent 行为 | 命中单测/互操作与旧状态反例，确认实际用户入口；原数据只读或对已授权目标受控验证 | 与本次无关的功能扩建 |
-| 发版 / 广泛协议或核心执行改动 | 按相关发布契约补齐全量、部署和必要真机验收 | 未经要求扩大发布范围 |
+| Pure docs / rules / memory | Docs index check and the 19 existing negative cases; check that rules do not conflict with each other | Panel build, full Host, device install / restart |
+| Executable navigation / test tooling | Docs index, that tool and its negative cases; add a type check when TS is involved | Unrelated business suites, full physical-device run |
+| Local call surface / copy | Affected module build / related tests, actual CLI / API / MCP return; keep recovery evidence for this diff | Unrelated communication / authorization refactors, full flash / release |
+| Host / Device / Agent behavior | Matching unit / interop and old-state negative cases; confirm the actual user entry; keep original data read-only or do controlled verification on an authorized target | Feature expansion unrelated to this change |
+| Release / broad protocol or core execution changes | Full suite per the relevant release contract, deployment, and necessary physical-device acceptance | Expanding the release scope without a request |
 
-先定义“这次怎样算完成”，再选最小但充分的验证。已有可靠结果复用；失败先分清产品、断言和环境，不盲目重跑。回滚保留同一基线和原证据，只补本次变化，不因一行文案另造全项目交付工程。
-
-定向 TS 测试用 `node test/run.mjs test/NAME.test.ts`，由 launcher 隔离数据根，**不要直接导入模块并沿用操作者数据目录**。
-没有设备 / 工具等外部前提要明确 SKIP，产品断言失败仍为 FAIL，不伪造绿灯。
+Define "what counts as done this time" first, then choose the minimal sufficient verification. Reuse existing reliable results; on failure first distinguish product, assertion, and environment, and do not blindly rerun. Rollback preserves the same baseline and original evidence; do not build a brand-new full-project delivery project for one line of copy.
+For targeted TS tests run `node test/run.mjs test/NAME.test.ts` from `daemon/`; the launcher isolates the data root — **do not import modules directly and reuse the operator's data directory**.
+External prerequisites such as a missing device / tool must be an explicit SKIP; product assertion failures remain FAIL; do not fake green lights.
 
 ### Cross-layer fixture convergence (2026-12-11)
 
@@ -69,28 +68,26 @@ node tools/verify_pick.mjs
   one available synthetic script. This avoids unrelated shell-process fan-out without dropping
   the nonzero exit, exact failure count, or no-ADB/no-bootstrap assertions.
 
-## 4. 真机和发版边界
+## 4. Physical-device and release boundaries
 
-- 文档、索引、纯 Host 单测不刷模块、不重启手机或共享 8088；不用全量 `verify_all.sh` 代替选测试。
-- 真实能力改动先夹具，再自有 `com.adh.sandbox`；需要更新全局模块时核对实际载荷，模拟注入与 Zygisk 结果分别记录。
-- 保护现有配对身份、范围、原数据、手动暂停与 unknown；不隐式恢复 / 认领 / 重放。
-- 升级 / 发版看 [v2.1.1 范围与验收](../RELEASE_2.1.1.md)、[版本检查](../../tools/check_release_versions.mjs)、[Host 打包](../../tools/build_host_release.mjs)。
-- 新 LAN 配套安装物与本地候选边界见 [v2.2.0 候选](../RELEASE_2.2.0.md)。`build_host_release.mjs --candidate` 在 README 与清单标记本地候选，使用 `adh connect` → 电脑 Host、`run devices` → 手机 IP/port、`tasks get` 追踪原操作；不再生成 USB 首连前提或已删除的手机首页 CLI 卡片说明。候选构建不发布远程 update.json/latest。
-  KernelSU / Magisk 更新手机模块，Host 单独交付；不把有清单等同于实际完成在线安装和重启。
-- 需要隔离 Host 时使用独立端口和数据根，并核进程归属；不能重用生产数据当测试夹具。
-- Windows 的 shell 脚本显式用 Git Bash：`C:\Program Files\Git\bin\bash.exe`；不要误用 PATH 上的 WSL bash。
+- Docs, index, and pure Host unit tests do not flash modules, restart the phone, or restart the shared 8088; do not replace selected tests with full `verify_all.sh`.
+- Real capability changes go through fixtures first, then our own `com.adh.sandbox`; when a global module must be updated, verify the actual payload, and record simulated-injection and Zygisk results separately.
+- Protect existing pairing identities, scope, original data, manual pauses, and unknown results; do not implicitly recover / claim / replay.
+- For upgrades / releases see the [v3.6.0 notes](../RELEASE_3.6.0.md), [version check](../../tools/check_release_versions.mjs), and [Host packaging](../../tools/build_host_release.mjs). The current LAN connection boundaries are in the [connections topic](CONNECTIONS.md). `build_host_release.mjs --candidate` marks a local candidate in the README and manifest and does not publish a remote `update.json` / latest release. KernelSU / Magisk update the phone module while the Host is delivered separately; having a manifest is not the same as completing an online install and reboot on a real device.
+- For an isolated Host use a separate port and data root, and verify process ownership; do not reuse production data as a test fixture.
+- Windows shell scripts explicitly use Git Bash: `C:\Program Files\Git\bin\bash.exe`; do not accidentally use the WSL bash on PATH.
 
-## 5. 单一状态与停止条件
+## 5. Single state and stopping condition
 
-- 最新相关 `PROGRESS.md` 条目就是交接入口，不另建平行状态库。用 **代码 / 本机运行 / 测试机 / 正式 Release** 四个维度说明已验、未验、不涉及，附实际证据；版本/路径用前核对。
-- 开工只锁定一句目标、修改边界与验收事件。途中仅处理阻断本次结果的问题；其他建议进入已有审查，不自动实施。
-- 实际入口验收达成、相关文档与提交完成即停止。不能用一项完成声称全项目完成，也不能为未请求的优化拖延当前交付。
-- 记忆只保存稳定决策、入口与经验；历史待办完成后明确标“已替代/已完成”。不把旧部署快照、旧权限模型或已退休实现恢复成新任务。
+- The latest relevant `PROGRESS.md` entry is the handoff entry point; do not create a parallel status store. Describe verified / unverified / not-applicable across the four dimensions **code / local run / test device / formal Release**, with actual evidence; verify versions / paths before use.
+- When starting, lock down one-sentence goal, modification boundary, and acceptance event. During the work handle only issues that block this result; put other suggestions into the existing review, do not implement them automatically.
+- Stop once the actual entry-point acceptance is met and the relevant docs and commit are complete. Do not claim the whole project is complete because one item is complete, and do not delay the current delivery for unrequested optimizations.
+- Memory stores only stable decisions, entry points, and lessons; when historical TODOs are completed, explicitly mark them "superseded / done". Do not turn old deployment snapshots, old permission models, or retired implementations back into new tasks.
 
-## 6. 交付自检
+## 6. Delivery self-check
 
-- 索引是否能让下一个 Agent 不全仓搜索就找到本次文件、符号、测试？
-- 文档里的“已实现 / 待实现 / 仅夹具验证 / 真机通过”是否分开？
-- 修改版、原版、独立回滚副本是否用相同输入验证，恢复字节是否核对？原数据是否未动？
-- 规则、索引、实现、测试是否在同一提交？本机附加规则 / 记忆是否也更新了入口？
-- 未通过或未执行的项目是否明确留下，而不是用“收尾完成”覆盖缺口？
+- Can the index let the next Agent find this change's files, symbols, and tests without searching the whole repo?
+- Does the documentation separate "implemented / to-do / fixture-only verification / physical-device passed"?
+- Are the modified, original, and independent rollback copies verified with the same input, and are restored bytes checked? Was original data left untouched?
+- Are rules, index, implementation, and tests in the same commit? Were local extra rules / memory entry points updated too?
+- Are failed or unexecuted items explicitly left visible, rather than covered up with "wrap-up complete"?

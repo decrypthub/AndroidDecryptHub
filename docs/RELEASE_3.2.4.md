@@ -1,41 +1,41 @@
-# ADH v3.2.4 — Host 控制链/连接治理全面加固、Agent 低侵入洁净度优化与 `got_enum` 分页
+# ADH v3.2.4 — Full hardening of Host control-chain/connection governance, Agent low-intrusion cleanliness optimization, and `got_enum` paging
 
-> 发布日期：2026-12-20｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.2.4**（`versionCode 46`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.5.2**
+> Release date: 2026-12-20 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.2.4** (`versionCode 46`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.5.2**
 
-## 本版新增与修复
+## Additions and fixes in this release
 
-### 一、Host 控制链、采集控制与连接治理
+### I. Host control chain, capture control, and connection governance
 
-1. **遗留 `local:*` 通配控制锁可释放 + Host 阻塞方明示（#1 / #2）**：
-   - 允许 operator 对账本中已存在的精确 `local:*` 键（含 `local:config:<deviceId>:*`）执行 `snapshot` / `release` / `resolve`（新建仍严格拒绝，且绝不自动释放）。
-   - `operations(action="snapshot", resource="host")` 分开返回 `holders`（需 `release`）与 `uncertainResources`（需 `resolve`）；`CONTROL_HELD` 与 `UNKNOWN_EXECUTION` 报错直接列出阻塞资源键。
-2. **`capture_controls` `runtimeToken` 跨重连稳定（#3）**：
-   - `runtime.token` 剥离易变的传输层 `connectionId` 与冗余 `serial`，仅绑定目标进程代际（`agentInstanceId + pid + uid + starttimeTicks + deviceKey + package`）与实时 Hook/策略快照；`get` / `discover` / `apply` 在连接轮换后仍保持一致。
-3. **只读 data 通道超时回收与 `capture_stop` 排空告警（#4）**：
-   - 当只读 bulk/events data 流发生 `DEVICE_RPC_TIMEOUT`、`RPC_BACKPRESSURE` 或 `INVALID_FRAME` 时，Host 立即销毁该卡死 data 连接而不干扰控制通道，避免单会话永久卡死在 `CAPTURE_DRAIN_FAILED`。
-   - `capture_stop` 同步暂停 `RuntimeEventReceiver` 并在 `drainedOk: false` 时于顶层返回 `warning` 与 `drainError`。
-4. **`detect_summary` 同步与命名模块未导入符号降级（#5 / #6）**：
-   - `capture_controls` 在 `capture_start`/`capture_stop` 后写入 `recordCaptureHooks`，`detect_summary` 准确反映 `armed: true/false`。
-   - 命名 `sysModule`/`fileModule` 下未导入的 `not-found` 符号在同族有可用符号 active 且无冲突时降级为 `notApplicable`；真正部分失败返回明确错误码 `CAPTURE_PARTIAL_METHODS`（不再返回 `UNKNOWN`）；`capture_controls get` 新增 `pendingReason`。
-5. **`earlyPlan` 回执透出与 Host 侧同构校验（#7 / #8 / #11）**：
-   - `process_list`、`runtime_diagnostics` 透出 `earlyPlan` 回执；`early-status` 新增 `consumptionStatus`（区分 `never-consumed` / `consumed-none-installed` / `applied`）与 `earlyReceipt`。
-   - `early-stage` 新增 Host 侧同构预检（`cryptoModule` 非空、模块串 ≤63 字符且 ≤8 个、步数 ≤16），并附带延迟加载私有 `.so` 与 fresh-process GOT 风险提示；`hook_plans put` 的 `STALE_PLAN_LIBRARY` 返回 `currentRevision`。
-6. **ADB 连接幂等复用与死连接治理（#9 / #10）**：
-   - `devices connect` 对同 `serial + transport + usbMode` 的在线连接做幂等复用（`reused: true`），不再重复叠加连接导致 `CONNECTION_AMBIGUOUS`。
-   - 限制每设备保留的已关闭连接上限、标注 `active` 状态、记录连接开关生命周期日志，并对过期 `connectionId` 提示当前活跃 `connectionId`。
+1. **Legacy `local:*` wildcard control locks can be released + Host blockers made explicit (#1 / #2)**:
+   - Allows the operator to run `snapshot` / `release` / `resolve` on exact `local:*` keys already present in the ledger (including `local:config:<deviceId>:*`) (creation is still strictly rejected, and they are never released automatically).
+   - `operations(action="snapshot", resource="host")` separately returns `holders` (requires `release`) and `uncertainResources` (requires `resolve`); `CONTROL_HELD` and `UNKNOWN_EXECUTION` errors directly list the blocking resource keys.
+2. **`capture_controls` `runtimeToken` stable across reconnects (#3)**:
+   - `runtime.token` strips the volatile transport-layer `connectionId` and redundant `serial`, binding only to the target process generation (`agentInstanceId + pid + uid + starttimeTicks + deviceKey + package`) and the live Hook/policy snapshot; `get` / `discover` / `apply` remain consistent after connection rotation.
+3. **Read-only data channel timeout reclamation and `capture_stop` drain warning (#4)**:
+   - When a read-only bulk/events data stream hits `DEVICE_RPC_TIMEOUT`, `RPC_BACKPRESSURE`, or `INVALID_FRAME`, the Host immediately destroys that stuck data connection without disturbing the control channel, preventing a single session from being permanently stuck in `CAPTURE_DRAIN_FAILED`.
+   - `capture_stop` synchronously pauses `RuntimeEventReceiver` and, when `drainedOk: false`, returns `warning` and `drainError` at the top level.
+4. **`detect_summary` synchronization and fallback for unimported symbols in named modules (#5 / #6)**:
+   - `capture_controls` writes `recordCaptureHooks` after `capture_start`/`capture_stop`, so `detect_summary` accurately reflects `armed: true/false`.
+   - Unimported `not-found` symbols under a named `sysModule`/`fileModule` are downgraded to `notApplicable` when the same family has active usable symbols and there is no conflict; genuine partial failures return the explicit error code `CAPTURE_PARTIAL_METHODS` (no longer `UNKNOWN`); `capture_controls get` adds `pendingReason`.
+5. **`earlyPlan` receipt exposure and Host-side isomorphic validation (#7 / #8 / #11)**:
+   - `process_list` and `runtime_diagnostics` expose the `earlyPlan` receipt; `early-status` adds `consumptionStatus` (distinguishing `never-consumed` / `consumed-none-installed` / `applied`) and `earlyReceipt`.
+   - `early-stage` adds Host-side isomorphic preflight (`cryptoModule` non-empty, module string ≤63 characters and ≤8 modules, steps ≤16), with risk hints for delayed loading of private `.so` files and fresh-process GOT; `STALE_PLAN_LIBRARY` from `hook_plans put` returns `currentRevision`.
+6. **ADB connection idempotent reuse and dead-connection governance (#9 / #10)**:
+   - `devices connect` idempotently reuses an online connection with the same `serial + transport + usbMode` (`reused: true`), no longer stacking duplicate connections that cause `CONNECTION_AMBIGUOUS`.
+   - Limits the number of retained closed connections per device, annotates `active` state, logs connection open/close lifecycle events, and suggests the currently active `connectionId` for expired `connectionId` values.
 
-### 二、Agent 低侵入洁净度优化与 `got_enum` 分页
+### II. Agent low-intrusion cleanliness optimization and `got_enum` paging
 
-7. **降低空闲注入开销与进程副作用**：
-   - 移除默认 10 秒高频 JNI 轮询线程 `reporter_watch_thread`（改为 `java_capture` 按需绑定，或 `debug.rt.reporter_watch=1` 显式开启）。
-   - Agent 全量 `LOGI`/`LLOGI` 默认静默（仅保留 `ERROR`，`setprop debug.rt.verbose 1` 开启调试日志），并将 `adh_jni` tag 收敛为 `rt.jni`。
-   - 合并 `control`、`bulk` 与 `wake_pipe` 至单一 `poll()` 监听线程，常驻监听线程从 2 个降为 1 个。
-   - 5 MiB 全局事件环 `g_events` 改为按需匿名 `mmap` 懒分配，`libadh_agent.so` 静态 `.bss` 由 ~3.48 MiB 降至 **1.32 MiB**（空闲会话 `eventBufferKiB: 0`）。
-8. **扩展 `compat_probe` 自观测与 `got_enum` 48 KiB 分页**：
-   - `compat_probe` 新增 `threads`、`openFds`、`runtimeListeners`、`vmRssKiB`、`eventBufferKiB`、`verboseLogging` 及对应的 `baseline` / `delta`。
-   - `got_enum` 支持 `offset`/`limit` 分页与 48 KiB 单页字节封顶（返回 `total`、`nextOffset`、`truncated`、`byteTruncated`），大 `.so` 无过滤枚举不再触发 `MAX_RESULT` 溢出。
+7. **Reduce idle injection overhead and process side effects**:
+   - Removed the default 10-second high-frequency JNI polling thread `reporter_watch_thread` (changed to on-demand binding by `java_capture`, or explicitly enabled with `debug.rt.reporter_watch=1`).
+   - Agent-wide `LOGI`/`LLOGI` is silent by default (only `ERROR` is kept; `setprop debug.rt.verbose 1` enables debug logs), and the `adh_jni` tag is consolidated to `rt.jni`.
+   - Merged `control`, `bulk`, and `wake_pipe` into a single `poll()` listener thread, reducing resident listener threads from 2 to 1.
+   - The 5 MiB global event ring `g_events` is changed to a lazily allocated on-demand anonymous `mmap`; `libadh_agent.so` static `.bss` drops from ~3.48 MiB to **1.32 MiB** (idle session `eventBufferKiB: 0`).
+8. **Extended `compat_probe` self-observation and `got_enum` 48 KiB paging**:
+   - `compat_probe` adds `threads`, `openFds`, `runtimeListeners`, `vmRssKiB`, `eventBufferKiB`, `verboseLogging` and corresponding `baseline` / `delta`.
+   - `got_enum` supports `offset`/`limit` paging with a 48 KiB single-page byte cap (returns `total`, `nextOffset`, `truncated`, `byteTruncated`), so unfiltered enumeration of large `.so` files no longer triggers `MAX_RESULT` overflow.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.2.4.zip` 并重启。
-- **电脑端**：下载配套 `adh-host-v3.2.4-{windows-x64,darwin-arm64,linux-x64}.zip`（内置 `adh 0.5.2`），或运行 `pip install -U android-decrypt-hub`。
+- **Phone**: update online via OTA in KernelSU / SukiSU / Magisk, or flash `adh-bundle-v3.2.4.zip` and reboot.
+- **Desktop**: download the matching `adh-host-v3.2.4-{windows-x64,darwin-arm64,linux-x64}.zip` (built-in `adh 0.5.2`), or run `pip install -U android-decrypt-hub`.

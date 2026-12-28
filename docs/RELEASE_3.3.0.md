@@ -1,34 +1,34 @@
-# ADH v3.3.0 — QuickJS-ng 受控脚本逃生舱、多跳指针链与批处理原语、聚焦 MCP 视图与自动控制版本
+# ADH v3.3.0 — QuickJS-ng controlled script escape hatch, multi-hop pointer chains and batch primitives, focused MCP view, and automatic control version
 
-> 发布日期：2026-12-23｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.3.0**（`versionCode 50`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.6.0**
+> Release date: 2026-12-23 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.3.0** (`versionCode 50`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.6.0**
 
-## 本版新增能力与修复
+## New capabilities and fixes in this release
 
-### 一、受控轻量进程内 QuickJS-ng 脚本逃生舱（`script_eval`）
+### I. Controlled lightweight in-process QuickJS-ng script escape hatch (`script_eval`)
 
-1. **在保持 Zygisk `memfd` 隐蔽性与零常驻线程前提下补齐自由脚本表达力**：
-   - Agent 新增可选内嵌 `quickjs-ng v0.10.1`（MIT，仅纯 C11 核心引擎，无 libc/os/filesystem 模块；`tools/fetch_quickjs.sh` 自动拉取，导出符号严格维持 7 个引导入口不变）。
-   - 每次 `script_eval` 调用创建并立即销毁独立 `JSRuntime`/`JSContext`，强制四重上限：内存 `1..32 MiB`（默认 `8 MiB`）、栈 `512 KiB`、墙钟中断超时 `50..10000 ms`（默认 `2000 ms`）、输出 `<= 48 KiB`。
-   - 暴露受控全局对象 `adh`：`adh.mem.{readHex, readUtf8, readU32, readU64, readPtr, region, writeHex}`、`adh.mod.{base, findExport}`、`adh.ptr.{add, sub, untag}`、`adh.java.{classExists, getStaticField}`、`adh.args` 与 `adh.emit`/`console.log`。内存写操作默认关闭，须 Host 显式同时传入 `allowWrite:true` 与 `confirm:true`。
+1. **Add free-form script expressiveness while preserving Zygisk `memfd` stealth and zero resident threads**:
+   - Agent adds an optional embedded `quickjs-ng v0.10.1` (MIT, pure C11 core engine only, no libc/os/filesystem modules; `tools/fetch_quickjs.sh` pulls it automatically; exported symbols strictly keep the 7 bootstrap entry points unchanged).
+   - Each `script_eval` call creates and immediately destroys an independent `JSRuntime`/`JSContext`, enforcing four limits: memory `1..32 MiB` (default `8 MiB`), stack `512 KiB`, wall-clock interrupt timeout `50..10000 ms` (default `2000 ms`), and output `<= 48 KiB`.
+   - Exposes the controlled global object `adh`: `adh.mem.{readHex, readUtf8, readU32, readU64, readPtr, region, writeHex}`, `adh.mod.{base, findExport}`, `adh.ptr.{add, sub, untag}`, `adh.java.{classExists, getStaticField}`, `adh.args`, and `adh.emit`/`console.log`. Memory writes are disabled by default and require the Host to explicitly pass both `allowWrite:true` and `confirm:true`.
 
-### 二、高频探索组合原语与误差自愈
+### II. High-frequency exploration combination primitives and error self-healing
 
-2. **`memory_read_chain`（只读）**：支持绝对地址或 ASLR 安全 `module+0xoffset` 自动解析基址 + 最多 8 跳 ARM64 指针链解引用（默认剥离 TBI/MTE 高位标签）+ 自动解码 `hex`、`asciiPreview`、`u32`/`u64` 与 `cString`，遇 NULL 或不可读内存清晰返回已走完的 `hops` 与 `stoppedAtHop`。
-3. **`batch_ops`**：单次往返顺序执行 1..16 步 ADH 工具；纯读批处理自动免除写锁 CAS，含写/分析步骤严格走 P1 门禁，禁止递归嵌套。
-4. **未知工具名自愈**：`handleMcp` 遇到未知工具名时在 `-32602` 错误消息与 `data.similarTools` 中返回最接近的真实工具名列表。
+2. **`memory_read_chain` (read-only)**: supports absolute addresses or ASLR-safe `module+0xoffset` automatic base resolution + up to 8 hops of ARM64 pointer-chain dereference (strips TBI/MTE high tags by default) + automatic decoding of `hex`, `asciiPreview`, `u32`/`u64`, and `cString`; on NULL or unreadable memory it clearly returns the completed `hops` and `stoppedAtHop`.
+3. **`batch_ops`**: executes 1..16 steps of ADH tools sequentially in a single round trip; read-only batches automatically waive the write-lock CAS, while batches containing write/analysis steps strictly pass the P1 gate; recursive nesting is forbidden.
+4. **Unknown tool name self-healing**: when `handleMcp` encounters an unknown tool name, it returns the closest real tool name list in both the `-32602` error message and `data.similarTools`.
 
-### 三、CLI / MCP 零摩擦化（`adh 0.6.0`）
+### III. Zero-friction CLI / MCP (`adh 0.6.0`)
 
-5. **聚焦核心工具视图（`adh mcp --focused` / `ADH_MCP_PROFILE=focused`）**：将 100 个平铺工具收敛为 28 个精选核心工具（自动压缩超长描述）+ 本地 `adh_find_tools` 按需检索全量工具，且仍可直接调用全部 100 个 Host 工具；`adh doctor --mcp-config --focused` 支持一键生成对应客户端配置。
-6. **单 Agent 安全自动控制版本（默认开启，可用 `--no-auto-control` 关闭）**：写工具未显式传 `_operation` 且返回 `CONTROL_REQUIRED` 时，代理自动观测一次 `operations(snapshot)`，仅在未被操作员接管/暂停/隔离时填入版本提交一次；显式传入过期 `_operation`（`STALE_CONTROL`）或操作员持锁（`CONTROL_HELD`）仍严格失败关闭。
+5. **Focused core tool view (`adh mcp --focused` / `ADH_MCP_PROFILE=focused`)**: condenses 100 flat tools into 28 curated core tools (automatically compresses overly long descriptions) + local `adh_find_tools` for on-demand search of all tools, while all 100 Host tools remain directly callable; `adh doctor --mcp-config --focused` generates the corresponding client config in one step.
+6. **Single-Agent safe automatic control version (enabled by default; disable with `--no-auto-control`)**: when a write tool is called without an explicit `_operation` and returns `CONTROL_REQUIRED`, the proxy automatically observes `operations(snapshot)` once and submits once with the version filled in only if not taken over/paused/isolated by the operator; an explicitly passed expired `_operation` (`STALE_CONTROL`) or operator-held lock (`CONTROL_HELD`) still strictly fails closed.
 
-### 四、边缘 Bug 修复
+### IV. Edge-case bug fixes
 
-7. **Agent `mem.c`**：`build_maps_json_paged` 补齐 `adh_untag(target_addr)`（修复 ARM64 TBI 指针按地址查 maps 0 命中）与 `snprintf` 缓冲区溢出保护（`rec[1024]`）。
-8. **Device Daemon `DeviceOperations.kt`**：修复账本在 `>= 512` 条未决 `unknown` + 其余已终态记录达到 1024 上限时因硬留 512 条终态导致 `operations.resolve` 触发 `LEDGER_FULL` 死锁的问题。
-9. **门禁对齐**：更新 `tools/verify_v26_footprint.sh` 匹配 `exports.map` 现行 7 符号白名单。
+7. **Agent `mem.c`**: `build_maps_json_paged` adds `adh_untag(target_addr)` (fixing 0 hits when looking up maps by address for ARM64 TBI pointers) and `snprintf` buffer-overflow protection (`rec[1024]`).
+8. **Device Daemon `DeviceOperations.kt`**: fixes the deadlock where the ledger has `>= 512` unresolved `unknown` records plus other terminal records reaching the 1024 limit, and hard-reserving 512 terminal records causes `operations.resolve` to trigger `LEDGER_FULL`.
+9. **Gate alignment**: updates `tools/verify_v26_footprint.sh` to match the current 7-symbol allowlist in `exports.map`.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.3.0.zip` 并重启。
-- **电脑端**：下载配套 `adh-host-v3.3.0-{windows-x64,darwin-arm64,linux-x64}.zip`（内置 `adh 0.6.0`），或运行 `pip install -U android-decrypt-hub`。
+- **Phone**: update online via OTA in KernelSU / SukiSU / Magisk, or flash `adh-bundle-v3.3.0.zip` and reboot.
+- **Desktop**: download the matching `adh-host-v3.3.0-{windows-x64,darwin-arm64,linux-x64}.zip` (built-in `adh 0.6.0`), or run `pip install -U android-decrypt-hub`.

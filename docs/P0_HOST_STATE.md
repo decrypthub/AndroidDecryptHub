@@ -1,58 +1,58 @@
-# P0：作用域、设置与非破坏性初始化
+# P0: Scope, Settings, and Non-Destructive Initialization
 
-2026-11-16。本文描述已实现的 Host 源码行为；未部署到当前运行服务。对应审计 F01、F02、F04。后续 P1 已加入任务/控制权：写入需版本元数据，显式启动另初始化私有操作账本；见 [P1_OPERATIONS.md](P1_OPERATIONS.md)。设备身份/多设备控制与 USB/LAN 统一仍按后续阶段实施。
+2026-11-16. This document describes implemented Host source behavior; it is not deployed to the currently running service. Corresponds to audit findings F01, F02, F04. Subsequent P1 has added tasks/control: writes require version metadata, and explicit startup separately initializes a private operations ledger; see [P1_OPERATIONS.md](P1_OPERATIONS.md). Device identity/multi-device control and USB/LAN unification are still implemented in later phases.
 
-## 作用域更新
+## Scope Updates
 
-`writeScopePackages` 写入前重新读取完整 scope.json，只替换 packages。现有 policy（含 false 开关、暂不在 scope 的旧条目）和未知顶层/嵌套字段保持不变；版本/模式以最新文档为准。输入缺失、不可读或损坏时拒绝更新。
+`writeScopePackages` re-reads the complete scope.json before writing and replaces only packages. Existing policy (including false switches and old entries not currently in scope) and unknown top-level/nested fields remain unchanged; version/mode follow the latest document. Updates are rejected when input is missing, unreadable, or corrupt.
 
-默认 ADB writer 使用独立上传/暂存文件，在 root 目录设 owner/mode/SELinux label 后 rename 替换，不再 cp 覆盖正在读取的配置。回读核对完整 JSON，而非只核对包名单。ScopeIO 注入点用于测试，产品调用继续使用既有 ADB 路径。
+The default ADB writer uses a separate upload/staging file, sets owner/mode/SELinux label in the root directory, then renames to replace, no longer cp-overwriting the configuration being read. Read-back verifies the complete JSON, not just the package list. The ScopeIO injection point is for tests; product calls continue to use the existing ADB path.
 
-本轮没有改手机协议、Kotlin/C++ 常量或 Manager 的写入方式；不能据 atomic rename 宣称已解决跨手机/Host 的并发覆盖。共享 revision/CAS 属于后续控制层改造。
+This round did not change the phone protocol, Kotlin/C++ constants, or the Manager's write method; one cannot claim based on atomic rename that concurrent overwrite across phone/Host is solved. Shared revision/CAS belongs to later control-layer work.
 
-## 设置统一入口
+## Unified Settings Entry Point
 
-MCP `settings(action=patch)`、HTTP `POST /api/config` 和 `POST /api/settings/import` 全部调用 `settings_service.patchSettings`：
+MCP `settings(action=patch)`, HTTP `POST /api/config`, and `POST /api/settings/import` all call `settings_service.patchSettings`:
 
-1. 在独立候选配置中规范化 patch，同一进程的提交排队串行执行。
-2. 临时文件写入、fsync、rename 原子保存；保存失败不发布内存状态、不操作目标。
-3. 发布配置；涉及 enabled/目标模块时，等待所有相关目标的实际 capture 安装/停止结果。
-4. 返回 persisted、runtimeApplied、逐目标 runtime.targets、错误和延后生效字段。保存成功但目标失败时 ok=false、persisted=true；HTTP 为 502，MCP 标 isError。保存失败为 HTTP 500，非法配置为 400。
+1. Normalize the patch in a separate candidate configuration; commits within the same process are queued and executed serially.
+2. Atomic save via temp file write, fsync, rename; if save fails, do not publish in-memory state and do not touch the target.
+3. Publish configuration; when enabled/target modules are involved, wait for actual capture install/stop results for all relevant targets.
+4. Return persisted, runtimeApplied, per-target runtime.targets, errors, and deferred-effect fields. If save succeeds but target fails: ok=false, persisted=true; HTTP returns 502, MCP marks isError. Save failure is HTTP 500, invalid config is 400.
 
-输出过滤即时作用于后续入库；ui/保留策略变更不重装 Hook。startup 对未来 hello 生效；autoDumpDex 对未来自动采集启动生效，响应 deferred 说明这一点。当前全局 capture.enabled 的作用范围保持原语义，目标级授权和接管在后续阶段收敛。
+Output filtering takes effect immediately for subsequent ingestion; ui/retention changes do not reinstall hooks. startup takes effect for future hello; autoDumpDex takes effect for future automatic capture starts, and the response's deferred states this. The current global capture.enabled scope keeps its original semantics; per-target authorization and takeover converge in later phases.
 
-保留策略只保存配置并返回 maintenanceRequired，不在设置请求中删除历史记录。所有 MCP 工具返回 ok=false 的结果也会携带 isError=true，避免把业务失败包装成工具成功。
+Retention policy only saves configuration and returns maintenanceRequired; it does not delete historical records in the settings request. All MCP tool results with ok=false also carry isError=true, avoiding wrapping business failure as tool success.
 
-## 初始化与存储
+## Initialization and Storage
 
-- 导入 state、service、MCP/HTTP 模块不建目录、不重放历史、不打开 SQLite、不清理数据、不访问设备或监听端口。
-- 正常可执行入口 index.ts 在监听前调用 `initializeHost()`；恢复设置、事件、工件与有界内存捕获视图。恢复幂等，不按年龄/数量裁剪磁盘、不改来源 sidecar；缺少包来源时仅补内存视图。
-- DEX SQLite 在实际索引操作时按需打开。已有损坏缓存不会因工具注册表被导入就被重建。
-- 新建 dump/捕获写入保留磁盘历史；内存视图仍有界，并记录淘汰。启动和会话定时 sweep 不回收工件。捕获 ID 在新 drain loop 启动时接续已恢复历史。
-- 未设环境变量时保留旧布局：仓库 captures/ 与 adhd-data/。设置 ADH_DATA_DIR 后，dump 默认位于该根的 captures/，不再穿透到仓库 captures/。ADH_CAPTURES_DIR 可显式指定独立工件根。
-- **旧外置 DATA_DIR 用户升级**：旧版本的 dump 可能仍在仓库 captures/。新版不会移动或删除它们；如需继续读取旧目录，升级入口显式设置 ADH_CAPTURES_DIR 为旧目录，再另行安排数据迁移。不要为了测试而指定操作者旧目录。
+- Importing state, service, and MCP/HTTP modules creates no directories, does not replay history, does not open SQLite, does not clean data, and does not access the device or listen on ports.
+- The normal executable entry point index.ts calls `initializeHost()` before listening; it restores settings, events, artifacts, and bounded in-memory capture views. Recovery is idempotent, does not trim disk by age/count, and does not alter source sidecars; when package source is missing, only the in-memory view is supplemented.
+- DEX SQLite is opened lazily during actual index operations. Existing corrupt caches are not rebuilt just because the tool registry is imported.
+- New dump/capture writes preserve disk history; memory views remain bounded and record evictions. Startup and session periodic sweep do not reclaim artifacts. Capture IDs continue restored history when a new drain loop starts.
+- When environment variables are unset, the old layout is kept: repo captures/ and adhd-data/. After setting ADH_DATA_DIR, dumps default to captures/ under that root, and no longer fall through to repo captures/. ADH_CAPTURES_DIR can explicitly specify an independent artifact root.
+- **Users upgrading from an old external DATA_DIR**: dumps from old versions may still be in repo captures/. The new version will not move or delete them; to keep reading the old directory, explicitly set ADH_CAPTURES_DIR to that old directory at the upgrade entry, then separately arrange data migration. Do not point to the operator's old directory just for testing.
 
-新测试入口会移除继承的 ADH_DATA_DIR/ADH_CAPTURES_DIR，再给每个测试进程分配临时默认根。手工 import 只获取注册表，不再自动加载历史；需要完整历史的独立 Host 客户端应显式调用 initializeHost。
+New test entry points remove inherited ADH_DATA_DIR/ADH_CAPTURES_DIR, then assign each test process a temporary default root. Manual import only gets the registry and no longer auto-loads history; standalone Host clients needing full history should explicitly call initializeHost.
 
-## 显式维护
+## Explicit Maintenance
 
-以下接口以更新后的 Host 为前提，本轮未在当前现场执行：
+The following interfaces assume the updated Host and were not executed on the current live scene this round:
 
 ```text
-MCP settings {"action":"maintenance"}                         # 预览
-MCP settings {"action":"maintenance","dryRun":false,"confirm":true}  # 执行
-GET  /api/maintenance                                       # 预览
-POST /api/maintenance {"dryRun":false,"confirm":true}        # 执行
+MCP settings {"action":"maintenance"}                         # Preview
+MCP settings {"action":"maintenance","dryRun":false,"confirm":true}  # Execute
+GET  /api/maintenance                                       # Preview
+POST /api/maintenance {"dryRun":false,"confirm":true}        # Execute
 ```
 
-默认 dryRun=true。显式 dryRun=false 但没有 confirm=true 时拒绝执行。预览返回当时策略下的工件数量/字节、捕获逐包数量与错误，不返回捕获内容；执行时按当前策略重新计算，报告实际删除数和失败。它不是跨请求事务或任务 pin 系统，P1 以后再增加持久任务与证据引用保护。
+Default dryRun=true. Explicit dryRun=false without confirm=true is refused. Preview returns artifact count/bytes under the then-current policy, per-package capture counts and errors, without capture contents; execution recomputes under the current policy and reports actual deleted counts and failures. It is not a cross-request transaction or task pin system; persistent tasks and evidence reference protection are added after P1.
 
-本轮移除了启动、定时 sweep、新 dump、设置保存及捕获追加路径的磁盘自动裁剪。磁盘保留策略需通过上述维护入口显式执行；内存 ring/视图容量继续受限。已有 REST data/clear 是另一条显式删除入口，未改变其原有语义。
+This round removes automatic disk trimming from the startup, periodic sweep, new dump, settings save, and capture append paths. Disk retention policy must be explicitly executed through the above maintenance entry; in-memory ring/view capacity remains bounded. The existing REST data/clear is another explicit deletion entry and its original semantics are unchanged.
 
-## 验证与边界
+## Verification and Boundaries
 
-新增作用域 fake IO、MCP/面板/导入真实 HTTP handler + fake agent、临时文件子进程测试。设备子进程在业务模块导入前被替换/拒绝；HTTP 仅监听系统分配的 loopback 测试端口。旧捕获、旧工件、损坏 SQLite 均为生成的合成数据。
+Added scope fake IO, MCP/panel/import real HTTP handler + fake agent, and temp file subprocess tests. Device subprocesses are replaced/refused before service modules are imported; HTTP only listens on a system-assigned loopback test port. Old captures, old artifacts, and corrupt SQLite are all generated synthetic data.
 
-覆盖策略/未知字段保留、损坏输入拒写、完整回读、三入口启停/失败/保留策略一致、原子保存失败不改运行状态、并发设置提交、纯导入与幂等恢复保持文件字节/mtime、显式维护确认、新工件不清历史、新捕获 ID 不重复。Host 回归与类型检查结果见 PROGRESS.md；未运行真机注入/升级验收。
+Covers policy/unknown field preservation, corrupt input write refusal, full read-back, three-entry start/stop/failure/retention consistency, atomic save failure not changing runtime state, concurrent settings commits, pure import and idempotent recovery preserving file bytes/mtime, explicit maintenance confirmation, new artifacts not clearing history, and new capture IDs not duplicating. Host regression and typecheck results see PROGRESS.md; no on-device injection/upgrade acceptance was run.
 
-本轮最终信号：新增隔离回归 25/25，完整 Host 回归 489/489（0 fail / 0 skip），typecheck rc=0，v71 tools=91/problems=0，提交差异空白检查通过。
+Final signal this round: new isolated regression 25/25, full Host regression 489/489 (0 fail / 0 skip), typecheck rc=0, v71 tools=91/problems=0, commit diff whitespace check passed.

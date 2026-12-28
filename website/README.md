@@ -1,12 +1,12 @@
-# ADH 官网
+# ADH Website
 
-ADH（Android DecryptHub）的静态单页。没有构建步骤，没有第三方运行时：打开 `index.html` 就是一个完整的站点。
+Static single-page site for ADH (Android DecryptHub). No build step and no third-party runtime: opening `index.html` is the complete site.
 
-![首屏](preview.jpg)
+![Above the fold](preview.jpg)
 
-## 预览
+## Preview
 
-在 `website/` 目录里起一个静态服务器（字体需要同源加载，不建议直接双击 `index.html`）：
+Start a static server inside `website/` (the fonts need same-origin loading; do not just double-click `index.html`):
 
 ```bash
 cd website
@@ -14,63 +14,63 @@ python -m http.server 8770
 # http://127.0.0.1:8770/
 ```
 
-## 设计说明
+## Design notes
 
-**方向：OpenAI 式的黑白产品页。** 纯白画布、几何无衬线、600 字重的粗标题、细边框产品卡，以及接近纯黑的产品面板。与 Anthropic 那版的暖米色 / 衬线 / 珊瑚色不同，这一版把品牌感压在排版和产品界面上，而不是配色上。
+**Direction: OpenAI-style black-and-white product page.** Pure white canvas, geometric sans-serif, 600-weight bold headings, thin-bordered product cards, and a near-black product panel. Unlike the Anthropic version's warm beige / serif / coral palette, this version puts the brand feel in typography and the product UI rather than color accents.
 
-**配色。** 白 `#ffffff`、浅灰带 `#f7f7f8`、墨 `#0d0d0d`、正文 `#353740`、灰 `#6e6e80`；绿色 `#10a37f` 只出现在深色产品面板和代码块里，白底文字用 `#0b7a5f` 保证 AA。没有第二个强调色。
+**Palette.** White `#ffffff`, light gray band `#f7f7f8`, ink `#0d0d0d`, body `#353740`, gray `#6e6e80`; green `#10a37f` appears only in the dark product panel and code blocks, with white-background text using `#0b7a5f` for AA contrast. There is no second accent color.
 
-**字体。** 只用思源黑体：400 正文、500 标签与按钮、600 标题与产品名；数据与命令用 JetBrains Mono。三档子集化后共约 278 KB，自托管，不请求 Google Fonts。
+**Typefaces.** Only Source Han Sans: 400 body, 500 labels and buttons, 600 headings and product names; data and commands use JetBrains Mono. After subsetting the three weights the total is about 278 KB, self-hosted, with no Google Fonts requests.
 
-**版式。** 1200 栅格、64px 吸顶导航、96–112px 章节留白、发丝线、4px 控件 / 8px 卡片 / 12px 面板圆角。首屏是左右分栏：左侧粗标题与 CTA，右侧深色 `adhd` 控制台；下方浅灰数据带；能力区 3×2 白卡；机理四步 + 深色命令块；记录是七格暗色表格；边界双栏；上手是步骤加吸顶需求卡。
+**Layout.** 1200 grid, 64px sticky nav, 96–112px section spacing, hairline rules, 4px controls / 8px cards / 12px panel radius. The hero is a two-column split: bold heading and CTA on the left, dark `adhd` console on the right; below it a light-gray data band; a 3×2 grid of white capability cards; a four-step mechanism with a dark command block; a seven-cell dark table for records; two-column boundaries; and steps plus a sticky requirements card for getting started.
 
-**产品面板。** 首屏控制台和记录表都是**界面示意**，不是截图：字段结构取自真实采集记录，数值是示例，页内有一行小字注明。
+**Product panels.** Both the hero console and the records table are **UI mockups, not screenshots**: the field structure comes from real capture records, the values are examples, and a small line on the page says so.
 
-**动效。** 滚动进入时 12px 上移 + 淡入，状态点呼吸；全部 CSS 加 IntersectionObserver，`prefers-reduced-motion` 下关闭。
+**Motion.** 12px slide-up + fade-in on scroll, breathing status dots; all CSS with IntersectionObserver, disabled under `prefers-reduced-motion`.
 
-## 目录
+## Directory
 
 ```
-index.html            页面
-assets/css/site.css   全部样式
-assets/js/site.js     滚动进入、复制按钮
-assets/img/og.jpg     1200×630 分享卡
+index.html            page
+assets/css/site.css   all styles
+assets/js/site.js     scroll reveal, copy buttons
+assets/img/og.jpg     1200×630 share card
 assets/fonts/         sans 400/500/600 + mono
-tools/gen_assets.py   生成分享卡
-tools/build_fonts.py  按页面实际用字重新子集化字体
-tools/fetch_fonts.py  下载上游字体到 .cache/
-tools/shoot.mjs       用 DevTools 协议截图（验收用）
+tools/gen_assets.py   generate the share card
+tools/build_fonts.py  re-subset fonts from the characters actually used on the page
+tools/fetch_fonts.py  download upstream fonts into .cache/
+tools/shoot.mjs       screenshot via DevTools protocol (acceptance)
 ```
 
-## 改文案之后
+## After changing copy
 
-页面里的字是从 `index.html` 实际扫出来的。**只要改了文案，就重跑字体子集**，否则新字会掉回系统字体：
+The page characters are scanned from the actual `index.html`. **Whenever copy changes, rerun the font subsetting**, otherwise new characters fall back to the system font:
 
 ```bash
-python tools/fetch_fonts.py     # 只需一次
+python tools/fetch_fonts.py     # only needed once
 python tools/build_fonts.py
 ```
 
-分享卡也要重生成：`python tools/gen_assets.py`。
+Regenerate the share card too: `python tools/gen_assets.py`.
 
-## 内容口径
+## Content claims
 
-能力、边界与命令来自仓库的 `README.md` 与 `docs/FEATURE_STATUS.md`，没有写未经验证的承诺。改产品口径时同步改这里，尤其是：
+Capabilities, boundaries, and commands come from the repository's `README.md` and `docs/FEATURE_STATUS.md`, with no unverified promises. When product claims change, update this too, especially:
 
-- 只支持 arm64-v8a、必须有 root + Zygisk；
-- 16 个并发 hook 槽；
-- Keystore 密钥为空、分片 `update()` 的输入/输出缺口；
-- 8088 监听所有网卡，读不鉴权、写要 operator key（8761 agent TCP 已不存在）；
-- 硬件写观察点需要 SELinux permissive。
+- arm64-v8a only, and requires root + Zygisk;
+- 16 concurrent hook slots;
+- empty Keystore keys and segmentation gaps in sharded `update()` inputs/outputs;
+- 8088 listens on all interfaces: reads are unauthenticated, writes require an operator key (the 8761 agent TCP no longer exists);
+- hardware write watchpoints require SELinux permissive.
 
-## 部署前
+## Before deployment
 
-`og:image` 目前是相对路径。挂到正式域名后改成绝对 URL（`https://<域名>/assets/img/og.jpg`），否则部分分享卡片取不到图。静态托管把 `website/` 整个目录丢上去即可，不需要重写规则。
+`og:image` is currently a relative path. After attaching to the official domain, change it to an absolute URL (`https://<domain>/assets/img/og.jpg`), otherwise some share cards cannot fetch the image. For static hosting, upload the whole `website/` directory; no rewrite rules needed.
 
-## 兼容性
+## Compatibility
 
-现代常青浏览器。`text-wrap: balance` 与 `backdrop-filter` 是渐进增强，不支持的浏览器退化为普通换行与不透明导航。字体与图片全部本地化。
+Modern evergreen browsers. `text-wrap: balance` and `backdrop-filter` are progressive enhancements; browsers without support fall back to normal wrapping and an opaque nav. Fonts and images are all local.
 
-## 许可
+## License
 
-字体为 SIL Open Font License（Noto Sans SC、JetBrains Mono）。页面代码随仓库使用 MIT。视觉语言参考 OpenAI 公开的品牌与产品界面，未使用其字体、图标或界面素材。
+Fonts are under the SIL Open Font License (Noto Sans SC, JetBrains Mono). Page code follows the repository's MIT license. The visual language references OpenAI's public brand and product interface, without using its fonts, icons, or UI assets.

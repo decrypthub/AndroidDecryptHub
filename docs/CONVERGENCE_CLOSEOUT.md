@@ -1,37 +1,37 @@
-# ADH 本轮工程收敛 — 2026-11-29
+# ADH Engineering Convergence This Round — 2026-11-29
 
-## 已完成的收敛
+## Completed convergence
 
-- 主仓与 adh-cli 均只保留 main；主仓14条非main本地分支和14个旧备份引用已逐项处理。无额外登记工作树、无stash、无开放PR。不是看到主目录干净就跳过分支和运行目录。
-- 5条分支由祖先或patch-id确认；其余9条按生产补丁、当前入口及负对照核对，不整批合并M2原型。Host/Runtime收尾补丁已在主线，M2的controller.c/runtime_host/旧socket迁移被当前runtime_control/runtime_gateway替代，不恢复兼容实现。
-- 对账发现a858d36里的Unicode拒绝确实漏入当前Device入口。现由AgentRequests.validateUnicode先验证所有键、嵌套值与有界深度，再进入控制/写入校验。配对代理字符保留，孤立代理字符和过深JSON在预留/派发前拒绝；不是只改错误文案。
-- 正常Host启动统一到主仓daemon的npm start；私有.env.local保留原数据根和外置捕获目录。Host watch共用数据选择；npm start/npm test先构建同仓面板。daemon/public不再跟踪旧生成HTML。
-- panel/build.mjs为每次构建使用并清理独立项目内TEMP；Vite只原子发布完整面板，失败不截断现有成品。修复了受控切换时真实暴露的Windows共享TEMP/esbuild拒绝访问，非仅在验收命令里临时绕过。CI已补齐面板依赖及面板门禁。
-- 可操作性门禁原来把授权分类器当dispatcher、只识别单引号import，且豁免已删除的capture_drain。现按真实dispatch提取并用TypeScript预处理imports，保留重复分支/缺失dispatcher/manifest漂移负对照；42项真实raw操作全部可达，0项豁免。原probe/fs/flow、回调闭包和目标无关红线仍执行。MCP文案不再承诺已删除的TCP/POP兼容分支。
-- 65份停用源码副本已合为一份外部归档，60332个保留文件逐项重开核对SHA。源副本、可重建缓存和过期安装包共83个目录、72867个常规文件已清理（逻辑1856570943字节）；没有跟随依赖junction删除主仓node_modules。必要证据、原数据库和四角色回滚基线保留，不把数据统称垃圾。
+- Both the main repo and adh-cli retain only main; the main repo's 14 non-main local branches and 14 old backup refs have been handled item by item. No extra registered worktrees, no stash, no open PRs. This is not skipping branches and runtime directories just because the main directory looks clean.
+- 5 branches confirmed by ancestry or patch-id; the other 9 checked against production patches, current entry points, and negative controls, without merging M2 prototypes wholesale. Host/Runtime closeout patches are on mainline; M2's controller.c/runtime_host/old socket migration is replaced by the current runtime_control/runtime_gateway, no compatible implementation restored.
+- Reconciliation found that the Unicode rejection in a858d36 had indeed leaked into the current Device entry point. Now AgentRequests.validateUnicode first validates all keys, nested values, and bounded depth before entering control/write validation. Paired surrogate chars are retained; lone surrogates and overly deep JSON are rejected before reservation/dispatch; this is not just a copy change.
+- Normal Host startup is unified to the main repo daemon's npm start; private .env.local retains the original data root and external capture directory. Host watch shares the data selection; npm start/npm test first build the in-repo panel. daemon/public no longer tracks old generated HTML.
+- panel/build.mjs uses and cleans an independent in-project TEMP for each build; Vite only atomically publishes a complete panel, failure does not truncate existing output. Fixed the real Windows shared-TEMP/esbuild access-denied exposed during controlled switching, not merely a temporary workaround in the acceptance command. CI has added panel dependencies and the panel gate.
+- The operability gate previously treated the authorization classifier as a dispatcher, only recognized single-quoted imports, and exempted the deleted capture_drain. It now extracts by real dispatch and preprocesses imports with TypeScript, retaining negative controls for duplicate branches/missing dispatcher/manifest drift; all 42 real raw operations are reachable, 0 exemptions. Original probe/fs/flow, callback closure, and target-agnostic red lines still execute. MCP copy no longer promises deleted TCP/POP compatibility branches.
+- 65 retired source copies have been merged into one external archive, 60332 retained files reopened and SHA-verified item by item. Source copies, rebuildable caches, and expired installer packages totaling 83 directories and 72867 regular files were cleaned (logical 1856570943 bytes); did not follow dependency junctions to delete the main repo node_modules. Necessary evidence, original databases, and the four-role rollback baseline are retained; data is not lumped together as garbage.
 
-## 验证与实际运行
+## Verification and actual runtime
 
-- Host完整983 pass / 0 fail / 0 skip，类型检查通过；面板292 pass / 0 fail / 0 skip；CLI源码16项通过。core/daemon/manager合计153项，152执行通过，1项既有RootWatch scratch跳过，不冒充全执行。
-- 相同Unicode用例：原版1通过/2失败，修改版3通过，独立副本执行原ROLLBACK.sh --convergence后1通过/2失败，重施3通过。1001个原源码SHA全部恢复，原Device APK还原哈希一致；原29个Git引用也在独立bare副本通过同一回滚入口精确恢复。
-- 正常启动契约同输入：原版exit1，新版exit0，回滚exit1，重施exit0。已有virtualWindow回归保持原版/回滚0行、新版16行，不改其断言。
-- 当前8088由主仓源码启动，HTTP面板SHA等于本地当前构建。Device APK按原Manager证书和采样器SHA重新pin，更新模块并只重启自有闲置Device服务。真实同一沙盒、同一目标/畸形输入从CONTROLLER_HANDLE_INVALID变为INVALID_ARGUMENT；普通无效handle仍返回原错误，未把一切输入都拒绝。
-- Manager实际显示ADH运行中与Web UI在线；实际浏览器加解密549、系统800、网络1106条均有可见列表。手机boot、沙盒进程、全局Native载荷、scope和设备身份等原关键字节保留；未重启手机/Zygote、未启停其他APP。原unknown隔离和人工暂停不洗白、不自动重放。
+- Host full 983 pass / 0 fail / 0 skip, typecheck passed; panel 292 pass / 0 fail / 0 skip; CLI source 16 items passed. core/daemon/manager total 153 items, 152 executed passed, 1 existing RootWatch scratch skipped, not passed off as fully executed.
+- Same Unicode cases: original 1 pass/2 fail, modified 3 pass, independent copy after running original ROLLBACK.sh --convergence 1 pass/2 fail, re-apply 3 pass. All 1001 original source SHAs restored, original Device APK restore hash matches; the original 29 Git refs were also exactly restored in an independent bare copy through the same rollback entry.
+- Normal startup contract with same input: original exit1, new exit0, rollback exit1, re-apply exit0. Existing virtualWindow regression keeps original/rollback 0 lines, new 16 lines, assertions unchanged.
+- Current 8088 is started from main repo source, HTTP panel SHA equals local current build. Device APK repinned with original Manager certificate and sampler SHA, module updated and only own idle Device service restarted. Real same sandbox, same target/malformed input changed from CONTROLLER_HANDLE_INVALID to INVALID_ARGUMENT; ordinary invalid handle still returns the original error, not all inputs rejected.
+- Manager actually shows ADH running and Web UI online; actual browser crypto 549, system 800, network 1106 entries all have visible lists. Original key bytes such as phone boot, sandbox process, global Native payload, scope and device identity retained; did not restart phone/Zygote, did not start/stop other apps. Original unknown quarantine and manual pause not whitewashed, not auto-replayed.
 
-## 分支去向
+## Branch destinations
 
-| 旧分支组 | 当前归宿 |
+| Old branch group | Current disposition |
 |---|---|
-| device-closeout | 7af23d1、9839c8e、5e6204e，后续采样保全修复已在主线 |
-| final-host | 21aa084对应0a466e8；17f5c55后续彻底移除旧通道 |
-| final-runtime | 1c536cd对应8350548，包含当前活性抽检间隔修正 |
-| host-closeout | 同名生产补丁已集成；文档/父树差异不恢复为并行实现 |
-| platform-device-m2 | 当前controller/bulk服务替代原型；唯一漏掉的Unicode机制已按当前入口补回 |
-| platform-host-m2 | runtime_gateway与认证Device替代runtime_host/socket重绑，无旧Observer旁路 |
-| platform-m234-coherent-candidate | 上述M2原型的集成快照，非另一条待发产品线 |
-| platform-runtime-m2 | c7ad610、b3e62f6、71c28f1的当前控制权/独立bulk/精确清理替代 |
-| runtime-closeout | c7ad610、b3e62f6、71c28f1、1c59502、95bdf5a、edc7fee |
+| device-closeout | 7af23d1, 9839c8e, 5e6204e; follow-up sampling preservation fix already on mainline |
+| final-host | 21aa084 corresponds to 0a466e8; 17f5c55 later fully removed old channel |
+| final-runtime | 1c536cd corresponds to 8350548, includes current liveness spot-check interval fix |
+| host-closeout | Production patch of the same name integrated; doc/parent-tree differences not restored as parallel implementation |
+| platform-device-m2 | Current controller/bulk service replaces the prototype; the only missed Unicode mechanism has been added back per current entry |
+| platform-host-m2 | runtime_gateway and authenticated Device replace runtime_host/socket rebinding, no old Observer bypass |
+| platform-m234-coherent-candidate | Integration snapshot of the above M2 prototype, not another product line to release |
+| platform-runtime-m2 | Replaced by c7ad610, b3e62f6, 71c28f1's current control/independent bulk/exact cleanup |
+| runtime-closeout | c7ad610, b3e62f6, 71c28f1, 1c59502, 95bdf5a, edc7fee |
 
-## 保留边界
+## Retained boundaries
 
-本轮收敛不等于发布新的GitHub Release/PyPI版本，也不等于任意ROM/目标/自定义Provider全覆盖。历史捕获、数据库、必要回滚来源及原unknown是保留数据，不是可执行旧兼容层。详细逐命令stdout/stderr、SHA、分支映射与归档索引继续写入本机原四角色，不提交目标数据或编译APK/SO。
+This round's convergence does not equal releasing a new GitHub Release/PyPI version, nor full coverage of arbitrary ROM/target/custom Provider. Historical captures, databases, necessary rollback sources, and original unknown are retained data, not an executable old compatibility layer. Detailed per-command stdout/stderr, SHA, branch mapping, and archive index continue to be written to the local original four roles; target data or compiled APK/SO are not committed.

@@ -1,103 +1,103 @@
-# ADH 架构与收尾审查（2026-11-27）
+# ADH Architecture and Wrap-Up Review (2026-11-27)
 
-## 结论
+## Conclusion
 
-**不需要推倒 Host／Device／Agent 分层，但连接生命周期和数据可靠性还没有达到“拔插即用、长期抓取”的产品完成度。** 本轮从用户的双机拔插故障逆向走查主要使用链路，复现并修复4类连接缺陷；另列出数据、状态、旧代码与文档的收尾项。并非每个 Hook、ROM、机型、LAN 路径的全量功能／安全审计。
+**There is no need to tear down the Host/Device/Agent layering, but the connection lifecycle and data reliability have not yet reached the product completeness of "plug-and-play, long-term capture".** This round traced the main usage paths backward from the user's two-device plug/unplug failure, reproducing and fixing 4 classes of connection defects; it also lists wrap-up items for data, state, old code, and documentation. It is not a full functional/security audit of every Hook, ROM, device model, or LAN path.
 
-源码基线：`7b4894ac6dcdf061678a79f93560c18f2fa5da08`。本轮不改手机载荷、不重启手机、不清空历史。当前仅一台手机物理在线；双设备的断连／重新枚举竞态由生产路由＋模拟 ADB 协议夹具验证，**不冒充双机物理拔插实测**。
+Source baseline: `7b4894ac6dcdf061678a79f93560c18f2fa5da08`. This round does not change the phone payload, restart phones, or clear history. Currently only one phone is physically online; the two-device disconnect/re-enumeration race was verified with production routing plus a simulated ADB protocol fixture, and **is not presented as a physical two-device plug/unplug measurement**.
 
-## 1. 当前架构与身份模型
+## 1. Current Architecture and Identity Model
 
 ```text
-浏览器 / CLI / MCP
-        │ 明确设备 + APP；写操作带 revision / epoch / operationId
+Browser / CLI / MCP
+        │ explicit device + APP; write operations carry revision / epoch / operationId
         ▼
-Host ADH Daemon：路由、任务协调、作用域、分析、文件通道、持久化
-  ├─ Device RPC（USB / 已配对 LAN）→ Device Daemon → scope / 进程控制 / 能力
-  ├─ 显式 ADB 兼容通道（本轮修复为按 serial 选择）→ 文件 / 清单 / 部分 root 能力
-  └─ 每设备 Agent 路由租约 → 目标 APP 内 libadh_agent.so
-                               │ 有界内存环形缓冲 / 原始采集
+Host ADH Daemon: routing, task coordination, scope, analysis, file channel, persistence
+  ├─ Device RPC (USB / paired LAN) → Device Daemon → scope / process control / capabilities
+  ├─ explicit ADB compatibility channel (fixed this round to select by serial) → files / inventory / partial root capabilities
+  └─ per-device Agent routing lease → libadh_agent.so in target APP
+                               │ bounded in-memory ring buffer / raw capture
                                ▼
-                    Host drain / 归属校验 / 规范化
+                    Host drain / ownership validation / normalization
                                │
-                   RAM + SQLite 归档 + 旧 JSONL
-                               │ WebSocket / 游标 HTTP
+                   RAM + SQLite archive + old JSONL
+                               │ WebSocket / cursor HTTP
                                ▼
-                   浏览器 IndexedDB + 虚拟列表
+                   browser IndexedDB + virtual list
 ```
 
-| 标识 | 职责 | 不应混用 |
+| Identifier | Responsibility | Must not be mixed up |
 |---|---|---|
-| `deviceId` + 设备身份指纹 | 设备域的持久身份及 USB/LAN 认证 | 不能用临时 ADB ID 冒充 |
-| `serial` | 明确选择 ADB 设备 | 不是目标进程身份，也不是设备公钥认证 |
-| `transportId` | ADB 当前连接代际 | 不能当长期缓存，本次4→9就是反例 |
-| `leaseId` / `bootId` | Host拥有的监听、路由、手机启动代际 | 变化就让旧会话失效，不复用旧证明 |
-| `sessionId` + PID / UID / starttime | APP 的一个具体进程 | 同包、同PID、不同手机也不能混用 |
+| `deviceId` + device identity fingerprint | Persistent device-domain identity and USB/LAN authentication | Must not be impersonated by a temporary ADB ID |
+| `serial` | Explicitly selects the ADB device | Not a target process identity, nor device public-key authentication |
+| `transportId` | Current ADB connection generation | Must not be used as a long-lived cache; 4→9 this time is the counterexample |
+| `leaseId` / `bootId` | Host-owned listener, routing, and phone boot generation | A change invalidates old sessions; do not reuse old proofs |
+| `sessionId` + PID / UID / starttime | One specific process of an APP | Same package, same PID, different phones must not be mixed either |
 
-应继续保持 Agent 只采集／执行，Device 只管设备域，Host 做分析和存储；应统一的是**连接生命周期和状态来源**，不是把三层合成巨型服务。
+The Agent should continue to only collect/execute, the Device should only handle the device domain, and the Host should do analysis and storage; what should be unified is the **connection lifecycle and state source**, not merging the three layers into a giant service.
 
-## 2. 已复现并修复的连接缺陷
+## 2. Reproduced and Fixed Connection Defects
 
-| 编号 | 严重度 | 原因／真实影响 | 本轮结果 |
+| No. | Severity | Cause / real impact | Result this round |
 |---|---|---|---|
-| C1 | P1 | `deviceAdbPrefix` 从 Agent 租约取旧 `transportId`，文件、应用清单、图标等复用它；物理手机在线也会报找不到4 | 改为显式稳定serial；无设备或与当前请求矛盾时拒绝。Agent命令仍保留租约／启动／进程证明，不放宽为任意设备 |
-| C2 | P1 | `track-devices` 只广播刷新UI，旧监听／租约没回收，也不随已选设备重新枚举而恢复 | `reconcileKnown` 串行合并新名册，只重建之前明确选择过的设备；拔掉B不动仍在原代际的A；不自动接入陌生C，不重放APP／Hook写操作 |
-| C3 | P1 | A的归属验证探测B时，B在“枚举→探测”间拔掉，B的异常直接使A失败 | 有界重读名册。B仍在线却读不了就继续拒绝；B换代后映射到A监听仍拒绝，不能用吞异常破坏归属安全 |
-| C4 | P1 | RPC池的旧连接关闭回调直接按serial删条目，能误删正在建立的新连接；并发connect重复建通道 | 共享同一次连接任务，旧回调只能删除自己持有的缓存条目；实际生产代码夹具复现旧连接迟到关闭／并发连接 |
+| C1 | P1 | `deviceAdbPrefix` took an old `transportId` from the Agent lease, and files, app list, icons, etc. reused it; even with the physical phone online it reported transport 4 not found | Changed to explicit stable serial; reject when there is no device or it contradicts the current request. Agent commands still keep lease / boot / process proofs and are not relaxed to arbitrary devices |
+| C2 | P1 | `track-devices` only broadcast a UI refresh; old listeners / leases were not reclaimed and did not recover when the selected device re-enumerated | `reconcileKnown` serially merges the new roster and rebuilds only devices explicitly selected before; unplugging B does not disturb A still on its old generation; unknown C is not automatically attached, and APP/Hook writes are not replayed |
+| C3 | P1 | When A's ownership validation probed B, B was unplugged between "enumeration→probe", and B's exception directly made A fail | Bounded re-read of the roster. If B is still online but unreadable, continue to reject; if after B changes generation it maps to A's listener, still reject; swallowing exceptions must not break ownership safety |
+| C4 | P1 | The RPC pool's old-connection close callback deleted entries directly by serial, which could wrongly delete a new connection being established; concurrent connect created duplicate channels | Share the same connection task; old callbacks can only delete cache entries they hold themselves; actual production-code fixtures reproduce late close of old connections / concurrent connections |
 
-对应源码：[设备选择与RPC池](../daemon/src/device_bridge.ts)、[Agent路由生命周期](../daemon/src/usb_agent_routes.ts)、[插拔事件入口](../daemon/src/index.ts)、[文件错误说明](../daemon/src/sandbox_fs.ts)。
+Corresponding source: [device selection and RPC pool](../daemon/src/device_bridge.ts), `daemon/src/usb_agent_routes.ts` (removed since; historical path), [plug event entry](../daemon/src/index.ts), [file error description](../daemon/src/sandbox_fs.ts).
 
-### 当前现场结果
+### Current On-Site Results
 
-- 原接口：同一设备／APP／目录，HTTP **502**，原文为 `host:transport-id:4: no device with transport id '4'`。
-- 修复运行版：同一请求 HTTP **200**、`ok:true`、返回4个目录项；设备当前连接ID为9。
-- Demo的Agent在Host重新连上；只是Host保留数据重启，未重启手机、未重新安装APK、未启动其他APP。
-- 相关5个测试文件共 **80通过 / 0失败**，Host类型检查通过。单独14项新生命周期用例有原版／修改版／回滚对照，见既有验证账本；没有跑全量设备测试。
+- Original interface: same device / APP / directory, HTTP **502**, original text `host:transport-id:4: no device with transport id '4'`.
+- Fixed running version: same request HTTP **200**, `ok:true`, returns 4 directory entries; the device's current connection ID is 9.
+- The Demo's Agent reconnected to the Host; only the Host was restarted preserving data—no phone restart, no APK reinstall, no other APP launched.
+- Across the related 5 test files, **80 passed / 0 failed**; Host type check passed. The separate 14 new lifecycle cases have original / modified / rollback comparisons, see the existing verification ledger; no full device test was run.
 
-## 3. 尚未收尾的部分（不能说已修复）
+## 3. Parts Not Yet Wrapped Up (Cannot Be Called Fixed)
 
-| 编号 | 类型／优先级 | 证据与影响 | 建议下一步 |
+| No. | Type / priority | Evidence and impact | Suggested next step |
 |---|---|---|---|
-| D1 | **已确认缺陷 / P1** | [restoreHostState](../daemon/src/state.ts) 对 `events.jsonl` 整文件读入再取末5000行。当前文件约981MB；本轮启动日志实际报Node字符串上限，旧事件回放从空起步 | 先做有界尾读／流式恢复，再加轮转；保留旧文件，不以清数据解决。事件回放与SQLite捕获归档要分开说明 |
-| D2 | **已观察的数据完整性缺口 / P1** | 本轮Agent重连后的首批健康日志出现累计 `dropped=329585, seq=536027, complete:false`。这是该Agent累计计数，不能说这些都是本轮新丢的。内存有界但没有完整的断线持久化保障 | 明确采集连续性／丢失区间；分离控制与大量数据的调度，量化断线缓冲预算。若要求长时间离线不丢，需独立设计手机端有界落盘与确认游标，不能只无限加内存 |
-| D3 | **代码层性能风险 / P2，未做新压力测** | [CaptureHistory.page](../daemon/src/capture_history.ts) 同步SQLite每页COUNT、LIKE包含搜索、读取完整body JSON再解析；[旧JSONL](../daemon/src/capture_persist.ts) 与事件/RAM/SQLite多份数据共存。当前SQLite约1.46GB | 用同一数据样本量化P50/P95、事件循环阻塞与积压；优先元数据／正文拆读、增量计数、批量落盘和索引，必要时Worker。不要先上微服务或消息队列 |
-| D4 | **状态与生命周期未完全收敛 / P2** | [device_bridge](../daemon/src/device_bridge.ts) 与 [Devices](../daemon/src/devices.ts) 分别维护连接池／注册表；`deviceRpcLive` 把连接中也计为live，ADB在线与Agent在线又是两回事 | 一个生命周期协调入口，状态明确为发现／连接中／设备域就绪／APP未运行／采集中／离线；保持USB进程证明与设备密钥认证的信任级别差异 |
-| D5 | **能力边界不齐 / P2** | [设备能力声明](../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) 明确fs、Agent路由、bulk等未迁移；[scope RPC兼容逻辑](../daemon/src/scope_list.ts) 仍在RPC不可用时走ADB。[文件路由](../daemon/src/http/routes_runtime.ts) 的Agent／root选择也是另一条策略 | 做实际能力矩阵，声明来源和不可用原因；不能承诺USB/LAN全能力等价，更不能把所有失败都偷偷提权／自动重试 |
-| D6 | **产品行为待收敛 / P2** | [refreshDevices](../panel/src/store.ts) 在当前设备从列表消失时可能自动选另一台；当前异步列表与文件组件有目标／请求代际隔离，这是正确的，但自动切目标是否符合用户预期仍需产品裁定 | 倾向保留“已断开”的选中上下文，明确提示重连，别悄悄换分析对象；此项本轮未改，不能与首次启动自动选择混为一谈 |
-| D7 | **遗留代码／文档／门禁 / P2–P3** | 仍有两个脏worktree。入口index保留已搬走处理器的未用import；FEATURE_STATUS旧版本／日期／计数与现行native-capture/3不一致；旧网络复制命名断言在改动前也失败 | 逐文件／逐hunk对账后收敛，不整仓合并、reset或清目录。同步“当前能力真相表”与实际UI断言，别降低语义测试标准 |
-| D8 | **明确未完成能力 / P3，可不新增** | [FLOW_CAVEAT](../daemon/src/flow.ts) 只有线程＋时间窗口共现，不是内容哈希证明；[MCP说明](../daemon/src/mcp.ts) 仍提旧EVP抓取路径 | 更新描述，保持限制可见；按用户“简单、宁缺毋滥”的方向，先把采集／检索／导出做稳，不为了完整清单继续加冷门Hook |
+| D1 | **Confirmed defect / P1** | [restoreHostState](../daemon/src/state.ts) reads the whole `events.jsonl` file and then takes the last 5000 lines. The current file is about 981MB; this round's startup log actually hit the Node string limit, and old event replay started from empty | First do bounded tail reading / streaming recovery, then add rotation; keep old files and do not solve it by clearing data. Event replay and SQLite capture archive must be described separately |
+| D2 | **Observed data-integrity gap / P1** | In this round, the first health log after the Agent reconnected showed cumulative `dropped=329585, seq=536027, complete:false`. This is that Agent's cumulative count; these cannot all be called newly dropped this round. Memory is bounded, but there is no complete persistence guarantee across disconnects | Clarify capture continuity / loss intervals; separate scheduling of control and bulk data; quantify the disconnect buffer budget. If long offline periods must not lose data, independently design bounded on-phone persistence and a confirmation cursor; do not just keep adding memory |
+| D3 | **Code-level performance risk / P2, no new stress test** | [CaptureHistory.page](../daemon/src/capture_history.ts) synchronously does a SQLite COUNT per page, LIKE substring search, and reads and parses the full body JSON; [old JSONL](../daemon/src/capture_persist.ts) coexists with events/RAM/SQLite as multiple copies of data. Current SQLite is about 1.46GB | Quantify P50/P95, event-loop blocking, and backlog with the same data sample; prefer splitting metadata/body reads, incremental counting, batched persistence, and indexes, with a Worker if necessary. Do not reach for microservices or a message queue first |
+| D4 | **State and lifecycle not fully converged / P2** | [device_bridge](../daemon/src/device_bridge.ts) and [Devices](../daemon/src/devices.ts) maintain the connection pool / registry separately; `deviceRpcLive` counts connecting as live too, and ADB online vs. Agent online are two different things | One lifecycle coordination entry, with states explicit as discovered / connecting / device-domain ready / APP not running / capturing / offline; keep the trust-level difference between USB process proof and device key authentication |
+| D5 | **Capability boundaries uneven / P2** | [device capability declaration](../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) explicitly notes fs, Agent routing, bulk, etc. are not migrated; [scope RPC compatibility logic](../daemon/src/scope_list.ts) still goes through ADB when RPC is unavailable. The Agent/root selection in [file routing](../daemon/src/http/routes_runtime.ts) is yet another policy | Build an actual capability matrix declaring sources and reasons for unavailability; cannot promise USB/LAN have all capabilities equivalent, and even less can all failures be silently escalated / auto-retried |
+| D6 | **Product behavior to converge / P2** | `refreshDevices` (`panel/src/store.ts`, removed since; historical path) may automatically select another device when the current device disappears from the list; the current async list and file components have target/request generation isolation, which is correct, but whether automatically switching targets matches user expectations still needs a product decision | Prefer keeping the "disconnected" selected context and explicitly prompting to reconnect, rather than quietly switching the analysis target; this was not changed this round and must not be conflated with auto-selection on first start |
+| D7 | **Legacy code / docs / gates / P2–P3** | There are still two dirty worktrees. The entry index keeps unused imports of handlers that have moved away; FEATURE_STATUS's old version / date / count disagree with the current native-capture/3; the old network copy-naming assertion also failed before the change | Reconcile file by file / hunk by hunk then converge; do not merge whole repos, reset, or clear directories. Sync the "current capability truth table" with actual UI assertions, and do not lower semantic test standards |
+| D8 | **Explicitly incomplete capability / P3, may not be added** | [FLOW_CAVEAT](../daemon/src/flow.ts) only has thread + time-window co-occurrence, not a content-hash proof; [MCP description](../daemon/src/mcp.ts) still mentions the old EVP capture path | Update descriptions and keep the limitation visible; following the user's "simple, better none than marginal" direction, first make capture / retrieval / export solid, and do not keep adding obscure Hooks just for a complete list |
 
-### 旧代码哪些保留、哪些该收掉
+### Old Code: What to Keep, What to Converge
 
-- **保留**：历史EVP／Native记录的解码与展示。它们不是仍在运行的Hook；删掉会让已有日志变得不可读。
-- **保留**：设备／APP／进程作用域、CAS/epoch、unknown不重试、路由归属与指针所有权校验。不能为了“简化”删掉真正的安全边界。
-- **应收敛**：重复连接生命周期、同状态多来源、已迁移后的入口残留import、旧说明和与现行UI脱节的断言。
-- **不自动删除**：脏worktree、用户归档、旧事件文件、未确认归属的转发；先生成差异和恢复依据。
+- **Keep**: decoding and display of historical EVP / Native records. They are not Hooks still running; deleting them would make existing logs unreadable.
+- **Keep**: device / APP / process scope, CAS/epoch, unknown is not retried, routing ownership and pointer ownership validation. Real security boundaries cannot be deleted for "simplification".
+- **Should converge**: duplicate connection lifecycles, multiple sources for the same state, leftover imports in entries after migration, old descriptions, and assertions out of step with the current UI.
+- **Do not auto-delete**: dirty worktrees, user archives, old event files, forwards with unconfirmed ownership; first produce diffs and a basis for recovery.
 
-## 4. Worktree核对
+## 4. Worktree Check
 
-本轮现场快照仅用于这次审查，后续必须重查：
+The on-site snapshot this round is only for this review and must be rechecked later:
 
-- `.tmp/daemon-main`：HEAD为main祖先=True，未提交6项。
-  - `daemon/public/index.html`：工作文件与当前main不同，不能认定已合入。
-  - `daemon/src/http/routes_runtime.ts`：工作文件与当前main不同，不能认定已合入。
-  - `daemon/src/service.ts`：工作文件与当前main不同，不能认定已合入。
-  - `panel/src/components/CapturePanel.vue`：工作文件与当前main不同，不能认定已合入。
-  - `daemon/src/maps_view.ts`：工作文件与当前main相同（仍需核对索引／用途，不能直接删）。
-  - `daemon/test/maps_view.test.ts`：工作文件与当前main相同（仍需核对索引／用途，不能直接删）。
+- `.tmp/daemon-main`: HEAD is a main ancestor = True, 6 uncommitted items.
+  - `daemon/public/index.html`: working file differs from current main; cannot be considered merged.
+  - `daemon/src/http/routes_runtime.ts`: working file differs from current main; cannot be considered merged.
+  - `daemon/src/service.ts`: working file differs from current main; cannot be considered merged.
+  - `panel/src/components/CapturePanel.vue`: working file differs from current main; cannot be considered merged.
+  - `daemon/src/maps_view.ts`: working file is identical to current main (still need to check index / purpose; cannot delete directly).
+  - `daemon/test/maps_view.test.ts`: working file is identical to current main (still need to check index / purpose; cannot delete directly).
 
-- `.tmp/fix-copy-buttons`：HEAD为main祖先=True，未提交3项。
-  - `panel/src/components/CapDetail.vue`：工作文件与当前main不同，不能认定已合入。
-  - `panel/src/components/ExchangeDetail.vue`：工作文件与当前main不同，不能认定已合入。
-  - `panel/src/style.css`：工作文件与当前main不同，不能认定已合入。
+- `.tmp/fix-copy-buttons`: HEAD is a main ancestor = True, 3 uncommitted items.
+  - `panel/src/components/CapDetail.vue`: working file differs from current main; cannot be considered merged.
+  - `panel/src/components/ExchangeDetail.vue`: working file differs from current main; cannot be considered merged.
+  - `panel/src/style.css`: working file differs from current main; cannot be considered merged.
 
-没有在本轮删除、搬移或提交这两个工作树的内容；没有把主目录可提交当作整个项目已经收尾。
+Nothing in these two worktrees was deleted, moved, or committed this round; the main directory being committable was not taken to mean the whole project is wrapped up.
 
-## 5. 建议收尾顺序与验收
+## 5. Suggested Wrap-Up Order and Verification
 
-1. **连接基本盘（本轮已做）**：单机／双机，拔非当前设备，拔当前设备，换transportId，同serial重连，ADB连接代际整体重置，名册更新交叠，旧连接迟到关闭，陌生设备不自动接管，冲突作用域拒绝，仍在线的探测失败／路由别名继续拒绝。
-2. **数据可靠性（下一优先级）**：修旧事件有界恢复；抓取断线30s/5min、峰值／磁盘慢／空间不足、Host退出后恢复。验收看记录ID连续性、丢失区间和真实磁盘数据，不看“页面有数字”。测试只写隔离目录，不对用户数据跑清理。
-3. **即时性与状态统一**：相同样本1万／10万／更大规模，测首条可见延迟、滚动补页P95、控制命令延迟、内存／磁盘；先用测量定方案。设备状态分别验收，不把Agent未启动显示成手机离线。
-4. **最后做旧逻辑收口**：只合并已确定重复的实现，逐个处理两个脏工作树和旧断言／说明。保持目前官网主题和工具栏，不再顺手扩大UI范围。
+1. **Connection fundamentals (done this round)**: single device / two devices, unplug non-current device, unplug current device, change transportId, reconnect same serial, full reset of ADB connection generation, overlapping roster updates, late close of old connections, unknown devices not auto-attached, conflicting scope rejected, probe failure on an online device / routing alias continues to reject.
+2. **Data reliability (next priority)**: fix bounded recovery of old events; capture disconnect 30s/5min, peak / slow disk / insufficient space, recovery after Host exit. Verification looks at record ID continuity, loss intervals, and real on-disk data, not "the page has numbers". Tests write only to isolated directories and do not run cleanup on user data.
+3. **Latency and state unification**: with the same sample at 10k / 100k / larger scale, measure first-entry visibility latency, scroll backfill paging P95, control command latency, memory / disk; decide the approach from measurements first. Device states are verified separately; do not show "Agent not started" as "phone offline".
+4. **Finally converge old logic**: merge only clearly duplicated implementations, handle the two dirty worktrees and old assertions/descriptions one by one. Keep the current official-site theme and toolbar, and do not casually expand the UI scope.
 
-**验收边界**：80项是本轮相关自动化，不是全产品通过。当前手机实际验证只覆盖恢复连接和自己的沙盒读取；没有对第二台手机做物理拔插、没有对其他APP做采集或生命周期操作，也没声称LAN-only、所有算法、所有机型都测完。
+**Verification boundary**: the 80 items are this round's related automation, not the whole product passing. Actual verification on the current phone covers only restoring the connection and reading its own sandbox; no physical plug/unplug was done on a second phone, no capture or lifecycle operations were done on other APPs, and it is not claimed that LAN-only, all algorithms, or all device models have been fully tested.

@@ -1,67 +1,67 @@
-# Host ADH Daemon — 当前源码导航
+# Host ADH Daemon — current source navigation
 
-> 任务先从[文档库索引](../../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+> Route to this page from the [documentation index](../../docs/INDEX.md) first; when responsibilities or entry points change, maintain this MAP and the machine index in the same commit.
 
-Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP 共用操作层；目标执行仅走认证 Device/Runtime。
+The Host is a modular long-running process, not microservices split by file. CLI, MCP, and explicit HTTP API share the operation layer; target execution goes only through the authenticated Device/Runtime.
 
-## 入口与协调
+## Entry points and coordination
 
-| 位置 | 职责 |
+| Location | Responsibility |
 |---|---|
-| index.ts、http/router.ts、http/routes_*.ts | 启动与 HTTP/WS 适配，不是第二套业务 |
-| mcp.ts、cli.ts | MCP 目录与 CLI 客户端 |
-| operation_host.ts、operation_registry.ts、execution_context.ts | 操作身份、版本、控制权、未知结果和执行证据（操作员 `resolve(acknowledge=true)` 成功后联动 `clearResolvedRuntimeController` 解除内存态 unknown 隔离；`snapshot`/`resolve` 支持已离线会话资源定位；`getOperation`/`getTask` 互认错传 ID 给出提示） |
-| devices.ts、device_host.ts、device_bridge.ts、transport/（lan_device.ts 直连） | Device 身份、连接和 USB/LAN 适配（keepalive 心跳记录 `lastStateRevision`） |
-| device_protocol.ts、device_data.ts、device_actions.ts | Device RPC 协议主体、数据投影、设备操作 |
-| runtime_gateway.ts、runtime_event_receiver.ts、runtime_event_store.ts | Runtime 路由、独立 bulk、有界接收与原子事件/缺口/游标持久化 |
-| runtime_commands.ts、runtime_discovery.ts、runtime_diagnostics.ts、runtime_lease_store.ts | 命令通道/进度、只读发现、typed Device 诊断快照、controller 租约持久化 |
+| index.ts, http/router.ts, http/routes_*.ts | Startup and HTTP/WS adapters, not a second business layer |
+| mcp.ts, cli.ts | MCP catalogue and CLI client |
+| operation_host.ts, operation_registry.ts, execution_context.ts | Operation identity, versions, control ownership, unknown results, and execution evidence (after an operator `resolve(acknowledge=true)` succeeds, `clearResolvedRuntimeController` clears the in-memory unknown quarantine; `snapshot`/`resolve` support resource lookup for offline sessions; `getOperation`/`getTask` give hints when an ID is passed to the wrong lookup) |
+| devices.ts, device_host.ts, device_bridge.ts, transport/ (lan_device.ts direct connect) | Device identity, connections, and USB/LAN adapters (keepalive heartbeats record `lastStateRevision`) |
+| device_protocol.ts, device_data.ts, device_actions.ts | Device RPC protocol core, data projection, device actions |
+| runtime_gateway.ts, runtime_event_receiver.ts, runtime_event_store.ts | Runtime routing, independent bulk, bounded receive and atomic event/gap/cursor persistence |
+| runtime_commands.ts, runtime_discovery.ts, runtime_diagnostics.ts, runtime_lease_store.ts | Command channel/progress, read-only discovery, typed Device diagnostics snapshots (including Mode-0 out-of-process maps/memory reads and cgroup thaw), controller lease persistence |
 
-`runtime_gateway.ts` 的 `checkedResponse` 保留嵌套/直接 Agent 业务错误的原始字符串或结构化消息；
-目标与 unknown 围栏不变。`runtime_receipts.test.ts` 是本机解码反例，真实通道另由
-`runtime_gateway.test.ts` 验证，不把夹具当作手机验收。
+`checkedResponse` in `runtime_gateway.ts` preserves the original string or structured message of nested/direct Agent business errors;
+the target and unknown fences remain unchanged. `runtime_receipts.test.ts` is a local decoding counterexample; the real channel is separately verified by
+`runtime_gateway.test.ts`; do not treat fixtures as phone acceptance.
 
-## 领域操作：直接导入所属模块
+## Domain operations: import the owning module directly
 
-| 模块 | 唯一职责 |
+| Module | Single responsibility |
 |---|---|
-| runtime_commands.ts | sendCmd、agentCmd、目标选择与命令进度；无 TCP/ADB 降级 |
-| runtime_discovery.ts | 只读发现和接收器挂接，不隐式安装 Hook |
-| memory_service.ts | 有界内存读、确认写入、会话撤销 |
-| capture_service.ts | 采集控制、接收器生命周期、同步 `flushRuntimeCaptures`（供 `live_captures(flush=true)` 即时拉取）、已提交记录投影 |
-| capture_controls.ts、capture_observation.ts、capture_persist.ts、capture_history.ts | 采集开关投影、只读观察快照、JSONL 归档、SQLite 历史 |
-| hook_plans.ts、hook_plan_host.ts | Hook plan 宿主侧编排与下发 |
-| artifact_service.ts | 缓冲区/流式产物持久化与显式维护 |
-| dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
-| unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
-| root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖（2.0 支持 `mode=profile` 零插桩 CPU 采样、`allThreads:true` 全进程含新建线程自动挂接、`dynamicWatch` 两阶段动态硬件观察点） |
-| trace_store.ts / vmp_trace_analyzer.ts | 宿主侧 QBDI 轨迹持久化（支持 `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`）与 VMP 离线分析（内存感知反向污点切片 `str->ldr`、`diff` 差异轨迹定位、VMP 分发器/Handler 折叠、只读查表 LUT/VM 状态区/加密密度热点检测） |
+| runtime_commands.ts | sendCmd, agentCmd, target selection and command progress; no TCP/ADB fallback |
+| runtime_discovery.ts | Read-only discovery and receiver attachment; never installs hooks implicitly |
+| memory_service.ts | Bounded memory read, confirmed writes, session revocation |
+| capture_service.ts | Capture control, receiver lifecycle, synchronous `flushRuntimeCaptures` (for immediate `live_captures(flush=true)` pulls), committed-record projection |
+| capture_controls.ts, capture_observation.ts, capture_persist.ts, capture_history.ts | Capture switch projection, read-only observation snapshots, JSONL archive, SQLite history |
+| hook_plans.ts, hook_plan_host.ts | Host-side Hook plan orchestration and delivery |
+| artifact_service.ts | Buffer/streaming artifact persistence and explicit maintenance |
+| dump_service.ts | DEX/SO inventory, full read, rebuild, export |
+| unpack_service.ts | Unpacking orchestration, bundles, historical run summaries |
+| root_watch_model.ts / root_watch_device.ts / root_watch.ts | Pure normalized projection / Device adapter / workflow, with no circular dependencies (supports `mode=profile` zero-instrumentation CPU sampling, `allThreads:true` automatic attachment to the whole process including new threads, two-stage `dynamicWatch` hardware observation points, and eBPF uprobe V2 filtering/output frames) |
+| trace_store.ts / vmp_trace_analyzer.ts | Host-side QBDI trace persistence (supports `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`) and offline VMP analysis (memory-aware backward taint slicing `str->ldr`, `diff` trace localization, VMP dispatcher/handler folding, read-only lookup-table LUT / VM state-area / high crypto-density hotspot detection) |
 
-service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。旧 hello 自动 pre-arm、startup 配置和沙盒专属自动挂钩已删除；自动化使用显式当前 Hook plan。
+service.ts has been deleted; do not restore a catch-all entry through re-export or a generic proxy. The old hello auto pre-arm, startup configuration, and sandbox-specific auto hooks are deleted; automation uses explicit current Hook plans.
 
-原生 LAN：`Devices.connectLan` 接受 IP＋端口首次直连，无电脑 key/配对码/审批；`LanDeviceTransport.connect` 首次学习安装身份，已知目标与独立数据流继续核对身份。手机开关是开放入口，TLS 仅加密，不宣传首次鉴权。`ADH_LAN_ONLY=1` 在 adb_wire 与 ADB adapter 入口禁用 watcher/拨号。后台 RuntimeEventReceiver 的只读定时器独立于创建者操作期限，前台围栏不变。
+Native LAN: `Devices.connectLan` accepts a first direct connection by IP + port, with no computer key / pairing code / approval; `LanDeviceTransport.connect` learns the installation identity on first contact, and known targets plus independent data streams continue to verify identity. The phone switch is an open entry point; TLS only encrypts and does not advertise first-contact authentication. `ADH_LAN_ONLY=1` disables the watcher/dialing at the adb_wire and ADB adapter entry points. The background RuntimeEventReceiver's read-only timer is independent of its creator's operation deadline; the foreground fence is unchanged.
 
-## 状态所有权
+## State ownership
 
-| 模块 | 持有内容 |
+| Module | Owns |
 |---|---|
-| host_environment.ts / host_types.ts | 路径、日志 / Host 记录类型 |
-| session_store.ts | Session、命令 ID、会话归属 |
-| host_settings.ts | 配置与逐包采集选择 |
-| artifact_store.ts | 产物元数据、来源恢复、显式保留规划 |
-| event_store.ts | Host 事件和序列 |
-| capture_model.ts | 分类与显示投影，不依赖可变采集存储 |
-| capture_store.ts | 记录、历史、保留、健康计数 |
-| live_events.ts / http_body.ts | 有界 WS 发布 / HTTP 请求体单次有界读取 |
-| update_check.ts | 非阻塞只读版本更新检查（`/health` 与启动日志提示；测试/CI 与 `ADH_NO_UPDATE_CHECK=1` 自动跳过） |
-| quick_triage.ts | AI Agent 零副作用只读首连入口：聚合 Host、设备、会话、捕获、产物与下一步可执行模板 |
-| state.ts | 仅恢复、Session 维护与状态汇总组合；叶模块不得反向依赖 |
+| host_environment.ts / host_types.ts | Paths, logs / Host record types |
+| session_store.ts | Sessions, command IDs, session ownership |
+| host_settings.ts | Settings and per-package capture selection |
+| artifact_store.ts | Artifact metadata, source recovery, explicit retention planning |
+| event_store.ts | Host events and sequences |
+| capture_model.ts | Classification and display projection, independent of mutable capture storage |
+| capture_store.ts | Records, history, retention, health counters |
+| live_events.ts / http_body.ts | Bounded WS publication / single bounded HTTP request-body read |
+| update_check.ts | Non-blocking read-only version update check (`/health` and startup log hint; skipped automatically in tests/CI and with `ADH_NO_UPDATE_CHECK=1`) |
+| quick_triage.ts | Zero-side-effect read-only first-contact entry for AI Agents: aggregates Host, device, sessions, captures, artifacts, and executable next-step templates |
+| state.ts | Only recovery, Session maintenance, and state summary composition; leaf modules must not depend back on it |
 
-根 shared/ 的 capture_boards.ts、capture_snapshot.ts、crypto_view.ts 是 Host 与调用方共用的纯 DTO / 投影，保留单份纯实现；这些文件不得导入 daemon/src。DEX、ELF、ZIP、反汇编等分析引擎留在 Host，不进入手机。
+`capture_boards.ts`, `capture_snapshot.ts`, and `crypto_view.ts` in root `shared/` are pure DTOs / projections shared by Host and callers, kept as a single pure implementation; these files must not import `daemon/src`. Analysis engines such as DEX, ELF, ZIP, and disassembly stay in the Host and do not enter the phone.
 
-## 验证
+## Verification
 
-daemon 内运行 npm run typecheck、npm test。architecture_boundaries.test.ts 检查源码边界和静态循环；执行测试另行覆盖协议、授权、数据与持久化，静态门禁不替代执行。
-真实 CLI 互通默认指向本仓 `cli/src`（可用 `ADH_CLI_SOURCE` 覆盖）；Kotlin 夹具用 device 的 :daemon:writeDeviceRpcFixtureClasspath 构建。本机可用的验证前提应补齐，不把 SKIP 当 PASS。
+From `daemon/` run `npm run typecheck` and `npm test`. `architecture_boundaries.test.ts` checks source boundaries and static cycles; execution tests separately cover protocol, authorization, data, and persistence; static gates do not replace execution.
+Real CLI interop defaults to this repo's `cli/src` (overridable with `ADH_CLI_SOURCE`); the Kotlin fixture is built with the device's `:daemon:writeDeviceRpcFixtureClasspath`. Available local verification prerequisites should be filled in, and SKIP must not be treated as PASS.
 
 Cross-layer native fixtures: `capture_methods.test.ts` uses unique-slot/prepared-CAS relocation
 adapters; `runtime_capture_authorization_native.test.ts` checks bootstrap-to-controller fencing

@@ -1,57 +1,57 @@
-> 历史归档：浏览器工作台已于 2026-12-08 移除。本文只保留当时的面板产品口径，不再描述当前产品或调用入口。
+> Historical archive: the browser workbench was removed on 2026-12-08. This document only retains the panel product definition from that time and no longer describes the current product or invocation entry points.
 
-# ADH 工作台：功能与数据边界
-> **2026-11-29 校注（按代码对齐）**：三处正文描述与现行面板不符——
-> ① 记录页不是页码式分页：实际 UI 是「已加载 N 条」+ 向上滚动继续加载 + 持续刷新（`CapturePanel.vue`），下文「共 N 条 · 第 k 页 · 状态」的页脚未实现；
-> ② 文件写回手机未接线：panel 只调 `fsList/fsRead`，Device 侧 `files.writeText` 能力没有面板入口，下文「保存到手机」/写回授权描述为未实现目标；
-> ③ 设备管理窗口实际是单列表按在线优先排序、无「全部/已连接/未连接」分组 tab，添加入口只有「添加网络设备」（`DeviceDialog.vue`）。
+# ADH Workbench: Functionality and Data Boundaries
+> **2026-11-29 editorial note (aligned with code)**: Three descriptions in the body do not match the current panel—
+> ① The records page is not page-number pagination: the actual UI is "loaded N entries" + scroll up to load more + continuous refresh (`CapturePanel.vue`); the footer described below as "total N entries · page k · status" is not implemented;
+> ② Writing files back to the phone is not wired up: the panel only calls `fsList/fsRead`, and the Device-side `files.writeText` capability has no panel entry; the "save to phone" / write-back authorization described below is an unimplemented goal;
+> ③ The device management window is actually a single list sorted by online first, with no "all / connected / disconnected" grouping tabs, and the only add entry is "add network device" (`DeviceDialog.vue`).
 
 
 
-ADH 是连接设备的 Android 运行时分析网关。工作台的顺序是**选设备 → 选 APP → 查看对应会话**。选择查看对象不等于修改手机上的分析范围；APP 加入范围、设备配置保存、配置在运行会话中生效是不同状态。同包名在不同设备上是不同对象，归属未核验的旧会话不能按包名拼到任意设备。
+ADH is an Android runtime analysis gateway connected to devices. The workbench order is **select device → select APP → view the corresponding session**. Choosing what to view does not equal changing the analysis scope on the phone; adding an APP to scope, saving device configuration, and having configuration take effect in a running session are different states. The same package name on different devices is a different object; old sessions whose ownership has not been verified cannot be attached to an arbitrary device by package name.
 
-| 页签 | 要回答的问题 | 数据来源 |
+| Tab | Question to answer | Data source |
 | --- | --- | --- |
-| 加解密 | 当前会话执行过哪些加解密操作？ | 实际上报的记录。能确认的算法、类和方法照实显示，缺失的不补猜。 |
-| 系统 | 应用做过哪些环境探测、读写哪些文件？ | 只有系统调用与文件读写事件时间线，可按活动类型筛选。指纹值不在面板展示（需要时用 `detect_summary`）。文件事件描述一次操作，不是目录索引。 |
-| 网络 | 当前会话观察到了哪些网络活动？ | 已上报的网络记录。组不成完整请求时，不把碎片当成完整请求。 |
-| 文件 | 选定设备上的这个 APP **现在有哪些文件**？ | 当前 APP 的授权目录和文件内容。目录浏览不依赖任何文件事件。 |
-| dump | 当前会话有哪些已登记的运行时产物？ | 与 APP 和会话绑定的产物及其来源。不是文件目录，也不是日志导出。 |
+| Crypto | Which crypto operations has the current session executed? | Actually reported records. Confirmable algorithms, classes, and methods are shown as-is; missing ones are not guessed. |
+| System | What environment probes has the app performed, and which files has it read/written? | Only a timeline of system calls and file read/write events, filterable by activity type. Fingerprint values are not shown in the panel (use `detect_summary` when needed). A file event describes one operation, not a directory index. |
+| Network | What network activity has the current session observed? | Reported network records. When fragments cannot form a complete request, do not treat fragments as a complete request. |
+| Files | What files does this APP on the selected device **have now**? | The current APP's authorized directories and file contents. Directory browsing does not depend on any file event. |
+| dump | Which runtime artifacts have been registered for the current session? | Artifacts bound to the APP and session, and their sources. Not a file directory, and not a log export. |
 
-## 记录列表的计数与翻页
+## Counting and Paging in the Record List
 
-记录页脚固定显示「共 N 条 · 第 k 页 · 状态」。N 是当前设备、APP、类别与筛选条件下在**保留窗口**内命中的条数，不是当前页的条数；翻页按页向更早读取，一直能翻到保留窗口最旧的一条。保留窗口之外（每包上限，默认 5000 条）与采集期被丢弃的记录确实不再可读，提示里直接写明丢弃数，不能用一个总数暗示「全部都在这里」。单页条数由「N 条/页」选择器控制（默认 300），只影响一页显示多少，不影响总量。
+The record footer always displays "total N entries · page k · status". N is the number of entries matching the current device, APP, category, and filters within the **retention window**, not the number on the current page; paging reads backward page by page, all the way back to the oldest entry in the retention window. Records outside the retention window (per-package cap, default 5000 entries) and records dropped during capture are indeed no longer readable; the hint states the dropped count explicitly, and a single total must not imply "everything is here". The entries per page are controlled by the "N entries/page" selector (default 300), which only affects how many are shown on one page, not the total.
 
-## 文件与系统的分界
+## Boundary Between Files and System
 
-- **系统是行为时间线。** 系统页只有事件时间线（系统调用 + 文件读写），是证据链——文件读本身就是指纹采集通道（/sys 网卡地址、/proc/cpuinfo）。**采集到的指纹值不在面板任何位置展示**：摘要条曾经挂在系统页顶部、一度挪进设置，都因为盖住列表/属于噪音被拿掉。要看指纹证据用 daemon 的 `GET /api/detect/summary` 或 MCP `detect_summary`（含 android_id / IMEI / MAC 等标识符与型号、属性、包列表等设备信息，按信号去重并带采到的值）；反分析检测（反调试、root、签名、模拟器、完整性）同样在那里分类。
-- **文件是现状。** 有授权的目录来源时，左侧浏览目录及名称、大小和修改时间，右侧显示点击的文件内容。查看范围以顶栏为准，文件页不重复设备或 APP 信息，不放事件入口。有没有文件读写事件不影响目录浏览。只读入口可以另存完整预览文本到电脑，不能写回手机；独立文件入口仅在显式授权时才允许写回相应文本。
-- **空目录必须来自一次成功的目录读取。** 离线、设备或 APP 归属未核验、连接未提供目录读取、读取被拒绝是不同状态。不能把「未上报读写事件」当成「目录为空」。切换页签不自动启动设备动作。
-- 原 USB 观测入口保持自有调试 APP 的只读 `files` 目录。独立文件入口使用所选自有调试 APP 的 UID，只接受它自己的沙盒和应用专属外部目录，不监听 Agent、不依赖观测会话、不改 USB 转发。外部目录受 Android 实际权限约束，失败显示原因而不是空目录；不扩展到其他 APP 或整机路径。
-- 文件验收使用同一自有 Demo 的 `fileLab` 隔离构建（`com.adh.sandbox.filelab`），不替换正在采集的 Demo。专属外部目录由应用通过 Android 的 `getExternalFilesDir()` 打开；调试接口仅向 USB 调试 shell 开放，不随常规包发布。不自动生成数据；手机上的验收文件由显式的 `prepare` 操作创建且不覆盖已有内容。开启 `ADH_OWN_EXTERNAL_DEMO=1` 后该入口默认显示实际外部目录；再开启 `ADH_OWN_EXTERNAL_EDIT=1` 才能将 `adh-demo-external.txt`（UTF-8/LF，最多 8 KiB）写回原文件，其它文件仍只读。
-- 独立文件入口可显式授权沙盒 `files` 下一个已存在的 UTF-8/LF 文本；页面「保存到手机」核对版本后写回原路径。未授权、截断或二进制文件不可编辑；「另存文本到电脑」仍是另一回事。
-- USB 面板的 dump 页可以对已注入并连上的 APP 进程发起内存读取，同时列出已经登记的产物。进程没有连上时只说明未连接，不把旧产物当成这次读取。
+- **The system page is a behavior timeline.** The system page only has an event timeline (system calls + file reads/writes), which is an evidence chain—file reads are themselves a fingerprint collection channel (/sys NIC addresses, /proc/cpuinfo). **Collected fingerprint values are not shown anywhere in the panel**: the summary bar was once at the top of the system page and was once moved into settings, both times removed because it covered the list / was noise. To view fingerprint evidence use the daemon's `GET /api/detect/summary` or the MCP `detect_summary` (contains identifiers such as android_id / IMEI / MAC and device information such as model, properties, package list, deduplicated by signal and carrying collected values); anti-analysis detection (anti-debug, root, signature, emulator, integrity) is classified there as well.
+- **The file page is the present state.** When an authorized directory source exists, the left side browses directories with name, size, and modification time, and the right side shows the content of the clicked file. The viewing scope follows the top bar; the file page does not repeat device or APP information and has no event entry. Whether file read/write events exist does not affect directory browsing. The read-only entry can save the full preview text to the PC, but cannot write back to the phone; the standalone file entry is only allowed to write back the corresponding text when explicitly authorized.
+- **An empty directory must come from a successful directory read.** Offline, device or APP ownership unverified, connection does not provide directory reading, and read refused are different states. "No read/write events reported" must not be treated as "the directory is empty". Switching tabs does not automatically start device actions.
+- The original USB observation entry keeps the own debug APP's read-only `files` directory. The standalone file entry uses the UID of the selected own debug APP, accepts only its own sandbox and app-specific external directory, does not listen for the Agent, does not depend on observation sessions, and does not change USB forwarding. The external directory is subject to Android's actual permissions; failures show the reason rather than an empty directory; it does not extend to other APPs or whole-device paths.
+- File verification uses an isolated build of the same own Demo, `fileLab` (`com.adh.sandbox.filelab`), and does not replace the Demo currently being captured. The app-specific external directory is opened by the app via Android's `getExternalFilesDir()`; the debug interface is open only to the USB debug shell and is not shipped with the regular package. Data is not generated automatically; the verification files on the phone are created by an explicit `prepare` operation and do not overwrite existing content. With `ADH_OWN_EXTERNAL_DEMO=1` enabled, this entry shows the actual external directory by default; enabling `ADH_OWN_EXTERNAL_EDIT=1` as well allows writing `adh-demo-external.txt` (UTF-8/LF, at most 8 KiB) back to the original file, while other files remain read-only.
+- The standalone file entry can explicitly authorize an existing UTF-8/LF text under the sandbox `files` directory; the page's "Save to phone" checks the version and writes back to the original path. Unauthorized, truncated, or binary files are not editable; "Save text to PC" is still a different thing.
+- The USB panel's dump page can initiate a memory read on an injected, connected APP process while listing already registered artifacts. When the process is not connected, it only states that it is not connected, and does not treat old artifacts as this read.
 
-## 设置
+## Settings
 
-只显示配置、作用范围和必要的生效说明；实际记录条数、命中数、最近事件和产物统计留在各自的记录页。设置组头的「已选 / 总数」只数开关选项，不数事件。捕获页只有「捕获家族」和一行「检测状态」（系统检测开没开、各类命中多少），不在这里罗列采集到的指纹值；检测状态也不替应用下结论——hook 没装不等于应用没有采集。
+Shows only configuration, scope of effect, and necessary notes on what takes effect; actual record counts, hit counts, recent events, and artifact statistics stay on their respective record pages. The "selected / total" in settings group headers counts only toggle options, not events. The capture page has only "capture families" and a single line of "detection status" (whether system detection is enabled and how many hits per category); it does not list collected fingerprint values here, nor does detection status draw conclusions for the app—no hook installed does not mean the app did not collect.
 
-- **分析范围**说明选定的设备、APP 和观测会话；真正修改范围须与查看选择区分。顶栏 APP 菜单只负责选择，PID、在线与离线会话明细放在设置的「分析范围」。
-- **功能和 Hook 状态**区分期望配置、已保存、已生效和未上报。功能详情只按面板当前在线会话归集已加载的事件入口，展开显示实报的类、方法或参考标签；旧会话和归属不明的记录不计入。同一功能可有事件但没有入口字段。设备没有上报预设或安装回执时明确标为未知，不用事件补成安装清单。
-- **API 采集开关**和「记录显示」是两个功能。前者只显示当前设备和 APP 声明、且当前入口授权的采集点。页面发送选项 ID 和旧版本，收到手机回执再显示生效；拒绝、断开或版本不符时不猜测状态。
-- 当前实机入口给自有 `apiLab` Demo：`MessageDigest.digest(byte[])` 与 `CRC32.update(byte[])` 在 Demo 调用点逐项记录，开关存入该 APP，两个 API 依旧正常执行。列出应用的 USB 入口只在选中这个 APP 时使用同一手机回执；选中其他 APP 时不发送这些设置，也不写入注入范围。此验收使用限定操作的 USB 调试通道，不开放任意类、方法、地址及通用 Agent 指令；不替换原 Demo 或文件验收版。
-- **记录显示**只筛选已采集的记录，不写回手机。关闭显示类别保留逐算法、逐 Hook 的选择；回到同一个查看范围才读取其偏好。人和 AI 使用同一授权范围，禁用或未授权的能力不由另一个入口绕开。
+- **Analysis scope** describes the selected device, APP, and observation session; actually modifying scope must be distinguished from viewing selection. The top-bar APP menu is only for selection; PID, online and offline session details are in "Analysis scope" in settings.
+- **Feature and Hook status** distinguishes desired configuration, saved, in effect, and not reported. Feature details aggregate loaded event entries only from the panel's current online session, expanding to show actually reported classes, methods, or reference labels; old sessions and records with unknown ownership are not counted. The same feature can have events but no entry field. When the device has not reported presets or an install receipt it is explicitly marked unknown; events are not used to fill in an installation list.
+- **API collection toggles** and "record display" are two separate features. The former shows only collection points declared by the current device and APP and authorized by the current entry. The page sends option IDs and the previous version, and displays in effect only after receiving a phone receipt; on refusal, disconnect, or version mismatch it does not guess the state.
+- The current physical-device entry is for the own `apiLab` Demo: `MessageDigest.digest(byte[])` and `CRC32.update(byte[])` are recorded per item at the Demo call site, toggles are stored in that APP, and both APIs still execute normally. The USB entry that lists apps uses the same phone receipt only when this APP is selected; when another APP is selected it does not send these settings and does not write to the injection scope. This verification uses a restricted-operation USB debug channel and does not open arbitrary classes, methods, addresses, or generic Agent instructions; it does not replace the original Demo or the file verification build.
+- **Record display** only filters already collected records and does not write back to the phone. Turning off a display category preserves per-algorithm and per-Hook selections; preferences are read only when returning to the same viewing scope. Humans and AI use the same authorization scope; disabled or unauthorized capabilities are not bypassed through another entry.
 
-## 连接与数据
+## Connections and Data
 
-顶栏「设备」与下拉列表标明 USB 或局域网，依据当前核验的连接，而非上次记录或 APP 是否上报。ADB 网络连接与直连 USB 分开显示；读取失败或旧服务未区分时显示「连接情况未知」，不冒充离线。USB 已连接时，APP 仍可能在等待 Agent 会话，两者在「连接与数据」分行。
+The top-bar "Device" and dropdown list indicate USB or LAN based on the currently verified connection, not on the last record or whether the APP has reported. ADB network connections and direct USB are shown separately; when reading fails or an old service does not distinguish them, it shows "connection status unknown" instead of pretending to be offline. When USB is connected, the APP may still be waiting for an Agent session; the two are shown on separate rows in "Connections and data".
 
-设备管理是一个独立窗口（点顶栏「设备」打开），不是下拉菜单：左侧按「全部 / 已连接 / 未连接」分组，右侧是当前选中设备的名片、连接事实与操作，下方是该组设备列表。给设备起显示名、设为默认、记住暂时没插的设备、忘记，都在这个窗口里完成；添加设备也在窗口内展开，可选已插上的 USB 串号或无线调试地址（`adb connect`，host:port），网络地址添加失败时保留真实原因（拒绝连接、超时），不把地址登记成一台在线设备。显示名、默认与「记住」只存在当前浏览器（localStorage），权威连接状态一律来自 daemon；daemon 重启或换数据目录不会让已记住的设备从列表里消失，但也不会伪造「在线」；多标签同时打开时写入按磁盘合并，不互相覆盖。忘记只从面板列表移除，不断开手机、不改手机上的设置。
+Device management is a separate window (opened by clicking "Device" in the top bar), not a dropdown menu: the left side groups by "all / connected / disconnected", the right side shows the currently selected device's card, connection facts, and actions, and below is the device list for that group. Giving a device a display name, setting it as default, remembering a temporarily unplugged device, and forgetting it all happen in this window; adding a device also expands within the window, where you can choose a plugged-in USB serial or a wireless debug address (`adb connect`, host:port); when adding a network address fails, the real reason (connection refused, timeout) is kept, and the address is not registered as an online device. Display names, default, and "remember" exist only in the current browser (localStorage); the authoritative connection status always comes from the daemon; restarting the daemon or changing the data directory does not make remembered devices disappear from the list, nor does it fake "online"; when multiple tabs are open, writes merge on disk and do not overwrite each other. Forgetting only removes from the panel list; it does not disconnect the phone or change settings on the phone.
 
-「重连」按层返回结果，不是一句 succeeded：ADB 链路（手机在不在、是否未授权）→ agent 反向隧道（缺失时补，不动已有映射）→ 设备域 `adh.device/1` 通道 → 观察设备的 agent 强制重拨。观察设备以 agent 回到在线判成功，其它设备以设备域通道判成功；某一层没通时把原因写进结果，不用别的层的成功掩盖。全部重连只覆盖已记住的设备，不会顺手连到列表里只是「可发现」的手机。
+"Reconnect" returns results per layer, not a single "succeeded": ADB link (is the phone present, is it unauthorized) → agent reverse tunnel (create if missing, do not touch existing mappings) → device-domain `adh.device/1` channel → force redial of the agent for an observed device. For observed devices, success is judged by the agent coming back online; for other devices, success is judged by the device-domain channel; when a layer fails, the reason is written into the result and is not masked by success in another layer. Reconnect all covers only remembered devices and does not incidentally connect to phones in the list that are merely "discoverable".
 
-USB 和局域网是设备到电脑的连接，MCP 是客户端到电脑的接口。此页分别展示已核验的设备连接、电脑健康检查以及 MCP 客户端未核验/当前入口未开放；不把健康检查成功报告成 MCP 已接通。刷新只读，不建立会话。需要更换查看对象时回到已有的设备选择器。
+USB and LAN are device-to-PC connections; MCP is the client-to-PC interface. This page separately shows verified device connections, PC health checks, and MCP client not verified / current entry not open; a successful health check is not reported as MCP connected. Refresh is read-only and does not establish a session. To change the viewing target, go back to the existing device selector.
 
-选定的本地 APP 与采集连接分别显示。USB 面板用手机上的 root 守护程序列出并读取所选 APP 自己的沙盒，不依赖采集会话，也不扩展到其他 APP 或整机路径。自有 `com.adh.sandbox` 仍可走显式授权的 `files` 目录。文件读取不开启注入。
+The selected local APP and the capture connection are shown separately. The USB panel uses the root daemon on the phone to list and read the selected APP's own sandbox, without depending on a capture session and without extending to other APPs or whole-device paths. The own `com.adh.sandbox` can still use the explicitly authorized `files` directory. File reading does not enable injection.
 
-USB 面板可显式开启当前 Android 用户的已安装包清单。清单与采集会话无关；包名以手机包管理器为准，选择别的 APP 不继承 Demo 的文件或采集权限。
+The USB panel can explicitly enable the installed package list of the current Android user. The list is unrelated to capture sessions; package names follow the phone's package manager, and selecting another APP does not inherit the Demo's file or capture permissions.

@@ -1,38 +1,38 @@
-# P5：Host Hook 方案、早期缓存与可逆迁移
+# P5: Host Hook Plans, Early Cache, and Reversible Migration
 
-后续已有真实 Android 沙盒验收与修复，见 [P5_ANDROID_ACCEPTANCE.md](P5_ANDROID_ACCEPTANCE.md)。原文下面的“未验证”是初次实现快照；后续已完成[真实 Zygisk 调用链的隔离真机验收](P5_ZYGISK_ACCEPTANCE.md)，默认生产命名空间部署/升级仍未进行。
+Subsequent real Android sandbox acceptance and fixes are in [P5_ANDROID_ACCEPTANCE.md](P5_ANDROID_ACCEPTANCE.md). The "unverified" below in the original text is an initial implementation snapshot; later [isolated real-device acceptance of the real Zygisk call chain](P5_ZYGISK_ACCEPTANCE.md) was completed, and default production namespace deployment/upgrade is still not performed.
 
-2026-11-16。Host 是方案与流程的权威；手机保留设备执行、验证缓存、状态和撤销入口。AI 默认持有控制，人类通过同一操作层查看、编辑和接管。P5 没有部署到现有手机，也没有重启现有 Host。
+2026-11-16. Host is the authority for plans and flow; the phone keeps device execution, the verification cache, state and the revocation entry. AI holds control by default, and humans view, edit and take over through the same operation layer. P5 was not deployed to the existing phone, nor did it restart the existing Host.
 
-## 模块与统一入口
+## Modules and Unified Entry
 
-| 模块 | 职责 |
+| Module | Responsibility |
 | --- | --- |
-| `daemon/src/hook_plans.ts` | 严格方案校验、不可变版本、库 CAS、预检、顺序执行、逐步回执、观察和有限撤销 |
-| `hook_plan_host.ts`、`http/routes_hook_plans.ts`、MCP `hook_plans` | 统一 action dispatcher；复用 P1 持久任务、目标代次、幂等键、版本、控制权及 unknown |
-| `public/hook-plans-panel.js` | Host 仍提供该文件。2026-11-21 起人类工作台不再挂载方案编辑器；保存、应用与撤销走 MCP `hook_plans` 与 Python CLI |
-| `device/.../HookPlanCache.kt` | 持久缓存与迁移账本、APK/Agent 绑定、TTL、授权与 scope 再校验 |
-| `AndroidHookBinding.kt`、`EarlyPlanBroker.kt` | 包身份、Agent SHA/导出 ABI 检查；仅 root 可访问的本地有界缓存接口 |
-| `core/EarlyPlanWire.kt`、`agent/src/bootstrap/early_wire.h` | Kotlin 编码与 native 验证同一受限指令格式、内容 SHA、目标与过期检查 |
-| `agent/src/bootstrap/early_plan.cpp`、`injector/zygisk/jni/main.cpp` | Zygisk 获取缓存并绑定加载文件；Agent 先执行缓存，再启动 Host 通道，hello 带结果 |
-| Manager `HookConfigScreen`、Binder v20 | 固定 Hook 编辑器改为旧策略快照、缓存状态与停止未来缓存；作用域改走包列表 CAS |
+| `daemon/src/hook_plans.ts` | Strict plan validation, immutable versions, library CAS, preflight, sequential execution, per-step receipts, observation and limited undo |
+| `hook_plan_host.ts`, `http/routes_hook_plans.ts`, MCP `hook_plans` | Unified action dispatcher; reuses P1 persistent tasks, target generation, idempotency key, version, control and unknown |
+| `public/hook-plans-panel.js` | Host still serves this file. Since 2026-11-21 the human workbench no longer mounts the plan editor; save, apply and undo go through MCP `hook_plans` and the Python CLI |
+| `device/.../HookPlanCache.kt` | Persistent cache and migration ledger, APK/Agent binding, TTL, authorization and scope re-verification |
+| `AndroidHookBinding.kt`, `EarlyPlanBroker.kt` | Package identity, Agent SHA/export ABI check; root-only accessible local bounded cache interface |
+| `core/EarlyPlanWire.kt`, `agent/src/bootstrap/early_wire.h` | Kotlin encoding and native verification of the same restricted instruction format, content SHA, target and expiry checks |
+| `agent/src/bootstrap/early_plan.cpp`, `injector/zygisk/jni/main.cpp` | Zygisk fetches the cache and binds the loaded file; Agent executes the cache first, then starts the Host channel, with the result in hello |
+| Manager `HookConfigScreen`, Binder v20 | Fixed Hook editor changed to old policy snapshot, cache state and stopping future cache; scope goes through package list CAS |
 
-MCP：`hook_plans`。REST：`GET/POST /api/hook-plans`。发布版 Python CLI 已有的 `adh call hook_plans --arguments ...`（查询）与 `adh run hook_plans --arguments ...`（持久写入）直接复用此工具，无第二套方案解释器。`daemon/src/cli.ts` 继续承担原有专用命令；通用方案入口使用 Python CLI。
+MCP: `hook_plans`. REST: `GET/POST /api/hook-plans`. The released Python CLI's existing `adh call hook_plans --arguments ...` (query) and `adh run hook_plans --arguments ...` (persistent write) directly reuse this tool, with no second plan interpreter. `daemon/src/cli.ts` continues to serve the original dedicated commands; the general plan entry uses the Python CLI.
 
-可用 actions：
+Available actions:
 
-- 查询：`list/get/validate/preflight/run/observe`、`early-prepare/early-status/migration-preview`。
-- 写入：`put/import-legacy/apply/undo`、`early-stage/early-revoke/migration-apply/migration-rollback`。
+- Query: `list/get/validate/preflight/run/observe`, `early-prepare/early-status/migration-preview`.
+- Write: `put/import-legacy/apply/undo`, `early-stage/early-revoke/migration-apply/migration-rollback`.
 
-写入一律要求 P1 `_operation` 的当前状态版本与控制代次，建议持久 `taskId` 和 `idempotencyKey`。AI 不自动夺取人类控制，也不刷新旧版本重发失败指令。调用方提交的是当次参数和当时读到的版本；参数变化后要重新读取再提交。未知 HTTP 提交保留意图键，只查询记录。人类工作台不提供这份编辑器。
+All writes require P1 `_operation`'s current state version and control generation; persistent `taskId` and `idempotencyKey` are recommended. AI does not automatically seize human control, nor refresh an old version to resend a failed command. The caller submits the params for that call and the version read at that time; after params change, re-read and submit again. Unknown HTTP submissions keep the intent key and only query records. The human workbench does not provide this editor.
 
-## 方案与版本
+## Plans and Versions
 
 ```json
 {
   "schemaVersion": 1,
   "id": "observe-example",
-  "title": "观察示例模块",
+  "title": "Observe example module",
   "package": "com.example.app",
   "families": {
     "digest": true, "hmac": true, "symmetric": false,
@@ -45,66 +45,67 @@ MCP：`hook_plans`。REST：`GET/POST /api/hook-plans`。发布版 Python CLI �
 }
 ```
 
-所有七个 family 必须显式指定，表示后续捕获安装的资格；不会自行安装这些 family。程序支持已有 `native_hook`、`java_hook`（hook/hookAll）、`jni_onload`（hook）、`module_watch`（start）和 `capture_start` 原语，步骤参数以当前 MCP schema 校验，不可覆盖 session、device 或授权上下文。最多 32 步、128 KiB，每步可选 `waitMs`（0..600000），等待受任务预算和检查点约束。没有手机端任意脚本求值器。
+All seven families must be explicitly specified, indicating eligibility for subsequent capture installation; they are not installed by themselves. The program supports the existing `native_hook`, `java_hook` (hook/hookAll), `jni_onload` (hook), `module_watch` (start) and `capture_start` primitives; step params are validated by the current MCP schema and cannot override session, device or authorization context. At most 32 steps, 128 KiB; each step has optional `waitMs` (0..600000), and waiting is constrained by task budget and checkpoints. There is no phone-side arbitrary script evaluator.
 
-`capture_start` 必须写明三个模块参数。空 `cryptoModule` 是显式全模块扫描；空 file/sys 是不启用该模块组。省略参数的旧原语仍可使用旧模板；完整方案不从旧设置偷取模块值。
+`capture_start` must specify three module parameters. An empty `cryptoModule` is an explicit all-module scan; empty file/sys means that module group is not enabled. Old primitives omitting parameters can still use the old template; a complete plan does not steal module values from old settings.
 
-`put` 使用 `expectedLibraryRevision`，返回不可变 SHA-256 digest。Host 数据位于 `hook-plans/library.json`、`versions/<digest>.json`、`runs/<operationId>.json`。构造或导入模块不会建库、清理历史或自动安装；损坏的索引/版本拒绝读取，不自动重建。库头写入失败时可能留下孤立不可变版本，重新观察版本后再做新意图。
+`put` uses `expectedLibraryRevision` and returns an immutable SHA-256 digest. Host data is at `hook-plans/library.json`, `versions/<digest>.json`, `runs/<operationId>.json`. Constructing or importing the module does not create a library, clean history, or auto-install; a corrupt index/version refuses reading and is not auto-rebuilt. When writing the library header fails, an orphan immutable version may remain; re-observe the version before doing a new intent.
 
-保存不等于应用。`apply` 必须显式给出 digest 和在线 session；预检校验包名、进程代次和 `capture_policy` 等运行时能力。先记录 run，再读取/设置明确 family 策略，再调用现有原语。每步保存真实回执；Java 批次部分安装不会成为整套成功。具名捕获的部分符号不存在按原语返回 partial，完整性保留在回执中。
+Saving is not applying. `apply` must explicitly give the digest and an online session; preflight verifies package name, process generation and runtime capabilities such as `capture_policy`. First record the run, then read/set the explicit family policy, then call the existing primitives. Each step saves a real receipt; a Java batch partial install does not become a whole success. For named capture, missing partial symbols return partial per the primitive, with completeness kept in the receipt.
 
-超时/取消由 P1 协调器返回事实状态：已派发命令不能收回，没有自动重试或推断成功。`run.state` 是历史记录，`run/observe` 同时返回权威 Operation；Host 崩溃后的 running 文件不能覆盖 Operation 的 unknown。断线对账延续 P4，仅附加设备账本证据，不重放。
+Timeout/cancel returns the factual state from the P1 coordinator: a dispatched command cannot be recalled, with no automatic retry or inferred success. `run.state` is a historical record, and `run/observe` also returns the authoritative Operation; a running file after a Host crash cannot override the Operation's unknown. Disconnect reconciliation continues P4, only attaching device ledger evidence, with no replay.
 
-撤销仅支持可核验的单个 native/Java Hook ID；先读当前状态并核对归属与策略。partial/unknown 运行、批次、watch 和持久 capture 集合返回 UNSUPPORTED_UNDO。历史捕获回执不能证明当前集合仍属于本方案，需核对后显式 capture_stop；不会退化为 unhook-all 或声称恢复原捕获集合。
+Undo only supports a verifiable single native/Java Hook ID; first read the current state and verify ownership and policy. partial/unknown runs, batches, watch and persistent capture sets return UNSUPPORTED_UNDO. A historical capture receipt cannot prove the current set still belongs to this plan; it requires reconciliation and explicit capture_stop, and does not degrade to unhook-all or claim to restore the original capture set.
 
-## 早期缓存的实际边界
+## Actual Boundaries of Early Cache
 
-阶段是 **post-specialize / before-agent-start**，不是 `.init_array` 之前、不是 pre-specialize，也不是 Java 类加载前保证。支持 1..16 步的具名模块 `capture_start` 和只观测的 GOT `native_hook`；拒绝等待、Java、inline、改参数/返回值、主动调用或重放。该边界只覆盖此缓存格式，完整实时方案仍保留已有原语自由度。
+The phase is **post-specialize / before-agent-start**, not before `.init_array`, not pre-specialize, nor a guarantee before Java class loading. It supports 1..16 steps of named-module `capture_start` and observation-only GOT `native_hook`; it rejects waiting, Java, inline, changing parameters/return values, active calls or replay. This boundary only covers this cache format; complete real-time plans retain the existing primitive freedom.
 
-早期 hello 的 `lastCaptureInstall` 仅记录最后一条 capture_start 的有界原始计数，不把 ok:true 当作成功，也不是所有步骤的 Hook 清单。专用导入按 family 决定布防；HMAC/非对称共用 DigestSign 槽，回调还按实际上下文的族资格过滤事件。禁用族不能借共享 Hook 输出数据。七族真实沙盒、全禁用和 UID/Agent 替换证据见 [P5_ANDROID_ACCEPTANCE.md](P5_ANDROID_ACCEPTANCE.md)。
+Early hello's `lastCaptureInstall` only records the bounded raw counts of the last capture_start, does not treat ok:true as success, and is not the Hook list of all steps. Dedicated import arms by family; HMAC/asymmetric share the DigestSign slot, and the callback further filters events by the actual context's family eligibility. A disabled family cannot output data via a shared Hook. Seven-family real sandbox, all-disabled and UID/Agent replacement evidence see [P5_ANDROID_ACCEPTANCE.md](P5_ANDROID_ACCEPTANCE.md).
 
-流程：
+Flow:
 
-1. `migration-preview` 返回完整原 scope 原文及 hash；`import-legacy` 生成 Host 方案版本。
-2. `migration-apply` 显式标记该包的 authority 为 `host-plans/1`，保留完整旧数据与备份，不扩大注入范围，也不装 Hook。
-3. `early-prepare` 读取新鲜绑定、`cacheRevision` 与支持状态。绑定包含包名、UID、versionCode、APK signer、base/split APK 文件路径/大小/inode/mtime、Agent SHA-256 及 ELF 导出 `adh_agent_apply_early_v1`。
-4. `early-stage` 指定 digest、原 prepare binding、`expectedCacheRevision`、秒级 `expiresAt` 和 `offline:"keep-until-expiry"`。必须同时携带 P3/P4 的 deviceId、connectionId、bootId、daemonInstanceId、expectedDeviceRevision。TTL 为 1..86400 秒。新库版本不会替换已暂存 digest，需再次显式 stage。
-5. USB 和 LAN 调用同一 DeviceOperations。LAN stage/revoke/迁移要求 `manage` 权限，缓存记录来源 grant，消费前重新检查授权。未迁移设备方法返回 unsupported，不转旧 ADB 命令。
-6. root broker 为新进程检查 scope、authority、UID、绑定、有效期、来源授权和 wire SHA；Zygisk 校验 root peer，并对实际加载的 Agent 文件取 SHA。Agent 再验二进制内容、包/UID/Agent SHA/TTL，在同一进程最多消费一次，第一步未确认安装即停止后续步骤。
+1. `migration-preview` returns the complete original scope text and hash; `import-legacy` generates a Host plan version.
+2. `migration-apply` explicitly marks that package's authority as `host-plans/1`, preserving complete old data and backups, without expanding injection scope or installing Hooks.
+3. `early-prepare` reads a fresh binding, `cacheRevision` and support state. The binding includes package name, UID, versionCode, APK signer, base/split APK file path/size/inode/mtime, Agent SHA-256 and ELF export `adh_agent_apply_early_v1`.
+4. `early-stage` specifies the digest, original prepare binding, `expectedCacheRevision`, second-level `expiresAt` and `offline:"keep-until-expiry"`. It must also carry P3/P4 deviceId, connectionId, bootId, daemonInstanceId, expectedDeviceRevision. TTL is 1..86400 seconds. A new library version does not replace an already staged digest; explicit stage is needed again.
+5. USB and LAN call the same DeviceOperations. LAN stage/revoke/migration requires `manage` permission; the cache record includes the source grant and rechecks authorization before consumption. Unmigrated device methods return unsupported, and are not turned into old ADB commands.
+6. The root broker checks scope, authority, UID, binding, validity, source authorization and wire SHA for a new process; Zygisk verifies the root peer and takes the SHA of the actually loaded Agent file. Agent then verifies binary content, package/UID/Agent SHA/TTL, consumes at most once in the same process, and stops subsequent steps if the first step install is unconfirmed.
 
-缓存文件是 root 私有的有界 JSON（2 MiB，不自动清理），本地 socket 无 HTTP/MCP 或设备分析逻辑。内容 SHA 用于完整性；授权来自既有 root 信任边界和 P4 的 TLS/权限，不把 SHA 称为签名或硬件证明。APK 元数据绑定不宣称完整 APK 内容测量；信任 Android 包管理器与 root 存储。
+The cache file is root-private bounded JSON (2 MiB, no automatic cleanup); the local socket has no HTTP/MCP or device analysis logic. Content SHA is used for integrity; authorization comes from the existing root trust boundary and P4 TLS/permissions, and SHA is not called a signature or hardware attestation. APK metadata binding does not claim full APK content measurement; it trusts the Android Package Manager and root storage.
 
-`early-status` 的 `validated-cache` 仅说明暂存验证通过，`applied:null`。Agent hello 的 `earlyPlan` 列出 attempted/confirmed/每步 installed/Hook ID，明确 `agent-reported`。GOT 缺失或安装失败返回 partial-or-failed，不因为 RPC 被接受而报成功。旧 target 通道仍未绑定设备身份；不得据此升级成已验证设备会话。
+`early-status`'s `validated-cache` only means staging verification passed, with `applied:null`. Agent hello's `earlyPlan` lists attempted/confirmed/per-step installed/Hook ID, explicitly `agent-reported`. GOT missing or install failure returns partial-or-failed, and does not report success just because the RPC was accepted. The old target channel is still not bound to device identity; this must not be upgraded to a verified device session.
 
-`early-revoke` 只阻止未来获取缓存，不卸载现有进程 Hook；已经交付给正在启动进程的包不能追回，仍受其原 TTL 限制。授权撤销同样在后续 broker 获取时生效。不会为了刷新 APK、安装新库或换进程而自动启停 App。broker 超时、旧 Agent、模块尚未载入均失败关闭；没有重试安装或恢复默认固定 Hook。
+`early-revoke` only blocks future cache fetch and does not uninstall existing process Hooks; a package already delivered to a starting process cannot be recalled and remains limited by its original TTL. Authorization revocation also takes effect on subsequent broker fetch. It does not automatically start/stop the App to refresh the APK, install a new library or change processes. broker timeout, old Agent, and module not yet loaded all fail closed; there is no retry install or restore to default fixed Hooks.
 
-## 旧配置迁移与回滚
+## Legacy Configuration Migration and Rollback
 
-迁移保留旧 scope **精确原文字节**、beforeHash、预期 afterHash、migrationId 和阶段；先持久 prepared，再 CAS 写 scope，再记 migrated。Unknown/retired/未来字段保留。Host `import-legacy` 把 scope/settings 完整快照放入版本 metadata，将旧 family/捕获模块与兼容的启动 native Hook 转成显式步骤；输出过滤和已退役的 bypass 只存档，不冒充迁移后已执行。
+Migration preserves the old scope's **exact original bytes**, beforeHash, expected afterHash, migrationId and phase; first persist prepared, then CAS-write scope, then record migrated. Unknown/retired/future fields are preserved. Host `import-legacy` puts the complete scope/settings snapshot into version metadata and converts old family/capture modules and compatible startup native Hooks into explicit steps; output filtering and the retired bypass are only archived, not disguised as executed after migration.
 
-`migration-rollback` 需要 migrationId 和原迁移后的 scopeRevision，重新校验备份与当前 scope，逐字节恢复 beforeRaw，并撤销未来缓存。后续哪怕是别的包的 scope 修改也会触发冲突；保留现场，由 AI/人类基于最新文档决定新的修复意图，不强行覆盖。迁移/回滚持久化中断保留 prepared/unknown 证据，不自动修复或重跑。
+`migration-rollback` needs migrationId and the original post-migration scopeRevision, re-verifies the backup and current scope, restores beforeRaw byte-for-byte, and revokes future cache. Later, even another package's scope modification triggers a conflict; the scene is preserved, and AI/human decide a new fix intent based on the latest document, without forced overwrite. Persistent interruption during migration/rollback keeps prepared/unknown evidence, without automatic fix or rerun.
 
-P5 的新 injector 默认 family 全关闭，完整策略由显式实时计划或已验证缓存提供。旧 policy、startup、模块模板和 autoDumpDex 数据仍保存；hello、重连、settings.enabled 不再按旧默认值布防或自动 dump。回滚恢复配置数据，不会自动恢复已退役的自动执行路径；如需回退软件版本，先完成受保护的配置回滚并保留备份，再另行部署旧版本。
+The P5 new injector defaults to all families off, with complete policy provided by an explicit real-time plan or a verified cache. Old policy, startup, module templates and autoDumpDex data are still saved; hello, reconnect and settings.enabled no longer arm or auto-dump by old defaults. Rollback restores configuration data and does not automatically restore retired auto-execution paths; if the software version must be rolled back, first complete the protected configuration rollback and keep backups, then deploy the old version separately.
 
-手机固定 family 编辑器已移除。Manager 显示旧快照与 Host 指引、缓存 digest/state，并可 CAS 撤销未来缓存；旧 Binder 不支持时明确不可用。v20 包列表提交走 scope/state 双版本，不再用默认 family 值覆盖已迁移策略。完整 JSON 方案编辑与流程决定在 Host 面板、CLI、MCP 完成。
+The phone's fixed family editor has been removed. Manager shows the old snapshot and Host guidance, cache digest/state, and can CAS-revoke future cache; when the old Binder does not support it, it is explicitly unavailable. v20 package list commits use dual scope/state versions and no longer overwrite migrated policy with default family values. Complete JSON plan editing and flow decisions are done in the Host panel, CLI and MCP.
 
-## 隔离验证
+## Isolated Verification
 
-Host 测试入口 `node test/run.mjs` 为每个测试进程分配临时数据。新增测试覆盖方案 CAS/不可变版本/原语回执/旧能力拒绝/人类接管/撤销冲突、公共 MCP/REST/Python CLI、真实 Kotlin RPC 缓存/迁移账本，以及 Kotlin wire → 生产 C++ 解析/执行骨架（含 SHA oracle、篡改/UID/Agent/TTL 拒绝）。Manager/core/daemon 用离线 Gradle JVM 测试和 debug assemble 验证；Agent 和 Zygisk 用 NDK 构建，不 deploy。
+Host test entry `node test/run.mjs` assigns temporary data to each test process. New tests cover plan CAS/immutable versions/primitive receipts/old capability rejection/human takeover/undo conflict, public MCP/REST/Python CLI, real Kotlin RPC cache/migration ledger, and the Kotlin wire → production C++ parse/execute skeleton (including SHA oracle, tamper/UID/Agent/TTL rejection). Manager/core/daemon are verified with offline Gradle JVM tests and debug assemble; Agent and Zygisk use an NDK build, no deploy.
 
-浏览器 QA 用 `test/fixtures/p5_workbench.ts` 的随机 loopback 端口，禁止 fixture 内调用 ADB/子进程，复用正式页面和 handler。真机 PackageManager/SELinux/root socket、实际加载时序与 Hook 命中仍需后续独立冷启动验收；本次为保护现场没有执行这些步骤。编译通过与缓存字节验证不冒充真机早期命中证明。
-# 本次隔离验收记录
+Browser QA uses `test/fixtures/p5_workbench.ts` with a random loopback port, forbids ADB/subprocess calls inside the fixture, and reuses the official pages and handlers. Real-device PackageManager/SELinux/root socket, actual loading timing and Hook hits still need later independent cold-start acceptance; this time these steps were not executed in order to protect the scene. Compilation passing and cache byte verification do not stand in for real-device early-hit proof.
 
-基座为 P4 `fa98813`，工作分支 `feat/adh-p5-hook-plans-20261116`。未部署产物。
+# Isolated Acceptance Record for This Round
 
-| 验证 | 结果 |
+Base is P4 `fa98813`, working branch `feat/adh-p5-hook-plans-20261116`. Artifacts were not deployed.
+
+| Verification | Result |
 | --- | --- |
-| Host typecheck 与完整测试（含已发布 Python CLI 源码路径） | PASS，557/557，0 skip |
-| 离线 Android JVM：core / daemon / Manager | PASS，22 / 18 / 29，0 skip |
-| Device Daemon、Manager debug assemble | PASS，仅隔离构建 |
-| NDK Agent、Zygisk | PASS；实际 release `.dynsym` 和设备验证器确认早期导出，内部辅助符号未导出 |
-| MCP 注册表、生成文档、diff whitespace | PASS，94 tools |
-| 随机端口正式面板浏览器验收 | PASS：保存不应用、并发冲突保留草稿、不重发、任务结果与副作用入口 |
-| 现场保护 | 原仓、P2/P3/P4 worktree、adh-cli 无新增改动；8088 原 PID 与启动时间保持不变；临时面板已关闭 |
+| Host typecheck and complete tests (including released Python CLI source path) | PASS, 557/557, 0 skip |
+| Offline Android JVM: core / daemon / Manager | PASS, 22 / 18 / 29, 0 skip |
+| Device Daemon, Manager debug assemble | PASS, isolated build only |
+| NDK Agent, Zygisk | PASS; actual release `.dynsym` and device verifier confirm early export, internal helper symbols not exported |
+| MCP registry, generated docs, diff whitespace | PASS, 94 tools |
+| Random-port official panel browser acceptance | PASS: save does not apply, concurrent conflict keeps draft, no resend, task results and side-effect entry |
+| Scene protection | Original repo, P2/P3/P4 worktrees, adh-cli no new changes; 8088 original PID and start time unchanged; temporary panel closed |
 
-补充边界：自动 `undo` 拒绝 partial/unknown 运行和持久 capture 集合，避免仅凭历史 Host 回执误停后来替换的集合。单 Hook 撤销仍要求当前进程、ID、模块/符号、策略核验；不支持的归属明确返回 `UNSUPPORTED_UNDO`。早期方案 digest 使用 Host 原规范文本及设备语义比对，避免 Kotlin/JavaScript 对 Unicode 和浮点 JSON 序列化差异造成误判。
+Supplementary boundary: automatic `undo` rejects partial/unknown runs and persistent capture sets, avoiding wrongly stopping a later replacement set based only on a historical Host receipt. Single Hook undo still requires current process, ID, module/symbol and policy verification; unsupported ownership explicitly returns `UNSUPPORTED_UNDO`. The early plan digest uses Host original canonical text and device semantic comparison, avoiding misjudgment caused by Kotlin/JavaScript differences in Unicode and floating-point JSON serialization.

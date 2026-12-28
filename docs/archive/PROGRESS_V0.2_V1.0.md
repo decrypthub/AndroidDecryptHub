@@ -1,564 +1,564 @@
-# PROGRESS 历史档案 — v0.2 至 v1.0
+# PROGRESS Historical Archive — v0.2 to v1.0
 
-> 本文件是只读历史记录，保留旧版本状态、当时的计划与会话日志，内容可能已过时。
-> 当前状态与唯一有效待办只看 [PROGRESS.md](../PROGRESS.md)；不要从本档案恢复旧“下一步”。
+> This file is a read-only historical record preserving old version status, plans at the time, and session logs; the content may be outdated.
+> For current status and the only valid to-dos, see [PROGRESS.md](../PROGRESS.md) only; do not restore old "next steps" from this archive.
 
-## 历史阶段 —— ✅ v0.2 – v1.0 全部实现并逐项验证（归档）
+## Historical Phase — ✅ v0.2 – v1.0 fully implemented and verified item by item (archived)
 
-**v0.2 – v1.0 全部实现并逐项验证：`tools/verify_all.sh` = 26/26 PASS（真机 Pixel 6 Pro / host）。无 Blocked。循环已停（cron 已删）。**
+**v0.2 – v1.0 fully implemented and verified item by item: `tools/verify_all.sh` = 26/26 PASS (physical Pixel 6 Pro / host). No Blocked. Loop stopped (cron deleted).**
 
-完整取证流水线（模块 A–V + idhd 分析 + MCP + Web），全部真机/host 验证：
-模拟注入 → maps/内存 dump（so 重组、dex 修复）→ **ART 结构级真实 dex 捕获** →
-**明文边界 AES 捕获 + TLS 明文捕获 + 网络↔crypto 关联** → 反分析观测(+中和) + 抗干扰诊断 →
-活体对象自省 → dex 搜索/xref/方法体恢复 → 原生反汇编/分析/常量扫描/svc 扫描 →
-**函数级 trace + QBDI 指令级动态 trace** → 25 MCP tool（AI 可编程操控）+ Web 控制台（含 Events）+
-会话录制/回放 + 诊断导出 + 文档（architecture/threat-model/mcp-tools）。
+Full forensics pipeline (modules A–V + idhd analysis + MCP + Web), all verified on physical device / host:
+simulated injection → maps/memory dump (so reconstruction, dex repair) → **ART structural real dex capture** →
+**plaintext-boundary AES capture + TLS plaintext capture + network↔crypto correlation** → anti-analysis observation (+neutralization) + tamper-resistance diagnostics →
+live object introspection → dex search/xref/method body recovery → native disassembly/analysis/constant scanning/svc scanning →
+**function-level trace + QBDI instruction-level dynamic trace** → 25 MCP tools (AI-programmable control) + Web console (with Events) +
+session recording/replay + diagnostics export + docs (architecture/threat-model/mcp-tools).
 
-**QBDI 已解除并完成**：GitHub API 被墙但 release 直链可下；`tools/fetch_qbdi.sh` 拉 v0.12.1
-arm64 预编译，agent 运行时 dlopen libQBDI.so，指令级 trace idh_trace_target 得 retval=30 + 64 条指令。
+**QBDI is unblocked and complete**: the GitHub API was blocked but release direct links were downloadable; `tools/fetch_qbdi.sh` pulls v0.12.1
+arm64 prebuilt; the agent dlopens libQBDI.so at runtime, and instruction-level trace of idh_trace_target gives retval=30 + 64 instructions.
 
-### 交付物（可复现）
+### Deliverables (Reproducible)
 
-- `libidh_agent.so`（C/NDK，双入口，纯采集）、`idhd`（Node/TS，REST+WS+MCP+分析）、
-  Web 控制台、`sandbox-app`（模拟注入 + 各 mock 目标）、26 个验收脚本、`fetch_qbdi.sh`。
-- QBDI 依赖非 git（third_party/qbdi + libQBDI.so 已 gitignore）；`bash tools/fetch_qbdi.sh` 重新拉取。
-- 新机复现：fetch_qbdi → build_agent → build_detect → dev_up → verify_all。
+- `libidh_agent.so` (C/NDK, dual entry, pure capture), `idhd` (Node/TS, REST+WS+MCP+analysis),
+  Web console, `sandbox-app` (simulated injection + mock targets), 26 acceptance scripts, `fetch_qbdi.sh`.
+- QBDI dependency is not in git (third_party/qbdi + libQBDI.so are gitignored); `bash tools/fetch_qbdi.sh` re-pulls it.
+- Reproduce on a new machine: fetch_qbdi → build_agent → build_detect → dev_up → verify_all.
 
-## 技术栈（已定）
+## Tech Stack (Decided)
 
-- idhd = **Node.js + TypeScript**（node 24 直接跑 .ts，无构建步骤）；deps: `ws`
-- agent = **C + NDK 28.2 + SDK cmake 3.22.1 + ninja**，ABI arm64-v8a
-- sandbox = **AGP 8.7.3 / Gradle 8.9 / Kotlin 2.0.21 / compileSdk 36**，Java 21(jbr)
-- 通信 v0：NDJSON over TCP，agent 经 `adb reverse tcp:8761` 连 host idhd
-- 端口：idhd HTTP/WS `8760`，agent TCP `8761`
+- idhd = **Node.js + TypeScript** (node 24 runs .ts directly, no build step); deps: `ws`
+- agent = **C + NDK 28.2 + SDK cmake 3.22.1 + ninja**, ABI arm64-v8a
+- sandbox = **AGP 8.7.3 / Gradle 8.9 / Kotlin 2.0.21 / compileSdk 36**, Java 21(jbr)
+- Communication v0: NDJSON over TCP, agent connects to host idhd via `adb reverse tcp:8761`
+- Ports: idhd HTTP/WS `8760`, agent TCP `8761`
 
-## 已完成
+## Completed
 
-- [x] 需求定稿（模块 A–W）折叠进 REQUIREMENTS/DEVELOPMENT_PLAN；一份方案
-- [x] git、`.gitignore`、`CLAUDE.md`、`PROGRESS.md`；设备就绪
-- [x] **v0.1 端到端验证**（3 commits）：idhd(HTTP/WS/TCP registry+dashboard)、
-      agent .so 双入口(JNI_OnLoad+idh_agent_start)、sandbox 模拟注入、
-      agent 注册 + maps 采样全部与内核 `/proc/<pid>/maps` verbatim 一致
-- [x] 可复现验收脚本 `tools/build_agent.sh` + `tools/verify_v01.sh`（exit 0 = PASS）
+- [x] Requirements finalized (modules A–W) folded into REQUIREMENTS/DEVELOPMENT_PLAN; one plan
+- [x] git, `.gitignore`, `CLAUDE.md`, `PROGRESS.md`; device ready
+- [x] **v0.1 end-to-end verification** (3 commits): idhd (HTTP/WS/TCP registry+dashboard),
+      agent .so dual entry (JNI_OnLoad+idh_agent_start), sandbox simulated injection,
+      agent registration + maps sampling all verbatim-identical to kernel `/proc/<pid>/maps`
+- [x] Reproducible acceptance script `tools/build_agent.sh` + `tools/verify_v01.sh` (exit 0 = PASS)
 
-## 范围指令（最高优先级，循环每轮必读）
+## Scope Directive (Highest Priority, Read Every Loop Iteration)
 
-- **目标：先把 `libidh_agent.so` 的全部功能实现并自测通过**（模块 A–V 的 agent 侧能力）。
-- **验证一律走模拟注入**（sandbox `dlopen` 加载 agent）—— 它执行的就是 agent 的同一套代码路径，`.so` 全功能都能在此自测，无需真实注入。
-- **Zygisk + 设备多模块底座（模块 W）已落地**：`injector/zygisk` + `device/`（`:core`/`:daemon`/`:manager` Compose）。Gadget/重打包仍延后。功能验证仍以 sandbox 模拟注入为主；`verify_v27_zygisk` 在未刷模块时 SKIP。
-- 因此 v0.1 已建立的 sandbox 模拟注入回路 = 后续所有版本的验证台。缺哪个测试 Activity 就往 sandbox-app 里加。
+- **Goal: first implement and self-test all of `libidh_agent.so`'s functionality** (agent-side capabilities of modules A–V).
+- **Verification always goes through simulated injection** (sandbox `dlopen` loading the agent)—it executes the exact same agent code path, so all `.so` functionality can be self-tested here without real injection.
+- **The Zygisk + device multi-module base (Module W) has landed**: `injector/zygisk` + `device/` (`:core`/`:daemon`/`:manager` Compose). Gadget/repackaging is still deferred. Functional verification remains primarily sandbox simulated injection; `verify_v27_zygisk` SKIPs when the module is not flashed.
+- Therefore, the sandbox simulated-injection loop established in v0.1 = the verification bench for all subsequent versions. Add whichever test Activity is missing to sandbox-app.
 
-## 自动续跑循环（已启用）
+## Auto-Resume Loop (Enabled)
 
-- 已启用 durable cron `4b2458ac`（每 ~10 分钟空闲时唤醒），指令：读本文件 → `bash tools/dev_up.sh` → 做下一个可验证增量 → 构建 → 验证 → 仅验证通过才 commit → 更新本文件。
-- 每次迭代先跑 `tools/dev_up.sh`（幂等拉起 idhd + adb reverse + 检测设备）。
-- 设备离线时只做 host 侧工作（idhd/web/dex 解析/协议/sandbox 代码），设备验证标 PENDING，不伪造验证。
-- 停止：删除该 cron（CronDelete 4b2458ac）或在本文件写明 v0.2–v1.0 全部完成。
+- Durable cron `4b2458ac` is enabled (wakes every ~10 minutes when idle), instruction: read this file → `bash tools/dev_up.sh` → do the next verifiable increment → build → verify → commit only when verification passes → update this file.
+- Run `tools/dev_up.sh` first in every iteration (idempotently brings up idhd + adb reverse + detects the device).
+- When the device is offline do only host-side work (idhd/web/dex parsing/protocol/sandbox code), mark device verification PENDING, and do not fake verification.
+- To stop: delete this cron (CronDelete 4b2458ac) or state in this file that v0.2–v1.0 are all complete.
 
-## 进行中
+## In Progress
 
-- [ ] v1.0 — **MCP Server + Web 控制台已完成并验证**；仅剩 QBDI 指令级 trace（高风险，最后）
-- [x] v0.9 — 完成并验证：native 常量扫描 + direct syscall + **Method Body Recovery(L.7)**
-- [ ] v0.8 Dex 索引 + Native Browser — **完成并验证**（搜索+xref+disasm+analyze）
-- [ ] v0.3 ART 结构级捕获 — **核心已完成并验证**，剩恢复状态标记/多 resolver 为后续
+- [ ] v1.0 — **MCP Server + Web console complete and verified**; only QBDI instruction-level trace remains (high risk, done last)
+- [x] v0.9 — complete and verified: native constant scanning + direct syscall + **Method Body Recovery(L.7)**
+- [ ] v0.8 Dex index + Native Browser — **complete and verified** (search+xref+disasm+analyze)
+- [ ] v0.3 ART structural capture — **core complete and verified**; restore-state markers/multi-resolver remain for later
 
-### v0.9 完成补充：direct syscall
+### v0.9 Completion Addendum: direct syscall
 
-- [x] **Direct syscall 扫描**（E.9 L1）：解析 ELF program header，扫 PF_X 段找 `svc #0`(0xd4000001) 热点。`POST /api/native/syscall_scan`。sandbox-native 加内联 svc 直连 gettid
+- [x] **Direct syscall scanning** (E.9 L1): parse ELF program headers, scan PF_X segments for `svc #0`(0xd4000001) hotspots. `POST /api/native/syscall_scan`. sandbox-native adds inline svc direct gettid
 
-### v1.0 进展
+### v1.0 Progress
 
-- [x] **MCP Server**（Streamable HTTP / JSON-RPC）：`POST /mcp` — initialize/tools/list/tools/call，**19 个 tool** 包装 Service 层（进程/内存/ART/crypto/net/detect/object/dex/native 全套）。AI 客户端可编程操控。host 验证
+- [x] **MCP Server** (Streamable HTTP / JSON-RPC): `POST /mcp` — initialize/tools/list/tools/call, **19 tools** wrapping the Service layer (full set of process/memory/ART/crypto/net/detect/object/dex/native). AI clients can control programmatically. Verified on host
 
-### v1.0 已完成并验证（verify_all.sh 22/22 PASS）
+### v1.0 Completed and Verified (verify_all.sh 22/22 PASS)
 
-- [x] **MCP Server**（19 tools，JSON-RPC，AI 可编程操控）
-- [x] **Web 控制台**（daemon/public/index.html）：Dashboard/Capture/Dumps/Dex/Native/MCP 多面板，
-      WS 实时 agent + session 选择器，一键跑各捕获/分析，调现成 REST/MCP API
-- [x] Method Body Recovery(L.7 被动)：`POST /api/dex/method_code` 提取方法运行时 code_item
+- [x] **MCP Server** (19 tools, JSON-RPC, AI-programmable control)
+- [x] **Web console** (daemon/public/index.html): Dashboard/Capture/Dumps/Dex/Native/MCP multiple panels,
+      WS realtime agent + session selector, one-click run of each capture/analysis, calls existing REST/MCP APIs
+- [x] Method Body Recovery(L.7 passive): `POST /api/dex/method_code` extracts a method's runtime code_item
 
-### v1.0 Trace 层已完成并验证
+### v1.0 Trace Layer Completed and Verified
 
-- [x] **函数级 trace（I.2）第一公民**：`GET /api/trace/run` — 通用 4 参 wrapper hook 任意原生符号，
-      记录 args+tid+ts，**并把指针参数解析成字符串预览**（如 access("/system/xbin/su")）。suite 覆盖
-- [x] 静态反汇编（llvm-objdump）+ 二进制分析（v0.8）作为静态指令视图
+- [x] **Function-level trace (I.2) first-class**: `GET /api/trace/run` — generic 4-arg wrapper hooks any native symbol,
+      records args+tid+ts, **and resolves pointer arguments into string previews** (e.g. access("/system/xbin/su")). Covered by suite
+- [x] Static disassembly (llvm-objdump) + binary analysis (v0.8) as the static instruction view
 
 ## Blocked
 
-- （无）—— QBDI 已解除并完成（见「当前阶段」）。
+- (None) — QBDI is unblocked and complete (see "Current Phase").
 
-### v0.8 完成补充：invoke-xref
+### v0.8 Completion Addendum: invoke-xref
 
-- [x] **Dex invoke-xref**（K.2）：Dalvik 指令宽度表 + payload 处理 + 一致性校验（walk 必须精确落在 insns_size）。
-      21820 个真实方法 0.00% desync。`POST /api/dex/xref`——查"谁调用了某加密 API"（Cipher.doFinal ← JavaCrypto.run）
+- [x] **Dex invoke-xref** (K.2): Dalvik instruction width table + payload handling + consistency check (walk must land exactly on insns_size).
+      21820 real methods, 0.00% desync. `POST /api/dex/xref`—find "who called some crypto API" (Cipher.doFinal ← JavaCrypto.run)
 
-### v0.9 进展
+### v0.9 Progress
 
-- [x] **native crypto 常量扫描**（H.4）：AES S-box/inv、Base64 表、SHA-256 init+K、MD5/SHA-1 init、TEA delta 字节签名。
-      `POST /api/native/crypto_const`。对付静态链接+strip 符号的原生加密（EVP 符号 hook 落空时用常量定位）
+- [x] **native crypto constant scanning** (H.4): AES S-box/inv, Base64 tables, SHA-256 init+K, MD5/SHA-1 init, TEA delta byte signature.
+      `POST /api/native/crypto_const`. For statically linked + stripped native crypto (locate by constants when EVP symbol hooks miss)
 
-### v0.9 待做
+### v0.9 To Do
 
-- [ ] Method Body Recovery（L.7）：被动恢复（执行前后 code_item 对比）+ 受控触发；需 ART 抽取壳 mock
-- [ ] Direct syscall coverage（E.9）：扫可执行段 svc 指令热点 + DBI 观测
+- [ ] Method Body Recovery (L.7): passive recovery (compare code_item before/after execution) + controlled triggering; needs an ART unpacking-shell mock
+- [ ] Direct syscall coverage (E.9): scan executable segments for svc instruction hotspots + DBI observation
 
-### v0.7 完成并全部验证（网络监控 + 关联）
+### v0.7 Complete and Fully Verified (Network Monitoring + Correlation)
 
-- [x] TLS 明文捕获（SSL_write/SSL_read GOT hook，绕过 TLS/pinning）
-- [x] **网络↔crypto 关联（取证闭环）**：capture 加 tid+ts_ns；flow_watch 同时 hook EVP+SSL_write，
-      触发"加密→发送"流；idhd 按同线程+时间窗关联，输出"明文 IDH_CORRELATE_v1 → 承载其密文的请求"。
-      `GET /api/flow/watch`，Δ~33ms 命中
+- [x] TLS plaintext capture (SSL_write/SSL_read GOT hook, bypasses TLS/pinning)
+- [x] **network↔crypto correlation (forensics closed loop)**: capture adds tid+ts_ns; flow_watch hooks both EVP+SSL_write,
+      triggering an "encrypt→send" flow; idhd correlates by same thread + time window and outputs "plaintext IDH_CORRELATE_v1 → request carrying its ciphertext".
+      `GET /api/flow/watch`, hit with Δ~33ms
 
-### v0.8 已完成并验证（verify_all.sh 16/16 PASS）
+### v0.8 Completed and Verified (verify_all.sh 16/16 PASS)
 
-- [x] **Dex 搜索索引**（K.2/K.3）：searchDex() 搜 string/class/method；`POST /api/dex/search`
-- [x] **原生反汇编**：llvm-objdump -d（NDK 自带，无额外依赖）按符号/地址范围反汇编 ELF .so → 结构化 {addr,bytes,mnemonic,text}；`POST /api/native/disasm`
-- [x] **原生二进制分析**：llvm-readelf dyn-syms(exports/imports)+NEEDED + 字符串提取；`POST /api/native/analyze {q?}`
-- 说明：llvm-mc 未随 NDK；无 section 的内存镜像 raw-binary 反汇编留作增强（objdump -d 需 section/symbol，对拉取的文件型 .so 完美工作）
+- [x] **Dex search index** (K.2/K.3): searchDex() searches string/class/method; `POST /api/dex/search`
+- [x] **Native disassembly**: llvm-objdump -d (bundled with NDK, no extra dependencies) disassembles ELF .so by symbol/address range → structured {addr,bytes,mnemonic,text}; `POST /api/native/disasm`
+- [x] **Native binary analysis**: llvm-readelf dyn-syms(exports/imports)+NEEDED + string extraction; `POST /api/native/analyze {q?}`
+- Note: llvm-mc is not shipped with the NDK; raw-binary disassembly of section-less memory images is left as an enhancement (objdump -d needs section/symbol, and works perfectly for pulled file-type .so)
 
-### v0.8 待做
+### v0.8 To Do
 
-- [ ] invoke-xref：解析 code_item 字节码（需 Dalvik 指令宽度表 + payload 处理），method→callers
-- [ ] Web Native Browser / Dex Browser UI（并入 v1.0 Web 收尾）
+- [ ] invoke-xref: parse code_item bytecode (needs Dalvik instruction width table + payload handling), method→callers
+- [ ] Web Native Browser / Dex Browser UI (folded into v1.0 Web wrap-up)
 
-### v0.7 已完成并验证（verify_all.sh 12/12 PASS）
+### v0.7 Completed and Verified (verify_all.sh 12/12 PASS)
 
-- [x] **网络 TLS 明文捕获**：GOT-hook Conscrypt(libjavacrypto) 的 SSL_write/SSL_read，
-      在 TLS 边界读明文——请求(含 X-Idh-Marker)在 SSL_write、响应(IDH_NET_RESPONSE_v1)在 SSL_read。
-      **绕过 TLS 与 pinning**。`GET /api/net/hook_test`
-- [x] 自包含测试栈：`daemon/tls_test_server.mjs`（本地 HTTPS 自签名，经 adb reverse，无需外网）+ sandbox Network.kt（全信任客户端）
-- [x] **修复严重构建隐患**：build_agent.sh 曾用 >/dev/null 吞掉编译错误 → 本轮多次跑的是**旧 .so**。
-      现已 forward-declare load_app_class + build_agent 编译失败即报错退出
+- [x] **Network TLS plaintext capture**: GOT-hook Conscrypt(libjavacrypto) SSL_write/SSL_read,
+      read plaintext at the TLS boundary—requests (with X-Idh-Marker) in SSL_write, responses (IDH_NET_RESPONSE_v1) in SSL_read.
+      **Bypasses TLS and pinning**. `GET /api/net/hook_test`
+- [x] Self-contained test stack: `daemon/tls_test_server.mjs` (local HTTPS self-signed, via adb reverse, no internet needed) + sandbox Network.kt (trust-all client)
+- [x] **Fixed a serious build hazard**: build_agent.sh used to swallow compile errors with >/dev/null → several runs this round were running an **old .so**.
+      Now forward-declares load_app_class and build_agent exits with an error on compile failure
 
-### v0.7 待做 —— 网络↔crypto 关联（取证闭环第二半）
+### v0.7 To Do — network↔crypto correlation (second half of the forensics closed loop)
 
-- [ ] 给捕获事件加 thread id + 时间戳，把网络明文与 crypto 明文按线程/时间窗关联（correlate_request）
-- [ ] 当前 capture buffer 是 pull 式；关联需要统一事件流（可先在 idhd 侧按序聚合 net+crypto 捕获）
+- [ ] Add thread id + timestamp to capture events, correlating network plaintext with crypto plaintext by thread/time window (correlate_request)
+- [ ] The current capture buffer is pull-style; correlation needs a unified event stream (can first aggregate net+crypto captures in order on the idhd side)
 
-### v0.6 完成并全部验证（verify_all.sh 11/11 PASS）
+### v0.6 Complete and Fully Verified (verify_all.sh 11/11 PASS)
 
-- [x] **T 活体对象字段读取**：反射经静态字段到达对象，枚举其声明字段（name + String.valueOf）。
-      `POST /api/object/inspect {className,field}` — 验证读到 HeapProbe.sConfig 的 token/count/note
-- [x] **T 低风险方法调用**：无参 getter/toString 反射调用。`POST /api/object/invoke {className,field,method}`
+- [x] **T live object field reading**: reflection reaches an object via a static field and enumerates its declared fields (name + String.valueOf).
+      `POST /api/object/inspect {className,field}` — verified reading HeapProbe.sConfig's token/count/note
+- [x] **T low-risk method invocation**: reflection calls on no-arg getter/toString. `POST /api/object/invoke {className,field,method}`
       — getToken() → IDH_TOKEN_abc123
-- [x] sandbox 增 HeapProbe（已知字段值的 Config 对象）
+- [x] sandbox adds HeapProbe (a Config object with known field values)
 
-### v0.6 后续增强（推迟，非阻塞）
+### v0.6 Follow-up Enhancements (Deferred, Non-Blocking)
 
-- [ ] **完整堆实例枚举（Java.choose）**：需 JVMTI（jvmti.h 不在 NDK，要 vendor 头或声明结构）或 ART 堆遍历（art::gc::Heap::VisitObjects，偏移相关）。当前经静态字段/hook 引用到达对象。
-- [ ] byte[]/数组/集合字段的 hex/摘要展示；堆内 String/byte[] 搜索；与 hook 事件联动展开参数对象
+- [ ] **Full heap instance enumeration (Java.choose)**: needs JVMTI (jvmti.h is not in NDK; requires vendor headers or declared structs) or ART heap traversal (art::gc::Heap::VisitObjects, offset-dependent). Currently objects are reached via static fields/hook references.
+- [ ] hex/digest display for byte[]/array/collection fields; in-heap String/byte[] search; link with hook events to expand argument objects
 
-### v0.5 完成并全部验证（verify_all.sh 10/10 PASS）
+### v0.5 Complete and Fully Verified (verify_all.sh 10/10 PASS)
 
-- [x] **V 反分析行为观测**：GOT-hook 目标原生检测调用（libidhdetect：ptrace/access/__system_property_get），
-      观测到目标"用了哪些检测"——debug(ptrace TRACEME) + root(su 路径) + prop(ro.debuggable)，
-      并**中和 PTRACE_TRACEME**（观测 V + 抗调试 S 附赠）。`GET /api/detect/watch`
-- [x] **S 抗干扰诊断**：`compat_probe` 自评——TracerPid、seccomp、后端可用性(gotHook/jniReflect/artDexCapture/memRead)、
-      maps/module 计数、dlopen 受限标记。`GET /api/compat/probe`
-- [x] sandbox 增 libidhdetect.so（原生检测 mock）+ Detection.kt；tools/build_detect.sh
+- [x] **V anti-analysis behavior observation**: GOT-hook the target's native detection calls (libidhdetect: ptrace/access/__system_property_get),
+      observing "which detections the target uses"—debug(ptrace TRACEME) + root(su path) + prop(ro.debuggable),
+      and **neutralizing PTRACE_TRACEME** (observation V + anti-debug S as a bonus). `GET /api/detect/watch`
+- [x] **S tamper-resistance diagnostics**: `compat_probe` self-assessment—TracerPid, seccomp, backend availability (gotHook/jniReflect/artDexCapture/memRead),
+      maps/module counts, dlopen-restricted flags. `GET /api/compat/probe`
+- [x] sandbox adds libidhdetect.so (native detection mock) + Detection.kt; tools/build_detect.sh
 
-### v0.5 后续增强（推迟）
+### v0.5 Follow-up Enhancements (Deferred)
 
-- [ ] 更多检测类别：签名检测(PackageManager，需 Java hook)、模拟器检测、frida/xposed 痕迹扫描
-- [ ] 行为分叉标注（检测命中后目标是否改走分支）；Anti-Analysis Radar Web 页
+- [ ] More detection categories: signature detection (PackageManager, needs Java hook), emulator detection, frida/xposed trace scanning
+- [ ] Behavior-fork annotation (whether the target switches branches after a detection hit); Anti-Analysis Radar Web page
 
-### v0.4 完成并全部验证（verify_all.sh 9/9 PASS）
+### v0.4 Complete and Fully Verified (verify_all.sh 9/9 PASS)
 
-- [x] 静态通道：DEX 解析器 + crypto 静态扫描
-- [x] **GOT/PLT hook 引擎**（E.8.1）：intercept + trampoline，单槽 RELRO 定位
-- [x] **动态通道 = #1 卖点**：原生 EVP GOT hook 在**明文边界**抓到 AES 明文 `IDH_CRYPTO_PLAINTEXT_v1`（加密前），trampoline 不崩
-  - `resolve_sym()`：解析已加载模块内存 dynsym（绕过 dlopen namespace 限制）
-  - `crypto_probe`：定位 EVP 指针在哪个模块 GOT（实测 libjavacrypto.so=Conscrypt JCE 路径）
-  - `crypto_hook_test`：装 hook → JNI 反射触发 JavaCrypto.run() → 返回捕获明文
-  - **经验**：Conscrypt 经 GOT 调系统 libcrypto EVP（可 hook）；系统 libcrypto 不可 dlopen（namespace）→ 内存 dynsym 解析；"libcrypto.so" 子串会误配 cronet 版 → 精确 basename
+- [x] Static channel: DEX parser + crypto static scanning
+- [x] **GOT/PLT hook engine** (E.8.1): intercept + trampoline, single-slot RELRO location
+- [x] **Dynamic channel = #1 selling point**: native EVP GOT hook captures AES plaintext `IDH_CRYPTO_PLAINTEXT_v1` at the **plaintext boundary** (before encryption), trampoline does not crash
+  - `resolve_sym()`: resolves dynsym in memory of loaded modules (bypasses dlopen namespace restrictions)
+  - `crypto_probe`: locates which module's GOT holds the EVP pointer (measured libjavacrypto.so=Conscrypt JCE path)
+  - `crypto_hook_test`: install hook → JNI reflection triggers JavaCrypto.run() → return captured plaintext
+  - **Lesson**: Conscrypt calls system libcrypto EVP via GOT (hookable); system libcrypto cannot be dlopened (namespace) → in-memory dynsym resolution; the "libcrypto.so" substring mis-matches the cronet version → exact basename
 
-### v0.4 后续增强（推迟，非阻塞）
+### v0.4 Follow-up Enhancements (Deferred, Non-Blocking)
 
-- [ ] HMAC/Digest 捕获（EVP_DigestUpdate/HMAC_Update，GOT 已确认可 hook）；key/iv 捕获（hook EVP_CipherInit）
-- [ ] 明文事件异步流到 idhd（当前是 pull 式 capture buffer）→ Algorithm Session 视图（H.1）
-- [ ] 纯 Java 自实现加密（不走 BoringSSL）需 Java 层 hook（LSPlant，留待引擎稳定）
+- [ ] HMAC/Digest capture (EVP_DigestUpdate/HMAC_Update, GOT confirmed hookable); key/iv capture (hook EVP_CipherInit)
+- [ ] Asynchronous streaming of plaintext events to idhd (currently a pull-style capture buffer) → Algorithm Session view (H.1)
+- [ ] Pure Java self-implemented crypto (not going through BoringSSL) needs Java-layer hooks (LSPlant, left until the engine is stable)
 
-### v0.4 已完成并验证（verify_all.sh 7/7 PASS）
+### v0.4 Completed and Verified (verify_all.sh 7/7 PASS)
 
-- [x] **DEX 解析器** `daemon/src/dex.ts`（header/string_ids/type_ids/method_ids/class_defs、uleb128、MUTF-8）——同时是 v0.5 基础
-- [x] **crypto 静态扫描（H.2）** `POST /api/dex/parse` + `/api/dex/crypto_scan`：找 javax/crypto 方法引用 + 算法字符串
-- [x] sandbox JavaCrypto（AES/CBC + HmacSHA256，已知 key/iv/明文）——静态引用 + 未来动态 hook 目标
-- [x] verify_v04_dexparse（host-only，多 dex 聚合）：probe dex 解析正确；app 中命中 Cipher.doFinal/Mac/AES-CBC/HmacSHA256
+- [x] **DEX parser** `daemon/src/dex.ts` (header/string_ids/type_ids/method_ids/class_defs, uleb128, MUTF-8)—also the foundation for v0.5
+- [x] **crypto static scan (H.2)** `POST /api/dex/parse` + `/api/dex/crypto_scan`: find javax/crypto method references + algorithm strings
+- [x] sandbox JavaCrypto (AES/CBC + HmacSHA256, known key/iv/plaintext)—static reference + future dynamic hook target
+- [x] verify_v04_dexparse (host-only, multi-dex aggregation): probe dex parses correctly; app hits Cipher.doFinal/Mac/AES-CBC/HmacSHA256
 
-### v0.4 动态通道进展
+### v0.4 Dynamic Channel Progress
 
-- [x] **GOT/PLT hook 引擎（E.8.1）已完成并验证**（verify_v04_gothook，suite 8/8）：`got_replace()` 扫描模块非 exec 段（含 RELRO）找已解析函数指针→mprotect→换 wrapper→trampoline 调原函数。self-test hook agent 自己的 close() 命中且不崩。
-  - **关键经验（写死在代码注释）**：① 必须扫到 RELRO(r--) 段——真正的 .got.plt 槽在那；只扫 writable 会命中 .data 副本导致 wrapper 不触发。② 只能 hook **第一个（真实）槽**；把重复副本也改掉会破坏原函数自身调用路径→trampoline 时死锁。
-- [ ] **下一步 v0.4(dyn-2)：用 GOT 引擎 hook BoringSSL EVP，抓明文**
-  - 目标：`libcrypto.so` 的 `EVP_EncryptUpdate/EVP_DecryptUpdate/EVP_CipherUpdate`（Android JCE 默认 Conscrypt→BoringSSL）。
-  - 定位调用方模块：Conscrypt native（libjavacrypto.so 或 boot image）——先用 `got_replace` 在哪个模块能命中 EVP 指针需实测；或对所有已加载模块尝试。
-  - wrapper 签名 `int EVP_CipherUpdate(ctx, out, *outl, in, inl)`：记录 in/inl（明文/密文）→ 发事件给 idhd → 调原函数。
-  - 验证：sandbox JavaCrypto.run() 跑 AES，断言捕获的明文含 "IDH_CRYPTO_PLAINTEXT_v1"。
-  - 备选：若 Conscrypt 不经 GOT 调 EVP（静态内联），改 hook 导出符号地址的 inline hook，或 Java 层 LSPlant。
+- [x] **GOT/PLT hook engine (E.8.1) complete and verified** (verify_v04_gothook, suite 8/8): `got_replace()` scans non-exec segments of a module (including RELRO) for resolved function pointers → mprotect → swap wrapper → trampoline calls original function. Self-test hooks the agent's own close(), hits, and does not crash.
+  - **Key lessons (hardcoded in code comments)**: ① Must scan up to the RELRO(r--) segment—the real .got.plt slot is there; scanning only writable hits the .data copy so the wrapper never triggers. ② Can only hook the **first (real) slot**; changing duplicate copies too breaks the original function's own call path → deadlock in the trampoline.
+- [ ] **Next v0.4(dyn-2): use the GOT engine to hook BoringSSL EVP and capture plaintext**
+  - Target: `libcrypto.so`'s `EVP_EncryptUpdate/EVP_DecryptUpdate/EVP_CipherUpdate` (Android JCE defaults to Conscrypt→BoringSSL).
+  - Locate caller module: Conscrypt native (libjavacrypto.so or boot image)—first measure which module `got_replace` can hit the EVP pointer in; or try all loaded modules.
+  - wrapper signature `int EVP_CipherUpdate(ctx, out, *outl, in, inl)`: record in/inl (plaintext/ciphertext) → send event to idhd → call original function.
+  - Verification: sandbox JavaCrypto.run() runs AES, assert captured plaintext contains "IDH_CRYPTO_PLAINTEXT_v1".
+  - Fallback: if Conscrypt calls EVP without GOT (static inline), switch to an inline hook at the exported symbol address, or Java-layer LSPlant.
 
-**（历史决策）为什么先不做 LSPlant**：Java method hook 需内联 hook 后端 + backup method 重建（版本相关、易崩）；改走更安全的原生 EVP GOT hook，引擎已就绪。
+**(Historical decision) Why not do LSPlant first**: Java method hook needs an inline hook backend + backup method reconstruction (version-dependent, crash-prone); we went with the safer native EVP GOT hook instead, and the engine was already ready.
 
-**更安全的计划（下一个增量）——原生 BoringSSL EVP 的 PLT/GOT hook（E.8.1）**：
-- Android JCE 默认走 Conscrypt → BoringSSL `libcrypto.so` 的 `EVP_CipherUpdate/EVP_EncryptUpdate/EVP_DecryptUpdate` 等。
-- GOT hook = 只改函数指针（安全，可 trampoline 调原函数），无需内联/指令重定位/backup method。
-- agent：枚举已加载模块，解析各自 .dynamic→DT_JMPREL/DT_SYMTAB/DT_STRTAB，匹配 EVP_* 符号的 GOT 槽，mprotect 可写→换指针→我方 wrapper 记录 in/inlen（明文）后调原函数。
-- 先在**受控目标**验证 GOT hook 机制（hook agent 自己对某 libc 函数的调用，断言 wrapper 命中），再上 EVP。
-- 验证：sandbox JavaCrypto.run() 跑 AES，hook 抓到的明文 == "IDH_CRYPTO_PLAINTEXT_v1"。
-- 备选/补充：Java 层 hook（LSPlant）留待引擎稳定后，用于纯 Java 自实现加密（不走 BoringSSL）的场景。
+**Safer plan (next increment)—PLT/GOT hook for native BoringSSL EVP (E.8.1)**:
+- Android JCE defaults to Conscrypt → BoringSSL `libcrypto.so`'s `EVP_CipherUpdate/EVP_EncryptUpdate/EVP_DecryptUpdate` etc.
+- GOT hook = only changes function pointers (safe, trampoline can call the original function), no inline/instruction relocation/backup method needed.
+- agent: enumerate loaded modules, parse each .dynamic→DT_JMPREL/DT_SYMTAB/DT_STRTAB, match GOT slots of EVP_* symbols, mprotect writable→swap pointer→our wrapper records in/inlen (plaintext) then calls the original function.
+- First verify the GOT hook mechanism on a **controlled target** (hook the agent's own call to some libc function, assert the wrapper hits), then go to EVP.
+- Verification: sandbox JavaCrypto.run() runs AES, plaintext captured by the hook == "IDH_CRYPTO_PLAINTEXT_v1".
+- Fallback/supplement: Java-layer hook (LSPlant) is left until the engine is stable, for pure Java self-implemented crypto (not through BoringSSL).
 
-### v0.3 已完成并验证（verify_all.sh 6/6 PASS）
+### v0.3 Completed and Verified (verify_all.sh 6/6 PASS)
 
-- [x] agent JNI 反射基础（cache JavaVM + attach 原生线程 + Build.VERSION 读取）`GET /api/jni/probe`
-- [x] **ART 结构级 dex 枚举** `GET /api/art/dexfiles`：ClassLoader→pathList→dexElements→dexFile→mCookie(long[])→art::DexFile*→scavenge begin_（指向 dex/cdex magic 的成员）→自描述 header 读 size。**不做 magic 扫描、不硬编码 ART 偏移**。关键：Android tagged pointer（top-byte TBI）需 untag 后再 pread。
-- [x] **结构级 dump** `POST /api/art/dump`：对 InMemoryDexClassLoader 的已知 728B dex，sha256 与 d8 原始输出**字节级一致**；正确归属 ClassLoader 类型
-- [x] sandbox 增 DynamicDex（InMemoryDexClassLoader 加载已知 dex + 设为 context loader）
+- [x] agent JNI reflection foundation (cache JavaVM + attach native thread + read Build.VERSION) `GET /api/jni/probe`
+- [x] **ART structural dex enumeration** `GET /api/art/dexfiles`: ClassLoader→pathList→dexElements→dexFile→mCookie(long[])→art::DexFile*→scavenge begin_ (member pointing to dex/cdex magic)→self-describing header reads size. **No magic scanning, no hardcoded ART offsets**. Key: Android tagged pointers (top-byte TBI) must be untagged before pread.
+- [x] **structural dump** `POST /api/art/dump`: for a known 728B dex from InMemoryDexClassLoader, sha256 is **byte-identical** to the d8 original output; correct ClassLoader type attribution
+- [x] sandbox adds DynamicDex (InMemoryDexClassLoader loads a known dex + set as context loader)
 
-### v0.3 剩余（推迟，非阻塞）
+### v0.3 Remaining (Deferred, Non-Blocking)
 
-- [ ] 恢复状态标记（已恢复/仍为空）、多 Android API level resolver 兜底、与 magic scan 交叉校验、失败时结构探测报告
-- [ ] 抽取壳场景（方法体运行时解密）——属 v0.9 Method Body Recovery
+- [ ] Restore-state markers (restored/still empty), multi Android API level resolver fallback, cross-check with magic scan, structural probe report on failure
+- [ ] Unpacking-shell scenario (method body decrypted at runtime)—belongs to v0.9 Method Body Recovery
 
-### v0.2 Dump Engine — 完成并全部验证（tools/verify_all.sh 5/5 PASS）
+### v0.2 Dump Engine — Complete and Fully Verified (tools/verify_all.sh 5/5 PASS)
 
-- [x] idhd↔agent 命令通道（`cmd`/`cmdResult`，pending-promise + 超时；每 session socket）
-- [x] 按需全量 maps `GET /api/process/maps`（前 40 与内核 verbatim 一致）
-- [x] `memory.read` `POST /api/memory/read`（/proc/self/mem pread + base64；读到真实 ELF 头）
-- [x] dex/ELF magic 扫描 `GET /api/memory/scan_magic`（dex/cdex/elf/zip/oat/vdex 全命中）
-- [x] `memory.search` `POST /api/memory/search`（hex/text）
-- [x] region dump + sha256 去重 `POST /api/memory/dump` + `/api/dumps[/download]`（mock dex 字节级 sha256 校验）
-- [x] **so 重组** `GET /api/modules` + `POST /api/module/dump`（SoFixer-lite：PT_LOAD 按 vaddr 重排，保留 PT_DYNAMIC；重建 libidh_agent.so 有效可分析）
-- [x] **dex header 修复** `POST /api/dex/repair`（file_size/checksum/signature；对真实 5MB dex 字节级还原）
-- [x] 主回归脚本 `tools/verify_all.sh`（设备缺席时 device 脚本 SKIP 不 FAIL）
+- [x] idhd↔agent command channel (`cmd`/`cmdResult`, pending-promise + timeout; per-session socket)
+- [x] On-demand full maps `GET /api/process/maps` (first 40 match kernel verbatim)
+- [x] `memory.read` `POST /api/memory/read` (/proc/self/mem pread + base64; reads real ELF header)
+- [x] dex/ELF magic scan `GET /api/memory/scan_magic` (hits all of dex/cdex/elf/zip/oat/vdex)
+- [x] `memory.search` `POST /api/memory/search` (hex/text)
+- [x] region dump + sha256 dedup `POST /api/memory/dump` + `/api/dumps[/download]` (mock dex byte-level sha256 check)
+- [x] **so reconstruction** `GET /api/modules` + `POST /api/module/dump` (SoFixer-lite: PT_LOAD rearranged by vaddr, PT_DYNAMIC preserved; reconstructed libidh_agent.so is valid and analyzable)
+- [x] **dex header repair** `POST /api/dex/repair` (file_size/checksum/signature; byte-level restore of a real 5MB dex)
+- [x] Main regression script `tools/verify_all.sh` (device scripts SKIP, not FAIL, when the device is absent)
 
-### v0.2 未做（推迟，非阻塞）
+### v0.2 Not Done (Deferred, Non-Blocking)
 
-- [ ] Web：Memory Explorer / Dump Center 页面（并入 v1.0 Web 收尾，或 v0.3 后穿插）
+- [ ] Web: Memory Explorer / Dump Center pages (folded into v1.0 Web wrap-up, or interleaved after v0.3)
 
-## v1.0 打磨已完成（本轮）
+## v1.0 Polish Complete (This Round)
 
-- [x] **MCP 工具补齐到 25**（+memory_dump/flow_correlate/object_invoke/trace_function/dex_method_code/dex_repair）——每个能力都可被 AI 调用
-- [x] **诊断导出** `GET /api/export/report`（仅元数据，无 key/明文）+ `GET /api/mcp/doc`
-- [x] **文档**：docs/architecture.md（as-built）、docs/threat-model.md、docs/mcp-tools.md（自动生成）
+- [x] **MCP tools brought up to 25** (+memory_dump/flow_correlate/object_invoke/trace_function/dex_method_code/dex_repair)—every capability is callable by AI
+- [x] **diagnostics export** `GET /api/export/report` (metadata only, no key/plaintext) + `GET /api/mcp/doc`
+- [x] **docs**: docs/architecture.md (as-built), docs/threat-model.md, docs/mcp-tools.md (auto-generated)
 
-## 下一步
+## Next Steps
 
-**无。项目按路线图完成（v0.2–v1.0 全绿，26/26）。自动续跑循环已停（durable cron 已删除）。**
-后续若要扩展：模块 U 非标运行时识别（Flutter/Unity/RN）、真实 Zygisk/gadget 注入器（模块 W，用户手测）、
-更多 sandbox 对抗场景。均为增强，非路线图必需。
+**None. The project is complete per the roadmap (v0.2–v1.0 all green, 26/26). The auto-resume loop is stopped (durable cron deleted).**
+If extending later: module U non-standard runtime identification (Flutter/Unity/RN), real Zygisk/gadget injector (Module W, user-tested manually),
+more sandbox adversarial scenarios. All are enhancements, not required by the roadmap.
 
-## 下一步（v0.2 Dump Engine）
+## Next Steps (v0.2 Dump Engine)
 
-1. 协议扩展：idhd→agent 命令通道（cmd/cmdResult），大 payload 走 base64/后续 shm
-2. agent：按需返回**完整 maps**、`memory.read(start,size)`、region dump、dex magic scan
-3. idhd：`/api/process/maps`、`/api/memory/read`、`/api/memory/dump`、`/api/memory/scan_magic`；dump 落盘 + sha256 去重（DexIdentity）
-4. Web：Memory Explorer 最小页
-5. 验收：AntiDumpMock/DynamicDex（sandbox 需补这些 Activity）dump hash 对照；`tools/verify_v02.sh`
+1. Protocol extension: idhd→agent command channel (cmd/cmdResult), large payloads via base64/future shm
+2. agent: return **complete maps** on demand, `memory.read(start,size)`, region dump, dex magic scan
+3. idhd: `/api/process/maps`, `/api/memory/read`, `/api/memory/dump`, `/api/memory/scan_magic`; dump persistence + sha256 dedup (DexIdentity)
+4. Web: minimal Memory Explorer page
+5. Verification: AntiDumpMock/DynamicDex (sandbox needs these Activities added) dump hash comparison; `tools/verify_v02.sh`
 
-## 验收信号（每个版本必须可 pass/fail）
+## Verification Signals (Every Version Must Be Pass/Fail)
 
-- v0.1：agent 连上 idhd；maps 条目数与 `adb shell cat /proc/<pid>/maps` 一致；Dashboard 显示在线
-- 后续版本验收标准见 `DEVELOPMENT_PLAN.md` §11 测试策略
+- v0.1: agent connects to idhd; maps entry count matches `adb shell cat /proc/<pid>/maps`; Dashboard shows online
+- For later version acceptance criteria see `DEVELOPMENT_PLAN.md` §11 test strategy
 
-## 未决 / 待办提醒
+## Open Items / To-Do Reminders
 
-- 构建工具链选型（NDK/CMake for agent；idhd 语言：C++/Rust/Go 待定）在 v0.1 敲定后回填 `CLAUDE.md` 的 build 命令
-- ART 结构 resolver 需覆盖 SDK 36（设备版本）优先
+- Build toolchain selection (NDK/CMake for agent; idhd language: C++/Rust/Go undecided) to be backfilled into `CLAUDE.md` build commands after v0.1 is finalized
+- ART structural resolver needs to cover SDK 36 (device version) first
 
-## 会话日志（倒序，简短）
+## Session Log (Reverse Chronological, Brief)
 
-- 2026-07-27（产品方向决策 + v2.1 重新定scope：LSPlant 降级，原生 Signature/KDF/AEAD 覆盖扩展）：
-  用户明确产品方向——ADH 是 **C 端产品**，"不兼容就不要做，必须大部分设备都可用，不做小众功能"。
-  据此重新审视 §6.9.4 P0（国密+Signature+KDF，原计划整体绑 LSPlant）：LSPlant 在测试机 13f54a46
-  （OnePlus PGP110/ColorOS/A15，代表性消费级 ROM）上因 `libart.so` 缺失 44 个所需 ART 符号中的
-  30 个（68%）根本性阻塞，同 ROM ShadowHook inline 后端同样失败——系统性 ROM 限制，非集成 bug，
-  正是"不兼容就不做"的典型例子。**决策**：把 P0 里能靠原生 GOT hook 解决的部分（RSA/ECDSA
-  Signature、PBKDF2/HKDF/scrypt、GCM/ChaCha20-Poly1305 AEAD）与 LSPlant 依赖切割，用已证明
-  ROM-independent 的 GOT hook 引擎补齐（9 个新符号：EVP_PKEY_sign/verify/encrypt/decrypt、
-  PKCS5_PBKDF2_HMAC/HKDF/EVP_PBE_scrypt、EVP_AEAD_CTX_seal/open）；国密 SM2/SM3/SM4（无原生
-  BoringSSL 等价物，走 BouncyCastle 纯 Java 或厂商私有原生库，两条路都到不了 LSPlant 之外的方案）
-  与隐私分析面板（纯 Java-only API，同样只能靠 LSPlant）明确标 **PENDING**，不伪造覆盖、不再占用
-  当前验收门禁。**意外发现**：Conscrypt 的 AES/GCM、ChaCha20-Poly1305 走 BoringSSL 独立的
-  `EVP_AEAD_CTX_seal/open` 一次性 API，完全不经过既有 `EVP_CipherUpdate` hook——即现有对称 hook
-  此前**完全抓不到 GCM/ChaCha20-Poly1305 的明文/密文**，此增量顺带修复。`EC_POINT_mul` 明确排除
-  （ECDSA 内部多次调用，非一次性 API 边界，高频噪音无取证价值）。详见
-  `docs/DEVELOPMENT_PLAN.md` §6.9.1/§6.9.2/§6.9.4 与执行计划。
+- 2026-07-27 (product direction decision + v2.1 re-scoping: LSPlant downgraded, native Signature/KDF/AEAD coverage extended):
+  The user clarified the product direction—ADH is a **consumer-facing product**: "if it's not compatible, don't do it; it must work on most devices; don't build niche features".
+  Accordingly, §6.9.4 P0 (national crypto + Signature + KDF, originally planned to be tied entirely to LSPlant) was re-examined: LSPlant is fundamentally blocked on test device 13f54a46
+  (OnePlus PGP110/ColorOS/A15, a representative consumer ROM) because `libart.so` is missing
+  30 of the 44 required ART symbols (68%); the ShadowHook inline backend on the same ROM also fails—a systematic ROM limitation, not an integration bug,
+  exactly the textbook "if it's not compatible, don't do it" case. **Decision**: split the part of P0 that can be solved with native GOT hooks (RSA/ECDSA
+  Signature, PBKDF2/HKDF/scrypt, GCM/ChaCha20-Poly1305 AEAD) from the LSPlant dependency and fill it in with the proven
+  ROM-independent GOT hook engine (9 new symbols: EVP_PKEY_sign/verify/encrypt/decrypt,
+  PKCS5_PBKDF2_HMAC/HKDF/EVP_PBE_scrypt, EVP_AEAD_CTX_seal/open); national crypto SM2/SM3/SM4 (no native
+  BoringSSL equivalent; goes through BouncyCastle pure Java or vendor-proprietary native libraries—neither path gets beyond needing LSPlant)
+  and the privacy analysis panel (pure Java-only API, likewise can only rely on LSPlant) are explicitly marked **PENDING**, without faking coverage or occupying
+  the current verification gate. **Incidental finding**: Conscrypt's AES/GCM and ChaCha20-Poly1305 go through BoringSSL's separate
+  `EVP_AEAD_CTX_seal/open` one-shot API, completely bypassing the existing `EVP_CipherUpdate` hook—meaning the existing symmetric hook
+  previously **could not capture GCM/ChaCha20-Poly1305 plaintext/ciphertext at all**; this increment fixes that along the way. `EC_POINT_mul` is explicitly excluded
+  (ECDSA calls it multiple times internally, not a one-shot API boundary; high-frequency noise with no forensic value). See
+  `docs/DEVELOPMENT_PLAN.md` §6.9.1/§6.9.2/§6.9.4 and the execution plan for details.
 
-- 2026-07-24 (WS-B crypto 去硬编码 + WS-C cap_reset 记账修复，agent 零硬编码目标模块)：接上一条 39/39
-  绿基线，做真正的功能增量。**WS-B**：agent 的 crypto/TLS 常驻 hook 此前把模块名写死成 `"libjavacrypto.so"`
-  （安装 6 处 + 还原 6 处）——这是常驻采集路径上**最后一处硬编码目标模块**（file/sys 类早已参数化）。改成
-  `capture_start` 新增 `cryptoModule` 参数→`g_crypto_mod`，安装/还原全用它；**agent 内不再 bake 任何模块名**
-  （门禁① 对 crypto 类达成）。默认值放 idhd `settings.capture.cryptoModule`，随 `captureModules()` 下发。
-  **踩坑（真机诊断）**：先把默认设为 `''`＝扫全部文件型模块（想覆盖 cronet 自带 BoringSSL / 改名库），结果
-  **app 一收 capture_start 就崩**（HELLO→MAPS→2s 后 CLOSE）——`""` 广扫会 hook 到 framework/boot 模块里
-  **app 启动期就在主线程跑的 crypto 调用**，破坏系统内部路径。改回安全默认 `libjavacrypto.so`（Conscrypt，
-  每个 App 的 JCE/TLS 路径、与框架隔离）；`''` 广扫**降级为高级 opt-in**并注明会拖垮启动。真正的通用性收益是
-  **operator 可按目标把 crypto hook 指到任意单模块**（`libcronet.so`/改名库，稳定，一次一个），而非焊死 Conscrypt。
-  配套加固 `got_replace`：广扫时**跳过非文件型映射**（路径非 `/` 开头的匿名/`[stack]`/JIT 区——那里没有 GOT/reloc
-  槽，避免 `""` 误改巧合数据字）；具名调用零影响。**WS-C**：诊断 v22 时揪出一个既有 latent bug——`cap_reset()`
-  清空环形缓冲时**丢弃环内未 drain 的记录却不计入 dropped**，导致某次 capture_stop/probe 撞上非空环后
-  `emitted+backlog+dropped==seq` **永久漏 N**（真机稳定复现 off-by-1，30 个采样全差 1）。修：cap_reset 把丢弃的
-  `g_ring_count` 计入 `g_cap_dropped`（WS-C“没有一条静默消失”）。硬信号：v22 稳定态 `accountedFor==seq`
-  （20030==20030）、`accounted=true`；crypto 明文照常（v04 `replaced=1 ascii="IDH_CRYPTO_PLAINTEXT_v1"`）；
-  **`verify_all` = 39/39 PASS**（agent 重建+重装真机 13f54a46 + host 全绿）。
-  **未做（诚实边界）**：`''` 全模块广扫在本 ROM 不稳（框架 crypto 主线程），未验证可用——留作需要时按单模块指定；
-  非 Conscrypt 目标的实测需真实样本（sandbox 只走 Conscrypt）。
+- 2026-07-24 (WS-B crypto de-hardcoding + WS-C cap_reset accounting fix, agent has zero hardcoded target modules): continued from the previous 39/39
+  green baseline with a real functional increment. **WS-B**: the agent's crypto/TLS persistent hooks previously hardcoded the module name to `"libjavacrypto.so"`
+  (6 install sites + 6 restore sites)—this was the **last hardcoded target module** on the persistent capture path (file/sys already parameterized long ago). Changed to
+  add a `cryptoModule` parameter to `capture_start`→`g_crypto_mod`, used by both install and restore; **the agent no longer bakes any module name**
+  (Gate ① achieved for the crypto class). The default lives in idhd `settings.capture.cryptoModule` and is delivered via `captureModules()`.
+  **Trap (physical-device diagnosis)**: first set the default to `''` = scan all file-type modules (hoping to cover cronet's bundled BoringSSL / renamed libs), and the result was
+  **the app crashed as soon as it received capture_start** (HELLO→MAPS→CLOSE after 2s)—the `""` broad scan hooks
+  **crypto calls running in framework/boot modules on the main thread during app startup**, breaking internal system paths. Reverted to the safe default `libjavacrypto.so` (Conscrypt,
+  every app's JCE/TLS path, isolated from the framework); the `''` broad scan **is downgraded to an advanced opt-in** with a note that it drags down startup. The real generality gain is
+  **operators can point the crypto hook at any single module per target** (`libcronet.so`/renamed libs, stable, one at a time), rather than welding it to Conscrypt.
+  Supporting hardening of `got_replace`: during broad scans **skip non-file-backed mappings** (anonymous/`[stack]`/JIT regions whose paths do not start with `/`—no GOT/reloc
+  slots there, avoiding `""` accidentally modifying coincidental data words); named calls are unaffected. **WS-C**: while diagnosing v22, an existing latent bug was found—`cap_reset()`
+  when clearing the ring buffer **discarded undrained records in the ring without counting them in dropped**, causing a capture_stop/probe that hit a non-empty ring to
+  have `emitted+backlog+dropped==seq` **permanently off by N** (reliably reproduced on device: off-by-1, all 30 samplings off by 1). Fix: cap_reset counts the discarded
+  `g_ring_count` into `g_cap_dropped` (WS-C "not a single entry silently disappears"). Hard signal: v22 steady state `accountedFor==seq`
+  (20030==20030), `accounted=true`; crypto plaintext as usual (v04 `replaced=1 ascii="IDH_CRYPTO_PLAINTEXT_v1"`);
+  **`verify_all` = 39/39 PASS** (agent rebuilt + reinstalled on physical device 13f54a46 + host all green).
+  **Not done (honest boundary)**: the `''` all-module broad scan is unstable on this ROM (framework crypto on the main thread) and was not verified as usable—kept for specifying a single module when needed;
+  actual measurement for non-Conscrypt targets needs a real sample (sandbox only goes through Conscrypt).
 
-- 2026-07-24 (测试机切到 13f54a46 + 恢复 verify_all 39/39 全绿 + 修 2 个真 bug)：用户指定测试机为
-  **`13f54a46`（OnePlus PGP110，Android 15 / SDK 35，arm64-v8a，root）**，非旧记录的 Pixel 6 Pro。
-  项目已从 `…/Desktop/ADH` 迁到 `…/桌面文件备份3/ADH`（非 ASCII 路径），新机首跑基线 **10/39 红**——
-  逐条 root-cause，**6 个纯环境**（① `agent/build` 的 CMakeCache 指向旧 Desktop 路径→`rm -rf` 重配；
-  ② sandbox APK 从未在本机构建，7 个 host dex 测试报 "APK missing"→`gradlew assembleDebug`；③ AGP 因
-  非 ASCII 路径拒构建→`gradle.properties` 加 `android.overridePathCheck=true`；④ `/tmp/base.dex` 在 APK 缺席
-  时被建成 0 字节空文件、`[ -f ]` 判存在跳过重解压→v12/v13 一直吃空 dex）；**2 个真代码修复**：
-  (a) **`/api/trace/run` 漏了 `withCaptureSuspended`**——常驻采集已 hook 住 `access` 的 GOT 槽，一次性
-  `trace_run` 再找原始 `access` 得 `replaced=0`；其余 6 个一次性探针都包了挂起，唯独它没有→补上，v10_trace
-  转绿（`replaced=1 calls=2` 两条 su 路径同线程）。(b) **`/api/native/analyze` 导出列表 cap=500 太小**——
-  LSPlant 把 agent .so 撑到 **756 个导出**，`idh_agent_start`(dynsym #702) 被截在 500 之后丢失，v08_analyze
-  假失败；cap 提到 20000 + 加 `truncated` 标记（fail-loud）。**脚本健壮性**：v12/v13 `[ -f ]`→`[ -s ]`（判非空
-  才复用缓存）；**v03 去掉硬编码 `sdk_int===36`**，改成对齐设备 `getprop ro.build.version.sdk`（SDK 35/36 通用）。
-  **CLAUDE.md/AGENTS.md**：填了此前 TBD 的 Commands 段（build/test/lint 全量命令）；测试机段改为 13f54a46 +
-  **多台同型号 PGP110 在线须 `export ANDROID_SERIAL=13f54a46`** + **本 ColorOS ROM 的 libart.so 重度 strip
-  →LSPlant(WS-A) 在此机根本性阻塞,需 stock/Pixel 验证**。硬信号：**`tools/verify_all.sh` = 39/39 PASS
-  fail=0 skip=0**（真机 13f54a46 + host 全绿）。下一步：crypto/TLS 常驻 hook 去 `libjavacrypto.so` 硬编码
-  （加 `cryptoModule` 参数,默认扫全部文件型模块,覆盖 cronet/改名 BoringSSL）。
+- 2026-07-24 (test device switched to 13f54a46 + restored verify_all 39/39 all green + fixed 2 real bugs): the user designated the test device as
+  **`13f54a46` (OnePlus PGP110, Android 15 / SDK 35, arm64-v8a, root)**, not the previously recorded Pixel 6 Pro.
+  The project moved from `…/Desktop/ADH` to `…/桌面文件备份3/ADH` (a non-ASCII path), and the first baseline run on the new machine was **10/39 red**—
+  root-caused one by one: **6 pure environment issues** (① `agent/build` CMakeCache pointed at the old Desktop path→`rm -rf` and reconfigure;
+  ② sandbox APK had never been built on this machine, 7 host dex tests reported "APK missing"→`gradlew assembleDebug`; ③ AGP refused to build due to
+  non-ASCII path→add `android.overridePathCheck=true` to `gradle.properties`; ④ `/tmp/base.dex` was created as a 0-byte empty file when the APK was absent,
+  `[ -f ]` judged it present and skipped re-extraction→v12/v13 kept eating an empty dex); **2 real code fixes**:
+  (a) **`/api/trace/run` was missing `withCaptureSuspended`**—persistent capture had already hooked `access`'s GOT slot, so the one-shot
+  `trace_run` looking for the original `access` got `replaced=0`; the other 6 one-shot probes all wrapped suspend, only this one didn't→added, and v10_trace
+  turned green (`replaced=1 calls=2`, two su paths on the same thread). (b) **`/api/native/analyze` export list cap=500 was too small**—
+  LSPlant grew the agent .so to **756 exports**, and `idh_agent_start` (dynsym #702) was truncated after 500 and lost, making v08_analyze
+  fail falsely; cap raised to 20000 + added a `truncated` flag (fail-loud). **Script robustness**: v12/v13 `[ -f ]`→`[ -s ]` (check non-empty
+  before reusing cache); **v03 removed hardcoded `sdk_int===36`**, now aligned with the device's `getprop ro.build.version.sdk` (works on SDK 35/36).
+  **CLAUDE.md/AGENTS.md**: filled in the previously TBD Commands section (full build/test/lint commands); test device section changed to 13f54a46 +
+  **with multiple PGP110 of the same model online, must `export ANDROID_SERIAL=13f54a46`** + **this ColorOS ROM's libart.so is heavily stripped
+  →LSPlant(WS-A) is fundamentally blocked on this machine, needs stock/Pixel verification**. Hard signal: **`tools/verify_all.sh` = 39/39 PASS
+  fail=0 skip=0** (physical device 13f54a46 + host all green). Next step: remove `libjavacrypto.so` hardcoding from the crypto/TLS persistent hook
+  (add a `cryptoModule` parameter, default to scanning all file-type modules, covering cronet/renamed BoringSSL).
 
 
-- 2026-07-14 (v2.1 WS-A · LSPlant 集成——**编译通过 + 后端加载，卡在 ROM ART 符号**)：为国密/Signature/KDF
-  + 隐私面板铺 ART 方法级 hook 地基。三个侦察 subagent 产出（LSPlant 配方 / 加密 hook 表 / 隐私 hook 表）后落地
-  **完整集成**：`tools/fetch_lsplant.sh`（LSPlant **v6.4** + DexBuilder + parallel_hashmap；master 用 C++23 modules
-  需 CMake 3.28 不兼容我们的 3.22.1）；inline hooker 选型踩坑记录——**ShadowHook** 预编译 .so 装上但
-  `shadowhook_init` 报 `INIT_LINKER`(errno12)、其引擎在本 ColorOS ROM 不可用；**Dobby master** 源码腐烂编不过
-  （`ProcessRuntime.cc` 引用已删字段 + .asm/头缺失）；最终用 **Dobby 预编译静态库** `io.github.vvb2060.ndk:dobby:1.2`
-  （正是 LSPlant 自测用的后端，`libdobby.a` 静态链入、自包含、按地址 hook、无 .so/JNI_OnLoad/linker 监控）。
-  CMake 扩 `C→C CXX`+C++20+`-DANDROID_STL=c++_static`；新增 `java_lsplant.cpp/.h`（C-ABI 壳，`lsplant::Init/Hook/UnHook`）；
-  `resolve_sym` 重构出 `resolve_sym_ex`+`idh_resolve_sym[_prefix]` C 包装供 ART 符号解析；agent 加 `java_hook_test` 命令、
-  daemon `/api/java/hook_test`、沙盒 `HookTarget.kt`+`com.idh.agent.MethodHook.java`（LSPlant 回调）、`verify_v23_javahook.sh`。
-  **agent 编译通过（13.4MB 自包含 .so），Dobby 后端加载不崩，既有能力零回归**（v04_crypto/v11/v20 全 PASS）。
-  **硬阻塞（fail-loud，未伪装通过）**：`lsplant::Init` 失败——LSPlant 需 ART 符号 `GetMethodShorty`
-  （内部链接 `_ZN3artL15GetMethodShorty...`），本机 `libart.so` **dynsym 2822 个符号里 0 个含 Shorty**（ColorOS/
-  Android15 stripped 掉了）。v6.4 无兜底；支持 A15/16 的新 LSPlant 又要 C++23。**下一步（择一）**：① cherry-pick 新
-  LSPlant 的无符号 shorty 解析进 v6.4；② 换能导出该符号的 ROM/设备（如 CLAUDE.md 记录的 Pixel 6 Pro）验证；
-  ③ 用 JNI 反射（getParameterTypes/getReturnType）在 C++ 侧自算 shorty 替换 LSPlant 的 GetMethodShorty 依赖。
-  `verify_v23` **暂不入 verify_all**（已知阻塞，避免把套件染红），待解阻塞后纳入。
-  **续（同日深挖，确认是 ROM 问题非集成缺陷）**：按"改成不依赖该符号"落地——`idh_compute_shorty`（JNI 反射
-  从 reflect Method 自算 shorty：返回类型+参数类型→V/Z/B/C/S/I/J/F/D/L）替换 `GetMethodShorty`，patch 进
-  `art_method.hpp`（fetch 脚本可复现）；**GetMethodShorty 已解**（log 实测"computing shorty via JNI reflection"）。
-  又把 `SetEntryPointsToInterpreter`+`art_quick_*` 反优化入口改为非致命（只 `Deoptimize()` 用、Hook 不用），
-  越过 ClassLinker::Init。**但继续撞墙**：`JitCodeCache::GarbageCollectCache` 等也被 strip。**量化定论**：
-  本机 `libart.so` dynsym 里 **LSPlant 需要的 44 个 mangled ART 符号有 30 个被 strip 掉**（ColorOS/A15 激进裁剪，
-  68% 缺失），JIT code cache / 真正的方法替换 trampoline 无符号无解。**结论：集成正确（编译/加载/shorty 回退均通），
-  但此 ROM 从根本上不兼容 LSPlant v6.4**——LSPlant 在 Pixel/AOSP（导出完整符号集）上开发验证。**下一步：换
-  CLAUDE.md 记录的 Pixel 6 Pro(SDK36) 验证**（stock 导出这些符号），或继续 30 符号的逐个无符号化（高成本、部分无解）。
+- 2026-07-14 (v2.1 WS-A · LSPlant integration—**compiles + backend loads, stuck on ROM ART symbols**): laying the ART method-level hook foundation for national crypto/Signature/KDF
+  + the privacy panel. After three reconnaissance subagents produced outputs (LSPlant recipe / crypto hook table / privacy hook table), **full integration** landed:
+  `tools/fetch_lsplant.sh` (LSPlant **v6.4** + DexBuilder + parallel_hashmap; master uses C++23 modules
+  and needs CMake 3.28, incompatible with our 3.22.1); inline hooker selection pitfalls recorded—prebuilt **ShadowHook** .so installed but
+  `shadowhook_init` reported `INIT_LINKER`(errno12) and its engine is unusable on this ColorOS ROM; **Dobby master** source rotted and would not compile
+  (`ProcessRuntime.cc` referenced deleted fields + missing .asm/headers); finally used the **Dobby prebuilt static library** `io.github.vvb2060.ndk:dobby:1.2`
+  (exactly the backend LSPlant self-tests use; `libdobby.a` statically linked, self-contained, hooks by address, no .so/JNI_OnLoad/linker monitoring).
+  CMake expanded to `C→C CXX`+C++20+`-DANDROID_STL=c++_static`; added `java_lsplant.cpp/.h` (C-ABI shell, `lsplant::Init/Hook/UnHook`);
+  `resolve_sym` refactored into `resolve_sym_ex`+`idh_resolve_sym[_prefix]` C wrappers for ART symbol resolution; agent adds `java_hook_test` command,
+  daemon `/api/java/hook_test`, sandbox `HookTarget.kt`+`com.idh.agent.MethodHook.java` (LSPlant callback), `verify_v23_javahook.sh`.
+  **Agent compiles (13.4MB self-contained .so), Dobby backend loads without crashing, existing capabilities zero regression** (v04_crypto/v11/v20 all PASS).
+  **Hard blocker (fail-loud, not faked as passing)**: `lsplant::Init` fails—LSPlant needs the ART symbol `GetMethodShorty`
+  (internal linkage `_ZN3artL15GetMethodShorty...`), and on this machine `libart.so` has **0 of 2822 dynsym symbols containing Shorty** (stripped in ColorOS/
+  Android 15). v6.4 has no fallback; newer LSPlant supporting A15/16 needs C++23. **Next step (pick one)**: ① cherry-pick the new
+  LSPlant's symbol-less shorty resolution into v6.4; ② switch to a ROM/device that exports this symbol (such as the Pixel 6 Pro recorded in CLAUDE.md) for verification;
+  ③ use JNI reflection (getParameterTypes/getReturnType) to compute shorty on the C++ side, replacing LSPlant's GetMethodShorty dependency.
+  `verify_v23` **is not yet in verify_all** (known blocker, to avoid turning the suite red); include it once unblocked.
+  **Continued (deeper dig same day, confirming this is a ROM problem not an integration defect)**: implemented "change it to not depend on that symbol"—`idh_compute_shorty` (JNI reflection
+  computes shorty from a reflected Method: return type + parameter types → V/Z/B/C/S/I/J/F/D/L) replaces `GetMethodShorty`, patched into
+  `art_method.hpp` (reproducible via fetch script); **GetMethodShorty is resolved** (log observed "computing shorty via JNI reflection").
+  Also made `SetEntryPointsToInterpreter`+`art_quick_*` deoptimization entries non-fatal (only used by `Deoptimize()`, not by Hook),
+  getting past ClassLinker::Init. **But kept hitting walls**: `JitCodeCache::GarbageCollectCache` etc. are also stripped. **Quantified conclusion**:
+  on this machine's `libart.so` dynsym, **30 of the 44 mangled ART symbols LSPlant needs are stripped** (aggressive trimming in ColorOS/A15,
+  68% missing); JIT code cache / real method-replacement trampoline have no solution without symbols. **Conclusion: the integration is correct (compile/load/shorty fallback all work),
+  but this ROM is fundamentally incompatible with LSPlant v6.4**—LSPlant is developed and verified on Pixel/AOSP (full exported symbol set). **Next step: switch to the
+  Pixel 6 Pro (SDK36) recorded in CLAUDE.md for verification** (stock exports these symbols), or continue symbol-less workarounds for the 30 symbols one by one (high cost, partially unsolvable).
 
-- 2026-07-14 (二轮审计 P1 · got_replace 交叉验证重定位槽)：审计的内存损坏隐患——`got_replace` 旧逻辑
-  在模块非 exec 段扫任一 `*word==orig` 就改（大混淆 so 里巧合等值的数据字会被写成 wrapper → 崩）。修复：
-  新增 `module_base_of`/`reloc_slots`（解析模块 `.rela.plt`(DT_JMPREL/DT_PLTRELSZ) + `.rela.dyn`(DT_RELA/DT_RELASZ)
-  的 `Elf64_Rela.r_offset` → 绝对 GOT 槽地址集）+ `slot_in_set`。`got_replace` 现只改**确属重定位槽**的匹配
-  （`*slot==orig` 且地址在 reloc 集内）；reloc 解析失败/截断时**回退到旧的值匹配并 log 告警**（不破坏现有能力）。
-  硬信号：v04_gothook(自测 close)/v04_crypto(EVP)/v07(SSL_rw)/v20_file(open/__read_chk/__write_chk) **全 PASS**——
-  证明交叉验证能找到真实槽（所有 hook 照常命中），同时对巧合数据字免疫。
-  **未做（下一步）**：wrapper SIGSEGV 隔离 handler；国密/Signature/KDF 与隐私面板需 LSPlant（WS-A，v2.1）。
-- 2026-07-14 (二轮审计 P0 · 前端主操作去 sandbox 硬编码)：审计最坑新手的一处——"一键脱壳"前端写死
-  `triggerAllPrefix:'com.idh.sandbox.'` + `triggerClasses:['com.idh.sandbox.TriggerProbe']`，对真实 App 点它
-  **静默空转还显示"会话完成"**。修复：① 后端 `runUnpackSession` 的 `triggerAllPrefix` **缺省改为连上来的目标进程
-  包名**（`sessions.get(sid).package`，agent hello 已知）——沙盒/真实目标都自动生效；② 前端 `unpackRun` 去掉写死的
-  sandbox 前缀/类/方法（改为 `triggerAllPrefix:val('unpack-pkg')||undefined`，级别 3 无 method = 只加载类、对真实目标安全），
-  加"目标包名前缀"输入框（留空=自动）；③ TLS 明文/关联取证/反分析雷达/一次性抓明文四个按钮**明确标注"(沙盒)"**
-  并加说明（它们经 agent 反射触发 sandbox 测试类，真实目标由「加解密·实时」常驻 hook 被动采集）。硬信号：
-  served HTML 里 **`com.idh.sandbox` 计数归 0**；不传前缀直接调 `/api/unpack/run` 自动用 `com.idh.sandbox`
-  枚举触发 28 类、4 dex；回归 verify_v10_webui/v15_session/v17_deepunpack 全 PASS。
-  **未做（下一步大件）**：agent 侧 `net_hook_test/flow_watch/detect_watch/crypto_hook_test` 仍写死 sandbox 类
-  （属 WS-B agent 去耦合）；国密/Signature/KDF 与隐私面板需 LSPlant（WS-A，v2.1）。
-- 2026-07-14 (二轮审计 P0/P1 · 采集热路径不阻塞目标线程)：把二轮审计（四维 + P0/P1/P2）折进
-  `DEVELOPMENT_PLAN §6.9.4`（三大欠账：国密/非对称/KDF、隐私分析 0→1、前端去 sandbox 化）。
-  本轮落地两处 agent 热路径安全修复（自包含、真机验证）：
-  ① **`capture()` 改非阻塞**——**移除目标加密/TLS 线程里的 `usleep` 背压**（旧：ring 满等 3×150µs 再丢，
-  给目标注入可测延迟 = 时序反调试面 + ANR），改为 `pthread_mutex_trylock`：锁忙/环满即原子计数丢弃、
-  **绝不阻塞/睡眠目标线程**；`g_cap_seq`/`g_cap_dropped` 全部 `__atomic_*`；`nReport`（Java 富采集，同在目标线程）
-  同样改 trylock。② **`trace_preview` 缓存 `/proc/self/mem` fd**（旧：wrapper 热路径每次 open/close，fd 压力），
-  一次性 CAS 打开、不再关闭。硬信号：`verify_v22` 不变式 `emitted+backlog+dropped==seq` 仍恒成立，且
-  **`seq=41289`（比旧 20017 更高）——正因目标线程不再被 usleep 拖住、burst 跑得更快**，dropped=21063 如实上报；
-  `verify_v10_trace` 缓存 fd 后仍解析出 `access("/system/xbin/su")`。回归：v04_crypto/v07/v07_flow/v11/v20 全 PASS
-  （v20 批量里偶发 flake，单跑 PASS：open 路径 + write/read marker + 校验OK）。
-  **未做（大件，下一步）**：got_replace 交叉验证重定位槽、SIGSEGV 隔离；国密/Signature/KDF 与隐私面板需 LSPlant（WS-A，v2.1）；
-  前端"一键脱壳"去 sandbox 硬编码（P0，触及 Web UI）。
-- 2026-07-14 (v2.0 WS-C · 采集环形缓冲 + 如实 dropped)：把 native 采集从定长 `g_caps[64]`
-  （满即**静默丢**）换成 **`CAP_RING=1024` 环形缓冲 + 有界阻塞背压**（producer 最多等
-  `3×150µs` 再丢）+ **诚实计数**：`g_cap_seq`(每次 capture 尝试)、`g_cap_dropped`+首/末丢弃时间戳，
-  Java 富路径 `g_jcaps[96]` 加 `g_jcap_dropped`。不变式 **`emitted + backlog + dropped == seq`** 恒成立
-  （没有任何一条静默消失）。`capture_drain` 改为按批 pop（可增长缓冲，顺带修掉旧固定 64KB 缓冲对满环的
-  潜在溢出），带回 seq/dropped/backlog/complete。daemon：`capStats`/`captureHealth` 聚合，
-  drain tick 循环把 backlog 拉空，`/api/captures` 与 `configStats` 带 `complete/dropped/seq/backlog/accountedFor`，
-  首次丢弃 log 红字（fail-loud）。**验收 `verify_v22_capture.sh`（真机 PASS）**：外部触发
-  `BurstProbe.run()`（20000 次 AES，**类名由 idhd 传参、agent 零知识 = WS-B 干净**）→ 观测
-  `seq=20017 emitted=14775 dropped=5242 jdropped=17126 complete=false`，**每个采样点 accountedFor==seq**——
-  旧实现只会显示 ~64 条、dropped=0 却静默丢 ~19936。app 未崩。回归：**verify_all 全绿**（除已知
-  verify_v03 的 SDK35≠36 设备断言，与本改动无关）。
-  **诚实边界（未做，非潦草）**：WS-C 计划里的"drain 线程经 `FRAME_CAPTURE`(0x02) 连续 push + idhd 落盘"
-  本轮**未做**——保留 pull-drain（idhd 轮询 `capture_drain`，命中 backlog 时连拉直到清空）以最小化对既有
-  35 脚本采集路径的回归风险；帧类型 `0x02` 与 `g_send_lock` 已就位。连续 push + 落盘直通留作 WS-C 下一步。
-- 2026-07-14 (v2.0 WS-D · length-framed 协议)：把 agent↔idhd 线协议从 NDJSON 换成
-  **`[u32 len BE][u8 type][payload]`**（`FRAME_JSON=0x01`；`0x02` 采集批留给 WS-C）。
-  agent：`send_frame`/`send_line`（加 `g_send_lock` 为 WS-C drain 线程前置）+ `read_full` 按长读整帧，
-  `command_loop` **去掉 8192 单行缓冲 + memchr 分行**，改按 `len` malloc 读整帧；帧长 > `FRAME_MAX_IN`(16MiB)
-  或未知 type → **关连接/跳过并 log（fail-loud，不重同步损坏流）**。daemon：`frameJson()` + `sock.on('data')`
-  改 Buffer 帧解析（`FRAME_MAX`=64MiB 超限 destroy），`sendCmd`/ack/pong 全走帧。`proto/PROTOCOL.md` 重写为帧规范。
-  **验收 `verify_v21_frame.sh`（真机 PASS）**：A) 1MB `pad` 命令帧 + `tail` 哨兵置于第 8192 位之后，
-  `recvBytes=1048669 tailOk notTruncated`——证明命令方向越过旧 8192 上限完整送达；B) 16MB region dump
-  字节级 sha256 一致（1MB 分片 dump vs 256KB 分片重读 = `2ec725abde…` 完全相同）——证明响应方向多 MB
-  跨不同帧边界零截断/零损坏。回归：**旧 35 脚本中除 verify_v03 全 PASS**，协议改动零回归。
-  **注**：`verify_v03` 唯一失败项是它硬编码 `sdk_int===36`，而本轮设备 `13f54a46`=PGP110=**SDK 35**
-  （非 CLAUDE.md 记录的 Pixel 6 Pro/SDK36）；其 ART 结构 dump 本身**字节级 PASS**（sha 命中 + probe 找到），
-  纯属设备版本断言不匹配，与 WS-D 无关——**待用户确认换回 Pixel 6 Pro 或放宽该断言**。下一步 WS-C 环形缓冲。
+- 2026-07-14 (second-round audit P1 · got_replace cross-validates relocation slots): memory-corruption hazard from the audit—`got_replace`'s old logic
+  scanned non-exec segments of a module and changed any `*word==orig` (in large obfuscated .so files, coincidentally equal data words would be written as a wrapper → crash). Fix:
+  added `module_base_of`/`reloc_slots` (parse the module's `.rela.plt`(DT_JMPREL/DT_PLTRELSZ) + `.rela.dyn`(DT_RELA/DT_RELASZ)
+  `Elf64_Rela.r_offset` → set of absolute GOT slot addresses) + `slot_in_set`. `got_replace` now only changes matches that **really are relocation slots**
+  (`*slot==orig` and address in the reloc set); when reloc parsing fails/is truncated, **falls back to old value matching and logs a warning** (preserves existing capabilities).
+  Hard signal: v04_gothook(self-test close)/v04_crypto(EVP)/v07(SSL_rw)/v20_file(open/__read_chk/__write_chk) **all PASS**—
+  proving cross-validation finds real slots (all hooks hit as usual) while being immune to coincidental data words.
+  **Not done (next step)**: wrapper SIGSEGV isolation handler; national crypto/Signature/KDF and privacy panel need LSPlant (WS-A, v2.1).
+- 2026-07-14 (second-round audit P0 · remove sandbox hardcoding from main frontend operations): the most newbie-trappy thing in the audit—the "one-click unpack" frontend hardcoded
+  `triggerAllPrefix:'com.idh.sandbox.'` + `triggerClasses:['com.idh.sandbox.TriggerProbe']`, and clicking it on a real App
+  **silently did nothing yet showed "session complete"**. Fix: ① the backend `runUnpackSession`'s `triggerAllPrefix`
+  **now defaults to the connected target process package name** (`sessions.get(sid).package`, known from agent hello)—works automatically for sandbox/real targets; ② the frontend `unpackRun` drops the hardcoded
+  sandbox prefix/class/method (changed to `triggerAllPrefix:val('unpack-pkg')||undefined`, level 3 without method = class-load only, safe for real targets),
+  and adds a "target package name prefix" input (empty = automatic); ③ the four buttons TLS plaintext/correlation forensics/anti-analysis radar/one-shot plaintext capture are **explicitly labeled "(sandbox)"**
+  with a note (they trigger sandbox test classes via agent reflection; real targets are passively captured by the persistent "crypto · live" hook). Hard signal:
+  in the served HTML **`com.idh.sandbox` count is 0**; calling `/api/unpack/run` without a prefix automatically uses `com.idh.sandbox`
+  to enumerate and trigger 28 classes, 4 dex; regression verify_v10_webui/v15_session/v17_deepunpack all PASS.
+  **Not done (next big item)**: the agent-side `net_hook_test/flow_watch/detect_watch/crypto_hook_test` still hardcode sandbox classes
+  (part of WS-B agent decoupling); national crypto/Signature/KDF and privacy panel need LSPlant (WS-A, v2.1).
+- 2026-07-14 (second-round audit P0/P1 · capture hot path must not block target threads): folded the second-round audit (four dimensions + P0/P1/P2) into
+  `DEVELOPMENT_PLAN §6.9.4` (three major debts: national crypto/asymmetric/KDF, privacy analysis 0→1, frontend de-sandboxing).
+  This round landed two agent hot-path safety fixes (self-contained, verified on physical device):
+  ① **`capture()` made non-blocking**—**removed the `usleep` backpressure in the target crypto/TLS thread** (old: when the ring was full, wait 3×150µs then drop,
+  injecting measurable delay into the target = timing anti-debug surface + ANR); changed to `pthread_mutex_trylock`: if lock busy/ring full, atomically count a drop,
+  **never block/sleep the target thread**; `g_cap_seq`/`g_cap_dropped` all use `__atomic_*`; `nReport` (Java rich capture, also on the target thread)
+  likewise changed to trylock. ② **`trace_preview` caches the `/proc/self/mem` fd** (old: wrapper hot path did open/close each time, fd pressure),
+  one-time CAS open, never closes. Hard signal: `verify_v22` invariant `emitted+backlog+dropped==seq` still holds, and
+  **`seq=41289` (higher than the old 20017)—precisely because the target thread is no longer dragged by usleep and the burst runs faster**, dropped=21063 honestly reported;
+  `verify_v10_trace` still resolves `access("/system/xbin/su")` after fd caching. Regression: v04_crypto/v07/v07_flow/v11/v20 all PASS
+  (v20 occasionally flakes in batch, passes alone: open path + write/read marker + verification OK).
+  **Not done (big items, next step)**: got_replace relocation-slot cross-validation, SIGSEGV isolation; national crypto/Signature/KDF and privacy panel need LSPlant (WS-A, v2.1);
+  frontend "one-click unpack" de-sandboxing (P0, touches Web UI).
+- 2026-07-14 (v2.0 WS-C · capture ring buffer + honest dropped accounting): changed native capture from fixed-size `g_caps[64]`
+  (drops **silently** when full) to a **`CAP_RING=1024` ring buffer + bounded blocking backpressure** (producer waits at most
+  `3×150µs` then drops) + **honest accounting**: `g_cap_seq` (every capture attempt), `g_cap_dropped` + first/last drop timestamps,
+  Java rich path `g_jcaps[96]` adds `g_jcap_dropped`. The invariant **`emitted + backlog + dropped == seq`** always holds
+  (not a single entry silently disappears). `capture_drain` changed to batch pop (growable buffer, also fixing the old fixed 64KB buffer's
+  potential overflow on a full ring), returning seq/dropped/backlog/complete. daemon: `capStats`/`captureHealth` aggregation,
+  drain tick loop empties the backlog, `/api/captures` and `configStats` carry `complete/dropped/seq/backlog/accountedFor`,
+  first drop logged in red (fail-loud). **Verification `verify_v22_capture.sh` (physical device PASS)**: externally trigger
+  `BurstProbe.run()` (20000 AES calls, **class name passed by idhd, agent has zero knowledge = WS-B clean**) → observed
+  `seq=20017 emitted=14775 dropped=5242 jdropped=17126 complete=false`, **accountedFor==seq at every sampling point**—
+  the old implementation would show only ~64 entries, dropped=0, while silently dropping ~19936. App did not crash. Regression: **verify_all all green** (except the known
+  verify_v03 SDK35≠36 device assertion, unrelated to this change).
+  **Honest boundary (not done, not sloppy)**: the WS-C plan's "drain thread continuously pushes via `FRAME_CAPTURE`(0x02) + idhd persists to disk"
+  was **not done** this round—kept pull-drain (idhd polls `capture_drain`, drains repeatedly until empty when backlog is hit) to minimize regression risk to the existing
+  35-script capture path; frame type `0x02` and `g_send_lock` are already in place. Continuous push + direct disk persistence is left as the next WS-C step.
+- 2026-07-14 (v2.0 WS-D · length-framed protocol): changed the agent↔idhd wire protocol from NDJSON to
+  **`[u32 len BE][u8 type][payload]`** (`FRAME_JSON=0x01`; `0x02` capture batch left for WS-C).
+  agent: `send_frame`/`send_line` (added `g_send_lock` as a prerequisite for the WS-C drain thread) + `read_full` reads a whole frame by length,
+  `command_loop` **drops the 8192 single-line buffer + memchr line splitting**, now mallocs by `len` to read the whole frame; frame length > `FRAME_MAX_IN`(16MiB)
+  or unknown type → **close connection/skip and log (fail-loud, no resync of corrupted stream)**. daemon: `frameJson()` + `sock.on('data')`
+  changed to Buffer frame parsing (`FRAME_MAX`=64MiB, destroy on excess), `sendCmd`/ack/pong all go through frames. `proto/PROTOCOL.md` rewritten as the frame spec.
+  **Verification `verify_v21_frame.sh` (physical device PASS)**: A) 1MB `pad` command frame + `tail` sentinel placed after the 8192nd position,
+  `recvBytes=1048669 tailOk notTruncated`—proving the command direction goes past the old 8192 limit intact; B) 16MB region dump
+  byte-level sha256 identical (1MB chunk dump vs 256KB chunk re-read = `2ec725abde…` exactly the same)—proving the response direction handles multi-MB
+  across different frame boundaries with zero truncation/zero corruption. Regression: **all old 35 scripts except verify_v03 PASS**, protocol change zero regression.
+  **Note**: the only failing item in `verify_v03` is that it hardcodes `sdk_int===36`, while this round's device `13f54a46`=PGP110=**SDK 35**
+  (not the Pixel 6 Pro/SDK36 recorded in CLAUDE.md); its ART structural dump itself is **byte-level PASS** (sha hit + probe found),
+  purely a device-version assertion mismatch, unrelated to WS-D—**awaiting user decision to switch back to Pixel 6 Pro or relax that assertion**. Next step WS-C ring buffer.
 
-- 2026-07-14 (v2.0+ 加固重构立项 · 折叠一份计划)：应用户"锐评 14 点 + 重构方案"，把 **WS-A…WS-K
-  工作流 + v2.0–v2.6 排期 + 三条总原则 + 不胡乱兜底门禁清单**折叠进 `DEVELOPMENT_PLAN.md §6.9`
-  （当前权威路线），旧 v0.1–v1.0 路线归档到 §7（标注已完成 35/35，不再续写）。本文件"当前阶段"从
-  "项目完成"改为"v2.0+ 加固重构进行中"。**核心转向**：从"每条路径能演示"→"能在对抗/并发/无样本/
-  无 sandbox 耦合下不骗人"。三门禁：① agent 零 sandbox 耦合（`grep com.idh.sandbox agent/`=0、
-  目标模块名不硬编码、全走命令参数）；② fail-loud（装不上/溢出/解不动显式报错+计数，禁止
-  `ok:true replaced:0`/虚高恢复率）；③ 红线不动（重分析 idhd、hook/采集 agent）。
-  先开 **v2.0**（WS-D length-framed 协议去 8192 上限 + WS-C 环形缓冲/落盘/如实 dropped 上报）——
-  风险最低、是后面所有采集能力的地基。
+- 2026-07-14 (v2.0+ hardening refactor project initiated · folded into one plan): per the user's "sharp critique of 14 points + refactor proposal", folded **WS-A…WS-K
+  workflows + v2.0–v2.6 schedule + three overarching principles + no-random-fallback gate list** into `DEVELOPMENT_PLAN.md §6.9`
+  (the current authoritative roadmap); the old v0.1–v1.0 roadmap is archived to §7 (marked complete 35/35, no longer updated). This file's "Current Phase" changes from
+  "project complete" to "v2.0+ hardening refactor in progress". **Core shift**: from "every path can be demoed" → "cannot lie under adversarial/concurrent/no-sample/
+  no-sandbox-coupling conditions". Three gates: ① agent zero sandbox coupling (`grep com.idh.sandbox agent/`=0,
+  target module names not hardcoded, all via command parameters); ② fail-loud (install failure/overflow/unrecoverable explicitly reported + counted, forbidden
+  `ok:true replaced:0`/inflated recovery rates); ③ red lines unchanged (heavy analysis in idhd, hook/capture in agent).
+  Start with **v2.0** (WS-D length-framed protocol removing the 8192 limit + WS-C ring buffer/persistence/honest dropped reporting)—
+  lowest risk, and the foundation for all later capture capabilities.
 
-- 2026-07-14 (sandbox App Material Design 重构 + 真实文件 I/O hook)：应用户要求"完全重构为 Material Design，
-  加 HTTPS 请求发送、文件读写，作插件功能全测试 demo"。范围二选一经用户确认：**只改 sandbox-app，daemon Web UI 不动**；
-  文件 I/O 能力必须是**真实 agent 侧原生 hook**，不是装饰性按钮。
-  ① **sandbox-app 全量 Material Components 重写**（`MainActivity.kt`：Material3 Dark 主题、`MaterialCardView`/`MaterialButton`，
-  中文分区卡片：控制台/加解密测试/网络文件I/O/脱壳触发/测试日志），新增 `themes.xml`/`colors.xml`。
-  ② **`Network.kt`/`CorrelatedFlow.kt` HTTPS 发送 + `FileIO.kt` 真实文件读写**（写 `IDH_FILE_MARKER_v1` 到
-  app 私有路径、读回校验），供 agent hook 触发对象。
-  ③ **agent 文件 I/O GOT hook**（`cmd_file_probe` 扫描 open/openat/read/write/close 落在哪个模块的 GOT；
-  `cmd_file_hook_test` 装 hook→JNI 反射触发 `FileIO.run()`→还原→报告捕获）。
-  **关键坑（现场真机诊断，非猜测）**：libopenjdk.so 虽然静态导入 open/read/write/close/syscall（`readelf --dyn-syms` 证实），
-  但真实 `java.io.FileInputStream/FileOutputStream` 走的是 **libjavacore.so**（libcore Linux.cpp JNI 层），且该模块对
-  read/write 分别导入的是 bionic FORTIFY_SOURCE 变体 `__read_chk(fd,buf,count,buflen)` 和 `__write_chk`（不同版本节
-  `LIBC_N` vs `LIBC`，`readelf -sW` 才能看全名，截断输出会把它当成 `writev`/`syscall` 误诊）——挂 `open`/`close`（明符号）
-  + `__read_chk`/`__write_chk` 才是正确 hook 点；曾错误尝试 `syscall()` 级 hook（因怀疑 libcore 走 raw syscall）和
-  `writev` hook，两者都装得上但零捕获，静态 dynsym 比对后定位到真正符号才修好。
-  硬信号：`open` 捕获真实路径 `/data/data/com.idh.sandbox/files/idh_file_test.txt`，`write`/`read` 各捕获
-  55B `IDH_FILE_MARKER_v1 订单号=... 金额=...` 明文，四条捕获顺序 open→write→open→read 与代码逻辑完全对应。
-  新增 `verify_v20_file.sh`（真机断言 open 路径 + write/read marker 字节），已入 `verify_all.sh`。
-  遗留小问题（非阻塞）：`close` hook 装上但 `closeHits` 恒为 0（IoBridge 的 close 路径未進一步深挖，不影响已确认的
-  open/write/read 核心取证信号）。设备侧本轮用 `13f54a46`(PGP110/SDK35)，非 CLAUDE.md 记录的 Pixel 6 Pro——待与用户确认。
-- 2026-07-11 (设置/MCP/配置导入导出，对齐 IDH 交互)：**把 IDH 的「头部按钮→模态」范式引入 ADH**。
-  熟读 `.ref/ios-decrypt-helper/web/index.html` 的 set-shell/set-switch/配置JSON编辑器/openMcp。
-  后端 `daemon/src/index.ts`：新增 `settings`（持久化 `idhd-data/settings.json`）+ `mergeSettings` 板块合并；
-  端点 `GET/POST /api/config`、`GET /api/settings/export`、`POST /api/settings/import`、`POST /api/data/clear`；
-  `/api/mcp/config` 加 `cli`(claude mcp add 等价命令)；captures 用 `pushCapture`（家族过滤 idhd 侧 + retain 上限）替换硬编码 1000；
-  autoDumpDex/capture_start 受 settings 控制。前端：头部 `MCP`/`设置` 按钮→两个模态；设置三页(捕获开关+家族过滤+容量 / 数据统计+清空+导出 / 配置JSON 重载·复制·下载·从文件载入·保存并应用)；toast；
-  主 tab 精简为 加解密/一键脱壳（MCP 移入模态，去掉 p-mcp tab）。**刻意不做** IDH 的伪装/绕过页（反检测，超范围）。
-  真机验证：捕获经新路径正常流入、**家族过滤 live 生效**（关 digest 后新捕获无 digest）、config 回读+落盘。
-  新增 `verify_v19_settings.sh`(15 检查) 入 verify_all，扩 verify_v10_webui。**verify_all 35/35。**
-- 2026-07-11 (UI 简化：便捷性)：**沙盒 App 屏 + Web 面板双双简化，去冗余、可手动触发测试。**
-  App(`MainActivity`)：删掉重复的两块 URL + 长段用法说明，收成 1 个最优地址(局域网优先·点按复制)+连通点；
-  新增手动触发区（全部算法/AES/RSA/SHA-256/HMAC/加载DEX/触发脱壳类/HTTPS/关联流）+ 自动加密流开关 + 屏内测试日志；
-  `JavaCrypto` 抽出 `MENU`/`oneAes/oneRsa/oneSha256/oneHmac/runAllOnce` + 可停的 `startLiveDriver/stopLive/liveRunning`。
-  Web(`index.html`)：8 tab → 3 主 tab（🔓加解密·实时 / 📦一键脱壳 / 🤖AI·MCP）对齐三轴，专家 5 工具收进「⋯ 高级」折叠默认隐藏；
-  脱壳页「🚀 一键脱壳」为唯一主操作、手动 Dump/快照恢复进 `<details>`；MCP 页加「📋 复制 MCP 配置」(读 `/api/mcp/config`)+quickAsks。
-  真机验证：APK 装上无崩溃、live 流转、health ok=true agents=7、captures=130 流入面板。**verify_all 34/34。**
-  **补：去掉全部 emoji 图标**（硬性规则，见记忆 no-emoji-icons）——App/Web 所有标题/按钮/tab/日志改纯文字。
-  **补：Web 视觉重做成 IDH 样式**——正文改系统无衬线字体（等宽仅留代码/hex），换 GitHub 暗色配色
-  (#0d1117/#161b22/#30363d，绿色 monospace 标题、橙色激活 tab、蓝色强调)，明文/密文详情用 IDH 的 io-card
-  (kv/in/out 三色卡片)。参考 `.ref/ios-decrypt-helper/web/index.html`。旧 catppuccin 配色清空。
-- 2026-07-11 (加载任意 so / frida-gadget)：agent 是目标进程内原生码 → 可 `dlopen` 任意 .so。
-  `cmd_load_so(path, symbol?)` + `POST /api/agent/load_so` + MCP `load_library`。frida-gadget script 模式 dlopen 后自动跑 js。
-  `tools/load_frida_gadget.sh`（root 推 gadget+config+js 到 code_cache、chcon、触发 load_so）。
-  `verify_v18`（真机按绝对路径 dlopen libidhdetect.so + 符号解析）。**verify_all 34/34。**
-  坑记录：app 进程默认只能从 nativeLibraryDir 执行 .so，任意路径受 SELinux exec 限制；设备 root 可 chcon/setenforce 绕过（内网测试可接受）。
-- 2026-07-11 (逆向能力三轴延伸)：按重心定案——只做逆向能力，不做鉴权/防检测（内网测试）。
-  **轴1 通用性**：`crypto_identify`（`/api/crypto/identify` + MCP）把捕获聚合成"App 用了哪些算法/密钥/IV"的白话报告，
-  覆盖对称/**非对称RSA**/摘要/HMAC；Java 拦截 Provider + demo 加 RSA-2048。`verify_v16`（真机报告 11 算法 7 带密钥）。
-  **轴3 灵活性**：MCP **25→34 工具**（crypto_identify/live_captures/capture_detail/dex_coverage/unpack_run/dex_recover/trigger/qbdi_trace/net_correlate），
-  `/api/mcp/config` 一键配置（粘进 Claude/Cursor 即用）+ quickAsks 给不会逆向的同事。unpack 抽成 `runUnpackSession` REST/MCP 共用。
-  **轴2 便捷性**：`unpack_run` 加 `triggerAllPrefix` —— 按包名从 dump 的 dex 枚举**全部类**主动加载(Level 1)，
-  最大化回填型抽取壳的恢复机会，**无需刷 AOSP**。`verify_v17`（真机枚举加载 23 类 + 恢复重建）。
-  **verify_all 33/33。** 排障：设备多次 offline，`adb reconnect` 恢复。
-- 2026-07-10 (P3 会话编排收官)：把 P0–P2 串成一次操作。`POST /api/unpack/run`：
-  **T0 快照(每 DexFile)→coverage→主动触发→T1 快照→按 begin 配对 recover+重建**，输出每 dex 前后恢复率 + 可下载重建 dex。
-  面板「一键脱壳会话」；`verify_v15_session`（device）：五阶段贯通、T0/T1 各 4 dex、触发 safeCompute 生效、前后覆盖率、重建可解析。**verify_all 31/31。**
-  **诚实边界（未做，非潦草）**：① cdex→标准dex、② DEX 041 逻辑拆分——设备是 dex-038，无真实 cdex/041 样本，
-  041 容器"取全范围"已修(P0)但逻辑切分需样本；③ 分离缓冲/擦除型抽取壳需 backend C(壳恢复函数 hook)/D(ArtMethod，版本敏感)。
-  这三项要么依赖真实样本、要么依赖脆弱 ART 内部结构，**不verify 就不发**。脱壳主线（一级整体 + 二级回填型 + 触发 + 会话）已闭环。
-- 2026-07-10 (P2 主动分级触发)：invoke 只是"给捕获器制造触发机会"的触发源，不是恢复本身（触发→再快照→recover）。
-  ① **agent `cmd_trigger`**：Level 1 加载类（壳可能在 class-load 时恢复）、Level 3 反射调用**安全 static 无参**方法；
-     安全策略黑名单（exit/exec/delete/pay/lifecycle…），异常隔离，单类单方法（批次/进度由 idhd 编排）。
-  ② `/api/unpack/trigger?session&class&method&level`。
-  ③ sandbox `TriggerProbe`：safeCompute()(安全)/deleteAll()(黑名单)。
-  ④ `verify_v14_trigger`：safeCompute 被调用(IDH_TRIGGER_OK) + deleteAll 按黑名单跳过 + 类可加载。**verify_all 30/30。**
-  ⚠️ 排障记录：30+ 次 app 重启把 **adb reverse 返回路径(host→device)搞卡死**（hello 通、命令不通，HEAD 代码也复现）——
-     `adb reboot` 复位后恢复。属环境问题，非代码。教训：频繁重启 app 时留意 adb reverse 退化，必要时重启 adb/设备。
-- 2026-07-10 (P1 第二代恢复闭环)：按评审 P1 做"被动恢复"——**从恢复镜像捕获 CodeItem，不假设执行回填原 DEX**。
-  ① `codeItemOf/recoverFromSnapshots`（dex.ts）：对 base 的 BASE_EMPTY 方法，从 restored 快照提取 code_item 生成 captures，再 `rebuildStandardDex`。
-  ② `stripMethodCode`：同长度冗余-uleb 把 code_off 置 0，模拟抽取（不移位）。
-  ③ `/api/dex/recover {baseSha,restoredSha}`（+ `/api/dex/strip` 测试工具）：真实设备流程=对同一 dex 先后 dump 两次(T0 抽取态/T1 运行后)做差异恢复，**无需新 agent 代码**（快照就是 art dump）。
-  ④ 面板「脱壳」加"快照恢复"入口（base/restored sha → 恢复重建 + 下载）。
-  ⑤ `verify_v13_recover`（host）：真实 classes.dex 抽取一个方法→从恢复镜像捕获→重建→**字节码字节级一致**。**verify_all 29/29。**
-  覆盖范围诚实：处理"回填型"抽取壳；分离缓冲/执行后擦除型需 backend C(壳恢复函数 hook)/D(ArtMethod)，属下一档。P2=主动分级触发（类加载/初始化/安全调用）。
-- 2026-07-10 (脱壳架构轮·采纳评审设计)：按评审给的正确设计做**脱壳地基**（先 CodeItem 捕获器+方法索引+重建器，不做 invoke-all）。
-  纠正两个判断：① 第二代核心是"在壳恢复方法体的瞬间抓完整 CodeItem"，不能假设执行会回填原 DEX；② `begin+file_size` 对 DEX 041 container/cdex 会截断。
-  ① **agent resolver 升级**（修 SDK36 截断 bug）：识别 035–041 + cdex，DEX 041 按 `container_size` 取全物理容器（begin=container_begin），严格校验 endian/header_size/越界，返回富视图 format/version/logical/dataBegin/dataSize/confidence。
-  ② **方法索引 + 恢复率报告**（`analyzeCoverage`，`/api/dex/coverage`）：per-method 状态（native/abstract/BASE_PRESENT/BASE_EMPTY），恢复率只按具体 Java 方法算。真机 app dex：total=22586 concreteJava=21740 present=21740 recovery=100%（未加固→100%，诚实）。
-  ③ **结构化标准 DEX 重建器**（`rebuildStandardDex`，`/api/dex/rebuild`）：按 method_idx 追加 CodeItem + 重写受影响类的 class_data + patch class_data_off（不做 uleb 原位改写）+ 修 file_size/data_size/SHA-1/Adler32。
-  ④ 面板「脱壳」页加覆盖率报告（恢复率进度条 + 缺失方法清单）。
-  ⑤ `verify_v12_rebuild`（host）：真实 classes.dex → 覆盖率 → 注入一个 code_item 重建 → **重建 dex 可解析 + 该方法字节码字节级一致（26B MATCH）**。**verify_all 28/28。**
-  下一轮（P1）：运行时 CodeItem 捕获后端（解释器/自然执行捕获点）+ 抽取壳模拟场景做硬信号；再 P2 主动分级触发。
-- 2026-07-10 (Java 层 hook 轮·参考 iOS 数据模型)：把加解密从"只有类别"升级到 iOS 级富审计。
-  参考 iOS log_store 记录模型（algorithm/operation/key/iv/input/output/callstack/分类），做 **Android 自己的方案**：
-  ① **Java 层拦截 Provider `IdhSecurity`**：插到最高优先级的 JCE Provider，包住 Cipher/Mac/MessageDigest 的 SPI，
-     委托真实 AndroidOpenSSL 计算、在 Java API 边界采集 **算法全名 + Key + IV + 明文 + 密文**，覆盖纯 Java 加密。
-  ② **agent JNI 富采集**：`Java_com_idh_sandbox_IdhReport_nReport`（JNI 名字绑定，无需 RegisterNatives）→ g_jcaps 富缓冲；
-     capture_drain 增 `jcaptures`（algo/op/key/iv/in/out）。native EVP 层保留作显式指定 provider 绕过时的兜底。
-  ③ **idhd 去重**：Java 富记录为准，按输入明文丢弃 native 回声（同明文 2s 窗）；`/api/captures` 带 source+key/iv/out。
-  ④ **面板主从详情**：来源(Java/Native) + 算法 + 操作 + 🔑Key + IV + 明文(UTF-8) + 🔒密文。
-  硬信号：`DESede/CBC/PKCS5Padding encrypt key=24B iv=8B ct=48B 明文=IDH_LIVE_..订单金额=191.00元`；10 个精确算法名全覆盖。
-  **verify_v11 升级为富字段断言（算法+Key+IV+明文+密文），verify_all 27/27。**
-  （下一步：把 IdhSecurity 从 sandbox 挪到 agent 注入的 dex，做到任意目标；或上 LSPlant 做不可绕过的方法级 hook。）
-- 2026-07-10 (加密面铺开轮)：只抓 AES 太单薄——按 IDH 覆盖完整加密面。
-  ① **agent 常驻 hook 扩到全套**：EVP_CipherUpdate(对称) + EVP_DigestUpdate(摘要) + HMAC_Update/EVP_DigestSignUpdate(HMAC) + SSL_read/write(TLS)；capture_stop 对称还原。
-  ② **demo 跑全套算法**（每 2s 轮转）：AES-CBC/CTR/GCM、DESede、MD5/SHA-1/SHA-256/SHA-512、HmacSHA256/HmacSHA1。
-  ③ **面板分类**：对称/摘要/HMAC/TLS 四类 pill；明文 UTF-8 解码（中文可读）。
-  ④ 新验收 `verify_v11_capture.sh`（对称+摘要+HMAC 三类都自动捕获 + 明文含 IDH_LIVE_ + DEX 可下载）。
-  硬信号：`cats=对称加解密|摘要 Digest|HMAC`，明文 `IDH_LIVE_0009_HmacSHA1_订单金额=163.00元`。**verify_all 27/27**。
-- 2026-07-10 (面板产品化轮·参考 iOS 数据流)：把 Web 从"接口调试器"改成**可操作观测面板**。
-  参考 `.ref/ios-decrypt-helper`（hook 常驻→log store→Web 轮询主从列表；dump 面板直接下载）。
-  ① **agent 常驻采集**：`capture_start`（常驻装 EVP+SSL hook，不还原）/`capture_drain`（返回并清空累积）/`capture_stop`（还原）。
-  ② **idhd 自动流水线**：agent 连上即 `capture_start` + 每 1.5s `capture_drain` 入库/广播；自动 `art_dexfiles`→逐个 dump（可下载）。
-  新端点 `/api/captures`(列表)/`/api/captures/:id`(明文 UTF-8 解码，中文可读)。
-  ③ **sandbox App 加实时加解密驱动**（每 2.5s 滚动明文"订单金额=…元"），面板打开即自动填充。
-  ④ **Web 重写为中文面板**：默认「加解密」主从实时列表（自动填充、点开看明文/密文/线程/时间）、「脱壳(DEX)」一键 Dump+下载、进程信息栏、其余功能中文化；调试台保留。
-  ⑤ **冲突修复**：常驻 hook/drain 与一次性 probe 端点(crypto/net/flow)争用同一 GOT 槽+缓冲 → idhd `withCaptureSuspended` 在这三端点期间挂起常驻采集（暂停 drain+capture_stop→跑→capture_start）。
-  硬信号：`/api/captures total>0 on=true`，明文 `IDH_LIVE_0003_订单金额=121.00元`；`/api/dumps` 4 个 dex-auto。**verify_all 26/26**。
-- 2026-07-10 (可用性闭环轮·参考 iOS)：把"怎么打开观测控制台"按产品做闭环，参考 `.ref/ios-decrypt-helper`
-  （其 `http_server.m` getifaddrs 取局域网 IP、fail-loud 明示"仅本地可访问"、悬浮窗 URL 点击复制）。
-  ① **idhd 探测宿主机局域网 IP**（`os.networkInterfaces`，过滤 vEthernet/WSL/docker 等虚拟网卡，优先 192.168./10./172.16-31.），
-  `/health` 增 `web:{port,local,lan[]}`，启动横幅打印 local/LAN（无 LAN 则 fail-loud）。实测 `http://192.168.100.11:8760`。
-  ② **Web 顶栏显示访问地址**（LAN 优先，点击复制）。
-  ③ **`dev_up.sh` 增 `adb reverse tcp:8760`**——手机浏览器与电脑用同一个 `127.0.0.1:8760`（经隧道）。
-  ④ **sandbox App 主界面重做**：显示可复制的局域网地址 + 本机地址 + "在手机浏览器打开"按钮 + **活体在线指示**
-  （轮询 idhd `/health`：绿=控制台在线并显示 agents 数，红=提示去电脑 `dev_up.sh`）。
-  ⑤ **Web 控制台加 Debug 面板**：monkeypatch fetch 统一记录每个 REST/MCP 请求 + WS 事件（方法/状态/耗时）。
-  闭环硬信号：设备侧 App 经反向隧道读到 `health: ok=true agents=2 lan='http://192.168.100.11:8760'`。**verify_all 仍 26/26。**
-- 2026-07-10 (评审硬化轮)：应大佬评审，修 agent 侧 3 处正确性/隐蔽性缺陷并各自加验证——
-  ① **`got_replace` hook 后恢复原页保护 + 写屏障**：RELRO(r--) 槽改写后 `__atomic_thread_fence` 发布再 `mprotect` 回 r--，不再残留 rw-（削弱 RELRO / 完整性自检诱饵）。selftest 实测 `origPerms=r--p slotPerms=r--p protRestored=true`，验证脚本纳入通过条件。
-  ② **`resolve_sym` 用 DT_HASH(nchain)/DT_GNU_HASH 求 dynsym 数**，节区相邻反推降为兜底——不再依赖 `.dynstr` 紧邻 `.dynsym` 的非标准布局。
-  ③ **`got_replace` 泛化为跨全部 caller 模块**（每模块仍只改第一个真实 RELRO 槽，避免 trampoline 死锁），单 caller 场景行为不变。**verify_all 仍 26/26**，1 次提交。
-- 2026-07-10 (loop#18)：**QBDI 指令级动态 trace 完成——项目收官**。release 直链绕过 API 封锁拉到 v0.12.1 arm64 预编译；agent dlopen libQBDI.so，trace idh_trace_target 得 retval=30 + 64 条指令。**verify_all 26/26，v0.2–v1.0 全部完成。循环停止（删 cron）。** 2 次提交。
-- 2026-07-10 (loop#17)：v1.0 会话录制/回放（事件持久化到 idhd-data/events.jsonl，重启 idhd 后回放验证）+ Web Events tab。suite 25/25，3 次提交。**功能完成，仅剩 QBDI(Blocked)；无实质自动化待办。**
-- 2026-07-10 (loop#16)：v1.0 打磨——MCP 补齐到 25 tools + 诊断导出(/api/export/report, 仅元数据) + 生成 docs（architecture/threat-model/mcp-tools）。suite 24/24，3 次提交。除 QBDI(Blocked) 外功能全部完成并验证。
-- 2026-07-10 (loop#15)：v1.0 函数级 trace 第一公民（通用 trace_run，任意原生符号，args+tid+ts+指针→字符串预览，access("/system/xbin/su")）。suite 23/23，4 次提交。**QBDI 指令级 trace 记为 Blocked**（网络受限拉不到预编译 + 重集成风险）；剩 v1.0 打磨项（导出/回放/文档/MCP 补齐）。
-- 2026-07-10 (loop#14)：v0.9 完成——Method Body Recovery(L.7 被动，提取方法 code_item)。v1.0——**Web 控制台**（多面板，调全套 API）。suite 22/22，4 次提交。**功能核心全部完成，仅剩 QBDI 指令级 trace**（高风险，最后做）。
-- 2026-07-10 (loop#13)：v0.9 收尾——direct syscall 扫描(E.9，svc #0 热点)。v1.0 大件——**MCP Server（19 tools，JSON-RPC，AI 可编程操控）**。suite 20/20，3 次提交。剩 Web UI + Method Body Recovery + QBDI。
-- 2026-07-10 (loop#12)：v0.8 收尾——dex invoke-xref（指令宽度表，21820 方法 0% desync，Cipher.doFinal←JavaCrypto.run）。v0.9 起步——native crypto 常量扫描(H.4：AES S-box/Base64/SHA/MD5/TEA)。suite 18/18，2 次提交。
-- 2026-07-10 (loop#11)：v0.8 核心完成——原生反汇编(llvm-objdump)+ 原生二进制分析(llvm-readelf: exports/imports/NEEDED/strings)。NDK 自带工具，无额外依赖。suite 16/16，2 次提交。invoke-xref + Web UI 待做。
-- 2026-07-10 (loop#10)：v0.7 完成——网络↔crypto 关联（取证闭环：明文 IDH_CORRELATE_v1 关联到承载其密文的 TLS 请求，同线程 Δ~33ms）。v0.8 起步——dex 搜索索引(string/class/method)。suite 14/14，2 次提交。
-- 2026-07-10 (loop#9)：v0.7 网络 TLS 明文捕获完成——GOT-hook Conscrypt SSL_write/SSL_read，抓到请求(X-Idh-Marker)+响应明文，绕过 TLS。自建本地 HTTPS 测试栈(selfsigned v5 async cert 坑)。**修复 build_agent 吞编译错误导致跑旧 .so 的严重隐患**。suite 12/12，1 次提交。关联(network↔crypto)待做。
-- 2026-07-10 (loop#8)：v0.6 完成——Runtime Object Inspector（反射读活体对象字段 + 无参方法调用）。经静态字段到达对象，读到 token/count/note，getToken() 调用成功。完整 Java.choose 堆枚举推迟（需 JVMTI/ART 堆遍历）。suite 11/11，2 次提交。
-- 2026-07-10 (loop#7)：v0.5 完成——V 反分析行为观测（GOT-hook 目标原生 ptrace/access/prop 检测，抓到防御地图 + 中和 TRACEME）+ S 抗干扰诊断（compat_probe）。sandbox 加 libidhdetect.so。suite 10/10，3 次提交。
-- 2026-07-10 (loop#6)：**v0.4 完成——#1 卖点明文边界 crypto 捕获验证通过**。原生 EVP GOT hook 在 libjavacrypto(Conscrypt) 抓到 AES 明文 "IDH_CRYPTO_PLAINTEXT_v1"（加密前）。含 resolve_sym 内存 dynsym 解析、crypto_probe 定位、JNI 反射触发。suite 9/9。2 次提交。
-- 2026-07-10 (loop#5)：v0.4 动态通道地基——原生 GOT/PLT hook 引擎(E.8.1)完成并真机验证（hook agent 自身 close，intercept+trampoline 不崩）。深挖两个 bug：RELRO 槽定位、单槽 hook（多槽 trampoline 死锁）。suite 8/8，1 次提交。下一步用引擎 hook EVP 抓明文。
-- 2026-07-10 (loop#4)：v0.4 静态 crypto 通道——DEX 解析器(dex.ts) + crypto 静态扫描，host 验证（probe dex 解析 + 多 dex 命中 Cipher/Mac/AES/HmacSHA256）。sandbox 加 JavaCrypto。动态 hook 通道有意推迟到专门回合（改走更安全的原生 EVP GOT hook，计划已记录）。suite 7/7。1 次提交。
-- 2026-07-10 (loop#3)：v0.3 ART 结构级 dex 捕获完成——JNI 反射基础 + ClassLoader cookie→art::DexFile*→begin_ 枚举（untag tagged pointer）+ 结构级 dump 对已知 InMemoryDex 字节级 sha256 校验。现场 root-cause 两个 bug（tagged pointer pread EFAULT、响应缓冲截断丢 newline）。2 次提交，suite 6/6。
-- 2026-07-10 (loop#2)：v0.2 完成——so 重组（SoFixer-lite，重建 libidh_agent.so 有效）+ dex header 修复（真实 5MB dex 字节级还原）+ 主回归 verify_all.sh 5/5。3 次提交。
-- 2026-07-10 (loop#1)：v0.2 Dump Engine 核心完成——命令通道 + maps/read/scan_magic/search/dump+dedup，全部真机验证（dump 对 mock dex 字节级 sha256 校验）。3 次提交。
-- 2026-07-10：需求定稿、通用化、注入方案敲定（Zygisk root 版 + gadget/重打包 非 root 版）、加入"反分析行为观测(V)"、基建搭建。v0.1 端到端验证。
+- 2026-07-14 (sandbox App Material Design refactor + real file I/O hooks): per the user's request "completely refactor to Material Design,
+  add HTTPS request sending and file read/write, as a demo for testing all plugin features". Of two scope options, the user confirmed: **only modify sandbox-app, leave daemon Web UI untouched**;
+  file I/O capability must be **real agent-side native hooks**, not decorative buttons.
+  ① **sandbox-app full Material Components rewrite** (`MainActivity.kt`: Material3 Dark theme, `MaterialCardView`/`MaterialButton`,
+  Chinese section cards: console/crypto tests/network file I/O/unpack trigger/test log), added `themes.xml`/`colors.xml`.
+  ② **`Network.kt`/`CorrelatedFlow.kt` HTTPS sending + `FileIO.kt` real file read/write** (write `IDH_FILE_MARKER_v1` to
+  the app private path, read back and verify), as trigger targets for agent hooks.
+  ③ **agent file I/O GOT hook** (`cmd_file_probe` scans which module's GOT open/openat/read/write/close land in;
+  `cmd_file_hook_test` installs hook→JNI reflection triggers `FileIO.run()`→restore→report captures).
+  **Key trap (on-site physical-device diagnosis, not guessing)**: although libopenjdk.so statically imports open/read/write/close/syscall (confirmed by `readelf --dyn-syms`),
+  the real `java.io.FileInputStream/FileOutputStream` goes through **libjavacore.so** (libcore Linux.cpp JNI layer), and that module imports for
+  read/write the bionic FORTIFY_SOURCE variants `__read_chk(fd,buf,count,buflen)` and `__write_chk` respectively (different versioned symbols
+  `LIBC_N` vs `LIBC`; only `readelf -sW` shows the full name, truncated output misdiagnoses it as `writev`/`syscall`)—hooking `open`/`close` (plain symbols)
+  + `__read_chk`/`__write_chk` are the correct hook points; a `syscall()`-level hook (suspecting libcore used raw syscalls) and a
+  `writev` hook were wrongly attempted first; both installed but captured nothing, and only after comparing static dynsym was the real symbol located and fixed.
+  Hard signal: `open` captures the real path `/data/data/com.idh.sandbox/files/idh_file_test.txt`, `write`/`read` each capture
+  55B `IDH_FILE_MARKER_v1 订单号=... 金额=...` plaintext, and the four captures in order open→write→open→read correspond exactly to the code logic.
+  Added `verify_v20_file.sh` (physical-device assertions on open path + write/read marker bytes), now in `verify_all.sh`.
+  Remaining minor issue (non-blocking): the `close` hook is installed but `closeHits` is always 0 (the IoBridge close path was not dug into further; does not affect the confirmed
+  open/write/read core forensic signals). This round used `13f54a46`(PGP110/SDK35) on the device side, not the Pixel 6 Pro recorded in CLAUDE.md—awaiting user confirmation.
+- 2026-07-11 (settings/MCP/config import-export, aligned with IDH interactions): **brought IDH's "header button → modal" pattern into ADH**.
+  Studied `.ref/ios-decrypt-helper/web/index.html`'s set-shell/set-switch/config JSON editor/openMcp closely.
+  Backend `daemon/src/index.ts`: added `settings` (persisted `idhd-data/settings.json`) + `mergeSettings` section merging;
+  endpoints `GET/POST /api/config`, `GET /api/settings/export`, `POST /api/settings/import`, `POST /api/data/clear`;
+  `/api/mcp/config` adds `cli` (equivalent of claude mcp add); captures use `pushCapture` (family filtering on idhd side + retain cap) replacing hardcoded 1000;
+  autoDumpDex/capture_start controlled by settings. Frontend: header `MCP`/`Settings` buttons→two modals; settings three pages (capture toggles+family filter+capacity / data statistics+clear+export / config JSON reload·copy·download·load from file·save and apply); toast;
+  main tab streamlined to crypto/one-click unpack (MCP moved into modal, p-mcp tab removed). **Deliberately not done**: IDH's disguise/bypass page (anti-detection, out of scope).
+  Physical-device verification: captures flow in normally through the new path, **family filter works live** (after disabling digest, new captures have no digest), config read-back + persistence.
+  Added `verify_v19_settings.sh` (15 checks) to verify_all, extended verify_v10_webui. **verify_all 35/35.**
+- 2026-07-11 (UI simplification: convenience): **both the sandbox App screen + Web panel simplified, de-duplicated, manually triggerable tests.**
+  App(`MainActivity`): removed the duplicated two URL blocks + long usage instructions, folded into 1 best address (LAN preferred · tap to copy)+connectivity dot;
+  added a manual trigger area (all algorithms/AES/RSA/SHA-256/HMAC/load DEX/trigger unpack classes/HTTPS/correlated flow) + auto crypto stream toggle + on-screen test log;
+  `JavaCrypto` extracts `MENU`/`oneAes/oneRsa/oneSha256/oneHmac/runAllOnce` + stoppable `startLiveDriver/stopLive/liveRunning`.
+  Web(`index.html`): 8 tabs → 3 main tabs (🔓crypto · live / 📦one-click unpack / 🤖AI · MCP) aligned to the three axes, 5 expert tools tucked into "⋯ Advanced" collapsed by default;
+  unpack page "🚀 One-click unpack" is the only primary action, manual Dump/snapshot recovery moved into `<details>`; MCP page adds "📋 Copy MCP config" (reads `/api/mcp/config`)+quickAsks.
+  Physical-device verification: APK installs without crash, live flow works, health ok=true agents=7, captures=130 flow into the panel. **verify_all 34/34.**
+  **Addendum: remove all emoji icons** (hard rule, see memory no-emoji-icons)—all App/Web titles/buttons/tabs/logs changed to plain text.
+  **Addendum: Web visual redesigned in IDH style**—body text changed to system sans-serif fonts (monospace only for code/hex), GitHub dark palette
+  (#0d1117/#161b22/#30363d, green monospace headings, orange active tab, blue accents), plaintext/ciphertext details use IDH's io-card
+  (kv/in/out three-color cards). Reference `.ref/ios-decrypt-helper/web/index.html`. Old catppuccin palette cleared.
+- 2026-07-11 (load arbitrary .so / frida-gadget): the agent is native code inside the target process → can `dlopen` arbitrary .so.
+  `cmd_load_so(path, symbol?)` + `POST /api/agent/load_so` + MCP `load_library`. frida-gadget script mode runs js automatically after dlopen.
+  `tools/load_frida_gadget.sh` (root pushes gadget+config+js to code_cache, chcon, triggers load_so).
+  `verify_v18` (physical device dlopens libidhdetect.so by absolute path + symbol resolution). **verify_all 34/34.**
+  Pitfall recorded: app processes can by default only execute .so from nativeLibraryDir; arbitrary paths are restricted by SELinux exec; device root can bypass via chcon/setenforce (acceptable for internal testing).
+- 2026-07-11 (three-axis extension of reverse-engineering capabilities): decided by focus—only build reverse-engineering capabilities, not authentication/anti-detection (internal testing).
+  **Axis 1 generality**: `crypto_identify` (`/api/crypto/identify` + MCP) aggregates captures into a plain-language report of "which algorithms/keys/IVs the App used",
+  covering symmetric/**asymmetric RSA**/digest/HMAC; Java intercepting Provider + demo adds RSA-2048. `verify_v16` (physical device reports 11 algorithms, 7 with keys).
+  **Axis 3 flexibility**: MCP **25→34 tools** (crypto_identify/live_captures/capture_detail/dex_coverage/unpack_run/dex_recover/trigger/qbdi_trace/net_correlate),
+  `/api/mcp/config` one-click config (paste into Claude/Cursor and go) + quickAsks for colleagues who don't know reversing. unpack extracted into `runUnpackSession` shared by REST/MCP.
+  **Axis 2 convenience**: `unpack_run` adds `triggerAllPrefix`—enumerates **all classes** from the dumped dex by package name and actively loads them (Level 1),
+  maximizing recovery chances for backfill-type unpacking shells, **without flashing AOSP**. `verify_v17` (physical device enumerates/loads 23 classes + recovers/rebuilds).
+  **verify_all 33/33.** Troubleshooting: device went offline multiple times; `adb reconnect` recovered it.
+- 2026-07-10 (P3 session orchestration wrap-up): strung P0–P2 into a single operation. `POST /api/unpack/run`:
+  **T0 snapshot (per DexFile)→coverage→active trigger→T1 snapshot→pair by begin, recover+rebuild**, outputs per-dex before/after recovery rate + downloadable rebuilt dex.
+  Panel "one-click unpack session"; `verify_v15_session` (device): five phases connected, T0/T1 4 dex each, trigger of safeCompute takes effect, before/after coverage, rebuild parseable. **verify_all 31/31.**
+  **Honest boundary (not done, not sloppy)**: ① cdex→standard dex, ② DEX 041 logical splitting—the device is dex-038, no real cdex/041 samples,
+  the 041 container "take full range" is fixed (P0) but logical splitting needs samples; ③ separate-buffer/erase-type unpacking shells need backend C (shell recovery function hook)/D (ArtMethod, version-sensitive).
+  These three either depend on real samples or on fragile ART internals, **not shipped unless verified**. The main unpacking line (level-1 whole + level-2 backfill + trigger + session) is closed-loop.
+- 2026-07-10 (P2 active tiered triggering): invoke is only a trigger source that "creates trigger opportunities for the collector", not recovery itself (trigger→re-snapshot→recover).
+  ① **agent `cmd_trigger`**: Level 1 class loading (shells may recover at class-load), Level 3 reflection call to **safe static no-arg** methods;
+     safety policy blacklist (exit/exec/delete/pay/lifecycle…), exception isolation, one class one method (batching/progress orchestrated by idhd).
+  ② `/api/unpack/trigger?session&class&method&level`.
+  ③ sandbox `TriggerProbe`: safeCompute()(safe)/deleteAll()(blacklisted).
+  ④ `verify_v14_trigger`: safeCompute is called (IDH_TRIGGER_OK) + deleteAll skipped per blacklist + class loadable. **verify_all 30/30.**
+  ⚠️ Troubleshooting log: 30+ app restarts wedged the **adb reverse return path (host→device)** (hello works, commands do not; reproduced even on HEAD code)—
+     recovered after `adb reboot` reset. Environmental issue, not code. Lesson: watch for adb reverse degradation when restarting the app frequently; restart adb/device if necessary.
+- 2026-07-10 (P1 second-generation recovery closed loop): did "passive recovery" per review P1—**capture CodeItem from the recovered image; do not assume execution backfills the original DEX**.
+  ① `codeItemOf/recoverFromSnapshots` (dex.ts): for BASE_EMPTY methods in base, extract code_item from the restored snapshot to generate captures, then `rebuildStandardDex`.
+  ② `stripMethodCode`: same-length redundant uleb sets code_off to 0, simulating stripping (without shifting).
+  ③ `/api/dex/recover {baseSha,restoredSha}` (+ `/api/dex/strip` test tool): real device flow = dump the same dex twice (T0 stripped state/T1 after running) and diff-recover, **no new agent code needed** (snapshots are art dumps).
+  ④ Panel "unpack" adds a "snapshot recovery" entry (base/restored sha → recover/rebuild + download).
+  ⑤ `verify_v13_recover` (host): strip one method from a real classes.dex→capture from restored image→rebuild→**bytecode byte-identical**. **verify_all 29/29.**
+  Coverage stated honestly: handles "backfill-type" unpacking shells; separate-buffer/erase-after-execution types need backend C (shell recovery function hook)/D (ArtMethod), a later tier. P2 = active tiered triggering (class load/init/safe call).
+- 2026-07-10 (unpacking architecture round · adopting the review design): built the **unpacking foundation** per the review's correct design (CodeItem collector + method index + rebuilder first, no invoke-all).
+  Corrected two judgments: ① the second-generation core is "capture the complete CodeItem at the moment the shell restores the method body", not assuming execution backfills the original DEX; ② `begin+file_size` truncates DEX 041 container/cdex.
+  ① **agent resolver upgrade** (fixes SDK36 truncation bug): recognizes 035–041 + cdex, DEX 041 takes the full physical container by `container_size` (begin=container_begin), strictly validates endian/header_size/bounds, returns rich view format/version/logical/dataBegin/dataSize/confidence.
+  ② **method index + recovery-rate report** (`analyzeCoverage`, `/api/dex/coverage`): per-method state (native/abstract/BASE_PRESENT/BASE_EMPTY), recovery rate calculated only over concrete Java methods. Physical-device app dex: total=22586 concreteJava=21740 present=21740 recovery=100% (unprotected→100%, honest).
+  ③ **structured standard DEX rebuilder** (`rebuildStandardDex`, `/api/dex/rebuild`): appends CodeItem by method_idx + rewrites class_data of affected classes + patches class_data_off (no in-place uleb rewriting) + fixes file_size/data_size/SHA-1/Adler32.
+  ④ Panel "unpack" page adds coverage report (recovery-rate progress bar + missing method list).
+  ⑤ `verify_v12_rebuild` (host): real classes.dex → coverage → inject one code_item and rebuild → **rebuilt dex parseable + that method's bytecode byte-identical (26B MATCH)**. **verify_all 28/28.**
+  Next round (P1): runtime CodeItem capture backend (interpreter/natural-execution capture points) + unpacking-shell simulation scenario for hard signals; then P2 active tiered triggering.
+- 2026-07-10 (Java-layer hook round · referencing the iOS data model): upgraded crypto from "category only" to iOS-level rich auditing.
+  Referencing the iOS log_store record model (algorithm/operation/key/iv/input/output/callstack/category), built **Android's own scheme**:
+  ① **Java-layer intercepting Provider `IdhSecurity`**: inserted as the highest-priority JCE Provider, wrapping Cipher/Mac/MessageDigest SPI,
+     delegating computation to the real AndroidOpenSSL and capturing at the Java API boundary **full algorithm name + Key + IV + plaintext + ciphertext**, covering pure Java crypto.
+  ② **agent JNI rich capture**: `Java_com_idh_sandbox_IdhReport_nReport` (JNI name binding, no RegisterNatives needed)→ g_jcaps rich buffer;
+     capture_drain adds `jcaptures` (algo/op/key/iv/in/out). The native EVP layer is kept as a fallback for when an explicit provider bypasses it.
+  ③ **idhd dedup**: Java rich records are authoritative, dropping native echoes by input plaintext (same plaintext, 2s window); `/api/captures` carries source+key/iv/out.
+  ④ **panel master-detail**: source (Java/Native) + algorithm + operation + 🔑Key + IV + plaintext (UTF-8) + 🔒ciphertext.
+  Hard signal: `DESede/CBC/PKCS5Padding encrypt key=24B iv=8B ct=48B 明文=IDH_LIVE_..订单金额=191.00元`; 10 exact algorithm names fully covered.
+  **verify_v11 upgraded to rich-field assertions (algorithm+Key+IV+plaintext+ciphertext), verify_all 27/27.**
+  (Next step: move IdhSecurity from the sandbox into the agent-injected dex to work on arbitrary targets; or bring in LSPlant for non-bypassable method-level hooks.)
+- 2026-07-10 (crypto-surface expansion round): capturing only AES was too thin—cover the full crypto surface per IDH.
+  ① **agent persistent hooks expanded to the full set**: EVP_CipherUpdate(symmetric) + EVP_DigestUpdate(digest) + HMAC_Update/EVP_DigestSignUpdate(HMAC) + SSL_read/write(TLS); capture_stop restores symmetrically.
+  ② **demo runs all algorithms** (rotates every 2s): AES-CBC/CTR/GCM, DESede, MD5/SHA-1/SHA-256/SHA-512, HmacSHA256/HmacSHA1.
+  ③ **panel categories**: four pill types symmetric/digest/HMAC/TLS; plaintext UTF-8 decoding (Chinese readable).
+  ④ New acceptance `verify_v11_capture.sh` (symmetric+digest+HMAC all auto-captured + plaintext contains IDH_LIVE_ + DEX downloadable).
+  Hard signal: `cats=对称加解密|摘要 Digest|HMAC`, plaintext `IDH_LIVE_0009_HmacSHA1_订单金额=163.00元`. **verify_all 27/27.**
+- 2026-07-10 (panel productization round · referencing the iOS data flow): changed the Web from an "API debugger" into an **operable observation panel**.
+  Referencing `.ref/ios-decrypt-helper` (persistent hook→log store→Web polls master-detail list; dump panel downloads directly).
+  ① **agent persistent capture**: `capture_start` (persistently install EVP+SSL hooks, no restore)/`capture_drain` (return and clear accumulated)/`capture_stop` (restore).
+  ② **idhd auto pipeline**: on agent connect, `capture_start` + every 1.5s `capture_drain` into storage/broadcast; auto `art_dexfiles`→dump each (downloadable).
+  New endpoints `/api/captures` (list)/`/api/captures/:id` (plaintext UTF-8 decoding, Chinese readable).
+  ③ **sandbox App adds a live crypto driver** (rotating plaintext every 2.5s "order amount=… yuan"), auto-filled as soon as the panel is opened.
+  ④ **Web rewritten as a Chinese panel**: default "crypto" master-detail live list (auto-fill, click to see plaintext/ciphertext/thread/time), "unpack (DEX)" one-click Dump+download, process info bar, other features localized to Chinese; debug console kept.
+  ⑤ **conflict fix**: persistent hooks/drain contend with one-shot probe endpoints (crypto/net/flow) for the same GOT slots + buffers → idhd `withCaptureSuspended` suspends persistent capture during these three endpoints (pause drain+capture_stop→run→capture_start).
+  Hard signal: `/api/captures total>0 on=true`, plaintext `IDH_LIVE_0003_订单金额=121.00元`; `/api/dumps` 4 dex-auto. **verify_all 26/26.**
+- 2026-07-10 (usability closed-loop round · referencing iOS): closed the loop product-style on "how to open the observation console", referencing `.ref/ios-decrypt-helper`
+  (its `http_server.m` getifaddrs gets the LAN IP, fail-loud states "local access only", floating window URL click-to-copy).
+  ① **idhd detects the host LAN IP** (`os.networkInterfaces`, filtering virtual adapters like vEthernet/WSL/docker, preferring 192.168./10./172.16-31.),
+  `/health` adds `web:{port,local,lan[]}`, startup banner prints local/LAN (fail-loud if no LAN). Measured `http://192.168.100.11:8760`.
+  ② **Web top bar shows the access address** (LAN preferred, click to copy).
+  ③ **`dev_up.sh` adds `adb reverse tcp:8760`**—phone browser and computer use the same `127.0.0.1:8760` (via tunnel).
+  ④ **sandbox App main screen redone**: shows copyable LAN address + local address + "open in phone browser" button + **live online indicator**
+  (polls idhd `/health`: green=console online and shows agent count, red=prompt to run `dev_up.sh` on the computer).
+  ⑤ **Web console adds a Debug panel**: monkeypatch fetch to uniformly record every REST/MCP request + WS event (method/status/duration).
+  Closed-loop hard signal: the device-side App reads via reverse tunnel `health: ok=true agents=2 lan='http://192.168.100.11:8760'`. **verify_all still 26/26.**
+- 2026-07-10 (review hardening round): per the senior review, fixed 3 correctness/stealth defects on the agent side and added verification for each—
+  ① **`got_replace` restores original page protection + write barrier after hooking**: after rewriting a RELRO(r--) slot, publish via `__atomic_thread_fence` then `mprotect` back to r--, no longer leaving rw- behind (weakens RELRO / integrity self-check bait). selftest measured `origPerms=r--p slotPerms=r--p protRestored=true`, and the verification script includes it as a pass condition.
+  ② **`resolve_sym` uses DT_HASH(nchain)/DT_GNU_HASH to compute the dynsym count**, demoting section-adjacency inference to a fallback—no longer depends on the non-standard layout of `.dynstr` adjacent to `.dynsym`.
+  ③ **`got_replace` generalized across all caller modules** (each module still only changes the first real RELRO slot to avoid trampoline deadlock), single-caller behavior unchanged. **verify_all still 26/26**, 1 commit.
+- 2026-07-10 (loop#18): **QBDI instruction-level dynamic trace complete—project wrapped up**. Release direct link bypassed the API block to pull v0.12.1 arm64 prebuilt; agent dlopens libQBDI.so, trace idh_trace_target gives retval=30 + 64 instructions. **verify_all 26/26, v0.2–v1.0 all complete. Loop stopped (cron deleted).** 2 commits.
+- 2026-07-10 (loop#17): v1.0 session recording/replay (events persisted to idhd-data/events.jsonl, replay verified after restarting idhd) + Web Events tab. suite 25/25, 3 commits. **Features complete, only QBDI(Blocked) remains; no substantive automated to-dos.**
+- 2026-07-10 (loop#16): v1.0 polish—MCP brought up to 25 tools + diagnostics export (/api/export/report, metadata only) + generated docs (architecture/threat-model/mcp-tools). suite 24/24, 3 commits. All features except QBDI(Blocked) complete and verified.
+- 2026-07-10 (loop#15): v1.0 function-level trace first-class (generic trace_run, any native symbol, args+tid+ts+pointer→string preview, access("/system/xbin/su")). suite 23/23, 4 commits. **QBDI instruction-level trace marked Blocked** (network restrictions prevented pulling the prebuilt + reintegration risk); remaining v1.0 polish items (export/replay/docs/MCP completion).
+- 2026-07-10 (loop#14): v0.9 complete—Method Body Recovery (L.7 passive, extract method code_item). v1.0—**Web console** (multi-panel, calls the full API set). suite 22/22, 4 commits. **All core features complete, only QBDI instruction-level trace remains** (high risk, done last).
+- 2026-07-10 (loop#13): v0.9 wrap-up—direct syscall scanning (E.9, svc #0 hotspots). v1.0 big item—**MCP Server (19 tools, JSON-RPC, AI-programmable control)**. suite 20/20, 3 commits. Remaining Web UI + Method Body Recovery + QBDI.
+- 2026-07-10 (loop#12): v0.8 wrap-up—dex invoke-xref (instruction width table, 21820 methods 0% desync, Cipher.doFinal←JavaCrypto.run). v0.9 start—native crypto constant scanning (H.4: AES S-box/Base64/SHA/MD5/TEA). suite 18/18, 2 commits.
+- 2026-07-10 (loop#11): v0.8 core complete—native disassembly (llvm-objdump) + native binary analysis (llvm-readelf: exports/imports/NEEDED/strings). Tools bundled with NDK, no extra dependencies. suite 16/16, 2 commits. invoke-xref + Web UI to do.
+- 2026-07-10 (loop#10): v0.7 complete—network↔crypto correlation (forensics closed loop: plaintext IDH_CORRELATE_v1 linked to the TLS request carrying its ciphertext, same thread Δ~33ms). v0.8 start—dex search index (string/class/method). suite 14/14, 2 commits.
+- 2026-07-10 (loop#9): v0.7 network TLS plaintext capture complete—GOT-hook Conscrypt SSL_write/SSL_read, captures request (X-Idh-Marker)+response plaintext, bypasses TLS. Built own local HTTPS test stack (selfsigned v5 async cert trap). **Fixed the serious hazard of build_agent swallowing compile errors and running an old .so**. suite 12/12, 1 commit. Correlation (network↔crypto) to do.
+- 2026-07-10 (loop#8): v0.6 complete—Runtime Object Inspector (reflection reads live object fields + no-arg method calls). Reached the object via static field, read token/count/note, getToken() call succeeded. Full Java.choose heap enumeration deferred (needs JVMTI/ART heap traversal). suite 11/11, 2 commits.
+- 2026-07-10 (loop#7): v0.5 complete—V anti-analysis behavior observation (GOT-hook target native ptrace/access/prop detection, captured defense map + neutralized TRACEME) + S tamper-resistance diagnostics (compat_probe). sandbox adds libidhdetect.so. suite 10/10, 3 commits.
+- 2026-07-10 (loop#6): **v0.4 complete—#1 selling point plaintext-boundary crypto capture verified**. Native EVP GOT hook captures AES plaintext "IDH_CRYPTO_PLAINTEXT_v1" (before encryption) in libjavacrypto(Conscrypt). Includes resolve_sym in-memory dynsym resolution, crypto_probe location, JNI reflection trigger. suite 9/9. 2 commits.
+- 2026-07-10 (loop#5): v0.4 dynamic channel foundation—native GOT/PLT hook engine (E.8.1) complete and verified on physical device (hook agent's own close, intercept+trampoline does not crash). Dug into two bugs: RELRO slot location, single-slot hook (multi-slot trampoline deadlock). suite 8/8, 1 commit. Next step use the engine to hook EVP and capture plaintext.
+- 2026-07-10 (loop#4): v0.4 static crypto channel—DEX parser (dex.ts) + crypto static scanning, host verified (probe dex parses + multi-dex hits Cipher/Mac/AES/HmacSHA256). sandbox adds JavaCrypto. Dynamic hook channel deliberately deferred to a dedicated round (switched to the safer native EVP GOT hook, plan recorded). suite 7/7. 1 commit.
+- 2026-07-10 (loop#3): v0.3 ART structural dex capture complete—JNI reflection foundation + ClassLoader cookie→art::DexFile*→begin_ enumeration (untag tagged pointer) + structural dump byte-level sha256 check against known InMemoryDex. Root-caused two bugs on site (tagged pointer pread EFAULT, response buffer truncation dropping newline). 2 commits, suite 6/6.
+- 2026-07-10 (loop#2): v0.2 complete—so reconstruction (SoFixer-lite, rebuilt libidh_agent.so valid) + dex header repair (real 5MB dex byte-level restore) + main regression verify_all.sh 5/5. 3 commits.
+- 2026-07-10 (loop#1): v0.2 Dump Engine core complete—command channel + maps/read/scan_magic/search/dump+dedup, all verified on physical device (dump byte-level sha256 check against mock dex). 3 commits.
+- 2026-07-10: requirements finalized, generalization, injection plan settled (Zygisk root version + gadget/repackaging non-root version), added "anti-analysis behavior observation (V)", infrastructure built. v0.1 end-to-end verification.

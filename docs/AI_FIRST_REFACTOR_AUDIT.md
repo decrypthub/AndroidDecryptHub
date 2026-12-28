@@ -1,226 +1,226 @@
-# ADH 代码审计与 AI 优先改造方案
+# ADH Code Audit and AI-First Rework Plan
 
-核验日期：2026-11-16。审计基线：ADH `ca4f92ec99e8ec13fc13fbc7f0a24a5919248d6a`；adh-cli `3cf83996cd8a0221b3248048025870f785cd5852`。
+Verification date: 2026-11-16. Audit baseline: ADH `ca4f92ec99e8ec13fc13fbc7f0a24a5919248d6a`; adh-cli `3cf83996cd8a0221b3248048025870f785cd5852`.
 
-> 后续实施校注：同日 P0 已在 Host 源码修复 F01/F02/F04，见 [P0 实施与迁移](P0_HOST_STATE.md)；尚未部署到当前运行服务。本文及 JSON 保留原审计基线与源文件哈希，不重新包装为新代码的实时清单。设备身份等其余发现仍待对应阶段处理。
+> Later implementation note: on the same day P0 fixed F01/F02/F04 in Host source, see [P0 Implementation and Migration](P0_HOST_STATE.md); not yet deployed to the current running service. This document and JSON retain the original audit baseline and source file hashes, not repackaged as a live inventory of new code. Other findings such as device identity still await their corresponding phases.
 
-本文是 `DEVELOPMENT_PLAN.md` 的审计附录和后续实施输入。当前行为、静态发现、拟议设计分开描述；新模块与新命令均未实施，不代表运行现场已升级。用户本轮明确的产品方向：**AI 自主决定分析流程，人类面板可以查看、修改和接管，USB 与局域网共用设备能力。**
+This document is the audit appendix to `DEVELOPMENT_PLAN.md` and input for follow-up implementation. Current behavior, static findings, and proposed design are described separately; new modules and new commands are all unimplemented and do not mean the runtime site has been upgraded. The user's explicit product direction this round: **AI autonomously decides the analysis workflow; the human panel can view, modify, and take over; USB and LAN share device capabilities.**
 
-## 1. 结论与审计边界
+## 1. Conclusions and audit boundaries
 
-保留 agent、Zygisk、Device Daemon 和 Host 分层，先在现有 Host 内统一操作入口、任务与状态，再补齐设备管理通信。AI 的规划放在外部 Agent/Harness；ADH 不再内置另一套强制分析流程。电脑端面板是同一执行面的人工客户端，手机 Manager 保留配对、状态、撤销授权与紧急停用。
+Keep the agent, Zygisk, Device Daemon, and Host layering; first unify operation entry points, tasks, and state within the existing Host, then complete device management communication. AI planning stays in the external Agent/Harness; ADH no longer embeds another mandatory analysis workflow. The desktop panel is a human client of the same execution surface; the phone Manager retains pairing, status, authorization revocation, and emergency disable.
 
-本轮只读取源码、静态解析注册表并写文档。不调用 ADH/ADB、不请求运行服务、不启停进程、不改 reverse、不安装 APK/模块、不读目标 dump/捕获内容。没有用运行时 import 获取工具清单。未重新验证真机能力、网络可达性或 ROM 兼容性。
+This round only read source, statically parsed registries, and wrote documents. Did not call ADH/ADB, did not request running services, did not start/stop processes, did not modify reverse, did not install APK/module, did not read target dump/capture contents. Did not use runtime import to obtain the tool list. Did not re-verify on-device capabilities, network reachability, or ROM compatibility.
 
-静态清单见 [AI_FIRST_CAPABILITY_INVENTORY.json](AI_FIRST_CAPABILITY_INVENTORY.json)：记录注册项、源码行号、handler 的直接调用、参数名、分组及源文件 SHA-256。TypeScript 用 AST 解析，Python/Kotlin/C/HTML 用限定文本扫描；不执行业务模块。
+See [AI_FIRST_CAPABILITY_INVENTORY.json](AI_FIRST_CAPABILITY_INVENTORY.json) for the static inventory: records registrations, source line numbers, handler direct calls, parameter names, groups, and source file SHA-256. TypeScript parsed with AST; Python/Kotlin/C/HTML with bounded text scanning; no business modules executed.
 
-| 静态入口 | 数量 | 解释 |
+| Static entry | Count | Explanation |
 | --- | ---: | --- |
-| MCP 工具 | 91 | `MCP_TOOLS` 的真实注册对象；不代表当前运行 daemon 或目标 agent 支持全部能力 |
-| HTTP 路由表项 | 106 | 三个 `routes_*.ts` 数组，含资源、首页、前缀路由；不是 106 种独立分析能力 |
-| Agent 宣告操作 | 38 | `ADH_AGENT_OPS`；运行目标必须再查询自己的 caps |
-| Device AIDL 方法 | 15 | 本地 Manager→特权服务；目前不是 LAN 设备 API |
-| Python CLI 子命令 | 7 | connect/disconnect/devices/status/tools/mcp/call |
+| MCP tools | 91 | Real registration objects in `MCP_TOOLS`; does not mean the currently running daemon or target agent supports all capabilities |
+| HTTP route table entries | 106 | Three `routes_*.ts` arrays, including resources, home, prefix routes; not 106 independent analysis capabilities |
+| Agent declared operations | 38 | `ADH_AGENT_OPS`; the running target must query its own caps |
+| Device AIDL methods | 15 | Local Manager→privileged service; currently not a LAN device API |
+| Python CLI subcommands | 7 | connect/disconnect/devices/status/tools/mcp/call |
 
-`/<package>/mcp` 与包固定首页是 router 的额外分支，不计入 106 项。HTTP 条目未声明 method 的标为 `*`，并不表示只读。HTML literal fetch/路径统计会漏动态表达式，不能当作按钮覆盖率。直接调用名不是跨函数的完整执行图。
+`/<package>/mcp` and the package-pinned home page are router extra branches, not counted in the 106 items. HTTP entries without a declared method are marked `*`, and do not mean read-only. HTML literal fetch/path counting misses dynamic expressions and cannot serve as button coverage. Direct call names are not a full cross-function execution graph.
 
-## 2. 需要优先处理的源码发现
+## 2. Source findings requiring priority
 
-| 编号 | 源码确认的行为 | 影响与优先级 |
+| ID | Behavior confirmed in source | Impact and priority |
 | --- | --- | --- |
-| F01 | Host `scope_list.ts:302` 的 `writeScopePackages()` 只序列化 version/mode/packages，再用 adb cp 覆盖文件；Device `ScopeJson.kt:8` 会保存 policy | **P0**：Host 改包名单会丢掉手机已保存的非默认 Hook policy，回到默认 crypto ON 语义。这里是字段丢失的静态证明，本轮没有写真机复现 |
-| F02 | MCP `settings` handler 只 merge/save；REST `/api/config` 与 settings/import 还调用 retain 和 `applyCaptureEnabled()` | **P0**：相同配置从 AI 与面板提交，运行效果不同；REST 修改还可能影响所有在线目标。必须共用配置应用函数与结果模型 |
-| F03 | `AgentSession` 无 deviceId；`process_list` 返回 agent sessions；`pickSid()` 默认从全部在线会话选主进程；多个 root/ADB 模块依赖全局 serial | **P0**：设备、连接、目标进程混用，不能据此可靠支持多设备或跨 USB/LAN 去重。包固定路径也不能替代权限或设备身份 |
-| F04 | `state.ts` import 会 mkdir、加载配置/工件、回填元数据、按年龄裁剪捕获；`index.ts` 启动及定时回收工件、每 15 秒重设 reverse | **P0**：只想读取注册表或启动旁路服务，也可能触发数据或连接变更。仅设 ADH_DATA_DIR 不能隔离正常模式的 CAPTURES 路径 |
-| F05 | hello 后 `applyStartupHooks()`→`startCaptureLoop()`；默认 capture.enabled/autoDumpDex 为 true；作用域读取失败时 auto-arm 存在 fail-open 路径 | **P1**：发现连接和执行策略耦合；重连不是纯状态操作。需迁入显式、可查询的启动方案，保留已授权任务的必要行为 |
-| F06 | `pending`/`inflight` 是内存表，sendCmd 超时只删除等待并报告终态；MCP notifications/cancelled 直接返回 202 | **P1**：超时和取消通知都不能证明目标已停止。缺少可持久化的任务控制、跨入口控制权与不确定执行状态 |
-| F07 | 文档称 Web 只读，`public/index.html` 实际已调用 config、settings/import、data/clear、unpack/run 等写入口 | **P1**：规则与实现漂移。人工操作面板已有部分基础，应接入统一执行层；无需另造一套业务后端 |
-| F08 | agent 用 loopback→保存的 Host IPv4 回拨；scope、进程控制、诊断、root_watch 等仍直接执行 ADB | **P1**：采集 TCP 可走 LAN，不等于完整 LAN 独立控制。重构必须覆盖全部 ADB 消费者，不能只让 process_list 通过 |
-| F09 | `/api/trace/qbdi`、`/api/unpack/trigger`、hook/selftest 未限定 POST；handler 会执行目标操作 | **P1**：HTTP 方法不能充当副作用分类。需逐 action 描述效果，再统一到写操作执行入口 |
-| F10 | Python `adh` 与 daemon/src/cli.ts 是两套命令入口；前者 devices 保存 Host 地址，后者提供 doctor/target/unpack | **P2**：用户概念和目标解析分散。保留已发布 stdio 入口，逐步把公共命令收敛到 adh-cli，开发 CLI 薄兼容 |
+| F01 | Host `scope_list.ts:302`'s `writeScopePackages()` only serializes version/mode/packages, then overwrites the file with adb cp; Device `ScopeJson.kt:8` saves policy | **P0**: Host changing the package list loses the non-default Hook policy already saved on the phone, returning to default crypto ON semantics. This is a static proof of field loss; no on-device reproduction was written this round |
+| F02 | MCP `settings` handler only merges/saves; REST `/api/config` and settings/import also call retain and `applyCaptureEnabled()` | **P0**: Same config submitted from AI vs panel has different runtime effects; REST changes may also affect all online targets. Must share config apply function and result model |
+| F03 | `AgentSession` has no deviceId; `process_list` returns agent sessions; `pickSid()` defaults to selecting the main process from all online sessions; multiple root/ADB modules depend on global serial | **P0**: Device, connection, and target process are mixed; cannot reliably support multi-device or cross USB/LAN dedup on this basis. Package-pinned paths also cannot replace authorization or device identity |
+| F04 | `state.ts` import does mkdir, loads config/artifacts, backfills metadata, prunes captures by age; `index.ts` startup and scheduled artifact reclamation, resets reverse every 15 seconds | **P0**: Merely wanting to read the registry or start a sidecar service may trigger data or connection changes. Setting ADH_DATA_DIR alone cannot isolate the CAPTURES path in normal mode |
+| F05 | After hello `applyStartupHooks()`→`startCaptureLoop()`; default capture.enabled/autoDumpDex are true; when scope read fails, auto-arm has a fail-open path | **P1**: Discovery connection and execution policy are coupled; reconnect is not a pure state operation. Needs migration to an explicit, queryable startup plan while retaining required behavior of authorized tasks |
+| F06 | `pending`/`inflight` are in-memory tables; sendCmd timeout only removes the wait and reports a terminal state; MCP notifications/cancelled directly returns 202 | **P1**: Neither timeout nor cancel notification proves the target stopped. Lacks persistable task control, cross-entry control, and uncertain execution state |
+| F07 | Docs claim Web is read-only, but `public/index.html` already calls config, settings/import, data/clear, unpack/run and other write entries | **P1**: Rules and implementation drift. The human operation panel already has partial groundwork; it should join the unified execution layer; no need to build another business backend |
+| F08 | Agent uses loopback→saved Host IPv4 callback; scope, process control, diagnostics, root_watch etc. still execute ADB directly | **P1**: Capture TCP going over LAN does not equal full independent LAN control. The rework must cover all ADB consumers, not just make process_list pass |
+| F09 | `/api/trace/qbdi`, `/api/unpack/trigger`, hook/selftest are not restricted to POST; handlers execute target operations | **P1**: HTTP method cannot serve as side-effect classification. Need per-action effect description, then unify into the write-operation execution entry |
+| F10 | Python `adh` and daemon/src/cli.ts are two command entries; the former's devices stores Host addresses, the latter provides doctor/target/unpack | **P2**: User concepts and target resolution are scattered. Retain published stdio entry, gradually converge common commands into adh-cli, make dev CLI a thin compatibility layer |
 
-关键复核点：[scope 写入](../daemon/src/scope_list.ts)、[MCP](../daemon/src/mcp.ts)、[REST 配置](../daemon/src/http/routes_system.ts)、[状态与加载](../daemon/src/state.ts)、[启动](../daemon/src/index.ts)、[执行与采集](../daemon/src/service.ts)。F05 的默认值不代表当前现场配置；本轮没有读取现场 settings。
+Key review points: [scope write](../daemon/src/scope_list.ts), [MCP](../daemon/src/mcp.ts), [REST config](../daemon/src/http/routes_system.ts), [state and loading](../daemon/src/state.ts), [startup](../daemon/src/index.ts), `daemon/src/service.ts` (removed since; historical path). F05 defaults do not represent the current site config; this round did not read site settings.
 
-当前两处 family 配置也不能混为一谈：Device `CaptureFamilies` 决定哪些 Hook **根本不安装**；Host `settings.capture.families` 在接收侧过滤记录，不能证明相应 Hook 已卸载。新的面板需分别显示方案、实际安装和输出过滤，避免用户关闭显示后误以为停止了目标观测。
+The two current family configs also cannot be conflated: Device `CaptureFamilies` decides which Hooks are **not installed at all**; Host `settings.capture.families` filters records on the receiving side and cannot prove the corresponding Hook is unloaded. The new panel must show plan, actual installation, and output filtering separately, to avoid users thinking they stopped target observation after turning off display.
 
-## 3. 能力对照
+## 3. Capability comparison
 
-以下 20 组完整覆盖 91 个 MCP 注册项，每项只归一组；逐项名称、参数和调用位置在 JSON。Python `adh call`/`adh mcp` 能转发全部注册工具，不表示有对应专用子命令。REST 列描述直接路由，不把 `/mcp` 的间接可达重复算作 REST 对等。面板列只确认源码中的现有入口，不声称本轮浏览器验收通过。
+The following 20 groups fully cover the 91 MCP registrations, each in exactly one group; item names, parameters, and call sites are in the JSON. Python `adh call`/`adh mcp` can forward all registered tools, which does not mean there is a corresponding dedicated subcommand. The REST column describes direct routes, not counting indirect reachability via `/mcp` as REST parity again. The panel column only confirms existing entry points in source, not claiming browser acceptance passed this round.
 
-| 能力组（MCP 数） | AI / CLI 当前入口 | 电脑面板 / REST 当前情况 | 手机侧与副作用 |
+| Capability group (MCP count) | AI / CLI current entry | Desktop panel / REST current status | Phone side and side effects |
 | --- | --- | --- | --- |
-| 分析指南（1） | analysis_guide，含 assess | 无独立指南面板；可经 MCP | Host 元数据；assess 可有界查询 Hook 状态，不执行建议 |
-| 目标与能力（3） | process_list/backends/capabilities | agents/backends/capabilities | 列 agent 会话，不是物理设备或所有 Android 进程 |
-| 诊断与自检（5） | runtime_diagnostics、compat_probe、ping、engine/protocol_selftest | 有 ping/probe/selftest 等；root 诊断缺直接 REST 对等 | 诊断走 ADB/root；自检可能临时安装 Hook/分配资源，应单独标效果 |
-| 作用域与启动（3） | scope_list/scope_set/analyze_app | scope、analyze-app REST | Manager 可本地编辑 scope/启停；analyze_app 缺在线 agent 时会 cold-start，并可加作用域 |
-| 采集与网络（8） | capture_start/stop、live_captures、capture_detail、http_exchanges、flow_correlate、file_probe、crypto_identify | 捕获/HTTP/配置/文件探测等；面板可改全局采集配置 | 安装/卸载 GOT Hook，drain 消耗 ring；网络重组在 Host |
-| 检测观察（3） | detect_summary/modules/java | 有 summary，部分安装能力仅 MCP | 检测 Hook 会改变目标执行环境；不把观察结果等同于反检测结论 |
-| Java（6） | javahook_probe、java_hook/enum/call/call_result/trace | probe/hook/enum/call/trace REST | agent ART/JNI 机制；call/trace 主动执行，兼容性取决于运行构建和 ROM |
-| JNI（4） | jni_onload/hook/env_hook/field_digest | 对应 JNI REST | 注册、表槽 Hook/事件读取；宽匹配可能耗尽事件预算 |
-| Native 运行时（8） | native_hook/hook_all/look/call/backtrace/symbols、got_enum、stealth | hook/call/backtrace/stealth 等；并非全组独立 REST 对等 | GOT/inline Hook、参数改写、主动调用和返回控制；符号解析在 Host |
-| 内存（9） | maps/maps_query、read/search/scan/disasm、write/restore、mem_backend | 多数有直接 REST；高级 maps_query 无同名路由 | 写入最多 4096 字节；force 可临时改保护；undo 是 Host 内存记录，不是持久事务 |
-| 观察与追踪（8） | root_watch、hw_watch、trace_session、qbdi_trace、syscall_trace/watch/digest、trace_digest | 一部分 trace/syscall REST；无 root_watch/trace_session 直接同等路由 | root_watch 外部 helper 走 ADB；QBDI 主动调用与 Hook 回放必须区分 |
-| 模块（2） | module_watch/load_library | module/watch、agent/load_so | watch 状态与 dlopen 有副作用；不是单纯读取模块列表 |
-| 活体对象（3） | object_inspect/set/invoke | 对应 REST | set 改值；invoke 执行方法；inspect 也依赖活体运行时访问 |
-| DEX（11） | art_dexfiles 与 dex_search/index/index_search/reflections/xref/crypto_scan/method_code/repair/coverage/recover | DEX/ART REST；还有 strip/rebuild/parse 等 REST-only 操作 | ART 枚举在 agent；解析/索引/修复在 Host，可写索引与新工件 |
-| Native 离线分析（6） | native_xref/disasm/analyze/crypto_const、crypto_variant_scan、native_syscall_scan | 多数有对应分析路由；native_xref 无同名入口 | Host 解析/反汇编；临时文件与缓存也要归属任务 |
-| 工件（4） | dumps_list/memory_dump/dump_all_dex/unpack_package | dump/download、模块 dump、unpack/inventory/run 等 | dump 落盘并可能触发保留策略；unpack 可启停目标、暂停采集、保护自动布防 |
-| 证据与 oracle（2） | crypto_evidence/oracle | 缺直接同等 REST/专用面板 | Host 保存原始配对证据；oracle record/replay 主动调用 Java 门面；drop 删除文件 |
-| Host 控制（2） | settings/recipe | 配置/导入/导出、recipes/run | 设置全局共享；recipe 可多步骤写入/调用，应返回每步真实效果 |
-| 文件（2） | fs_list/fs_read | 面板及 REST 还支持无 session 的包沙盒路径 | agent 自身权限读取，或 Host 通过 ADB/root 读取；两条路径权限不同 |
-| 主动触发（1） | trigger | unpack/trigger | 调用目标函数；当前 REST 允许查询参数驱动执行，不能按 GET 视作只读 |
+| Analysis guide (1) | analysis_guide, includes assess | No dedicated guide panel; available via MCP | Host metadata; assess can do bounded query of Hook state, does not execute suggestions |
+| Targets and capabilities (3) | process_list/backends/capabilities | agents/backends/capabilities | Lists agent sessions, not physical devices or all Android processes |
+| Diagnostics and self-test (5) | runtime_diagnostics, compat_probe, ping, engine/protocol_selftest | Has ping/probe/selftest etc.; root diagnostics lack direct REST parity | Diagnostics go through ADB/root; self-test may temporarily install Hooks/allocate resources, effect should be marked separately |
+| Scope and startup (3) | scope_list/scope_set/analyze_app | scope, analyze-app REST | Manager can locally edit scope/start-stop; analyze_app cold-starts when no online agent, and can add scope |
+| Capture and network (8) | capture_start/stop, live_captures, capture_detail, http_exchanges, flow_correlate, file_probe, crypto_identify | Capture/HTTP/config/file probe etc.; panel can change global capture config | Installs/uninstalls GOT Hook, drain consumes ring; network reassembly in Host |
+| Detection observation (3) | detect_summary/modules/java | Has summary, some installation capabilities MCP-only | Detection Hooks change the target execution environment; observation results are not equated with anti-detection conclusions |
+| Java (6) | javahook_probe, java_hook/enum/call/call_result/trace | probe/hook/enum/call/trace REST | agent ART/JNI mechanisms; call/trace actively execute, compatibility depends on running build and ROM |
+| JNI (4) | jni_onload/hook/env_hook/field_digest | corresponding JNI REST | Registration, table-slot Hook/event read; wide matching may exhaust the event budget |
+| Native runtime (8) | native_hook/hook_all/look/call/backtrace/symbols, got_enum, stealth | hook/call/backtrace/stealth etc.; not every group has independent REST parity | GOT/inline Hook, parameter rewrite, active call and return control; symbol resolution in Host |
+| Memory (9) | maps/maps_query, read/search/scan/disasm, write/restore, mem_backend | Most have direct REST; advanced maps_query has no same-name route | Writes up to 4096 bytes; force can temporarily change protection; undo is a Host memory record, not a persistent transaction |
+| Observation and tracing (8) | root_watch, hw_watch, trace_session, qbdi_trace, syscall_trace/watch/digest, trace_digest | Some trace/syscall REST; no direct equivalent route for root_watch/trace_session | root_watch external helper goes through ADB; QBDI active call and Hook replay must be distinguished |
+| Modules (2) | module_watch/load_library | module/watch, agent/load_so | watch state and dlopen have side effects; not merely reading the module list |
+| Live objects (3) | object_inspect/set/invoke | corresponding REST | set changes value; invoke executes method; inspect also relies on live runtime access |
+| DEX (11) | art_dexfiles and dex_search/index/index_search/reflections/xref/crypto_scan/method_code/repair/coverage/recover | DEX/ART REST; also REST-only operations strip/rebuild/parse etc. | ART enumeration in agent; parse/index/repair in Host, may write index and new artifacts |
+| Native offline analysis (6) | native_xref/disasm/analyze/crypto_const, crypto_variant_scan, native_syscall_scan | Most have corresponding analysis routes; native_xref has no same-name entry | Host parsing/disassembly; temporary files and caches also need task attribution |
+| Artifacts (4) | dumps_list/memory_dump/dump_all_dex/unpack_package | dump/download, module dump, unpack/inventory/run etc. | dump writes to disk and may trigger retention policy; unpack can start/stop target, pause capture, protect auto-arm |
+| Evidence and oracle (2) | crypto_evidence/oracle | Lacks direct equivalent REST/dedicated panel | Host saves raw pairing evidence; oracle record/replay actively calls Java facade; drop deletes files |
+| Host control (2) | settings/recipe | config/import/export, recipes/run | Settings globally shared; recipe can multi-step write/call, should return real effect per step |
+| Files (2) | fs_list/fs_read | Panel and REST also support package sandbox paths without session | agent's own-permission read, or Host read via ADB/root; the two paths have different permissions |
+| Active trigger (1) | trigger | unpack/trigger | Calls target function; current REST allows query parameters to drive execution, GET cannot be treated as read-only |
 
-未被 91 个 MCP 项完整覆盖的产品能力：
+Product capabilities not fully covered by the 91 MCP items:
 
-- **设备清单、设备属性、已安装应用/图标**：Device AIDL 有本地应用目录；Host 没有统一物理设备服务；process_list 不能代替它。
-- **证书生命周期**：listCaCerts/putCaCert/deleteCaCert/rebootDevice 共四个 AIDL 方法，Manager 有页面，公共 CLI/MCP 无同等受管入口；系统 CA 与应用证书校验 Hook 分开。
-- **持久任务、控制权、取消、断点、结果关联**：目前有命令进度与事件日志，但不足以组成可恢复、可接管任务。
-- **数据生命周期**：面板/REST 有清理和导出，MCP settings 能改部分策略，但没有统一的维护任务模型。
-- **自定义分析代码**：外部 Agent 可使用自己的终端、Python/Capstone/仿真器；ADH 不是通用 JS 脚本引擎。新执行机制应独立评估，不能以双传输重构为由默认引入 Frida/Gadget。
+- **Device list, device properties, installed apps/icons**: Device AIDL has a local app catalog; Host has no unified physical device service; process_list cannot replace it.
+- **Certificate lifecycle**: four AIDL methods listCaCerts/putCaCert/deleteCaCert/rebootDevice; Manager has a page, public CLI/MCP has no equivalent managed entry; system CA and app certificate verification Hook are separate.
+- **Persistent tasks, control, cancellation, breakpoints, result correlation**: currently has command progress and event logs, but insufficient to form recoverable, takeover-capable tasks.
+- **Data lifecycle**: panel/REST has cleanup and export, MCP settings can change some policies, but no unified maintenance task model.
+- **Custom analysis code**: external Agent can use its own terminal, Python/Capstone/emulator; ADH is not a general JS script engine. New execution mechanisms should be evaluated independently; Frida/Gadget must not be brought in by default on the grounds of dual-transport rework.
 
-## 4. 状态、写入者与副作用清单
+## 4. State, writers, and side-effect inventory
 
-| 状态/资源 | 当前所有者与存储 | 当前写入者/触发 | 一致性或副作用问题；迁移目标 |
+| State/resource | Current owner and storage | Current writer/trigger | Consistency or side-effect problem; migration target |
 | --- | --- | --- | --- |
-| 设备身份与连接 | 缺统一实体；ADB serial/env、Host endpoint、session 分散 | Host 连接与工具各自选目标 | 增 Device/Connection/Target 三实体；同设备 USB/LAN 去重，禁止有歧义的默认选择 |
-| 注入 scope 与 family policy | `/data/adb/adh/scope.json`；Kotlin core 定义，C++ 手工镜像 | Binder 整体替换；Host ADB 只写 packages | F01；改为设备端单写入者、带版本 patch，保留未知字段和逐包策略，冲突拒绝 |
-| 手机 Hook 编辑草稿 | Manager ScopeDraft 与 ScopeRepository | 人类页面修改并保存 | 无跨电脑/手机 revision；保存前需检测旧草稿冲突 |
-| Host 回拨地址 | `/data/adb/adh/host.endpoint` | Manager→Binder；Zygisk 读取并传给 agent | IPv4 单地址；不是手机设备地址。新 broker 建立后保留为 legacy 回拨配置，分清方向 |
-| CA 与生效挂载 | cacerts 目录、启动脚本的 tmpfs/bind mount | Manager→特权服务，启动脚本，reboot | 安装到磁盘不等于所有进程已信任；报告 pending-reboot/有效挂载；私钥不进入普通事件 |
-| 模块/QBDI 可选载荷 | module.prop、开机标记、qbdi.enabled、Zygisk fd | 构建/部署脚本、启动脚本、companion | 部署与启用不同；版本/能力按实际目标上报，不热换正在执行的 .so |
-| session/caps/socket | Host state.ts 内存 Map | hello/caps/disconnect/prune | PID/UID/starttimeTicks 已存在，应保留；补 deviceId/bootId/connectionId；重连 SID 变化不丢任务绑定 |
-| pending/inflight | Host Map、cmd.start/progress/done | sendCmd、超时、断连 | 仅请求生命周期，无 actor/task/fencing；超时不能确认目标没执行；接入操作账本 |
-| 全局 settings | state.ts 内存与 DATA_DIR/settings.json | MCP merge/save、REST 配置/导入 | F02；先改内存再存盘，save 非原子；需统一提交、版本、持久化与实际应用分开报告 |
-| 启动 Hook 与采集定时器 | startupHooks、captureTimers、延迟 widening | hello、applyStartupHooks、startCaptureLoop | 连接有隐式执行；迁为有 owner、显式启用的启动方案；状态浏览不触发安装 |
-| 采集停止/解包保护 | service.ts 的 pending/protect/suppression 等内存集合 | setCapture、unpack、hello | 多处按 package 键控，未来须加 device；保护不能丢，否则重连可能重新布防 |
-| 实际 Hook/断点/回放 | agent .so 的运行时表、ring、QBDI 页 | 所有 Hook/trace 类操作与自动布防 | 方案 desired 与 agent observed 分开；读实际 Hook ID、模块 build-id、安装结果，禁止只显示配置已保存 |
-| 内存写 undo | service.ts writeUndo，按 session+addr，每 session 64 项 | memory_write/restore | Host 重启丢失；不能自动覆盖之后的人类/目标改动。恢复前校验进程代次及当前字节，支持条件恢复 |
-| 捕获记录与计数 | captures 内存、每包 captures.jsonl、capStats | drain 消耗 agent ring，push/trim/age-prune | retain/年龄会丢记录；每包键需要 device/任务隔离；保留丢失计数和窗口基线 |
-| dump 与来源元数据 | CAPTURES 下 bytes/.meta.json、dumps Map | dump/persist/load/backfill/prune | 正常 CAPTURES 固定仓库目录，与 DATA_DIR 分离；统一 StorageContext 后显式迁移，加载不删除 |
-| 事件与设置回放 | DATA_DIR/events.jsonl，内存 events | recordEvent、启动载入、REST clear | 不是完整操作事务；任务操作日志独立保存 actor/请求/结果引用，不能靠清展示事件抹掉执行记录 |
-| DEX/ELF 索引与缓存 | Host 分析模块、缓存/工件关联 | index/analyze、工件回收 | 派生数据可重建，原始证据受任务 pin 保护；失效时不能清掉唯一证据 |
-| trace/evidence/oracle | DATA_DIR 下各模块文件与局部缓存 | record/replay/query/drop | 能力已有；统一任务关联、权限、保留与分页，不重复写一套证据引擎 |
-| root_watch 执行 | Host runs Map、ADB 子进程、设备 helper、Host JSONL | prepare/start/stop | prepare 上传+chmod+硬件自检；start 验代次并占用断点；stop 终止 collector。全 LAN 需替换这些 ADB 步骤 |
-| CLI 已存 Host | adh/config.py 的 connections.json | connect/disconnect | devices 实为 Host 列表；保留旧 schema/语义的兼容期，不静默把 Host 地址解释为手机地址 |
+| Device identity and connection | No unified entity; ADB serial/env, Host endpoint, session scattered | Host connection and tools each select targets | Add three entities Device/Connection/Target; dedup USB/LAN for same device, forbid ambiguous default selection |
+| Injection scope and family policy | `/data/adb/adh/scope.json`; defined by Kotlin core, manually mirrored in C++ | Binder replaces wholesale; Host ADB writes only packages | F01; change to device-side single writer, versioned patch, retain unknown fields and per-package policy, reject conflicts |
+| Phone Hook edit draft | Manager ScopeDraft and ScopeRepository | Human page modifies and saves | No cross-PC/phone revision; need stale-draft conflict detection before save |
+| Host callback address | `/data/adb/adh/host.endpoint` | Manager→Binder; Zygisk reads and passes to agent | IPv4 single address; not the phone device address. After new broker is built, retained as legacy callback config, distinguish direction |
+| CA and effective mount | cacerts directory, tmpfs/bind mount in startup script | Manager→privileged service, startup script, reboot | Installing to disk does not equal all processes trusting; report pending-reboot/effective mount; private keys do not enter ordinary events |
+| Module/QBDI optional payload | module.prop, boot marker, qbdi.enabled, Zygisk fd | build/deploy scripts, startup script, companion | Deployment differs from enablement; version/capabilities reported by actual target, do not hot-swap an executing .so |
+| session/caps/socket | Host state.ts in-memory Map | hello/caps/disconnect/prune | PID/UID/starttimeTicks already exist, should be kept; add deviceId/bootId/connectionId; reconnect SID change does not lose task binding |
+| pending/inflight | Host Map, cmd.start/progress/done | sendCmd, timeout, disconnect | Request lifecycle only, no actor/task/fencing; timeout cannot confirm the target did not execute; join operation ledger |
+| Global settings | state.ts memory and DATA_DIR/settings.json | MCP merge/save, REST config/import | F02; modifies memory before saving, save non-atomic; need unified submit, version, persistence and actual application reported separately |
+| Startup Hooks and capture timers | startupHooks, captureTimers, delayed widening | hello, applyStartupHooks, startCaptureLoop | Connection has implicit execution; migrate to owned, explicitly enabled startup plan; status browsing does not trigger installation |
+| Capture stop/unpack protection | service.ts in-memory sets pending/protect/suppression etc. | setCapture, unpack, hello | Multiple places keyed by package, must add device in future; protection cannot be lost or reconnect may re-arm |
+| Actual Hook/breakpoint/replay | agent .so runtime tables, ring, QBDI pages | all Hook/trace operations and auto-arm | Separate plan desired from agent observed; read actual Hook ID, module build-id, installation result; forbid showing only config saved |
+| Memory write undo | service.ts writeUndo, by session+addr, 64 entries per session | memory_write/restore | Lost on Host restart; cannot auto-overwrite later human/target changes. Verify process generation and current bytes before restore, support conditional restore |
+| Capture records and counts | captures memory, per-package captures.jsonl, capStats | drain consumes agent ring, push/trim/age-prune | retain/age loses records; per-package key needs device/task isolation; retain loss counts and window baseline |
+| dump and provenance metadata | CAPTURES bytes/.meta.json, dumps Map | dump/persist/load/backfill/prune | Normal CAPTURES is a fixed repo directory, separate from DATA_DIR; explicit migration after unified StorageContext, loading does not delete |
+| Events and settings replay | DATA_DIR/events.jsonl, in-memory events | recordEvent, startup load, REST clear | Not a complete operation transaction; task operation log independently stores actor/request/result refs, execution records cannot be erased by clearing display events |
+| DEX/ELF index and cache | Host analysis modules, cache/artifact associations | index/analyze, artifact reclamation | Derived data rebuildable, raw evidence protected by task pin; invalidation must not clear the only evidence |
+| trace/evidence/oracle | module files and local caches under DATA_DIR | record/replay/query/drop | Capabilities exist; unify task association, permissions, retention and paging, do not write another evidence engine |
+| root_watch execution | Host runs Map, ADB subprocess, device helper, Host JSONL | prepare/start/stop | prepare uploads+chmod+hardware self-check; start verifies generation and occupies breakpoint; stop terminates collector. Full LAN needs these ADB steps replaced |
+| CLI stored Hosts | adh/config.py connections.json | connect/disconnect | devices is actually a Host list; retain compatibility period for old schema/semantics, do not silently interpret Host address as phone address |
 
-重点源码：[内存/命令](../daemon/src/service.ts)、[capture 持久化](../daemon/src/capture_persist.ts)、[root_watch](../daemon/src/root_watch.ts)、[设备 Binder](../device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt)、[证书挂载](../injector/zygisk/module/post-fs-data.sh)。
+Key source: `daemon/src/service.ts` (removed since; historical path), [capture persistence](../daemon/src/capture_persist.ts), [root_watch](../daemon/src/root_watch.ts), [device Binder](../device/daemon/src/main/java/com/adh/daemon/RootScopeBinder.kt), [certificate mount](../injector/zygisk/module/post-fs-data.sh).
 
-副作用需要按 **action + 参数** 描述：native_hook.status 和 install 不同；trace_session.query 与 record 不同；crypto_evidence.verify/save/drop 不同；“读取采集”也可能 drain ring。建议效果集合为 `host-read / host-write / device-read / device-config / target-observe / target-mutate / target-invoke / process-control / maintenance`，并声明资源占用、可取消方式、可恢复条件；不是一把 readOnly 布尔值。
+Side effects need to be described by **action + parameters**: native_hook.status and install differ; trace_session.query and record differ; crypto_evidence.verify/save/drop differ; "read capture" may also drain ring. Suggested effect set is `host-read / host-write / device-read / device-config / target-observe / target-mutate / target-invoke / process-control / maintenance`, declaring resource usage, cancellability, and recoverability conditions; not a single readOnly boolean.
 
-## 5. 目标架构与 AI/人类协调
+## 5. Target architecture and AI/human coordination
 
 ```mermaid
 flowchart TD
-    AI["外部 AI / DecryptHub Harness"] --> MCP["adh mcp / adh call"]
-    Human["人类电脑面板"] --> HTTP["Host API / 事件订阅"]
-    MCP --> Host["现有 Host 内统一操作层\n任务、权限、控制权、执行账本"]
+    AI["External AI / DecryptHub Harness"] --> MCP["adh mcp / adh call"]
+    Human["Human desktop panel"] --> HTTP["Host API / event subscription"]
+    MCP --> Host["Unified operation layer inside the existing Host\nTasks, permissions, control, execution ledger"]
     HTTP --> Host
-    Host --> Analyze["电脑分析与证据模块"]
-    Host --> USB["USB adapter：ADB forward"]
-    Host --> LAN["LAN adapter：配对 TLS/TCP"]
-    USB --> Device["现有 Device Daemon\n认证、设备能力、会话路由"]
+    Host --> Analyze["Desktop analysis and evidence modules"]
+    Host --> USB["USB adapter: ADB forward"]
+    Host --> LAN["LAN adapter: paired TLS/TCP"]
+    USB --> Device["Existing Device Daemon\nAuthentication, device capabilities, session routing"]
     LAN --> Device
-    Manager["轻量 Manager：状态/配对/停用"] --> Device
-    Device --> Agent["本地通道 → 进程内 agent"]
-    Zygisk["Zygisk 按作用域注入"] --> Agent
+    Manager["Lightweight Manager: status/pairing/disable"] --> Device
+    Device --> Agent["Local channel → in-process agent"]
+    Zygisk["Zygisk scope-based injection"] --> Agent
 ```
 
-### 5.1 一个执行面，AI 自主规划
+### 5.1 One execution surface, AI plans autonomously
 
-- 现有 Host 进程内增加协调模块，不新建队列服务/数据库服务器；MCP/REST/CLI/面板调用统一业务函数。业务原语继续复用现有 service/analysis 模块。
-- 91 工具逐 action 登记能力和效果。先保留稳定工具名，handler 逐步变薄。面板常用能力使用表单，高级能力可使用同一 schema 的参数编辑器；AI 不受按钮数量限制。
-- 授权按任务的设备、应用、目录与允许效果授予；授权内自主组合、批处理、运行实验，避免逐工具确认。当前 confirm:true 是调用意图标志，不可当作身份鉴权。
-- actor 从已认证的入口和服务端任务授权取得，不能信任 AI/页面在 JSON 中自称 human。Host 本地接口与远程接口都要纳入权限检查；现有公开 HTTP、宽 CORS 不能直接承担高权限任务授权。
-- 自定义 Python/反汇编/仿真任务由外部 Harness 或 Host worker 运行，可登记 task/operation/资源与产物。带外 adb/shell 无法凭空获得完整可追踪性；受管执行提供 wrapper，发现外部改动后刷新 observed 并使旧计划失效。
+- Add a coordination module inside the existing Host process; do not create a new queue service/database server; MCP/REST/CLI/panel call unified business functions. Business primitives continue to reuse existing service/analysis modules.
+- Register capability and effect per action for the 91 tools. Keep stable tool names first, handlers gradually thin out. Panel common capabilities use forms, advanced capabilities can use a parameter editor with the same schema; AI is not limited by button count.
+- Authorization is granted per task's devices, apps, directories, and allowed effects; within authorization, autonomously combine, batch, and run experiments, avoiding per-tool confirmation. Current confirm:true is an invocation intent flag, cannot serve as identity authentication.
+- actor is obtained from the authenticated entry and server-side task authorization; cannot trust AI/page self-claiming human in JSON. Host local and remote interfaces must be included in permission checks; existing public HTTP and wide CORS cannot directly carry high-privilege task authorization.
+- Custom Python/disassembly/emulation tasks run in the external Harness or Host worker, can register task/operation/resources and artifacts. Out-of-band adb/shell cannot magically obtain full traceability; managed execution provides a wrapper, and after detecting external changes refreshes observed and invalidates old plans.
 
-### 5.2 共享状态与人工接管
+### 5.2 Shared state and human takeover
 
-- `Task` 保存目标、任务授权、当前方案引用、阶段/实验摘要、operation 与 evidence 引用。AI 可以随时更新分析路线；不要求先固定完整 DAG。
-- `TargetRef` 至少绑定 deviceId、bootId、PID、UID、starttimeTicks；模块操作另绑模块 build-id。`Connection` 是可更换传输，不是设备身份。旧 agent 缺字段时显式标 legacy/identityUnverified。
-- desired 配置和 observed 运行结果分别保存 revision。安装部分失败、只保存未应用、待重启、离线未知均有明确状态。
-- 事件保留来源时间、接收时间、游标所属顺序域、完整性与快照来源。root_watch 的分页 seq 不是跨槽执行顺序，异步读取的目标内存也不是命中瞬间快照；统一事件模型不能抹掉这些区别。
-- 首版按目标进程串行调度冲突写操作；设备配置另锁设备。独立只读/离线分析可以并行，后续再细化到 Hook/内存范围；不用一把全局锁阻塞所有设备。
-- 人类修改提交新 revision、推进控制 epoch，暂停受影响任务的后续冲突写入并发事件。AI 旧请求在执行层返回 conflict，重读并重规划；不能自动把人工关闭的 Hook 又开回来。
-- Host 阶段只能阻止尚未派发的旧请求，不能撤回已在 agent 执行的命令。新协议在执行端检查 epoch 后，才可声明跨重连拒绝旧命令。UI 必须区分这两个保证。
-- pause 停止新派发；cancel_requested 表示已请求取消；仅在执行端确认停止后记录 cancelled。不可取消的在途调用继续报告 running/unknown，不能伪造“已停止”。
+- `Task` stores target, task authorization, current plan reference, phase/experiment summary, operation and evidence references. AI can update the analysis route at any time; no requirement to fix a complete DAG first.
+- `TargetRef` binds at least deviceId, bootId, PID, UID, starttimeTicks; module operations additionally bind module build-id. `Connection` is a replaceable transport, not device identity. When an old agent lacks fields, explicitly mark legacy/identityUnverified.
+- desired config and observed runtime results store revisions separately. Partial installation failure, saved-only-not-applied, pending-reboot, offline-unknown all have explicit states.
+- Events retain source time, receive time, ordering domain of the cursor, completeness, and snapshot source. root_watch paging seq is not cross-slot execution order, and asynchronously read target memory is not a hit-instant snapshot; a unified event model cannot erase these distinctions.
+- First version serializes conflicting write operations per target process; device config locks the device separately. Independent read-only/offline analysis can run in parallel, later refined to Hook/memory ranges; do not block all devices with one global lock.
+- Human modifications submit a new revision, advance the control epoch, pause conflicting follow-up writes of affected tasks and emit events. Old AI requests return conflict at the execution layer, re-read and re-plan; cannot automatically turn a manually closed Hook back on.
+- The Host stage can only stop old requests not yet dispatched, cannot withdraw commands already executing in the agent. Only after the new protocol checks epoch at the execution end can it claim rejecting old commands across reconnect. UI must distinguish these two guarantees.
+- pause stops new dispatch; cancel_requested means cancellation has been requested; recorded as cancelled only after execution side confirms stop. Non-cancellable in-flight calls continue to report running/unknown; cannot fake "stopped".
 
-拟议请求元数据：`taskId / operationId / idempotencyKey / TargetRef / expectedRevision / controlEpoch / deadline / arguments`。拟议状态：`queued → running → succeeded | failed | cancelled | unknown`，另有任务 paused。超时但已派发的副作用操作记 unknown，通过状态核对解决，禁止自动重放 native_call/Java 调用。不能承诺跨崩溃的任意副作用 exactly-once。
+Proposed request metadata: `taskId / operationId / idempotencyKey / TargetRef / expectedRevision / controlEpoch / deadline / arguments`. Proposed states: `queued → running → succeeded | failed | cancelled | unknown`, with task paused separately. A side-effecting operation that timed out but was dispatched is recorded unknown, resolved by state verification; auto-replaying native_call/Java calls is forbidden. Cannot promise exactly-once for arbitrary side effects across crashes.
 
-### 5.3 Hook 方案与证书
+### 5.3 Hook plans and certificates
 
-电脑持有版本化 Hook 方案与预设；agent 保留 Native/JNI/ART 执行机制与能力上限。新增目标、过滤、采样规则尽量只改方案；新增底层执行机制仍需 agent 发布，不能承诺“任意 Hook 永不升级手机”。
+The desktop holds versioned Hook plans and presets; the agent retains Native/JNI/ART execution mechanisms and capability ceilings. New targets, filters, sampling rules should change only the plan where possible; new low-level execution mechanisms still require an agent release; cannot promise "any Hook never requires upgrading the phone".
 
-早期 Hook 使用电脑下发、明确启用、绑定包/版本/能力的设备缓存方案。缓存需原子提交、校验哈希、可撤销、记录 applied/failed；断线保留策略写入方案。现有 Host hello 布防无法覆盖 .init_array，更早执行不能仅靠缓存文件声明支持，须在 agent/Zygisk 专用路径另行验证。
+Early Hooks use a device-cached plan issued by the desktop, explicitly enabled, bound to package/version/capability. Cache needs atomic commit, hash verification, revocability, records applied/failed; disconnect retention policy is written into the plan. The existing Host hello arming cannot cover .init_array; earlier execution cannot be declared supported by cache files alone and must be separately verified in a dedicated agent/Zygisk path.
 
-先保留并完整迁移现有 policy；等方案覆盖、兼容和启动路径验证完成，再移除手机固定 family 编辑器。Agent 重连默认只对账，是否安装由显式任务/启动方案决定，不能偷偷恢复旧全局默认。
+First retain and fully migrate existing policy; after plan coverage, compatibility, and startup path verification complete, then remove the phone's fixed family editor. Agent reconnect by default only reconciles; whether to install is decided by explicit task/startup plan, cannot secretly restore old global defaults.
 
-CA 安装/删除、挂载状态、待重启与重启操作由设备域服务执行，CLI/MCP/面板共用它。设备传输配对证书和用于目标抓包的系统 CA 必须分开；不把配置写成功当成目标已信任。
+CA install/delete, mount status, pending-reboot and reboot operations are executed by the device-domain service, shared by CLI/MCP/panel. Device transport pairing certificates and system CA for target traffic capture must be separate; do not treat config write success as target trusted.
 
-### 5.4 USB 与 LAN 的真实统一范围
+### 5.4 Real unified scope of USB and LAN
 
-- USB 使用 Host→Device RPC 的 ADB forward，LAN 使用同一 Device RPC 的配对 TLS/TCP。上层选 deviceId，两种 adapter 只负责连接/断连/流传输，不各写一套业务逻辑。
-- 优先扩展现有 Device Daemon 的逻辑模块，不另起一个同职责 root daemon。设备目录、应用目录、scope、证书、进程控制先通过同一域服务提供；Binder 继续服务本机 Manager。
-- 当前 Binder 只允许经签名/UID 校验的 Manager，不能直接开放到 TCP、伪造 Manager 身份或删除 verifier。把域操作从 RootScopeBinder 提取，Binder 和网络入口分别认证后调用。
-- agent 改连设备本地通道，Device 只路由/执行，不做 MCP、索引或重分析。Unix socket 的 SELinux、UID 验证、Zygisk specialization 前后 fd 生命周期、服务未就绪行为必须先在专用 fixture 验收；本轮不声称各 ROM 已支持。
-- 控制与 bulk 数据分流或有界复用，dump/trace 分块、背压、丢失计数和校验；设备不把大块数据长期积压到 Java 堆。断线时有限缓冲，如实报告缺口。
-- root_watch helper 的部署/运行/停止、procfs 诊断、沙盒文件读取、应用启停、scope、模块/QBDI 状态都需要 Device adapter；遗漏任何一项都不能称“全功能 LAN”。不恢复已退休的手机 UI 自动化模块 X。
-- legacy agent→Host TCP/reverse 保留为明确选择的兼容后端；旧目标保持连接至任务结束。新通道先用独立 fixture/隔离端口验收，不在现有 session 上热切。
+- USB uses ADB forward of Host→Device RPC; LAN uses paired TLS/TCP of the same Device RPC. Upper layer selects deviceId; the two adapters only handle connect/disconnect/stream transfer, not a separate business logic each.
+- Prefer extending the existing Device Daemon's logical modules, not starting another root daemon with the same duties. Device catalog, app catalog, scope, certificates, process control first provided through the same domain service; Binder continues to serve the local Manager.
+- Current Binder only allows Manager verified by signature/UID; cannot open directly to TCP, forge Manager identity, or delete the verifier. Extract domain operations from RootScopeBinder; Binder and network entry authenticate separately then call.
+- Agent switches to device-local channel; Device only routes/executes, does no MCP, indexing, or re-analysis. Unix socket SELinux, UID verification, fd lifecycle before/after Zygisk specialization, service-not-ready behavior must first be accepted in a dedicated fixture; this round does not claim all ROMs support it.
+- Control and bulk data separated or bounded reuse; dump/trace chunking, backpressure, loss counts and verification; device does not accumulate large data in the Java heap long-term. Bounded buffer on disconnect, honestly report gaps.
+- root_watch helper deploy/run/stop, procfs diagnostics, sandbox file reads, app start/stop, scope, module/QBDI status all need Device adapter; omitting any one means cannot claim "full-feature LAN". Do not restore retired phone UI automation module X.
+- legacy agent→Host TCP/reverse retained as an explicitly selected compatibility backend; old targets stay connected until task end. New channel first accepted with independent fixture/isolated ports, not hot-switched on existing sessions.
 
-## 6. 具体模块改造表
+## 6. Concrete module rework table
 
-下列新增路径均为建议，不是本轮已落地代码。
+All new paths below are suggestions, not code landed this round.
 
-| 位置 | 改造职责 | 复用/兼容要求 |
+| Location | Rework responsibility | Reuse/compatibility requirements |
 | --- | --- | --- |
-| `daemon/src/operations.ts`（新增） | OperationSpec、按 action 效果/资源、统一 execute/查询、统一错误 | MCP/HTTP 只做协议转换；保留原语，不一次重写 91 handler |
-| `daemon/src/tasks.ts`、`task_store.ts`（新增） | Task/Operation 持久状态、事件游标、幂等记录、任务/证据关联 | 首版用 Host 原子文件/追加日志即可；崩溃恢复先对账，不自动重放副作用 |
-| `daemon/src/control.ts`、`access_context.ts`（新增） | revision、目标级调度、control epoch、人工接管、任务授权 | 身份从认证边界传入；Host 和设备执行端逐步补 fencing |
-| `daemon/src/host_lifecycle.ts`、`storage.ts`（新增） | 显式 init/start/stop、StorageContext、非破坏性恢复、独立 retention job | state import 不 I/O；CAPTURES/DATA_DIR 同根可配置；旧数据先只读导入/备份，不移动删除 |
-| `daemon/src/state.ts` | 拆类型/仓储状态与启动 I/O；为设备/目标/任务分键 | 保留旧事件/工件读取；采集 complete/drop/来源语义不降级 |
-| `daemon/src/service.ts` | sendCmd 接操作上下文、状态与取消能力；capture/startup/undo 接统一操作层 | 先加 facade，再逐域拆；超时 unknown，条件 undo，实际应用结果可查 |
-| `daemon/src/settings_service.ts`（新增） | 共用读取/patch/持久化/运行时应用 | 首先修 F02；返回 persisted/applied/failed/affectedTargets，不把全局设置自动扩散当成功 |
-| `daemon/src/devices.ts`、`transport/*.ts`（新增） | 设备注册、发现、选择与 USB/LAN/legacy adapter | 将 serial 从进程 env 下沉为每次 TargetContext；重连去重与代次校验 |
-| `scope_list.ts`、`app_launch.ts`、`sandbox_fs.ts`、`runtime_diagnostics.ts`、`root_watch.ts` | 通过 DeviceClient 做设备控制、读文件、诊断、helper 生命周期 | 列出并迁完所有 ADB 消费者；legacy ADB adapter 仍显式可用，业务模块不自行择设备 |
-| `mcp.ts`、`http/routes_*.ts`、`error_codes.ts` | 统一 OperationSpec、效果说明、分页/限额、错误与任务接口；取消映射 | 稳定工具名优先；副作用 GET 逐步迁 POST，兼容层也走同一执行检查 |
-| `daemon/public/index.html` → `public/app/*`（按需拆） | 设备/任务/实际 Hook/证据、方案编辑、暂停/接管、冲突提示 | 先贯通一组真实操作；复用现有显示，不先做整站视觉重写 |
-| `device/core/...` | Device/Connection/Target 与协议能力、版本化配置 patch 契约 | Kotlin/C++ 路径与 schema 同步；保留旧 policy、未知字段策略与版本拒绝机制 |
-| `device/daemon/.../DeviceOperations.kt`（新增）及 `RootScopeBinder.kt` | 设备域单写入者，Binder/network 共用；scope CAS、证书/应用/进程操作 | 保留 ManagerCallerVerifier；原子写入不等于并发版本检查，两者都要 |
-| `device/daemon/.../rpc/*`（新增） | 配对/撤销/鉴权、USB/LAN 同协议、会话路由/限额、helper runner | 不放分析/MCP；root helper 按授权/载荷哈希登记，不能暴露匿名任意 root shell |
-| `device/manager/.../data` 与 `ui/*` | 同一设备状态源；方案/授权状态、配对、停用，逐步退役固定 family 编辑器 | 手机本地操作同样产生 revision/事件；断开电脑仍能撤销/停止 |
-| `agent/src/bootstrap/io.c`、`agent_main.c`、caps/dispatch | 本地传输与协议握手、代次/epoch、可报告的取消/安装状态 | 38 旧 op 的语义保持；新增能力如实协商，不为改通信把分析塞进 .so |
-| `injector/zygisk/jni/main.cpp`、启动脚本 | 设备本地连接引导、已授权启动方案交付/撤销、fd/SELinux 生命周期 | 不热改旧进程；agent/模块版本及 exports 契约一起验证 |
-| `adh-cli/src/adh/{cli,status,endpoint,http_mcp,stdio}.py` | 统一公共 CLI；hosts/device/tasks/hook/cert；JSON、任务/事件查询 | 保持零第三方运行依赖；新传输的 TLS 在 Host，CLI 仍 stdio→Host；旧连接配置显式迁移 |
-| `daemon/src/cli.ts` | 开发命令薄兼容/逐步退役 | doctor/target/unpack 迁入公共 CLI；不增加第二个 mcp 子命令 |
+| `daemon/src/operations.ts` (new) | OperationSpec, per-action effect/resources, unified execute/query, unified errors | MCP/HTTP only protocol conversion; keep primitives, do not rewrite 91 handlers at once |
+| `daemon/src/tasks.ts`, `task_store.ts` (new) | Task/Operation persistent state, event cursors, idempotency records, task/evidence association | First version can use Host atomic files/append logs; crash recovery reconciles first, does not auto-replay side effects |
+| `daemon/src/control.ts`, `access_context.ts` (new) | revision, target-level scheduling, control epoch, human takeover, task authorization | Identity passed in from auth boundary; Host and device execution side gradually add fencing |
+| `daemon/src/host_lifecycle.ts`, `storage.ts` (new) | explicit init/start/stop, StorageContext, non-destructive recovery, independent retention job | state import does no I/O; CAPTURES/DATA_DIR configurable under same root; old data first read-only import/backup, no move/delete |
+| `daemon/src/state.ts` | split typed/repository state and startup I/O; key by device/target/task | keep old event/artifact reads; capture complete/drop/provenance semantics not downgraded |
+| `daemon/src/service.ts` | sendCmd connects to operation context, state and cancel capability; capture/startup/undo connect to unified operation layer | add facade first, then split domain by domain; timeout unknown, conditional undo, actual application result queryable |
+| `daemon/src/settings_service.ts` (new) | shared read/patch/persist/runtime apply | fix F02 first; return persisted/applied/failed/affectedTargets, do not treat automatic spread of global settings as success |
+| `daemon/src/devices.ts`, `transport/*.ts` (new) | device registration, discovery, selection and USB/LAN/legacy adapter | sink serial from process env into per-call TargetContext; reconnect dedup and generation verification |
+| `scope_list.ts`, `app_launch.ts`, `sandbox_fs.ts`, `runtime_diagnostics.ts`, `root_watch.ts` | device control, file reads, diagnostics, helper lifecycle via DeviceClient | list and migrate all ADB consumers; legacy ADB adapter still explicitly available, business modules do not choose devices themselves |
+| `mcp.ts`, `http/routes_*.ts`, `error_codes.ts` | unified OperationSpec, effect descriptions, paging/limits, error and task interfaces; cancel mapping | stable tool names first; side-effecting GET gradually moved to POST, compatibility layer also goes through same execution check |
+| `daemon/public/index.html` → `public/app/*` (split as needed) | devices/tasks/actual Hooks/evidence, plan editing, pause/takeover, conflict hints | first connect one group of real operations; reuse existing display, no full-site visual rewrite first |
+| `device/core/...` | Device/Connection/Target and protocol capabilities, versioned config patch contract | Kotlin/C++ paths and schema in sync; keep old policy, unknown-field policy and version rejection mechanism |
+| `device/daemon/.../DeviceOperations.kt` (new) and `RootScopeBinder.kt` | device-domain single writer shared by Binder/network; scope CAS, certificate/app/process operations | keep ManagerCallerVerifier; atomic write does not equal concurrent version check, need both |
+| `device/daemon/.../rpc/*` (new) | pairing/revocation/authentication, USB/LAN same protocol, session routing/limits, helper runner | no analysis/MCP; root helper registered by authorization/payload hash, cannot expose anonymous arbitrary root shell |
+| `device/manager/.../data` and `ui/*` | same device state source; plan/authorization status, pairing, disable, gradually retire fixed family editor | phone local operations also produce revision/events; still can revoke/stop when desktop disconnected |
+| `agent/src/bootstrap/io.c`, `agent_main.c`, caps/dispatch | local transport and protocol handshake, generation/epoch, reportable cancel/install status | 38 old ops' semantics preserved; new capabilities negotiated honestly, do not stuff analysis into .so to change communication |
+| `injector/zygisk/jni/main.cpp`, startup script | device-local connection bootstrap, authorized startup plan delivery/revocation, fd/SELinux lifecycle | no hot-modifying old processes; agent/module version and exports contract verified together |
+| `adh-cli/src/adh/{cli,status,endpoint,http_mcp,stdio}.py` | unified public CLI; hosts/device/tasks/hook/cert; JSON, task/event queries | keep zero third-party runtime dependencies; new transport TLS in Host, CLI still stdio→Host; old connection config explicitly migrated |
+| `daemon/src/cli.ts` | dev command thin compatibility/gradual retirement | doctor/target/unpack moved into public CLI; do not add a second mcp subcommand |
 
-桌面端消费边界已经只读核对：`<desktop-host>/components/inventory.ts` 只解析 schemaVersion=1，`index.ts` 调用 status --json，并把旧 devices 配置当 Host endpoints。新增设备/任务字段需同步 parser/types/测试；不能直接输出 v2 导致桌面卡片失败，也不能假设未声明字段会保留。先提供显式 v2 协商、默认保留 v1，消费者迁移后再切默认。公共 devices 语义同样需要兼容期：先增加 hosts 与 device list，不能静默改旧 JSON 含义。此轮没有修改跨仓契约。
+The desktop consumption boundary has been read-only verified: `<desktop-host>/components/inventory.ts` only parses schemaVersion=1, `index.ts` calls status --json, and treats old devices config as Host endpoints. New device/task fields need synchronized parser/types/tests; cannot directly output v2 causing desktop cards to fail, nor assume undeclared fields are preserved. First provide explicit v2 negotiation, keep v1 by default, switch default after consumers migrate. Public devices semantics likewise need a compatibility period: first add hosts and device list, cannot silently change old JSON meaning. This round did not modify cross-repo contracts.
 
-## 7. 实施顺序与验收条件
+## 7. Implementation order and acceptance conditions
 
-| 阶段 | 实施范围与交付 | 通过条件 | 依赖/现场安排 |
+| Phase | Implementation scope and delivery | Pass conditions | Dependencies/site arrangement |
 | --- | --- | --- | --- |
-| P0：保护数据与修一致性 | 显式生命周期/StorageContext；scope 保留 policy；统一 settings 应用；效果清单 | import/列表不删证据、不改隧道、不装 Hook；非默认 policy 往返保留；同一 patch 经 MCP/HTTP 得到相同状态与失败结果 | 最先做；纯 Host 测试/合成配置；不升级运行实例 |
-| P1：共享操作与任务核心 | OperationSpec、任务账本、revision/Host 控制权；现有 REST/MCP 逐步接入 | 同幂等键不重复派发；冲突操作串行；人类改动阻止旧排队请求；超时/取消真实；旧入口没有写入绕路 | P0 后；fake agent/隔离端口；AI 自主规划，recipe 可选 |
-| P2：人类接管最小闭环 | 任务/Hook 方案/运行状态/证据界面，AI 任务事件；基础 device/target 实体 | AI 安装→面板见实际 Hook→人工关闭→旧 AI 操作 conflict→AI 重读继续；暂停不再发新写；未知执行状态可见 | P1 后；先测 fake agent，再独立 native fixture；此时先用 legacy 设备后端也可验证协作 |
-| P3：统一设备控制与 USB | 提取 DeviceOperations、scope/证书/应用/进程服务、设备身份；USB forward 设备 RPC；agent 本地通道原型 | 设备离线/无目标仍可列出信息；两个设备不串；Binder/RPC 结果一致；UDS/fd/SELinux 原型通过；无分析进设备 | P1 后，可与 P2 独立开发；专用 fixture/新测试进程，保留所有当前 session |
-| P4：LAN 与完整能力对等 | 同一 RPC 上的 TLS/配对/撤销；迁完诊断/fs/helper 等 ADB 调用；流式 bulk、断线对账 | 撤去测试设备 ADB 可达性后，设备清单、scope、证书、目标操作、诊断/root_watch/dump 均能工作；USB/LAN 对同 deviceId 去重；无重复调用；撤销授权有效 | P3 后；仅隔离测试设备/连接。未迁能力明确 unsupported，不能悄悄走 ADB 后宣称 LAN 通过 |
-| P5：Hook 方案与公共入口收敛 | 电脑方案库、经验证的早期缓存、手机编辑器退役；公共 CLI、桌面 schema 迁移；旧默认与文档收口 | 新/旧配置迁移可逆；缺能力/旧协议明确拒绝；未授权方案不自动安装；断线策略按方案执行；CLI/面板/AI 同效果；早期能力有真实路径证据 | P2/P4 后；运行任务结束后再安排产品升级，兼容窗口内不删除 legacy |
+| P0: protect data and fix consistency | explicit lifecycle/StorageContext; scope retains policy; unified settings apply; effect inventory | import/list does not delete evidence, does not alter tunnel, does not install Hook; non-default policy preserved round-trip; same patch gets same state and failure result via MCP/HTTP | do first; pure Host tests/synthetic config; do not upgrade running instance |
+| P1: shared operation and task core | OperationSpec, task ledger, revision/Host control; existing REST/MCP gradually integrated | same idempotency key does not redispatch; conflicting operations serialized; human changes block old queued requests; timeout/cancel real; old entries have no write bypass | after P0; fake agent/isolated ports; AI autonomous planning, recipe optional |
+| P2: minimal human takeover loop | task/Hook plan/runtime status/evidence UI, AI task events; basic device/target entities | AI install → panel sees actual Hook → human disables → old AI operation conflict → AI re-reads and continues; pause no longer issues new writes; unknown execution state visible | after P1; test fake agent first, then independent native fixture; at this point legacy device backend can also verify collaboration |
+| P3: unified device control and USB | extract DeviceOperations, scope/certificate/app/process services, device identity; USB forward device RPC; agent local channel prototype | device offline/no target still lists info; two devices do not cross; Binder/RPC results consistent; UDS/fd/SELinux prototype passes; no analysis into device | after P1, can develop independently of P2; dedicated fixture/new test process, retain all current sessions |
+| P4: LAN and full capability parity | TLS/pairing/revocation over the same RPC; migrate remaining diagnostic/fs/helper ADB calls; streaming bulk, disconnect reconciliation | after removing test device ADB reachability, device list, scope, certificates, target operations, diagnostics/root_watch/dump all work; USB/LAN dedup for same deviceId; no duplicate calls; authorization revocation effective | after P3; isolated test device/connection only. Unmigrated capabilities explicitly unsupported; cannot quietly go via ADB then claim LAN passes |
+| P5: Hook plans and public entry convergence | desktop plan library, verified early cache, phone editor retired; public CLI, desktop schema migration; old defaults and docs closed out | new/old config migration reversible; missing capability/old protocol explicitly rejected; unauthorized plans not auto-installed; disconnect policy executed by plan; CLI/panel/AI same effect; early capabilities have real-path evidence | after P2/P4; schedule product upgrade after running tasks end; do not delete legacy within compatibility window |
 
-每阶段是一组可独立评审的提交，先做完整的一小组操作再扩展覆盖。P2 的闭环先选择可查询、可卸载的 native Hook，不用重启现有目标证明接管。两层验证分开：Host 合成协议检验协调逻辑；后续专用真实第三方目标检验注入/ROM/传输，不用沙盒通过代替真实目标证据。
+Each phase is a set of independently reviewable commits; complete one small group of operations before expanding coverage. P2's loop first chooses a queryable, unloadable native Hook, not restarting existing targets to prove takeover. Two verification layers are separate: Host synthetic protocol tests coordination logic; later dedicated real third-party targets test injection/ROM/transport; do not use sandbox pass in place of real-target evidence.
 
-P4 核心对等矩阵：设备信息/应用清单、scope patch/冲突、Hook install/status/remove、内存读写/条件恢复、主动调用不重试、dump 分块哈希、事件丢失计数、root helper 生命周期、证书 pending-reboot、重连代次、撤销授权。对每格分别记录 USB/LAN pass/fail/unsupported；有副作用的项仅在测试目标和授权范围内执行。
+P4 core parity matrix: device info/app list, scope patch/conflict, Hook install/status/remove, memory read-write/conditional restore, active call no retry, dump chunk hash, event loss count, root helper lifecycle, certificate pending-reboot, reconnect generation, authorization revocation. Record USB/LAN pass/fail/unsupported separately for each cell; side-effecting items execute only within test targets and authorization scope.
 
-## 8. 规则同步、迁移与尚未验证项
+## 8. Rule sync, migration, and unverified items
 
-- 用户方向明确改变“电脑面板只读”的旧产品定位。进入相应实施阶段时同步 `REQUIREMENTS.md`、`DEVELOPMENT_PLAN.md`、`AGENTS.md`/`CLAUDE.md`、device/MAP 与工具说明，保留 agent 轻量、分析在 Host、模块 X/Gadget 退休等有效边界。当前审计没有把这些规则静默改成已实现状态。
-- 不改现有 scope 路径、默认端口、stdio onboarding 或桌面 status schema；本轮只记录所需迁移。协议、配置、消费者变更在对应阶段一起提交与验证。
-- 旧运行会话保持旧后端至自然结束；新 Host 先用独立端口/独立全部数据根/fake transport 验收。不能在旁路服务里运行自动 reverse，也不能共享真实 captures 根。
-- 仍需未来实验：手机本地 socket 在目标 ROM 的 SELinux/UID/fd 可行性、Device Daemon 大数据转发开销、执行端取消和 epoch 覆盖、启动早期 Hook 的可达时机、完整断线对账、TLS 配对生命周期、多设备真机隔离。本轮只给设计与静态证据。
-- 生命周期初始化与任务日志迁移必须先预览/备份；只读恢复不执行年龄删除。保留策略作为可见维护任务运行，任务引用的原始证据有 pin，所有删除带清单和原因。
+- The user direction explicitly changes the old product positioning "desktop panel read-only". When entering the corresponding implementation phase, sync `REQUIREMENTS.md`, `DEVELOPMENT_PLAN.md`, `AGENTS.md`/`CLAUDE.md`, device/MAP and tool docs, retaining effective boundaries such as lightweight agent, analysis in Host, module X/Gadget retired. The current audit did not silently change these rules to implemented status.
+- Do not change existing scope path, default ports, stdio onboarding or desktop status schema; this round only records required migrations. Protocol, config, and consumer changes are committed and verified together in the corresponding phase.
+- Old running sessions keep the old backend until natural end; new Host first accepted with independent ports/fully independent data root/fake transport. Cannot run automatic reverse in a sidecar service, nor share the real captures root.
+- Still require future experiments: phone-local socket SELinux/UID/fd feasibility on target ROM, Device Daemon large-data forwarding overhead, execution-side cancel and epoch coverage, achievable timing of early startup Hooks, full disconnect reconciliation, TLS pairing lifecycle, multi-device physical isolation. This round only provides design and static evidence.
+- Lifecycle initialization and task log migration must preview/backup first; read-only recovery does not perform age deletion. Retention policy runs as a visible maintenance task, raw evidence referenced by tasks is pinned, all deletions carry a manifest and reason.
 
-## 9. 本轮检查记录
+## 9. This round's check record
 
-本轮结果：静态清单与文档一致性 **9 passed / 0 failed**；`npm run typecheck` 退出 0；`npm test` **464 passed / 0 failed / 0 skipped**；`git diff --check` 通过。
+This round's results: static inventory and doc consistency **9 passed / 0 failed**; `npm run typecheck` exit 0; `npm test` **464 passed / 0 failed / 0 skipped**; `git diff --check` passed.
 
-静态检查覆盖：工具唯一性、20 组无遗漏/重复、路由/agent/AIDL/CLI 数量一致、清单中全部源码 SHA-256 未变、MCP 行号定位、文档链接存在、F01–F10/P0–P5 齐全，以及 F01/F02 的源码结构证据。它们不冒充真机集成测试。
+Static checks cover: tool uniqueness, 20 groups no omission/duplication, route/agent/AIDL/CLI counts consistent, all source SHA-256 in inventory unchanged, MCP line number locations, doc links exist, F01–F10/P0–P5 complete, and source structure evidence for F01/F02. They do not pose as on-device integration tests.
 
-Host 单测启动前在子进程设 `ADH_SKIP_ARTIFACT_LOAD=1` 并移除继承的 `ADH_DATA_DIR`，沿用既有 launcher 的每测试进程临时数据根，避免加载/裁剪操作者捕获目录。没有运行设备验收、注册表动态导入脚本或完整设备门禁，没有启动服务。新增清单和报告不改变任何运行功能。
+Before Host unit test startup, the child process sets `ADH_SKIP_ARTIFACT_LOAD=1` and removes inherited `ADH_DATA_DIR`, reusing the existing launcher's per-test-process temporary data root to avoid loading/pruning the operator's capture directory. Did not run device acceptance, registry dynamic import scripts, or full device gate; did not start services. New inventory and report change no runtime functionality.

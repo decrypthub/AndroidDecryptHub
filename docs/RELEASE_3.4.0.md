@@ -1,39 +1,39 @@
-# ADH v3.4.0 — VMP 级轨迹采集与离线分析引擎、`root_watch` 2.0、64 槽位精准过滤与实战稳定性加固
+# ADH v3.4.0 — VMP-grade trace capture and offline analysis engine, `root_watch` 2.0, 64-slot precise filtering, and field stability hardening
 
-> 发布日期：2026-12-25｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.4.0**（`versionCode 51`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.7.0**
+> Release date: 2026-12-25 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.4.0** (`versionCode 51`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.7.0**
 
-## 本版新增能力与修复
+## New capabilities and fixes in this release
 
-### 一、VMP 级 QBDI 轨迹采集与 Host 侧离线分析引擎
+### I. VMP-grade QBDI trace capture and Host-side offline analysis engine
 
-1. **QBDI 采集全面升级（Agent + Host `trace_session`）**：
-   - 新增 `recordMem`（开启 `QBDI_MEMORY_READ_WRITE` 并在 `QBDI_POSTINST` 记录每条指令的读/写内存地址、宽度与值，最多 2 条/指令）。
-   - 新增 `recordRegs`（全量 `x0..x30 + sp`，最多 32,768 条）、`onlyAtPcs`（最多 16 个检查点 PC，适合只采 VMP Dispatcher）、`pcRanges`（最多 8 段区间）与 `skipInsns`。
-   - 单次执行预算提升至 `5M` 指令 / `30s`，bulk 分页传输改为 60 KB 自适应组包。
-2. **Host 侧 VMP 离线分析引擎（`trace_session` 新增 `slice` / `diff` / `vmp`）**：
-   - `slice`：**内存感知反向污点切片**，支持从寄存器或 `memAddr` 反向追踪并跨越 `str -> ldr` 虚拟寄存器内存槽。
-   - `diff`：**差异轨迹对比**，一次给出首个 PC 控制流分叉点、首个寄存器/内存数据分叉点与差异内存写入列表。
-   - `vmp`：**VMP 结构与密码学热点识别**，自动检测高扇出间接跳转 Dispatcher、折叠 Handler 执行序列、识别只读查表区（S-box / T-table / 白盒 AES LUT）、VM 状态区热点与高密码密度窗口。
+1. **QBDI capture fully upgraded (Agent + Host `trace_session`)**:
+   - Added `recordMem` (enables `QBDI_MEMORY_READ_WRITE` and records each instruction's read/write memory address, width, and value in `QBDI_POSTINST`, at most 2 per instruction).
+   - Added `recordRegs` (full `x0..x30 + sp`, up to 32,768 entries), `onlyAtPcs` (up to 16 checkpoint PCs, suitable for capturing only the VMP Dispatcher), `pcRanges` (up to 8 ranges), and `skipInsns`.
+   - Single-execution budget raised to `5M` instructions / `30s`; bulk paged transfer switches to 60 KB adaptive grouping.
+2. **Host-side VMP offline analysis engine (`trace_session` adds `slice` / `diff` / `vmp`)**:
+   - `slice`: **memory-aware backward taint slicing**, supporting backward tracing from a register or `memAddr` and crossing `str -> ldr` virtual-register memory slots.
+   - `diff`: **differential trace comparison**, giving in one call the first PC control-flow divergence point, the first register/memory data divergence point, and the differing memory write list.
+   - `vmp`: **VMP structure and cryptography hotspot identification**, automatically detecting high-fan-out indirect-jump Dispatchers, folding Handler execution sequences, identifying read-only lookup-table areas (S-box / T-table / white-box AES LUT), VM state-area hotspots, and high-crypto-density windows.
 
-### 二、`root_watch` 2.0（零插桩采样 + 全线程 + 两阶段动态硬件观察点）
+### II. `root_watch` 2.0 (zero-instrumentation sampling + all threads + two-stage dynamic hardware watchpoints)
 
-3. **零改代码 CPU 热点采样（`mode="profile"`）**：基于 `PERF_COUNT_SW_CPU_CLOCK` 与 `periodUs`（`100..100000`、`maxEvents <= 8192`），不插桩、不走 `ptrace` 即可在重度反调试目标中定位热点 PC 与内核调用链。
-4. **全进程 + 新建线程自动挂接（`allThreads: true`）**：周期扫描 `/proc/<pid>/task` 并自动为新创建线程补挂 perf 事件。
-5. **两阶段动态硬件观察点（`dynamicWatch: { reg, offset?, width?, mode? }`）**：Stage-1 `mode="x"` 命中后按命中线程实时 `regs[reg] + offset` 自动挂上 Stage-2 `HW_BREAKPOINT_{W|R|RW}`，专门解决动态堆 Buffer 地址每次变化的问题。
-6. 同步修复 `root_watch.c` 停止文件校验，同时兼容 `/data/local/tmp/adh-root-watch-stop-<uuid>` 与 `<filesDir>/root-watch/<uuid>.stop`。
+3. **Code-modification-free CPU hotspot sampling (`mode="profile"`)**: based on `PERF_COUNT_SW_CPU_CLOCK` and `periodUs` (`100..100000`, `maxEvents <= 8192`), it locates hotspot PCs and kernel call chains in heavily anti-debugging targets without instrumentation or `ptrace`.
+4. **Whole-process + automatic attachment of new threads (`allThreads: true`)**: periodically scans `/proc/<pid>/task` and automatically attaches perf events to newly created threads.
+5. **Two-stage dynamic hardware watchpoint (`dynamicWatch: { reg, offset?, width?, mode? }`)**: after a Stage-1 `mode="x"` hit, automatically attaches Stage-2 `HW_BREAKPOINT_{W|R|RW}` based on the hitting thread's live `regs[reg] + offset`, specifically solving the problem that dynamic heap Buffer addresses change each time.
+6. Also fixes `root_watch.c` stop-file validation, compatible with both `/data/local/tmp/adh-root-watch-stop-<uuid>` and `<filesDir>/root-watch/<uuid>.stop`.
 
-### 三、高频实战修复与过滤增强
+### III. High-frequency field fixes and filtering enhancements
 
-7. **原始内核 syscall 免疫目标 libc Hook**：Agent 新增 `adh_raw_clock_gettime` 与 `adh_raw_getpid`，避免目标或用户对 `clock_gettime`/`getpid` 的 Hook 拖死租约时钟或损坏身份校验。
-8. **`native_hook` 扩展至 64 槽位并补齐过滤与导入兜底**：支持导入符号解析兜底、调用方过滤 `callerModule`/`returnAddressRange`、以及命中期安全内存过滤 `memFilter`（`[@]x<0-8>[+-off]:(prefix|contains|hex|hexcontains)=<pat>`）；`got_enum` 支持通配符与子串匹配。
-9. **`jni_env_hook` 调用方精准过滤**：支持 `tid` / `callerModule` / `returnAddressRange` 在配额扣减前过滤，并为 `JNI_ENV` 事件补充 `tid` 与 `filtered` 计数。
-10. **控制面与观测修复**：
-    - `operations(action="resolve", acknowledge=true)` 成功后联动 `clearResolvedRuntimeController` 解除内存态 `unknown` 隔离，并支持已离线会话通过 `session` 定位既有资源。
-    - `live_captures` 新增 `flush`（同步排空设备侧事件队列）、`kind`、`func` 过滤；心跳记录 `lastStateRevision`；`operations(get)`/`tasks(get)` 互认误传 ID 给出纠错提示；`hw_watch` 遇 SELinux `EACCES` 时直接提示切换 `root_watch`。
-    - `AppProcessControl.kt` 在 Android 14/15 优先经 `/system/bin/cmd activity start` 拉起应用，规避 BAL 静默拦截。
-11. **CLI `0.7.0`**：支持 `--auto-control` 显式开关。
+7. **Raw kernel syscalls immune to target libc Hooks**: Agent adds `adh_raw_clock_gettime` and `adh_raw_getpid`, preventing target or user Hooks on `clock_gettime`/`getpid` from stalling the lease clock or corrupting identity checks.
+8. **`native_hook` extended to 64 slots with filtering and import fallback**: supports import-symbol resolution fallback, caller filtering via `callerModule`/`returnAddressRange`, and hit-time safe memory filtering via `memFilter` (`[@]x<0-8>[+-off]:(prefix|contains|hex|hexcontains)=<pat>`); `got_enum` supports wildcard and substring matching.
+9. **Precise caller filtering for `jni_env_hook`**: supports `tid` / `callerModule` / `returnAddressRange` filtering before quota deduction, and adds `tid` and `filtered` counts to `JNI_ENV` events.
+10. **Control-plane and observation fixes**:
+    - `operations(action="resolve", acknowledge=true)` on success now calls `clearResolvedRuntimeController` to clear in-memory `unknown` isolation, and supports locating existing resources for offline sessions via `session`.
+    - `live_captures` adds `flush` (synchronously drains the device-side event queue), `kind`, and `func` filters; heartbeats record `lastStateRevision`; `operations(get)`/`tasks(get)` recognize each other's mistakenly passed IDs and give a correction hint; when `hw_watch` encounters SELinux `EACCES`, it directly suggests switching to `root_watch`.
+    - `AppProcessControl.kt` on Android 14/15 prefers launching apps through `/system/bin/cmd activity start` to avoid silent BAL interception.
+11. **CLI `0.7.0`**: supports the explicit `--auto-control` switch.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.4.0.zip` 并重启。
-- **电脑端**：下载配套 `adh-host-v3.4.0-{windows-x64,darwin-arm64,linux-x64}.zip`（内置 `adh 0.7.0`），或运行 `pip install -U android-decrypt-hub`。
+- **Phone**: update online via OTA in KernelSU / SukiSU / Magisk, or flash `adh-bundle-v3.4.0.zip` and reboot.
+- **Desktop**: download the matching `adh-host-v3.4.0-{windows-x64,darwin-arm64,linux-x64}.zip` (built-in `adh 0.7.0`), or run `pip install -U android-decrypt-hub`.

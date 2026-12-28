@@ -1,18 +1,18 @@
 ---
-description: AndroidDecryptHub/cli 发版时同时更新 README、源码版本和 PyPI
+description: When releasing AndroidDecryptHub/cli, update the README, source version, and PyPI together
 alwaysApply: false
 globs:
   - "cli/**"
 ---
 
-# adh CLI 发版（`cli/`）
+# adh CLI release (`cli/`)
 
-改用户能看到的行为或文案时，同时改 `cli/README.md` 和 `cli/README.en.md`。
+When user-visible behavior or wording changes, update `cli/README.md`.
 
-发版时这三处一起做，缺一不可：
+For a release, do these three together — none may be skipped:
 
-1. `cli/pyproject.toml` 的 `version` 与 `cli/src/adh/__init__.py` 的 `__version__` 改成同一个新版本。补丁 `+0.0.1`，新命令或可感知行为 `+0.1.0`。PyPI 不能覆盖已有版本。
-2. 在 `cli/` 目录运行 `python -m pytest` 通过后 `python -m build`，再 `twine check dist/android_decrypt_hub-*`，然后上传到 PyPI 项目 `android-decrypt-hub`（不要把组件 zip 混进 PyPI 上传）。
-3. 把同一个提交推到 `decrypthub/AndroidDecryptHub`；如需更新桌面组件包，运行 `python cli/scripts/build_component.py` 并附到对应 GitHub Release（`decrypthub-v<version>` 或主仓 Release）。
+1. Set `version` in `cli/pyproject.toml` and `__version__` in `cli/src/adh/__init__.py` to the same new version. Patch `+0.0.1`, new command or user-visible behavior `+0.1.0`. PyPI cannot overwrite an existing version.
+2. From `cli/` run `python -m pytest`; after it passes run `python -m build`, then `twine check dist/android_decrypt_hub-*`, then upload to the PyPI project `android-decrypt-hub` (do not mix the component zip into the PyPI upload).
+3. Push the same commit to `decrypthub/AndroidDecryptHub`; to update the desktop component package, run `python cli/scripts/build_component.py` and attach it to the matching GitHub Release (`decrypthub-v<version>` or the main repo Release).
 
-上传凭证只读本机 `~/.config/pypi/token`，不要写入仓库，也不要打印 token。
+The upload credential is read only from local `~/.config/pypi/token`; never write it into the repository and never print the token.

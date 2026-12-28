@@ -1,65 +1,65 @@
-# ADH 开发交接｜电脑管理面板与 PGP110
+# ADH Development Handoff | Desktop Management Panel and PGP110
 
-**交接时间：2026-11-23 16:40（上海）。交付判断：未完成，未作为正式版发布。** 当前最重要的缺口不是 APP 列表，而是从同一面板修改当前 APP 的配置、让手机确认，再证明不同 APP 互不影响。不要请用户代测，也不要把独立预览拼成已交付的产品。
+**Handoff time: 2026-11-23 16:40 (Shanghai). Delivery judgment: incomplete, not released as a formal version.** The most important current gap is not the APP list, but modifying the current APP's configuration from the same panel, having the phone confirm it, and then proving that different APPs do not affect each other. Do not ask the user to test on your behalf, and do not stitch independent previews together into a delivered product.
 
-## 1. 从哪里接手
+## 1. Where to Take Over
 
-- 聚合目录：`<umbrella-workspace>`，本身不是 Git 仓库。先运行根目录的 `status.cmd`。
-- 本次工作只在 `<isolated-worktree>/adh-idh-desktop-alignment-20261122`。分支 `codex/adh-idh-desktop-alignment-20261122`，交接时 HEAD `6263d2086abf11053fec67c1c1c3632cf681ae2f`。**HEAD 不含全部现场改动**：本交接文件写入前有 24 条 Git 状态记录（含未跟踪目录）。不要只检出这个提交就当成接手了新版，也不要 reset、stash、clean 或覆盖主仓。
-- 阅读顺序：主仓 `AndroidDecryptHub/BASELINE.md`（历史基线）→ 工作树 `AGENTS.md` → [面板产品约定](archive/PANEL_PRODUCT.md) → [开发进度](PROGRESS.md)。旧文档里的设备、版本和会话快照不代表现在。
-- 源码入口（相对上述工作树）：`daemon/public/index.html` 负责设备、APP、设置和文件视图；`daemon/src/http/routes_system.ts` 提供 APP 列表；`daemon/src/local_usb_status.ts` 区分 USB 状态并读取当前 Android 用户的已安装包；`daemon/src/http/routes_devices.ts` 和 `daemon/src/owned_app_files.ts` 处理本地 Demo 的授权目录；`daemon/src/demo_api_observer.ts` 为自有 Demo 的固定 API 采集点提供配置。不要改错到 IDH、桌面 DecryptHub 或社区站。
+- Umbrella directory: `<umbrella-workspace>`, which is not itself a Git repository. First run `status.cmd` in the root directory.
+- This work exists only in `<isolated-worktree>/adh-idh-desktop-alignment-20261122`. Branch `codex/adh-idh-desktop-alignment-20261122`, HEAD at handoff `6263d2086abf11053fec67c1c1c3632cf681ae2f`. **HEAD does not contain all working-tree changes**: before this handoff file was written there were 24 Git status entries (including untracked directories). Do not check out only this commit and consider yourself to have taken over the new version, and do not reset, stash, clean, or overwrite the main repo.
+- Reading order: main repo `AndroidDecryptHub/BASELINE.md` (historical baseline) → worktree `AGENTS.md` → [panel product conventions](archive/PANEL_PRODUCT.md) → [development progress](PROGRESS.md). Device, version, and session snapshots in old documents do not represent the present.
+- Source entry points (relative to the above worktree): `daemon/public/index.html` handles device, APP, settings, and file views; `daemon/src/http/routes_system.ts` provides the APP list; `daemon/src/local_usb_status.ts` distinguishes USB states and reads the current Android user's installed packages; `daemon/src/http/routes_devices.ts` and `daemon/src/owned_app_files.ts` handle authorized directories for the local Demo; `daemon/src/demo_api_observer.ts` provides configuration for the own Demo's fixed API collection points. Do not modify IDH, desktop DecryptHub, or the community site by mistake.
 
-## 2. 用户要的产品，不是一次演示
+## 2. The Product the User Wants, Not a One-Off Demo
 
-电脑 CLI 提供网关和网页；一个网关能切换多台手机。手机侧管理服务、APP 进程里的采集组件、手机管理界面不是同一层。**USB/局域网连通、选中 APP、配置已保存、配置已生效、收到了日志，是五件不同的事。**
+The desktop CLI provides the gateway and web page; one gateway can switch between multiple phones. The phone-side management service, the collection component inside an APP process, and the phone management UI are not the same layer. **USB/LAN connectivity, selecting an APP, configuration saved, configuration in effect, and logs received are five different things.**
 
-1. 先选设备，标明 USB / 局域网。列当前设备已安装的 APP，不要求 APP 已启动或有日志。切换 APP 只改变查看对象，不自动打开注入、不启动或重启进程。
-2. 用户希望列表能按 APP 设置“允许注入”；进入 APP 后再设范围、功能和具体 Hook。配置至少按设备和 APP 隔离；切换进程或会话不能把旧数据带过来。只有手机确认保存才能显示“已保存”，只有运行回报才能显示“已生效”。
-3. 设置参考 IDH 和用户给的 iOS 原型：保留配色，左侧分区，右侧按类别分组；组头是选项的“已选/总数”，不是记录数。算法可逐个勾选，展开显示类、方法，并区分预设与实际收到的回报。设置不放流水，暂不显示任务或 AI 动作，不要删掉用户已有的 MCP 入口。
-4. 系统页是事件时间线，文件读写属于系统筛选；左栏只列事件，搜索和筛选放在页签同行右侧。文件页是浏览器：左侧目录、右侧内容；可写时明确保存位置。不重复堆设备名、包名、大标题或日志跳转。读取失败不是空目录。算法输入输出需要 Base64（来自实际字节），它是需求，不是本交接已验证的结果。
-5. dump 是独立页。用户要的是选中会话后发起一次操作，看到**本次**产物；旧产物列表不等于该功能已完成。网页面板、手机端和 MCP 是不同入口，不要默认为每个入口都有相同权限。
+1. First select a device, marked USB / LAN. List the APPs installed on the current device without requiring the APP to be running or to have logs. Switching APP only changes the viewing target; it does not automatically enable injection and does not start or restart processes.
+2. The user wants the list to allow setting "allow injection" per APP; after entering an APP, then set scope, features, and specific Hooks. Configuration is isolated at least per device and per APP; switching process or session must not carry over old data. "Saved" is shown only when the phone confirms the save, and "in effect" only when the running process reports it.
+3. Settings follow IDH and the iOS prototype the user provided: keep the color scheme, sections on the left, categories grouped on the right; group headers show "selected/total" of options, not record counts. Algorithms can be checked individually, expanding to show classes and methods, distinguishing presets from actually received reports. Settings do not contain a stream/log, do not yet show tasks or AI actions, and do not remove the user's existing MCP entry.
+4. The system page is an event timeline, and file reads/writes are a system filter; the left column lists only events, with search and filters on the right side of the tab row. The file page is a browser: directories on the left, content on the right; when writable, the save location is explicit. Do not repeatedly pile on device name, package name, large headings, or log jump links. A read failure is not an empty directory. Algorithm input/output needs Base64 (from actual bytes); this is a requirement, not a result verified by this handoff.
+5. dump is a separate page. What the user wants is to initiate an operation after selecting a session and see **this run's** artifacts; a list of old artifacts does not mean the feature is complete. The web panel, phone side, and MCP are different entries; do not assume every entry has the same permissions.
 
-## 3. 哪些真的跑过
+## 3. What Actually Ran
 
-| 项目 | 证据与结论 | 不代表什么 |
+| Item | Evidence and conclusion | Does not mean |
 |---|---|---|
-| 设备连接 | 本次复核：PGP110，经 USB，ADB 序列号 `aa165071`。新版页报告 USB 已连接，同时原 Demo 采集仍在等待。旧服务把会话与 USB 状态混在一起。 | 不代表 Agent 已连上。物理局域网切换未验收。 |
-| 应用列表 | 同一真机、同一请求，修改前 1 个包 → 修改后 455 个 → 在独立副本回滚后 1 个。修改后与手机当前用户的包管理器清单逐项一致（含系统包），网页显示 455 项；15 项相关测试通过。 | 455 是当时的数量，不是固定验收值；包名清单不等于每项都有应用名称和图标，更不等于已授权采集。 |
-| 切换 APP | 浏览器从原 Demo 切到 filelab，原 Demo 的目录不再可见；刷新保留选择，切回后原目录可读。 | 这是**视图与文件隔离**，不是两个 APP 的算法开关真机对照。 |
-| 文件 | 原 Demo 在没有采集会话时，网页仍读到真实 `files` 目录和文本。同输入：修复前 409 → 修复后 200 → 独立回滚 409。另在专用文件入口验证过自有沙盒和 filelab 自身外部目录的限定文本写回。 | 18134 的文件读取仍是只读；未验收任意已安装 APP 的私有目录，也不是通用文件写回。 |
-| 固定 API 设置 | 自有 `com.adh.sandbox.apilab`：两个采集点均关、只开 MessageDigest.digest、只开 CRC32.update，手机记录随开关变化。2026-11-23 接手后，同一 18134 面板也能读回、修改、刷新保留，并在切到 `com.adh.sandbox` / `filelab` 时不再显示这些开关。 | 仍是 Demo 已声明的采集点。不是通用注入，也不是两个 APP 的注入或算法配置对照。`filelab` 和原 Demo 在这个入口没有可写的采集点。 |
-| 版本 | 本次从 PGP110 读取：`com.adh.manager` 的 versionName **0.8.0**。 | 不能据此推断 Agent、模块、CLI 的版本；“整机升到 1.0.0”无验收证据。 |
+| Device connection | Rechecked this time: PGP110 over USB, ADB serial `aa165071`. The new page reports USB connected while the original Demo capture is still waiting. The old service mixed session state with USB state. | Does not mean the Agent is connected. Physical LAN switching was not verified. |
+| App list | Same physical device, same request: 1 package before the change → 455 after → 1 after rolling back in an independent copy. After the change it matches the phone current user's package manager list item by item (including system packages), and the web page shows 455 items; 15 related tests passed. | 455 is the count at that time, not a fixed acceptance value; a package list does not mean every item has an app name and icon, let alone that capture is authorized. |
+| Switching APP | The browser switches from the original Demo to filelab; the original Demo's directory is no longer visible; refresh keeps the selection, and switching back makes the original directory readable again. | This is **view and file isolation**, not a physical-device comparison of algorithm toggles between two APPs. |
+| Files | With no capture session, the web page still reads the original Demo's real `files` directory and text. Same input: 409 before the fix → 200 after → 409 on independent rollback. Also verified limited text write-back for the own sandbox and filelab's own external directory on the dedicated file entry. | File reading on 18134 is still read-only; private directories of arbitrary installed APPs were not verified, and this is not generic file write-back. |
+| Fixed API settings | Own `com.adh.sandbox.apilab`: both collection points off, only MessageDigest.digest on, only CRC32.update on; phone records change with the toggles. After taking over on 2026-11-23, the same 18134 panel can also read back, modify, and keep changes across refreshes, and no longer shows these toggles when switching to `com.adh.sandbox` / `filelab`. | Still collection points declared by the Demo. Not generic injection, nor a comparison of injection or algorithm configuration between two APPs. `filelab` and the original Demo have no writable collection point on this entry. |
+| Versions | Read from PGP110 this time: `com.adh.manager` versionName **0.8.0**. | Agent, module, and CLI versions cannot be inferred from this; "the whole device upgraded to 1.0.0" has no verification evidence. |
 
-### 现场入口（历史开发进程，不是正式安装或交付入口）
+### Live Entries (Historical Development Processes, Not Formal Install or Delivery Entries)
 
-| 端口 | 用途 |
+| Port | Purpose |
 |---|---|
-| 8088 | 已有共享服务。交接时旧接口应用列表为空，不报告独立 USB 状态。不要为验收重启它。 |
-| 18134 | 新版 USB 面板，路径 `/com.adh.sandbox`。设备清单、APP 切换、原 Demo 文件读取均有实测。不接收 Agent，不写注入范围。选中 `com.adh.sandbox.apilab` 时可以修改该 Demo 已声明的两个采集点，状态只认手机回执。 |
-| 18131 / 18132 | 分别为原 Demo 的独立文件入口、filelab 专属外部目录入口。不是一个统一服务。 |
-| 18133 | 自有 apilab 的固定 API 配置实验入口。不是对任意 APP 的控制接口。 |
+| 8088 | Existing shared service. At handoff the old interface's app list was empty and did not report an independent USB state. Do not restart it for verification. |
+| 18134 | New USB panel, path `/com.adh.sandbox`. Device list, APP switching, and original Demo file reading have been actually tested. Does not accept the Agent and does not write injection scope. When `com.adh.sandbox.apilab` is selected, the two collection points declared by that Demo can be modified, and state is taken only from the phone receipt. |
+| 18131 / 18132 | Respectively the original Demo's standalone file entry and filelab's dedicated external directory entry. They are not one unified service. |
+| 18133 | Fixed API configuration experiment entry for the own apilab. Not a control interface for arbitrary APPs. |
 
-端口均在本机回环地址，可能随进程退出而失效。接手先读健康状态与设备列表；不要因端口可访问就断言版本或功能。禁止为恢复预览擅自重启已有服务、改 USB 转发、force-stop 现有 APP 或跑全量设备脚本。交接当时未改设备、转发或手机配置。随后为让 18134 加载已声明采集点的保存路径，只替换了该预览进程；8088、USB 转发和其他入口未动。旧的预览数据目录仍留在原地，新进程使用另一份空目录。
+The ports are all on the host loopback address and may become unavailable when a process exits. On takeover, read health status and the device list first; do not assert versions or features just because a port is reachable. Do not arbitrarily restart existing services, change USB forwarding, force-stop existing APPs, or run full device scripts just to restore a preview. At handoff time no device, forwarding, or phone configuration was changed. Later, to make 18134 load the save path for declared collection points, only that preview process was replaced; 8088, USB forwarding, and other entries were untouched. The old preview data directory remains in place, and the new process uses a separate empty directory.
 
-## 4. 未完成项与下一步验收
+## 4. Incomplete Items and Next Verification
 
-**入口能力已经核对。** 18134 仍不是已配对、可管理任意 APP 注入的设备入口。它只在选中自有 `apiLab` 时，对两个已声明采集点发送选项和旧版本，并以手机回执为准。浏览器本地存储不能表示已保存。注入总开关仍然不能从这里写入。
+**Entry capability has been checked.** 18134 is still not a paired device entry that can manage injection for arbitrary APPs. It only sends option IDs and the previous version for two declared collection points when the own `apiLab` is selected, and takes the phone receipt as authoritative. Browser localStorage cannot indicate that something is saved. The master injection switch still cannot be written from here.
 
-- 未交付：电脑面板中逐 APP 的注入总开关、范围与具体 Hook 的完整配置闭环。用户原始需求要保留，不要改记成“只想要筛选日志”。自有 APP 已声明的诊断能力可以继续验证；这与面向任意 APP 的通用注入/任意函数控制不是同一交付。后者仍未实现。
-- 未验收：原 Demo 在新版入口的实时采集、同一面板内两 APP 的算法开关真机对照、实际 LAN、从当前会话生成新 dump、完整发布包或升级。不把隔离实验的结果外推到正式版。Base64、用户要求保留的 MCP 界面也要逐项现场核对。
-- 第二测试包：首个已指定 `com.adh.sandbox`；`com.adh.sandbox.apilab` 和 `com.adh.sandbox.filelab` 均已安装。apilab 是之前提出的第二包候选，**用户尚未确认用它做正式双 APP 对照**。此前 filelab 的切换测试未改变该 APP 的注入或算法设置。
-- 正式验收须用同一个产品入口：A 改设置 → 收到手机保存回执 → 刷新读回 → 运行自有 Demo 验证实际行为 → 切 B 确认 B 原配置不变 → 改 B 再切回 A → 恢复测试前配置。测试限定在用户确认的 APP；不借别的会话凑日志。设备掉线、未选择、不能读取、没有数据分别说明，不能一律写成“离线”。
-- 交付方式：完成功能后自己先点完整流程，记录设备、APP、回执与真实结果；不能完成要直接说清边界。**不要每做一个局部实验就再发一个端口请用户验收。**
+- Not delivered: the complete configuration loop in the desktop panel for per-APP master injection switches, scope, and specific Hooks. The user's original requirements must be preserved; do not re-record them as "only wants to filter logs". Diagnostic capabilities declared by own APPs can continue to be verified; that is not the same deliverable as generic injection / arbitrary function control for arbitrary APPs. The latter is still not implemented.
+- Not verified: real-time capture of the original Demo on the new entry, physical-device comparison of two APPs' algorithm toggles in the same panel, actual LAN, generating a new dump from the current session, and the complete release package or upgrade. Do not extrapolate isolated experiment results to the formal release. Base64 and the MCP interface the user asked to keep must also be checked item by item on site.
+- Second test package: the first designated one is `com.adh.sandbox`; `com.adh.sandbox.apilab` and `com.adh.sandbox.filelab` are both installed. apilab is the previously proposed second-package candidate; **the user has not yet confirmed using it for the formal two-APP comparison**. The earlier filelab switching test did not change that APP's injection or algorithm settings.
+- Formal verification must use the same product entry: A changes settings → phone save receipt received → refresh and read back → run own Demo to verify actual behavior → switch to B and confirm B's original configuration is unchanged → change B and switch back to A → restore the pre-test configuration. Testing is limited to user-confirmed APPs; do not use other sessions to gather logs. Device disconnected, not selected, cannot read, and no data are stated separately; they must not all be written as "offline".
+- Delivery method: after completing a feature, click through the full flow yourself first and record the device, APP, receipt, and real result; if it cannot be completed, state the boundary clearly. **Do not open yet another port and ask the user to verify after every small local experiment.**
 
-## 5. 证据在哪里
+## 5. Where the Evidence Is
 
-上述结论已整理在本文件；原始机器日志、补丁和回滚副本在本机临时目录，可能被系统清理，不能作为唯一项目记忆。不要把原始手机文件、完整应用清单、采集内容或凭据提交到仓库。
+The above conclusions are compiled in this file; raw machine logs, patches, and rollback copies are in a host temporary directory, may be cleaned by the system, and cannot be the only project memory. Do not commit raw phone files, complete app lists, capture content, or credentials to the repository.
 
-临时证据根：`<temp-dir>/adh-owned-file-browser`。相对该根：
+Temporary evidence root: `<temp-dir>/adh-owned-file-browser`. Relative to that root:
 
-- 应用清单：`gateway-transport-status-20261123/app-inventory/`。面板快照 `after/daemon/public/index.html`；完整改动 `GATEWAY-STATUS.patch`；验证 `VERIFICATION.txt`；仅供独立副本的回滚 `ROLLBACK.sh`。补丁沿用历史文件名，不要直接往共享工作树再用一次。
-- USB 与 APP 会话区分：`gateway-transport-status-20261123/VERIFICATION.txt`。
-- 无采集时的文件浏览：`gateway-transport-status-20261123/app-files-without-session/VERIFICATION.txt`。
-- 外部目录和固定 API：`external-pgp110-4a54177/VERIFICATION.txt`、`external-pgp110-4a54177/api-observation-preview/VERIFICATION.txt`。
+- App list: `gateway-transport-status-20261123/app-inventory/`. Panel snapshot `after/daemon/public/index.html`; full changes `GATEWAY-STATUS.patch`; verification `VERIFICATION.txt`; rollback for independent copies only `ROLLBACK.sh`. The patch keeps its historical filename; do not apply it again directly to the shared worktree.
+- USB vs. APP session distinction: `gateway-transport-status-20261123/VERIFICATION.txt`.
+- File browsing without capture: `gateway-transport-status-20261123/app-files-without-session/VERIFICATION.txt`.
+- External directory and fixed API: `external-pgp110-4a54177/VERIFICATION.txt`, `external-pgp110-4a54177/api-observation-preview/VERIFICATION.txt`.
 
-交给下一位开发者的一句话：**从现有隔离工作树接手，先跑通“同一个设备、同一个 APP、手机确认设置”这条链，不要再从造一个演示页开始。**
+One sentence for the next developer: **Take over from the existing isolated worktree, first get the "same device, same APP, phone-confirmed settings" chain working, and do not start by building another demo page.**

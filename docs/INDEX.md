@@ -1,53 +1,53 @@
-# ADH 文档库：从这里开始
+# ADH Documentation Library: Start Here
 
-> 当前导航，核对日期：2026-12-23。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
-> 本页描述 main，可能早于正式 Release；发布范围在专题中另标。本页是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
+> Current navigation, checked 2026-12-27. **Read this page first, then read only the relevant topic and code for the task; update that same topic when done.**
+> This page describes main and may be ahead of a formal Release; release scope is marked separately in each topic. This page is the documentation entry point, not another roadmap. Requirements, implementation, and acceptance are labeled separately; plans or old pass counts are not current capability.
 
-## 1. 先选任务，不先全仓搜索
+## 1. Pick the task first; do not search the whole repository
 
-| 要做什么 | 先读 | 再定位代码 / 检查 |
+| What you want to do | Read first | Then locate code / checks |
 |---|---|---|
-| 理解架构、决定改哪层 | [实际架构](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
-| USB / LAN、直连、手机连接页、CLI 地址 | [连接与纯 LAN 直连](implementation/CONNECTIONS.md) | `Devices.connectLan`、`DeviceNetwork`、`ConnectionScreen`；`device_lan*.test.ts` |
-| 看采集状态、控制锁、续租、unknown、账本 | [状态与操作链](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`、`CaptureControls.status`、`executeManaged`、`DeviceOperations` |
-| SHA / HMAC / AES 输入链、Hook 安装、采集详情 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → MCP/CLI/API |
-| 脱壳 / SO / maps、结果查询 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、MCP/CLI/API |
-| Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
-| 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
-| 改 `adh` CLI / stdio MCP 网关与桌面组件打包 | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`、`cli/scripts/build_component.py`；`pytest` in `cli/` |
-| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.6.0 发布说明](RELEASE_3.6.0.md) |
+| Understand the architecture, decide which layer to change | [As-built architecture](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
+| USB / LAN, direct connection, phone Connections page, CLI addresses | [Connections and pure-LAN direct connect](implementation/CONNECTIONS.md) | `Devices.connectLan`, `DeviceNetwork`, `ConnectionScreen`; `device_lan*.test.ts` |
+| Capture state, control locks, renewal, unknown, ledger | [State and operation chain](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`, `CaptureControls.status`, `executeManaged`, `DeviceOperations` |
+| SHA / HMAC / AES input chain, hook installation, capture details | [Capture and Host/API projection](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → MCP/CLI/API |
+| Unpacking / SO / maps, querying results | [Capture and Host/API projection](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`, `reconstructSo`, `queryMaps`, MCP/CLI/API |
+| Other capabilities: Java / native hooks, trace, DEX, files | [As-built architecture](architecture.md) + the matching MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md); do not re-excavate the whole repo |
+| Change Manager, Binder, injection and module delivery | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [Capability contract](capability-platform/CONTRACT.md); verify Manager and Daemon as a pair |
+| Change the `adh` CLI / stdio MCP gateway and desktop component packaging | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`, `cli/scripts/build_component.py`; `pytest` in `cli/` |
+| Choose tests, package a release, hand off, update docs | [Development and documentation maintenance](implementation/DEVELOPMENT.md) | [Tools MAP](../tools/MAP.md) · [v3.6.0 release notes](RELEASE_3.6.0.md) |
 
-精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
-它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
+The exact **topic → file → literal symbol → test** mapping is in the [machine-checkable index](implementation/index.json).
+It only locates entry points; it does not scan dependencies, data, build directories. If you cannot find an entry point for a task, add a small entry first, then look at the code directly.
 
-架构审查与过度设计判断：[2026-11-30 审查](ARCHITECTURE_REVIEW_2026-11-30.md)。
+Architecture review and over-design judgment: [2026-11-30 review](ARCHITECTURE_REVIEW_2026-11-30.md).
 
-## 2. 哪些文档回答哪种问题
+## 2. Which document answers which question
 
-| 文档 | 权威范围 | 怎么用 |
+| Document | Authoritative scope | How to use it |
 |---|---|---|
-| [REQUIREMENTS](REQUIREMENTS.md) | 要做什么，包括未实现需求 | 规格不是实现证明；纯 LAN 首次接入要求见文首 |
-| [architecture](architecture.md) + 五层 MAP | 当前如何分层、入口在哪里 | 对照当前源码；不要把旧 Agent TCP / reverse 业务通道带回来 |
-| [implementation/](implementation/DEVELOPMENT.md) | 跨层实际调用链、边界、定向验证 | 本轮新增；每次涉及这些链路都同步维护 |
-| [线协议](../proto/PROTOCOL.md) / [迁移表](capability-platform/MIGRATION.md) | 当前传输与能力归属 | 实际能力由 `DeviceRpc` / `device_protocol.ts`、`DeviceOperations.capabilities()` 与 Agent 分发表核对；M1 `CONTRACT.md` 是历史冻结，不是当前只读限制 |
-| [PROGRESS](PROGRESS.md) | 按日期的已做/未做和证据 | **只读最新相关条目**，不要全文加载这个历史账本 |
-| [FEATURE_STATUS](FEATURE_STATUS.md) | 发布范围和历史验收分类 | 文首是摘要；旧日期的通过数不代表当前运行实例 |
-| [DEVELOPMENT_PLAN](DEVELOPMENT_PLAN.md) | 路线与历史规划 | 不把计划中的步骤当现成实现或自动恢复的 TODO |
-| [HANDOVER](HANDOVER.md)、P0–P5、`docs/archive/` | 历史设计、故障经验、当次验收 | 不是默认入口；手机/端口/版本/缺口用前重核，不按旧现场操作 |
+| [REQUIREMENTS](REQUIREMENTS.md) | What we intend to build, including unimplemented requirements | A specification is not proof of implementation; see the top of the file for the first-contact pure-LAN requirement |
+| [architecture](architecture.md) + the five layer MAPs | How the code is currently layered and where the entry points are | Check against current source; do not bring back the old Agent TCP / reverse business channel |
+| [implementation/](implementation/DEVELOPMENT.md) | Real cross-layer call chains, boundaries, targeted verification | Added this round; keep it in sync whenever these chains are involved |
+| [Wire protocol](../proto/PROTOCOL.md) / [migration table](capability-platform/MIGRATION.md) | Current transport and capability ownership | Verify actual capabilities against `DeviceRpc` / `device_protocol.ts`, `DeviceOperations.capabilities()` and the Agent dispatch table; the M1 `CONTRACT.md` is a historical freeze, not a current read-only restriction |
+| [PROGRESS](PROGRESS.md) | Dated done/not-done entries and evidence | **Read only the latest relevant entries**, do not load this historical ledger in full |
+| [FEATURE_STATUS](FEATURE_STATUS.md) | Release scope and historical acceptance classification | The top is a summary; pass counts from old dates do not represent the current running instance |
+| [DEVELOPMENT_PLAN](DEVELOPMENT_PLAN.md) | Roadmap and historical planning | Do not treat planned steps as existing implementation or automatically revived TODOs |
+| [HANDOVER](HANDOVER.md), P0–P5, `docs/archive/` | Historical design, failure lessons, past acceptance | Not default entry points; re-check phone/port/version/gaps before use; do not operate from old snapshots |
 
-## 3. 已知缺口：不能用文档掩盖
+## 3. Known gaps: do not hide them with documentation
 
-- **当前版本为 v3.6.0（Agent-First）**：提供 100 项 Host MCP 工具 + 9 项共享 PC 侧 VMP 静态/反汇编/Unicorn 仿真/Oracle 验真工具（`vmp_core/`），新增 `root_watch` eBPF V2（32KB/64KB 分块读、范围过滤、跨探针门控、`post_filter` 密钥筛选、`"ADHB"` 二进制帧与 `fallback_perf=1`）、Mode-0 进程外只读观测与 Android 15 父 UID `cgroup.freeze` 解冻、全栈审计稳定性修复及 L1–L4 编译型 VMP 基准闭环，配套仓内 `cli/`（`android-decrypt-hub 0.9.0`），发布与升级说明见 [v3.6.0 说明](RELEASE_3.6.0.md)。
-- 手机纯 LAN 直连默认关闭；开启后仅 IP＋端口连接，无配对码/电脑审批/USB/ADB，完整路径与风险边界见 [连接专题](implementation/CONNECTIONS.md)。
-- 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
-- 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。
+- **Current version is v3.6.0 (Agent-First)**: provides 100 Host MCP tools + 9 shared PC-side VMP static analysis / disassembly / Unicorn emulation / Oracle verification tools (`vmp_core/`), adds `root_watch` eBPF V2 (32KB/64KB chunked reads, range filters, cross-probe gating, `post_filter` key filtering, `"ADHB"` binary frames and `fallback_perf=1`), Mode-0 out-of-process read-only observation and Android 15 parent-UID `cgroup.freeze` thawing, full-stack audit stability fixes and the L1–L4 compiled-VMP benchmark loop, with the in-repo `cli/` (`android-decrypt-hub 0.9.0`); see the [v3.6.0 notes](RELEASE_3.6.0.md) for release and upgrade instructions.
+- Phone pure-LAN direct connect is off by default; once enabled it accepts IP + port only, with no pairing code, computer approval, USB, or ADB; see the [connections topic](implementation/CONNECTIONS.md) for the full path and risk boundary.
+- Passing our own sandbox does not mean every App, ROM, or JCA Provider passes; simulated injection is not the same as real Zygisk injection.
+- Historical cache, current state, and a particular write result are separate; unknown operations are not replayed, and matching state is not used to reclassify them as success.
 
-## 4. 最短工作循环
+## 4. Shortest work loop
 
-1. `AGENTS.md` → 本页 → 对应专题 / MAP；只读必要记忆与最新相关进度。
-2. 用索引里的文件与符号定位，核对当前 Git、运行版本和现有工作；再修改。
-3. 跑命中的定向检查，记录 PASS / FAIL / SKIP 及前提；不因小改动全量扫描、刷机或重启 Host。
-4. **同一提交**更新专题、索引关系和相关 MAP / 进度；说明实现、未实现与验证范围。
-5. 提交前运行：`node tools/check_docs_index.mjs` 和 `node --test tools/test_docs_index.mjs`。
+1. `AGENTS.md` → this page → the matching topic / MAP; read only the necessary memory and latest relevant progress.
+2. Use the files and symbols in the index to locate the code, check current Git, running version, and existing work; then modify.
+3. Run the targeted checks that match; record PASS / FAIL / SKIP and the preconditions; do not run a full scan, flash the phone, or restart the Host for a small change.
+4. Update the topic, index relations, and the relevant MAP / progress in **the same commit**; state what was implemented, what was not, and the verification scope.
+5. Run before committing: `node tools/check_docs_index.mjs` and `node --test tools/test_docs_index.mjs`.
 
-链接与符号检查能防悬空引用，**不能证明文档语义永远正确，也不能代替功能验收**。
+Link and symbol checks prevent dangling references; **they cannot prove that document semantics stay correct, and they cannot replace functional acceptance**.

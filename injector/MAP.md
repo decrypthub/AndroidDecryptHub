@@ -1,6 +1,6 @@
 # injector/ — Module W (Zygisk + Manager)
 
-> 任务先从[文档库索引](../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+> Route to this page from the [documentation index](../docs/INDEX.md) first; when responsibilities or entry points change, maintain this MAP and the machine index in the same commit.
 
 | Path | Role |
 |---|---|
@@ -38,6 +38,6 @@ bash tools/build_bundle.sh     # -> injector/zygisk/dist/adh-bundle-vX.Y.Z.zip
 bash tools/flash_device.sh --reboot  # KernelSU ksud / Magisk install + reboot
 ```
 
-## P5 真实 Zygisk 隔离验收（2026-11-16）
+## P5 real Zygisk isolated acceptance (2026-11-16)
 
-`zygisk/fixture` 只在显式构建中给同一 main.cpp 覆盖状态目录/broker；默认宏仍是 Device/core 契约。额外默认契约构建不安装。`tools/build_p5_zygisk.sh` 只构建，`tools/verify_p5_zygisk.ts` 显式 opt-in 负责私有模块/包与两次手机重启；不调用生产 installer/service 脚本。companion/post 增加有界元数据审计，无缓存正文。实测与默认部署未验证边界见 docs/P5_ZYGISK_ACCEPTANCE.md。
+`zygisk/fixture` overrides the state directory/broker for the same `main.cpp` only in an explicit build; the default macros remain the Device/core contract. No extra default-contract build is installed. `tools/build_p5_zygisk.sh` only builds; `tools/verify_p5_zygisk.ts` is explicitly opt-in and handles the private module/package and two phone reboots without calling production installer/service scripts. The companion/post additions carry bounded metadata audit and no cached content. For measured results and unverified default-deployment boundaries see docs/P5_ZYGISK_ACCEPTANCE.md.

@@ -1,50 +1,50 @@
-# ADH 调用方无关能力底座：开发计划
+# ADH caller-agnostic capability platform: development plan
 
-状态（2026-11-28）：M0／M1／M1E为已验收历史；M2～M4本机候选已实现并集成，真机与独立冷体验的限定范围、未测边界见FINAL_ACCEPTANCE.md（冷体验PASS_SCOPED，不等于全产品全场景通过）。交付追溯为CLOSEOUT.md，跨端控制／数据合同以CONTROL.md、DATA.md为准；本页后面的“第一阶段”说明保留为历史边界。M2_M3_CONTRACT.json是较早候选的草案，不再选择运行路径或覆盖当前合同。
+Status (2026-11-28): M0/M1/M1E are accepted history; M2-M4 local candidate is implemented and integrated, and the limited scope and untested boundaries of physical-device and independent cold experience are in FINAL_ACCEPTANCE.md (cold experience PASS_SCOPED, which is not equal to whole-product all-scenario pass). Delivery traceability is in CLOSEOUT.md, cross-side control/data contracts are governed by CONTROL.md and DATA.md; the "Phase 1" description later on this page is retained as historical boundary. M2_M3_CONTRACT.json is an earlier candidate draft and no longer selects runtime paths or overrides the current contract.
 
-## 目标与边界
+## Goals and boundaries
 
-把现有Runtime Agent作为可复用逆向能力底座，电脑面板/Host/CLI（MCP）和未来手机UI/AI通过统一能力契约调用。电脑端仍负责当前产品的编排/分析/日志；“当前在电脑编排”不是禁止未来手机客户端编排。Agent不认识UI/工作流，Device服务不装分析数据库、MCP或重分析引擎。
+Treat the existing Runtime Agent as a reusable reverse-engineering capability platform, invoked by the desktop panel/Host/CLI (MCP) and future phone UI/AI through a unified capability contract. The desktop still handles current product orchestration/analysis/logging; "orchestration currently on the desktop" does not forbid future phone client orchestration. Agent does not know UI/workflow, and the Device service does not install an analysis database, MCP, or heavy analysis engine.
 
 ```text
-电脑：面板 / CLI(MCP) → Host共享执行层 → USB/LAN适配 ┐
-手机：未来UI / AI → 可信本地SDK → 本地认证适配     ├→ Device能力服务 → Runtime Agent
-                                                ┘       同一身份/授权/协议
+Desktop: panel / CLI(MCP) → Host shared execution layer → USB/LAN adapter ┐
+Phone: future UI / AI → trusted local SDK → local auth adapter            ├→ Device capability service → Runtime Agent
+                                                                          ┘       same identity/authorization/protocol
 ```
 
-本轮不开发手机AI或新手机分析界面，不新增冷门Hook，不恢复已移除Native EVP/HMAC/ECDSA预设，不更换现有通信框架，不把TS编排复制进Python。现有CLI继续提供电脑侧stdio MCP；Host常驻核心保留。默认使用协商后的本地控制／独立数据面；旧Agent TCP仅显式兼容模式，失败不回退。
+This round does not develop phone AI or a new phone analysis UI, does not add obscure Hooks, does not restore removed Native EVP/HMAC/ECDSA presets, does not replace the existing communication framework, and does not copy TS orchestration into Python. The existing CLI continues to provide desktop-side stdio MCP; the Host resident core is retained. By default, negotiated local control/independent data plane is used; old Agent TCP is only explicit compatibility mode and does not fall back on failure.
 
-## 工程判断与分阶段交付
+## Engineering judgment and phased delivery
 
-代码核查发现：已有Hook的slot pointer所有权不等于不同调用方的控制权；capture_start/stop会改变共享sender，capture_drain具有POP语义。因此不能把“加一把命令锁＋root调用”当作可自由并发写。团队一致采用先安全只读、后真实owner/消费者租约的切片，不能为赶进度把危险接口广告成可用。
+Code inspection found: existing Hook slot pointer ownership does not equal control by different callers; capture_start/stop changes the shared sender, and capture_drain has POP semantics. Therefore "add a command lock + root call" cannot be treated as free concurrent writes. The team consistently adopts slices from safe read-only first to real owner/consumer leases later, and must not advertise dangerous interfaces as available to rush progress.
 
-| 阶段 | 交付 | 负责人 | 完成条件 | 当前 |
+| Phase | Delivery | Lead | Completion condition | Current |
 |---|---|---|---|---|
-| M0 | 目标、契约、责任、隔离工作树、验收矩阵 | root | 四份文档落盘，三位负责人确认契约 | 已完成 |
-| M1 | 显式启用的Agent本地只读入口；同一Device服务的本地/远程调用；Host/CLI可达 | runtime/device/host | 生产代码夹具、协议一致性、Android/SO构建、无PC Host真实本地请求＋真实电脑侧请求，所有拒绝分支明确 | 已完成，详见ACCEPTANCE.md |
-| M1E | 独立有界事件观察镜像＋stateless双消费者cursor | runtime/device/host | 两生产源、真实无Host本地事件与CLI相同事件、覆盖/gap/旧POP隔离 | 已完成，详见ACCEPTANCE.md |
-| M2 | 真正Agent级controller lease与Hook/trace写能力 | runtime/device/root | 同本地/远程owner仲裁；旧Host不能绕过；断连/超时unknown不重放；精确撤销，不碰其他owner | 已集成，最终验收见CLOSEOUT.md |
-| M3 | 事件数据通道与消费者所有权 | runtime/device/host | 不偷抢共享POP；序号/积压/丢失区间/有界缓存；大数据不塞MCP；独立调用者可读自己事件 | 已集成，待最终验收闭环 |
-| M4 | 现有功能逐项迁移与旧逻辑收敛 | root/host | 能力协商决定路径；无静默权限fallback；旧设备保兼容；Manager只保留当前产品必需连接/授权入口 | 已集成，待最终验收闭环 |
+| M0 | Goals, contract, responsibilities, isolated worktrees, acceptance matrix | root | Four documents on disk, three leads confirm contract | Completed |
+| M1 | Explicitly enabled Agent local read-only entry; local/remote calls to the same Device service; Host/CLI reachable | runtime/device/host | Production-code fixtures, protocol consistency, Android/SO build, real local request without PC Host + real desktop-side request, all rejection branches explicit | Completed, see ACCEPTANCE.md |
+| M1E | Independent bounded event observation mirror + stateless dual-consumer cursor | runtime/device/host | Two production sources, real hostless local events and the same events via CLI, coverage/gap/old POP isolation | Completed, see ACCEPTANCE.md |
+| M2 | Real Agent-level controller lease and Hook/trace write capability | runtime/device/root | Local/remote owner arbitration; old Host cannot bypass; disconnect/timeout unknown not replayed; precise revocation without touching other owners | Integrated, final acceptance see CLOSEOUT.md |
+| M3 | Event data channel and consumer ownership | runtime/device/host | No stealing shared POP; sequence/backlog/loss interval/bounded cache; large data not stuffed into MCP; independent callers can read their own events | Integrated, awaiting final acceptance closure |
+| M4 | Item-by-item migration of existing features and convergence of old logic | root/host | Capability negotiation decides path; no silent permission fallback; old devices keep compatibility; Manager keeps only connection/authorization entry points required by the current product | Integrated, awaiting final acceptance closure |
 
-历史“第一阶段”完成条件为M0＋M1＋M1E；M2～M4为后续路线图。M1E仅独立有界观察镜像，不是完整事件传输／存储迁移；Hook/trace写、bulk与持久恢复仍未迁移。全目标不能因M1读调用绿灯就关闭；必须有同一真实事件在无Host本地与电脑侧重读证据。
+The historical "Phase 1" completion condition is M0 + M1 + M1E; M2-M4 are the follow-up roadmap. M1E is only an independent bounded observation mirror, not full event transport/storage migration; Hook/trace writes, bulk, and persistent recovery are still unmigrated. The overall goal cannot be closed because M1 read calls are green; there must be evidence of the same real event read locally without Host and re-read on the desktop side.
 
-## 核心不变量
+## Core invariants
 
-- 设备/boot/进程PID/UID/starttime/Agent实例完整绑定；相同包名/相同PID不等于相同目标。
-- 本地可信SDK与远程请求走同一DeviceOperations授权/校验，不给root客户端业务旁路。
-- 权限按能力声明；M1拒绝所有写/POP/释放动作，不混同“read工具”与任意JSON载荷。
-- 新协议不支持就明确unsupported/未启用，不向旧Agent TCP或ADB silently fallback。
-- 拔掉B不改变A；传输ID是连接代际，不是身份；未知写不自动重放。
-- 默认不动8088、现有reverse、scope、模块或其他APP。真实验收仅用自有隔离fixture和数据目录，若需更新运行组件，先核对归属及授权。
+- Complete binding of device/boot/process PID/UID/starttime/Agent instance; same package name/same PID does not equal same target.
+- Trusted local SDK and remote requests go through the same DeviceOperations authorization/verification, with no business bypass for root clients.
+- Permissions declare per capability; M1 rejects all write/POP/release actions, and does not conflate a "read tool" with arbitrary JSON payloads.
+- If the new protocol is unsupported, explicitly say unsupported/not enabled; do not silently fall back to old Agent TCP or ADB.
+- Unplugging B does not change A; transport ID is connection generation, not identity; unknown writes are not replayed automatically.
+- By default do not touch 8088, existing reverse, scope, modules, or other APPs. Real acceptance uses only own isolated fixtures and data directories; if running components need updating, verify ownership and authorization first.
 
-## 可追溯性
+## Traceability
 
-每个任务对应TEAM.md责任、分支、限定文件、提交、相关测试及剩余风险。协议变更须root裁决并同步C/Kotlin/TS；子Agent不得自行增减字段。根集成前核对主目录初始dirty（仅现有生成页）与工作树前后status。既有脏worktree不合并/删除。
+Each task corresponds to TEAM.md responsibility, branch, scoped files, commits, related tests, and remaining risk. Protocol changes must be adjudicated by root and synchronized across C/Kotlin/TS; subagents must not add or remove fields on their own. Before root integration, check initial dirty state of the main directory (only existing generated pages) and before/after status of worktrees. Existing dirty worktrees are not merged/deleted.
 
 
-## 后续执行（2026-11-28继续授权）
+## Follow-up execution (continued authorization 2026-11-28)
 
-M2先完成Agent级单controller、服务端认证owner、旧TCP写围栏和精确句柄归属；M3完成独立data channel、非消耗游标/trace chunk和调用侧持久checkpoint；M4将现有Host共有executor/Manager必要控制迁到同一能力通道，并逐项对账/清理。三位负责人各在新专属worktree作业，root裁决跨层字段、集成/实际设备验证，最后派无实现上下文的独立Agent验收及不同Agent复核，统一扩展原四角色并交付。未完成的操作不能用unsupported绿灯冒称已迁移，敏感前提缺失明确记录。
+M2 first completes Agent-level single controller, server-side authenticated owner, old TCP write fence, and precise handle ownership; M3 completes independent data channel, non-consuming cursor/trace chunk, and caller-side durable checkpoint; M4 moves the existing Host shared executor/Manager necessary control to the same capability channel, and reconciles/cleans up item by item. The three leads work each in a new dedicated worktree; root adjudicates cross-layer fields, integration/actual device verification, and finally dispatches an independent Agent with no implementation context for acceptance and a different Agent for review, uniformly extending the original four roles and delivering. Unfinished operations cannot use unsupported green lights to pretend migration; missing sensitive prerequisites are clearly recorded.
 
-本轮不修改IDH或他人generated HTML，不重启8088或真实目标，不新增手机AI/新专业手机UI，不恢复退役Native crypto，也不正式发布。新平台构建开关只有在关键门禁通过后才进入新候选默认构建路径；旧设备走明确协商的旧路径，不自动fallback。
+This round does not modify IDH or others' generated HTML, does not restart 8088 or real targets, does not add phone AI/new specialized phone UI, does not restore retired Native crypto, and does not formally release. The new platform build switch enters the new candidate default build path only after key gates pass; old devices take an explicitly negotiated old path, without automatic fallback.

@@ -1,334 +1,325 @@
-# ADH (Android DecryptHub) — 功能需求说明
+# ADH (Android DecryptHub) — Functional Requirements
 
-## 2026-11-30 新增硬要求：纯局域网首次接入
+## 2026-11-30 New Hard Requirement: LAN-only First Connection
 
-手机用户主动开启局域网调试后，新电脑仅凭 IP＋端口直接连接；无需配对码、电脑审批、公钥登记或 USB/ADB。不做旧配对协议兼容。关闭停止监听和已有连接。必要的目标代际、写入 CAS/controller、unknown 不重放保留。
+After the phone user explicitly enables LAN debugging, a new PC connects directly using only IP + port; no pairing code, PC approval, public-key enrollment, or USB/ADB is needed. No compatibility with the old pairing protocol. Disabling stops the listener and existing connections. The required target generations, write CAS/controller, and unknown-no-replay are retained.
 
-当前 main 与测试机按此实现，Binder24 配套更新；正式 Release 另标。实际链路与风险见 [连接专题](implementation/CONNECTIONS.md)。下文早期“可信 USB 首配”设计为历史，不代表当前要求。
+Current main and the test phone implement this, with the Binder24 companion update; the formal Release is marked separately. See [CONNECTIONS topic](implementation/CONNECTIONS.md) for the actual path and risks. The earlier "trusted USB first pairing" design below is historical and does not represent current requirements.
 
-> **2026-11-29 现状校注（代码对齐）**：2026-11-28 current-only 架构后，本规格多处正文与实现脱节，按模块标注如下；标注为「目标」的条目是未实现的规格意图，不代表现状。凡冲突以本校注与代码为准。
-> - **传输**：Agent TCP `8761`/`adb reverse`/NDJSON/POP 体系已删除。agent listen 抽象 UDS（`adh.runtime.<pid>.<ticks>` 控制 + `adh.bulk.<pid>.<ticks>` bulk），Device Daemon 认证拨入，Host 经认证 Device 通道路由；进程代际身份（starttimeTicks+agentInstanceId），无 Host sessionId。§20.1 已随端口删除改写。协议现状见 `proto/PROTOCOL.md` 与 `capability-platform/CONTRACT.md`。
-> - **E/H（native crypto）**：agent 内建 crypto 采集**仅 Java**（`capture.c` 明确 nativeCryptoRetired）。§8.4 的 EVP/Digest/HMAC 内建持续采集与 §11 依赖 native 采集的分类体系**未实现**；native 侧只剩 TLS 明文（SSL_read/write）采集。Java JCA（Cipher/Mac/MessageDigest/Signature 含流式证据链）是实际主力。
-> - **F（文件）**：内建只有 open/openat/read/write + syscall/chk 变体；delete/rename/mkdir/close 事件无内建实现。
-> - **G（网络）**：无 OkHttp/HttpURLConnection/Retrofit/WebView 内建框架采集，无内建 connect hook；框架矩阵为**目标**。
-> - **I（Trace）**：实际是 QBDI 命中点 trace（每线程 VM 有界）+ 分页读取 + 软件写观察点 + hw_watch；§12.1 的 enter/exit 事件对/调用树与 DEX 指令级 trace 为**目标**。
-> - **M（事件）**：实现为 4 类 capture（crypto/net/file/system），非 12 类事件总线；detection 是派生分析；用户自定义 A→B 关联未实现（只有 crypto↔net tid+时间窗）。
-> - **O（MCP）**：实测 95 个工具（2026-11-29），POST-only JSON-RPC 无 SSE；命名是 snake_case 整词非点式；读不鉴权，写要 operator key；daemon HTTP 绑 `0.0.0.0`。§18.2 工具清单严重滞后，活清单见 `/api/mcp/doc`。
-> - **T（对象自省）**：实现为静态字段触达单对象的反射读写/调用；heap 枚举/objectId/对象图为**目标**。
-> - **W（注入）**：逐包 policy 不由 companion `policy` 动词送达——实例侧硬编码全 0 policy，真实策略由 early-plan/hook-plan-cache 体系覆盖（`injector/zygisk/jni/main.cpp`）。
-> - **device 域**：agent 路由/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache 已迁入 Device 能力（P3/P4 文档的"未迁移"清单已过时）；`host.get/host.set` 已退役。权威能力口径：`DeviceOperations.capabilities()`。
-> - **缺口（规格承诺未做）**：cdex 展开、伪 Java、静态函数候选/助记符搜索、CSV 导出、ARM32 反汇编（Capstone 仅 ARM64）、用户自定义事件关联。
+> **2026-11-29 Status annotation (code alignment)**: After the 2026-11-28 current-only architecture, much of the body text in this specification is out of step with the implementation; module-by-module notes follow. Items marked "target" are unimplemented specification intent and do not represent the current state. Where there is a conflict, this annotation and the code prevail.
+> - **Transport**: The Agent TCP `8761`/`adb reverse`/NDJSON/POP system has been removed. The agent listens on abstract UDS (`adh.runtime.<pid>.<ticks>` control + `adh.bulk.<pid>.<ticks>` bulk); the Device Daemon dials in with authentication, and the Host routes via the authenticated Device channel; process generation identity is `starttimeTicks+agentInstanceId`, with no Host sessionId. §20.1 was rewritten along with the port removal. See `proto/PROTOCOL.md` and `capability-platform/CONTRACT.md` for the current protocol.
+> - **E/H (native crypto)**: The agent's built-in crypto capture is **Java-only** (`capture.c` explicitly sets nativeCryptoRetired). The EVP/Digest/HMAC built-in continuous capture in §8.4 and the §11 classification system depending on native capture are **not implemented**; the native side keeps only TLS plaintext (SSL_read/write) capture. Java JCA (Cipher/Mac/MessageDigest/Signature, including the streaming evidence chain) is the actual mainstay.
+> - **F (files)**: Built-in support covers only open/openat/read/write + syscall/chk variants; delete/rename/mkdir/close events have no built-in implementation.
+> - **G (network)**: There is no built-in framework capture for OkHttp/HttpURLConnection/Retrofit/WebView, and no built-in connect hook; the framework matrix is a **target**.
+> - **I (Trace)**: What exists is QBDI hit-point trace (bounded per-thread VM) + paged reading + software write watchpoints + hw_watch; the enter/exit event pairs and call tree in §12.1 and DEX instruction-level trace are **targets**.
+> - **M (Events)**: Implemented as 4 capture categories (crypto/net/file/system), not a 12-category event bus; detection is derived analysis; user-defined A→B correlation is not implemented (only crypto↔net tid + time window).
+> - **O (MCP)**: 100 Host tools plus 9 shared CLI `vmp_*` tools at v3.6.0 (95 measured on 2026-11-29), POST-only JSON-RPC without SSE; naming is snake_case whole words, not dotted; reads need no authentication, writes go through the Host operation layer with `_operation` versions, and control changes / operator-owned actions require the operator credential; the daemon HTTP binds `0.0.0.0`. The §18.2 tool list is seriously outdated; see `/api/mcp/doc` for the live list.
+> - **T (object introspection)**: Implemented as reflection read/write/call on a single object via static field access; heap enumeration/objectId/object graph are **targets**.
+> - **W (injection)**: Per-package policy is not delivered by the companion `policy` verb — the instance side hardcodes an all-zero policy, and the real policy is overridden by the early-plan/hook-plan-cache system (`injector/zygisk/jni/main.cpp`).
+> - **device domain**: agent routing/controller/bulk/files/runtime diagnostics/rootWatch/early+hook-plan cache have been migrated into Device capabilities (the "not migrated" list in the P3/P4 docs is outdated); `host.get/host.set` has been retired. Authoritative capability source: `DeviceOperations.capabilities()`.
+> - **Gaps (spec promises not done)**: cdex expansion, pseudo-Java, static function candidate/mnemonic search, CSV export, ARM32 disassembly (Capstone is ARM64 only), user-defined event correlation.
 
-> 2026-11-27 用户范围收敛：移除 Native `EVP_AEAD_CTX_seal/open` 持续采集及方法目录（native-capture/2）；下文旧版“AEAD覆盖”不再表示Native采集。Java `Cipher` 的 AES/GCM等常用认证加密与Native TLS明文采集继续保留。历史记录不删除。
+> 2026-11-27 User scope convergence: Native `EVP_AEAD_CTX_seal/open` continuous capture and the method catalog (native-capture/2) are removed; the older "AEAD coverage" text below no longer refers to native capture. Java `Cipher` AES/GCM and other common authenticated encryption, along with Native TLS plaintext capture, remain. Historical records are not deleted.
 
-> **2026-11-21 分析页范围**：电脑端提供应用与会话摘要、六类算法设置、五类记录及详情、一键脱壳和任务结果。任务窗口按标题、状态和时间展示持久记录，可读取已保存结果。细粒度 Hook、任务控制及执行细节使用 MCP / `adh`。当前页面范围见 [P2_WORKBENCH.md](P2_WORKBENCH.md)。
+> **2026-11-21 Analysis page scope**: The desktop side provides app and session summaries, six algorithm categories of settings, five record categories and details, one-click unpacking, and task results. The task window shows persisted records by title, status, and time, and can read saved results. Fine-grained hooks, task control, and execution details use MCP / `adh`. See [P2_WORKBENCH.md](P2_WORKBENCH.md) for the current page scope.
 
-> **2026-11-16 P4 传输/授权契约**：手机经显式配置才能监听 LAN TLS；首次 Host 配对经可信 USB，TLS 固定安装公钥，客户端挑战证明绑定设备/代际/流/grant。每次派发检查持久权限，撤销关闭既有流且重启不恢复。设备域已迁能力 USB/LAN 共用同一实现，未迁能力和旧路由选择明确拒绝。断线对账只读取实际结果并保存证据，保留 unknown、人工控制和无重放原则。范围与验收见 [P4_LAN_AUTH.md](P4_LAN_AUTH.md)，无当前服务或真机升级。
+> **2026-11-16 P4 transport/authorization contract**: The phone can listen on LAN TLS only after explicit configuration; first Host pairing goes through trusted USB, TLS pins the installed public key, and the client challenge proof binds device/generation/stream/grant. Every dispatch checks persistent permissions; revocation closes existing streams and restart does not restore them. The device domain has migrated capabilities, with USB/LAN sharing the same implementation; unmigrated capabilities and old routing are explicitly rejected. Disconnect reconciliation only reads actual results and saves evidence, retaining unknown, human control, and the no-replay principle. See [P4_LAN_AUTH.md](P4_LAN_AUTH.md) for scope and verification; no current service or physical-device upgrade.
 
-> **2026-11-16 P3 设备契约**：稳定安装 UUID/密钥与 boot/daemon 代际，设备发现、信息/能力、作用域/进程/证书/Host 地址由同一设备域服务提供，Binder 与 USB RPC 共用持久 revision。所有远程写经过 Host 设备资源控制及设备 CAS，派发后未知不重试。新协议与现有 agent session 显式区分，未验证的归属不猜测；局域网 TLS、配对和旧 ADB 能力迁移留待后续。范围和验证边界见 [P3_DEVICE_DOMAIN.md](P3_DEVICE_DOMAIN.md)。本轮不部署、不改变当前分析现场。
+> **2026-11-16 P3 device contract**: Stable installation UUID/key and boot/daemon generations; device discovery, info/capabilities, scope/process/certificate/Host address are provided by the same device-domain service, with Binder and USB RPC sharing persistent revisions. All remote writes go through Host device-resource control and device CAS; unknown after dispatch is not retried. The new protocol is explicitly separated from existing agent sessions, and unverified ownership is not guessed; LAN TLS, pairing, and legacy ADB capability migration are left for later. See [P3_DEVICE_DOMAIN.md](P3_DEVICE_DOMAIN.md) for scope and verification boundaries. This round does not deploy or change the current analysis site.
 
-> **2026-11-16 P2 人类工作台**：任务搜索/分页、详情/结果/副作用、人类暂停恢复、接管/交还、unknown 核对和配置编辑已接入同一执行层。草稿保留原版本，冲突并列核对，显式 rebase 只保留本来修改的字段，不自动提交；任务状态修改使用 task revision。默认观察不改变 AI 工作。范围、兼容性与验证见 [P2_WORKBENCH.md](P2_WORKBENCH.md)。本轮在独立 worktree 实现，当前服务不升级，原静态目录保留 P1 提交内容。
+> **2026-11-16 P2 human workbench**: Task search/paging, details/results/side effects, human pause/resume, takeover/hand-back, unknown reconciliation, and configuration editing are wired into the same execution layer. Drafts keep the original version, conflicts are checked side by side, explicit rebase keeps only the originally modified fields and does not auto-commit; task status changes use task revision. Default observation does not change AI work. See [P2_WORKBENCH.md](P2_WORKBENCH.md) for scope, compatibility, and verification. This round was implemented in a separate worktree; the current service is not upgraded, and the original static directory retains the P1 commit content.
 
-> **2026-11-16 P1 操作契约**：MCP、REST、公共/开发 CLI 和人类面板通过同一 Host 执行层；写入必须携带 revision/controlEpoch/hostEpoch，人类接管与修改阻止旧 AI 操作继续写。任务持久保存，不自动重放；取消区分 requested 与确认，派发后超时/断连保留 unknown 和晚到证据。operator 凭据控制接管，不以请求 JSON 的自报角色授权。实现、迁移与边界见 [P1_OPERATIONS.md](P1_OPERATIONS.md)。人类面板可修改/接管的用户决议取代下文历史只读冻结口径；不将 Host 门禁视为真机或新传输验收。
+> **2026-11-16 P1 operations contract**: MCP, REST, public/dev CLI, and the human panel share the same Host execution layer; writes must carry revision/controlEpoch/hostEpoch, and human takeover and modification block old AI operations from continuing to write. Tasks persist and are not auto-replayed; cancellation distinguishes requested from confirmed, and post-dispatch timeout/disconnect retains unknown and late evidence. Operator credentials control takeover; authorization does not trust the self-declared role in request JSON. See [P1_OPERATIONS.md](P1_OPERATIONS.md) for implementation, migration, and boundaries. The user decision allowing the human panel to modify/take over supersedes the historical read-only freeze wording below; Host gates are not treated as physical-device or new-transport verification.
 
-> **2026-11-16 P0 可靠性口径**：作用域包名单更新必须保留完整 Hook policy/未知字段；MCP 与面板设置共用原子保存和逐目标应用结果；模块导入与历史恢复不删除或裁剪磁盘证据。保留策略通过显式维护预览/确认执行，旧文中启动/追加时自动磁盘清理的描述由此更正；内存容量限制保持。实现与升级路径见 [P0 Host 状态说明](P0_HOST_STATE.md)。本轮 Host 验证不等于当前服务已部署或真机验收。
+> **2026-11-16 P0 reliability wording**: Updating the scope package list must retain the complete Hook policy/unknown fields; MCP and panel settings share atomic save and per-target application results; module import and history recovery do not delete or trim on-disk evidence. Retention policy is executed via explicit maintenance preview/confirmation; the old text describing automatic disk cleanup at startup/append is corrected by this; memory capacity limits remain. See [P0 Host state note](P0_HOST_STATE.md) for implementation and upgrade path. This round's Host verification does not mean the current service is deployed or physically verified.
 
-> **产品定位**：**通用 Android 运行时逆向分析工具** — 不是 demo，也不是「手机版 jadx」。
-> 适用于任意 App 的运行时观测/dump/hook/trace，并**对高对抗目标（反调试、root/签名检测、代码混淆、加密传输）具备实战能力**。
-> **参考项目**：[taisuii/ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper)（IOSDecryptHub）
-> **本文档范围**：本文档是**唯一权威功能规格**（模块 A–W；模块 X 手机 UI 自动化已于 2026-09-23 按产品范围决议退役）。开发步骤与排期见 `DEVELOPMENT_PLAN.md`。
-
----
-
-> **⚠️ v2.0+ 加固重构（当前工作面）**：模块 A–W 的能力在 v0.1–v1.0 已全部"跑通一遍"；原可选手机自动化模块 X 已退役，AI 需要操作连接手机时直接使用 adb。
-> 当前轮（v2.0+）不是加新模块，而是**把既有每条路径做到不骗人**——真实 hook 覆盖面（Java/inline）、
-> 去 sandbox 耦合、环形缓冲如实上报、length-framed 协议、持久索引、脱壳二代、确定性关联等。
-> 权威工作流与排期见 `DEVELOPMENT_PLAN.md §6.9`（WS-A…WS-K / v2.0–v2.6）。三条门禁：不为过测而耦合、
-> 不胡乱兜底(fail-loud)、红线不动。本文档的模块规格仍是"要什么"的权威，§6.9 是"当前怎么把它做扎实"。
+> **Product positioning**: **A general-purpose Android runtime reverse-analysis tool** — not a demo, and not a "mobile jadx".
+> Applicable to runtime observation/dump/hook/trace of any App, with **practical capability against highly adversarial targets (anti-debug, root/signature detection, code obfuscation, encrypted transport)**.
+> **Reference project**: [taisuii/ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper) (IOSDecryptHub)
+> **Scope of this document**: This document is the **sole authoritative functional specification** (modules A–W; module X, phone UI automation, was retired on 2026-09-23 by product-scope decision). See `DEVELOPMENT_PLAN.md` for development steps and schedule.
 
 ---
 
-## 当前 trace 补充规格（v4.121，2026-10-23）
+> **⚠️ v2.0+ hardening refactor (current work surface)**: Modules A–W all "ran through once" in v0.1–v1.0; the former optional phone automation module X is retired, and AI needing to operate a connected phone uses adb directly.
+> The current round (v2.0+) is not about adding new modules but about **making every existing path honest** — real hook coverage (Java/inline),
+> removing sandbox coupling, truthful ring-buffer reporting, length-framed protocols, persistent indexes, second-generation unpacking, deterministic correlation, etc.
+> See `DEVELOPMENT_PLAN.md §6.9` for the authoritative workflow and schedule (WS-A…WS-K / v2.0–v2.6). Three gates: no coupling just to pass tests,
+> no arbitrary fallbacks (fail-loud), and red lines untouched. The module specs in this document remain the authority on "what is wanted"; §6.9 is "how to make it solid right now".
 
-`root_watch` 是模块 E 的可选外部 root 采集后端，由 Host 管理独立 arm64 helper，不向 Agent 或
-Device Daemon/Manager 加入分析。只观察明确 session PID/UID 下的一个**已有 TID**，不声称覆盖未来
-线程。perf 事件保存 pc、33 个 arm64 GPR、调用链与可选内核线程栈；不使用 ptrace、函数重放、
-目标代码补丁或 SELinux 修改。Host 负责落盘、分页与分析。
+---
 
-MCP 提供 prepare/start/status/read/stop；prepare 要有本机构建的 helper，并以真正的硬件自检证明
-可用。start 校验 PID/进程名/UID、TID 归属、地址对齐、宽度及资源边界：30 秒、2048 个事件、
-每事件最多 16 KiB 栈；read 默认只给元数据，显式展开寄存器和至多 2048 字节栈窗口。
-丢失、节流、损坏记录、主动停止、事件上限都必须如实返回；结束时先 disable 后最终 drain。
-不把异步读取 heap 当作事件时的快照，也不把 root 路径失败静默降级成不完整 QBDI 重放。
+## Current trace supplementary specification (v4.121, 2026-10-23)
 
-验收 `verify_v121_root_watch.sh`：独立硬件自检、沙盒真实 2 次写、GPR/栈、MCP 分页、上限、停止及
-错 TID 拒绝。当前只验过参考 ROM 的 w；r/rw 未验，x 探索未见命中，不能承诺。现有 in-hook QBDI
-仍是带副作用和不完整调用上下文的重放；不能把其未见写入等同于真实整条执行路径的排除。
+`root_watch` is an optional external root capture backend for module E. The Host manages a separate arm64 helper, adding no analysis to the Agent or Device Daemon/Manager. It only observes one **existing TID** under an explicit session PID/UID and does not claim to cover future threads. perf events save pc, 33 arm64 GPRs, the call chain, and optional kernel thread stacks; no ptrace, function replay, target code patching, or SELinux modification. The Host handles disk persistence, paging, and analysis.
 
-## 通用取证补充（2026-10-24，模块 E/I/V）
+MCP provides prepare/start/status/read/stop; prepare requires a locally built helper and uses a real hardware self-test to prove availability. start validates PID/process name/UID, TID ownership, address alignment, width, and resource bounds: 30 seconds, 2048 events, up to 16 KiB stack per event; read by default returns only metadata, and explicitly expands registers and a stack window of at most 2048 bytes. Loss, throttling, corrupt records, active stop, and the event cap must all be reported truthfully; on finish, disable first and then drain finally. Do not treat asynchronously read heap as a snapshot at event time, and do not silently downgrade a root-path failure into an incomplete QBDI replay.
 
-- MCP 接入必须提供可由远程 Agent 直接获取的入门路线：initialize instructions + `analysis_guide`，
-  包含 start/writer/crypto/trace/stuck 的前置条件、调用顺序、参数模板、变量来源、结果检查与失败分支。
-  指南读取不依赖在线目标或本地仓库、不执行目标操作；模板不得被当作已取得的地址、线程或证据。
-  同一入口的 action=assess 应解释当前事实，返回阶段、缺口、不可下结论和一条下一步。
-  限定当前会话最近 64 条保留记录，必要时一次有界只读状态查询；不执行建议、不替选目标，
-  不把缺上下文/长度当作完整。checkpoint 用于刷新/交接标识，不冒充完整案件记忆。
-- `native_hook` / `native_hook_all` / `native_look` 同一套观察控制：`tid`、精确入口 `returnAddress`、
-  `sampleEvery`、`maxEvents`。过滤决定哪些调用接受改写；抽样、时间节流、总量只限制观察。
-  静止时满足 `hits = filtered + selected`、`selected = sampledOut + throttled + limited + emitted`。
-  `emitted` 只指提交捕获环，送达/保留和丢失另行核对。
-  非默认新控制必须先得到 agent status 的 `observationControlsVersion>=1`；旧 agent 或查询失败
-  必须在安装前拒绝，所有安装入口共用检查，不能默默忽略调用者的限额或线程筛选。
-  卸载不能用安静窗口证明任意暂停线程已经离开 thunk：已暴露的 GOT/sites/vtable/hard-inline
-  物理上下文永久退休，sites/vtable RX 页也保留到进程退出。共享 16 槽预算、退休数量和恢复状态
-  必须可见，耗尽要求新目标进程，不自动重启。只有 soft-inline 可在同目标、同 stub 形态重新启用。
-- `trace_session` 主动调用使用虚拟栈，最多保留 65536 条模块内指令，执行预算最多 1000000 条，
-  指令处协作时间预算最多 10000ms；每页最多 128 条。Host 落盘并支持按序号/PC/地址范围/助记符查询、
-  全记录摘要、保守寄存器反向依赖切片。执行结束、记录完整、传输完整必须分开；截断不可伪装为完整。
-  此路径不覆盖原始 App 全执行和外部模块，不承诺硬中断外部阻塞 native call。
-- `crypto_evidence` 核验明确配对的摘要/HMAC、显式参数变换和编码，区分中间阶段与最终字段，
-  按真实参数 fingerprint 分组。缺失/截断/错身份记 unavailable，不记算法不匹配；整块字节相等仅作内容链接，
-  不作为因果证明。原始字节与参数只落 DATA_DIR，默认回复为来源和有界摘要。
-- `runtime_diagnostics` 无需 agent 回应，通过 root 只读读取进程/线程/freezer/TracerPid；核对 PID/UID/
-  cmdline 和代际，枚举已有线程。新 hello 带 `starttimeTicks`，`root_watch` 在准备前和 perf ready 后独立核对；
-  旧会话缺代际时须明示未验证。诊断不自动解冻/起停目标，不改 SELinux。
+Acceptance `verify_v121_root_watch.sh`: independent hardware self-test, real 2 writes in the sandbox, GPR/stack, MCP paging, caps, stop, and wrong-TID rejection. Currently only w has been verified on the reference ROM; r/rw are unverified, and x exploration found no hits, so nothing can be promised. The existing in-hook QBDI is still a replay with side effects and incomplete call context; its failure to observe a write cannot be equated with exclusion of the real full execution path.
 
-验收为 v123（真实 ARM64 指令分页）、v124（Host 参数变化挑战）、v125（原生 ABI/控制）、
-v126（真实 root 硬件事件）。独立原生宿主覆盖组件行为，不等于 Android App/未知混淆二进制的完整盲解。
+## General forensics supplement (2026-10-24, modules E/I/V)
 
-## 0. 与 iOS 参考项目的关系
+- MCP access must provide an entry path a remote Agent can obtain directly: initialize instructions + `analysis_guide`,
+  containing prerequisites, call order, parameter templates, variable sources, result checks, and failure branches for start/writer/crypto/trace/stuck.
+  Guide reads do not depend on an online target or local repository and do not execute target operations; templates must not be treated as already obtained addresses, threads, or evidence.
+  action=assess at the same entry should explain the current facts and return stage, gaps, conclusions that cannot be drawn, and one next step.
+  Limiting to the most recent 64 retained records of the current session, with one bounded read-only status query when necessary; do not execute suggestions, do not choose targets on the user's behalf,
+  and do not treat missing context/length as complete. checkpoint is used to refresh/hand off identification, not to masquerade as complete case memory.
+- `native_hook` / `native_hook_all` / `native_look` share one observation control: `tid`, exact entry `returnAddress`,
+  `sampleEvery`, `maxEvents`. Filters decide which calls accept rewriting; sampling, time throttling, and totals only limit observation.
+  At rest, `hits = filtered + selected`, `selected = sampledOut + throttled + limited + emitted`.
+  `emitted` means only submission to the capture ring; delivery/retention and loss are verified separately.
+  Non-default new controls must first obtain `observationControlsVersion>=1` from agent status; an old agent or query failure
+  must be rejected before installation, all installation entry points share the check, and a caller's limits or thread filter cannot be silently ignored.
+  Unhook cannot use a quiet window to prove that an arbitrarily paused thread has left the thunk: exposed GOT/sites/vtable/hard-inline
+  physical contexts are permanently retired, and sites/vtable RX pages are also retained until process exit. The shared 16-slot budget, retired count, and recovery state
+  must be visible; exhaustion requires a new target process and does not auto-restart. Only soft-inline can be re-enabled with the same target and stub shape.
+- An active `trace_session` call uses a virtual stack, retaining at most 65536 in-module instructions, an execution budget of at most 1000000 instructions,
+  and a collaborative time budget of at most 10000ms at instruction level; at most 128 per page. The Host persists and supports queries by sequence number/PC/address range/mnemonic,
+  full-record summaries, and conservative register backward-dependency slicing. Execution completion, record completeness, and transport completeness must be separate; truncation cannot masquerade as completeness.
+  This path does not cover real App-wide execution or external modules, and does not promise hard interruption of external blocking native calls.
+- `crypto_evidence` verifies explicitly paired digests/HMACs, explicit parameter transformations and encodings, distinguishes intermediate stages from final fields,
+  and groups by real parameter fingerprints. Missing/truncated/wrong-identity is recorded as unavailable, not as an algorithm mismatch; block-wide byte equality is only a content link,
+  not causal proof. Raw bytes and parameters are stored only in DATA_DIR, and the default reply gives provenance and a bounded digest.
+- `runtime_diagnostics` requires no agent reply and reads process/thread/freezer/TracerPid read-only via root; checks PID/UID/
+  cmdline and generation, and enumerates existing threads. A new hello carries `starttimeTicks`, and `root_watch` independently checks before preparation and after perf is ready;
+  old sessions lacking a generation must explicitly state unverified. Diagnostics do not automatically thaw/start/stop the target and do not modify SELinux.
 
-[ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper) 是一个注入目标 App 的 dylib + 内嵌 Web 面板的 iOS 行为监控平台。它的能力边界受 iOS 平台限制，但产品形态和工程思路值得继承。
+Acceptance is v123 (real ARM64 instruction paging), v124 (Host parameter-change challenge), v125 (native ABI/control),
+v126 (real root hardware events). An independent native host covers component behavior and does not equal complete blind solving of Android Apps/unknown obfuscated binaries.
 
-### 0.1 iOS 参考项目已具备的能力（我们要继承并超越）
+## 0. Relationship to the iOS Reference Project
 
-| 能力域 | iOS 参考项目做了什么 |
+[ios-decrypt-helper](https://github.com/taisuii/ios-decrypt-helper) is an iOS behavior-monitoring platform that injects a dylib into a target App plus an embedded Web panel. Its capability boundary is limited by the iOS platform, but its product form and engineering approach are worth inheriting.
+
+### 0.1 Capabilities the iOS Reference Project Already Has (we should inherit and surpass)
+
+| Capability domain | What the iOS reference project does |
 |--------|---------------------|
-| 加解密审计 | hook CommonCrypto / Security / OpenSSL EVP，记录算法、Key、IV、明文、密文、调用栈；流式分片拼回完整数据 |
-| 文件监控 | hook open/write/unlink/rename，记录沙盒文件操作 |
-| 系统监控 | hook dlopen/dlsym，记录动态库加载与符号解析；dlsym 重定向使函数指针调用也能被捕获 |
-| 网络监控 | NSURLSession 请求/响应配对；SSL_read/SSL_write 明文捕获 |
-| 二进制 dump | FairPlay 脱壳：导出解密 Mach-O |
-| 反汇编 | Capstone：按字节/地址/函数反汇编 |
-| Web 面板 | 多 tab、master-detail、实时列表、搜索、过滤、暂停、导出 |
-| MCP Server | Streamable HTTP，30+ tools（disassemble、query_events、correlate_request 等） |
-| 健康监控 | fail-loud：hook 失败、服务异常、落盘失败三处可见 |
-| 测试宿主 | 交互式测试 App + URL scheme 自动化触发 |
-| 悬浮窗 | 进程内毛玻璃浮窗 + 全屏日志查看器 |
+| Crypto audit | hook CommonCrypto / Security / OpenSSL EVP, record algorithm, Key, IV, plaintext, ciphertext, call stack; reassemble streaming fragments into complete data |
+| File monitoring | hook open/write/unlink/rename, record sandbox file operations |
+| System monitoring | hook dlopen/dlsym, record dynamic library loading and symbol resolution; dlsym redirection lets function-pointer calls be captured too |
+| Network monitoring | NSURLSession request/response pairing; SSL_read/SSL_write plaintext capture |
+| Binary dump | FairPlay unpacking: export decrypted Mach-O |
+| Disassembly | Capstone: disassemble by byte/address/function |
+| Web panel | multiple tabs, master-detail, live list, search, filter, pause, export |
+| MCP Server | Streamable HTTP, 30+ tools (disassemble, query_events, correlate_request, etc.) |
+| Health monitoring | fail-loud: hook failure, service abnormality, and disk-write failure are visible in three places |
+| Test host | interactive test App + URL scheme automated triggering |
+| Floating window | in-process frosted-glass floating window + full-screen log viewer |
 
-### 0.2 iOS 参考项目的局限（Android 不受此限）
+### 0.2 Limitations of the iOS Reference Project (Android is not subject to them)
 
-| iOS 局限 | Android 可充分发挥的空间 |
+| iOS limitation | Room Android can fully exploit |
 |----------|--------------------------|
-| 无 DEX / ART 运行时结构暴露 | 完整 Dex 捕获、索引、smali、xref、按需反编译 |
-| Mach-O 脱壳仅限已加载且 cryptid=1 的镜像 | dex/so/内存/oat/vdex 多源 dump + 脱壳辅助 + 方法体恢复 |
-| fishhook 仅覆盖 import slot | PLT/GOT + inline hook + QBDI DBI |
-| 扩展进程（appex）无法在主进程砸壳 | 多 ClassLoader、InMemoryDex、动态加载全链路可观测 |
-| 沙盒文件路径受限 | /proc/self/maps 全内存枚举、任意 region dump、magic 扫描 |
-| 难以做指令级 trace | QBDI 指定函数/地址范围 instruction trace |
-| HTTP/MCP/分析全在目标进程 | **三层架构**：Agent 轻量采集，adhd 守护进程承担重活 |
+| No DEX / ART runtime structure exposed | full Dex capture, indexing, smali, xref, on-demand decompilation |
+| Mach-O unpacking limited to loaded images with cryptid=1 | dex/so/memory/oat/vdex multi-source dump + unpacking assistance + method body recovery |
+| fishhook covers only import slots | PLT/GOT + inline hook + QBDI DBI |
+| Extension processes (appex) cannot be dumped from the main process | multiple ClassLoaders, InMemoryDex, full dynamic-loading chain observable |
+| Sandbox file paths limited | /proc/self/maps full memory enumeration, arbitrary region dump, magic scan |
+| Hard to do instruction-level trace | QBDI instruction trace for specified functions/address ranges |
+| HTTP/MCP/analysis all inside the target process | **three-layer architecture**: Agent collects lightly, the adhd daemon does the heavy work |
 
-### 0.3 架构升级（相对 iOS 参考项目的核心差异）
+### 0.3 Architecture Upgrade (core difference from the iOS reference project)
 
-iOS 参考项目把 HTTP、MCP、Capstone、日志存储全部放在注入的 dylib 里。Android 项目采用三层分离：
+The iOS reference project puts HTTP, MCP, Capstone, and log storage all inside the injected dylib. The Android project uses three-layer separation:
 
 ```text
-目标 App 进程          libadh_agent.so     hook / trace / dump / 采集 / 轻量 RPC
-独立守护进程           ADH Daemon (adhd)   HTTP / WebSocket / MCP / DB / 索引 / 缓存 / 调度
-浏览器                 Web UI              观测台、搜索、配置、可视化、导出
+Target App process     libadh_agent.so    hook / trace / dump / capture / lightweight RPC
+Separate daemon        ADH Daemon (adhd)  HTTP / WebSocket / MCP / DB / index / cache / scheduling
+Browser                Web UI             observation console, search, config, visualization, export
 ```
 
-**记住这条红线**：目标进程内只做采集、拦截、定位；分析、索引、反编译、展示、持久化全部在 ADH Daemon。
+**Remember this red line**: inside the target process, only capture, interception, and localization; analysis, indexing, decompilation, display, and persistence all stay in the ADH Daemon.
 
 ---
 
-## 1. 产品定义
+## 1. Product Definition
 
-### 1.1 一句话
+### 1.1 In One Sentence
 
-一个运行在 Android 目标进程内的高能力 native agent，配合本机守护进程（ADH Daemon）、Web UI 和 MCP Server，实现：
+A high-capability native agent running inside an Android target process, together with a local daemon (ADH Daemon), a Web UI, and an MCP Server, providing:
 
-- 运行时 dex/so/memory dump
-- Java / native hook 与算法观测
-- 函数级与指令级 trace
-- Capstone 反汇编与二进制分析
-- Dex 搜索、xref、smali / 伪 Java
-- 脱壳辅助与算法逆向工作流
+- runtime dex/so/memory dump
+- Java / native hook and algorithm observation
+- function-level and instruction-level trace
+- Capstone disassembly and binary analysis
+- Dex search, xref, smali / pseudo-Java
+- unpacking assistance and algorithm reverse-engineering workflows
 
-### 1.2 核心卖点（用户真正关心的）
+### 1.2 Core Selling Points (what users really care about)
 
 ```text
-当前进程实际加载了什么 dex？
-哪个 ClassLoader 加载的？
-哪个方法用了这个字符串？
-哪个方法调用了这个加密 API？
-运行时 key/iv 的真实值是什么？          ← 明文边界观测，天然绕过加密与 pinning
-这个 dex 是文件加载还是内存加载？
-native 函数在 libxxx.so 的哪个偏移？
-能否一键生成 Hook 点？
-网络请求与加密调用能否关联？             ← 把密文对应到明文与调用方
-这个 App 用了哪些反调试 / root / 签名 / 模拟器检测？   ← 反分析行为观测（模块 V）
-检测到分析环境后它的行为如何分叉？
-堆里当前活着的 token / key / 配置对象是什么？          ← 活体对象自省（模块 T）
+Which dex files is the current process actually loading?
+Which ClassLoader loaded them?
+Which method used this string?
+Which method called this crypto API?
+What is the real runtime key/iv value?          ← plaintext-boundary observation naturally bypasses encryption and pinning
+Was this dex loaded from a file or from memory?
+At which offset in libxxx.so is the native function?
+Can Hook points be generated in one click?
+Can network requests be correlated with crypto calls?             ← map ciphertext back to plaintext and caller
+Which anti-debug / root / signature / emulator detections does this App use?   ← anti-analysis behavior observation (module V)
+How does its behavior branch once it detects an analysis environment?
+Which token / key / config objects are currently alive in the heap?          ← live object introspection (module T)
 ```
 
-> **第一卖点**：在**明文边界** hook（`Cipher.doFinal` / `Mac` / `SSL_write` / `EVP_*`），
-> 无论目标用什么加密、是否加固、是否 pinning，都在数据变成密文之前拿到明文，
-> 并回答「这段密文里装的是什么、key 是什么、谁发的」。
+> **First selling point**: hook at the **plaintext boundary** (`Cipher.doFinal` / `Mac` / `SSL_write` / `EVP_*`),
+> regardless of what encryption the target uses, whether it is hardened, or whether it uses pinning, plaintext is obtained before the data becomes ciphertext,
+> answering "what is inside this ciphertext, what is the key, and who sent it".
 
-### 1.3 不是什么
+### 1.3 What It Is Not
 
-- 不是全量 jadx 替代品
-- 不是「万能脱壳器」
-- 不是全进程无差别 instruction trace 工具
-- 不是把重分析引擎塞进目标 App 的单体 so
-- **不做 Frida 的功能表对齐（2026-10-01）**：能力按**分析问题**组织——native 算法还原 / Java 状态与风控 / TLS 与协议 / 加固脱壳，每类给一条端到端可验收路径；"Frida 有而我们没有"本身不构成需求
+- Not a full jadx replacement
+- Not a "universal unpacker"
+- Not a whole-process indiscriminate instruction-trace tool
+- Not a monolithic so that stuffs heavy analysis engines into the target App
+- **No Frida feature-table alignment (2026-10-01)**: capabilities are organized by **analysis problem** — native algorithm recovery / Java state and risk control / TLS and protocol / hardening unpacking, each giving an end-to-end verifiable path; "Frida has it and we don't" is not itself a requirement
 
 ---
 
-## 2. 系统组成
+## 2. System Composition
 
-程序由四个可交付物组成：
+The program consists of four deliverables:
 
-| 组件 | 名称 | 职责 |
+| Component | Name | Responsibility |
 |------|------|------|
-| Agent | `libadh_agent.so` | 注入目标进程，执行 hook/trace/dump/采集 |
-| Daemon | `adhd` | 守护进程，HTTP/MCP/存储/索引/调度 |
-| Web UI | 嵌入式前端 | 浏览器访问的实时观测台 |
-| Sandbox | `sandbox-test-app` | 覆盖全模块的自动化验证宿主 |
+| Agent | `libadh_agent.so` | Injected into the target process; executes hook/trace/dump/capture |
+| Daemon | `adhd` | Daemon; HTTP/MCP/storage/index/scheduling |
+| Web UI | embedded frontend | Real-time observation console accessed via browser |
+| Sandbox | `sandbox-test-app` | Automated verification host covering all modules |
 
-辅助交付物：注入脚本、配置工具、proto 协议、文档。
+Auxiliary deliverables: injection scripts, configuration tools, proto protocol, documentation.
 
 ---
 
-## 3. 功能需求总览
+## 3. Feature Requirements Overview
 
 ```text
 ADH (Android DecryptHub)
 │
-├── A. 进程接入与会话管理
-├── B. Runtime Dex 管理
-├── C. Dump Engine（dex / so / memory）
+├── A. Process attach and session management
+├── B. Runtime Dex management
+├── C. Dump Engine (dex / so / memory)
 ├── D. Java Hook Engine
-├── E. Native Hook / libc / linker 监控
-├── F. 文件与系统 API 监控
-├── G. 网络监控
-├── H. 加密算法观测与分析
-├── I. Trace Engine（Java / JNI / Native）
-├── J. 反汇编与二进制分析
-├── K. Dex 索引、搜索与反汇编
-├── L. 脱壳辅助（含 ART 结构级捕获、方法体恢复）
-├── M. 事件中心与关联分析
-├── N. Web 观测台
+├── E. Native Hook / libc / linker monitoring
+├── F. File and system API monitoring
+├── G. Network monitoring
+├── H. Crypto algorithm observation and analysis
+├── I. Trace Engine (Java / JNI / Native)
+├── J. Disassembly and binary analysis
+├── K. Dex indexing, search, and disassembly
+├── L. Unpacking assistance (including ART structure-level capture, method body recovery)
+├── M. Event center and correlation analysis
+├── N. Web observation console
 ├── O. MCP Server
-├── P. 自观测与审查日志
-├── Q. 安全与访问控制
-├── R. 数据存储与导出
-├── S. 目标兼容性与抗干扰采集（诊断 + 韧性）
-├── T. Runtime Object Inspector（活体对象自省）
-├── U. 非标准运行时识别与扩展点（Flutter / Unity / RN）
-├── V. 反分析行为观测（调试 / root / 签名 / 模拟器 / 完整性检测）
-└── W. 注入后端（Zygisk + Gadget 直载 + 模拟注入）
+├── P. Self-observation and audit log
+├── Q. Security and access control
+├── R. Data storage and export
+├── S. Target compatibility and interference-resistant capture (diagnostics + resilience)
+├── T. Runtime Object Inspector (live object introspection)
+├── U. Non-standard runtime identification and extension points (Flutter / Unity / RN)
+├── V. Anti-analysis behavior observation (debug / root / signature / emulator / integrity detection)
+└── W. Injection backends (Zygisk + Gadget direct load + simulated injection)
 ```
 
-以下逐模块描述「做什么」「看到什么」「边界在哪」。
+Each module below describes "what it does", "what it sees", and "where the boundary is".
 
 ---
 
-## 4. A — 进程接入与会话管理
+## 4. A — Process Attach and Session Management
 
-### 4.1 Agent 注入
+### 4.1 Agent Injection
 
-**功能**：将 `libadh_agent.so` 加载到目标 App 进程。详细的后端与打包见**模块 W**。
+**Function**: load `libadh_agent.so` into the target App process. See **module W** for detailed backends and packaging.
 
-**注入方式**（覆盖 root 与非 root 两条路径，用户按环境选择）：
+**Injection methods** (covering both root and non-root paths; the user chooses by environment):
 
-- **Root 路径 — Zygisk 插件**（主线，early inject）：随 Zygisk 模块在 zygote fork 后早期加载，抢在目标反调试布防之前。
-- **模拟注入**（开发/CI 主路径）：`sandbox-test-app` 自身 `dlopen` 加载 agent，无需真机对抗即可验证全部模块。
-- ~~Frida Gadget 直载~~：**已退出产品面**（不再作为官方注入后端；Web/MCP 不展示加载入口）。
+- **Root path — Zygisk module** (mainline, early inject): loaded early after zygote fork with the Zygisk module, getting ahead of the target's anti-debug arming.
+- **Simulated injection** (main development/CI path): `sandbox-test-app` itself `dlopen`s the agent, so all modules can be verified without physical-device adversarial conditions.
+- ~~Frida Gadget direct load~~: **retired from the product surface** (no longer an official injection backend; Web/MCP do not show a load entry).
 
-Agent 必须支持两种 bootstrap 入口且行为一致：被注入器加载（`JNI_OnLoad`/构造函数）与被宿主主动加载（导出唯一入口 `adh_agent_start()`）。
+The Agent must support both bootstrap entry points with consistent behavior: loaded by an injector (`JNI_OnLoad`/constructor) and actively loaded by the Host (exporting the single entry `adh_agent_start()`).
 
-**功能要求**：
+**Functional requirements**:
 
-- 注入后自动连接 `adhd` 守护进程
-- 上报进程身份：`pid`、`uid`、`packageName`、`processName`、`ABI`、`Android 版本`、`启动时间`
-- 支持多进程 App：每个进程独立 session，adhd 统一管理
-- 支持 attach / detach：用户从 Web UI 选择目标进程
-- Agent 崩溃不影响 adhd；Agent 重启后自动重连并恢复 session 元数据
+- After injection, automatically connects to the `adhd` daemon
+- Reports process identity: `pid`, `uid`, `packageName`, `processName`, `ABI`, `Android version`, `start time`
+- Supports multi-process Apps: each process has its own session, managed uniformly by adhd
+- Supports attach / detach: the user selects the target process from the Web UI
+- Agent crash does not affect adhd; after restart the Agent automatically reconnects and restores session metadata
 
-### 4.2 会话（Session）
+### 4.2 Session
 
-**功能**：一次「观测任务」的完整上下文。
+**Function**: the complete context of one "observation task".
 
-**Session 包含**：
+**A Session contains**:
 
-- 目标进程信息
-- 已捕获的 dex 列表
-- 已加载 module 列表
-- 活跃 hook 规则
-- trace 任务状态
-- 事件流游标
-- dump 产物索引
+- target process info
+- captured dex list
+- loaded module list
+- active hook rules
+- trace task status
+- event stream cursor
+- dump artifact index
 
-**功能要求**：
+**Functional requirements**:
 
-- 支持 session 录制与回放（事件时间线可离线查看）
-- 支持多 session 并行（多 App / 多进程）
-- session 数据持久化在 adhd，Agent 断开不丢已采集数据
+- Supports session recording and replay (event timeline viewable offline)
+- Supports multiple sessions in parallel (multiple Apps / processes)
+- Session data persists in adhd; disconnecting the Agent does not lose captured data
 
 ---
 
-## 5. B — Runtime Dex 管理
+## 5. B — Runtime Dex Management
 
-**功能**：回答「当前进程实际加载了哪些 dex、从哪来、谁加载的」。
+**Function**: answer "which dex files the current process actually loads, where they come from, and who loaded them".
 
-### 5.1 Dex 来源类型
+### 5.1 Dex Source Types
 
-| 来源 | 说明 |
+| Source | Description |
 |------|------|
-| `BASE_APK` | 安装包内 classes.dex / classesN.dex |
-| `SPLIT` | split APK 中的 dex |
-| `DEX_CLASS_LOADER` | `DexClassLoader` / `PathClassLoader` 加载的外部 dex/jar/apk |
-| `IN_MEMORY` | `InMemoryDexClassLoader` 从 `ByteBuffer` 加载 |
-| `MEMORY_SCAN` | `/proc/self/maps` 或堆扫描发现的 dex magic |
-| `ART_DEXFILE` | 通过 ART 内部结构关联定位（进阶） |
+| `BASE_APK` | classes.dex / classesN.dex inside the installation package |
+| `SPLIT` | dex in a split APK |
+| `DEX_CLASS_LOADER` | external dex/jar/apk loaded by `DexClassLoader` / `PathClassLoader` |
+| `IN_MEMORY` | `InMemoryDexClassLoader` loaded from `ByteBuffer` |
+| `MEMORY_SCAN` | dex magic discovered by `/proc/self/maps` or heap scanning |
+| `ART_DEXFILE` | located via ART internal structure association (advanced) |
 
-### 5.2 ClassLoader 追踪
+### 5.2 ClassLoader Tracking
 
-**功能**：
+**Function**:
 
-- 记录完整 ClassLoader 树（parent 链、创建时机、关联 dex）
-- 每个 dex 绑定 `class_loader_id`
-- 类加载事件：`loadClass` 命中时记录 class 名、ClassLoader、dex 来源
-- Web UI 展示 ClassLoader 拓扑图
+- Record the complete ClassLoader tree (parent chain, creation timing, associated dex)
+- Bind each dex to `class_loader_id`
+- Class-loading events: on `loadClass` hit, record class name, ClassLoader, dex source
+- Web UI displays a ClassLoader topology map
 
-### 5.3 Dex 身份与去重
+### 5.3 Dex Identity and Deduplication
 
-**功能**：
+**Function**:
 
-- 每个 dex 计算 `sha256` 作为唯一身份
-- 相同内容不同来源的 dex 合并展示，保留多来源标注
-- 记录：`size`、`captured_at`、`load_path`（若有）、`source` 类型
+- Compute `sha256` for each dex as its unique identity
+- Merge display of identical-content dex from different sources, retaining multi-source labels
+- Record: `size`, `captured_at`, `load_path` (if any), `source` type
 
-### 5.4 Dex 列表展示
+### 5.4 Dex List Display
 
-Web UI「Dex Browser」需展示：
+The Web UI "Dex Browser" must show:
 
-- dex 名称 / hash / 大小 / 来源 / ClassLoader / 捕获时间
-- 含多少个 class / method / string
-- 索引状态（未索引 / 索引中 / 已索引）
-- 操作：查看 / dump 下载 / 建立索引 / 搜索
+- dex name / hash / size / source / ClassLoader / capture time
+- how many class / method / string it contains
+- index status (not indexed / indexing / indexed)
+- actions: view / download dump / index / search
 
 ---
 
 ## 6. C — Dump Engine
 
-**功能**：从运行时获取真实二进制内容，不限于磁盘文件。
+**Function**: obtain real binary content from runtime, not limited to disk files.
 
-### 6.1 内存 Maps 管理
+### 6.1 Memory Maps Management
 
-**功能**：统一抽象 `/proc/self/maps`。
+**Function**: unified abstraction over `/proc/self/maps`.
 
 ```text
 MemoryRegion {
@@ -338,147 +329,147 @@ MemoryRegion {
 }
 ```
 
-**能力**：
+**Capabilities**:
 
-- 枚举全部内存段
-- 按权限过滤：r-- / rw- / r-x / rwx
-- 按类型过滤：heap / so / dex / anon 等
-- 按路径关键词搜索
-- 读取指定地址范围（带权限检查）
-- 导出 maps 快照
+- Enumerate all memory segments
+- Filter by permission: r-- / rw- / r-x / rwx
+- Filter by type: heap / so / dex / anon etc.
+- Search by path keyword
+- Read a specified address range (with permission check)
+- Export a maps snapshot
 
-### 6.2 Magic 扫描
+### 6.2 Magic Scan
 
-**功能**：在指定 region 或全进程扫描特征 magic。
+**Function**: scan a specified region or the whole process for characteristic magic.
 
-| Magic | 识别对象 |
+| Magic | Recognized object |
 |-------|----------|
 | `dex\n035` ~ `dex\n039` | DEX |
 | `cdex` | Compact DEX |
-| `ELF` | 可执行 / 共享库 |
+| `ELF` | executable / shared library |
 | `PK\x03\x04` | ZIP / APK / JAR |
 | `oat\n` | OAT |
 | `vdex` | VDEX |
 
-**输出**：命中地址列表、所属 region、上下文预览（前后 N 字节）
+**Output**: list of hit addresses, owning region, context preview (N bytes before and after)
 
 ### 6.3 Dex Dump
 
-**触发方式**：
+**Triggers**:
 
-- 手动：用户在 Web UI 指定 dex 或地址 dump
-- 自动：`DexClassLoader` / `InMemoryDexClassLoader` 加载时
-- 事件：命中加密 API / 目标方法时联动 dump
-- 扫描：magic 扫描命中后一键 dump
+- Manual: user specifies a dex or address to dump in the Web UI
+- Automatic: on `DexClassLoader` / `InMemoryDexClassLoader` load
+- Event: linked dump when a crypto API / target method hits
+- Scan: one-click dump after a magic scan hit
 
-**Dump 后处理**（在 adhd 执行）：
+**Post-dump processing** (performed in adhd):
 
-- sha256 去重
-- dex header 修复（`file_size` / `checksum` / `signature`）
-- 有效性检查（`code_item` 是否可读）
-- 自动进入索引队列
+- sha256 deduplication
+- dex header repair (`file_size` / `checksum` / `signature`)
+- validity check (whether `code_item` is readable)
+- automatic entry into the index queue
 
 ### 6.4 SO Dump
 
-**类型**：
+**Types**:
 
-| 类型 | 策略 |
+| Type | Strategy |
 |------|------|
-| 文件型 | maps 有 pathname → 直接复制源文件 |
-| 内存型 | 按 ELF program header 重组 segment |
-| 修复型 | 多段拼接 r-x / r-- / rw-，修复 ELF header |
+| File-backed | maps has a pathname → copy the source file directly |
+| Memory-backed | reassemble segments by ELF program header |
+| Repair | concatenate r-x / r-- / rw- segments and repair the ELF header |
 
-**元数据输出**：
+**Metadata output**:
 
 - module name / base address / load bias
-- segments 列表
+- segment list
 - dynamic symbols / imports / exports
-- strings 段提取
-- 可执行段 hash
+- strings section extraction
+- executable segment hash
 
-### 6.5 通用内存 Dump
+### 6.5 Generic Memory Dump
 
-**功能**：
+**Function**:
 
-- 指定 `start + size` dump 任意 region
-- 按字符串附近 dump（命中地址 ± N 字节）
-- 按对象地址附近 dump（Java 对象 / native 指针）
-- 调用栈命中时自动 dump 当前线程栈附近内存
-- heap / anon region 关键词搜索后 dump
+- Dump any region by `start + size`
+- Dump around a string (hit address ± N bytes)
+- Dump around an object address (Java object / native pointer)
+- On call-stack hit, automatically dump memory around the current thread stack
+- Dump after keyword search in heap / anon regions
 
-### 6.6 Dump 产物管理
+### 6.6 Dump Artifact Management
 
-**功能**：
+**Function**:
 
-- 产物列表：类型（dex/so/region/maps）、大小、hash、时间、触发原因
-- 下载 / 删除 / 重新索引
-- 与 session 关联
-- 批量导出 zip
-
----
-
-## 7. D — 已移除
-
-此模块不在 v1 产品面；历史设计只保留在 `docs/archive/`，不提供代码、Web UI、MCP 或工具入口。
+- Artifact list: type (dex/so/region/maps), size, hash, time, trigger reason
+- Download / delete / re-index
+- Association with session
+- Batch export as zip
 
 ---
 
-## 8. E — Native Hook / libc / linker 监控
+## 7. D — Removed
 
-**功能**：观测 native 层行为，并明确标注事件来源与覆盖边界。
+This module is not on the v1 product surface; the historical design is kept only in `docs/archive/`, with no code, Web UI, MCP, or tool entry.
 
-### 8.1 Hook Backend 抽象
+---
+
+## 8. E — Native Hook / libc / linker Monitoring
+
+**Function**: observe native-layer behavior and clearly label event source and coverage boundaries.
+
+### 8.1 Hook Backend Abstraction
 
 ```text
 HookBackend
-├── PLT/GOT hook          — 导入表调用
-├── inline hook           — 任意地址
+├── PLT/GOT hook          — import-table calls
+├── inline hook           — arbitrary address
 ├── linker monitor        — dlopen/android_dlopen_ext
-├── dlsym monitor         — 符号解析（含重定向）
-├── syscall trace         — 系统调用级（可选）
-└── QBDI instrumentation  — DBI 级
+├── dlsym monitor         — symbol resolution (including redirection)
+├── syscall trace         — syscall level (optional)
+└── QBDI instrumentation  — DBI level
 ```
 
-**UI 必须标注来源**：`Java API` / `libc` / `syscall` / `DBI` / `可能漏检 direct syscall`
+**The UI must label the source**: `Java API` / `libc` / `syscall` / `DBI` / `may miss direct syscall`
 
-> 实现状态（v4.6 / v4.9 / v4.15 / v4.31，真机 `aa165071` 验收）：inline hook 与主动调用都已覆盖 **两套寄存器 bank**。hook 事件给 `x0-x8/x18` 加 `fp:{d0-d7, s0-s7, q0hi-q7hi}`（float 参数只填低 32 位；事件把 double/float 两种读法都给出，**不做猜测** —— 哪种是调用方用的必须由目标签名判定）。参数改写目前只支持 x0-x7 整数槽，FP 参数只读。`native_call` 的实参是类型化的 `f:<float>` / `d:<double>`（同一条 FP 寄存器序列：第 i 个 FP 参数进 d_i，float 只填低 32 位即 s_i）与整数/指针 token（x0-x7），两个 bank 各限 8 个（第 9 个直接报错，v68 已验）。**用了 FP 参数时**才返回 `fpResult`(d0 原始 64 位) / `fpResultDouble`(%.17g，double 精确往返) / `fpResultFloat`(%.9g) + `returnBank:"d0"` + `x0MayBeStale:true`：double 返回填 d0，float 返回只填 d0 的低 32 位（s0），而 `result`/`resultDecimal` 是整数 bank 的 x0，只有目标确实返回整数时才是答案。128-bit / vector / 结构体返回值与栈上传参不在支持范围，**当前既不检测也不提示**（不解析，调用方按签名自判）。
+> Implementation status (v4.6 / v4.9 / v4.15 / v4.31, verified on physical device `aa165071`): both inline hook and active call cover **two register banks**. Hook events add `fp:{d0-d7, s0-s7, q0hi-q7hi}` to `x0-x8/x18` (float arguments fill only the low 32 bits; the event gives both double/float readings and **does not guess** — which one the caller used must be determined from the target signature). Argument rewriting currently supports only x0-x7 integer slots; FP arguments are read-only. `native_call` actual arguments are typed `f:<float>` / `d:<double>` (the same FP register sequence: the i-th FP argument goes into d_i, float fills only the low 32 bits, i.e. s_i) and integer/pointer tokens (x0-x7), each bank limited to 8 (the 9th errors directly, verified in v68). **Only when FP arguments are used** are `fpResult`(d0 raw 64 bits) / `fpResultDouble`(%.17g, exact double round-trip) / `fpResultFloat`(%.9g) + `returnBank:"d0"` + `x0MayBeStale:true` returned: a double return fills d0, a float return fills only the low 32 bits of d0 (s0), while `result`/`resultDecimal` are the integer bank's x0 and are the answer only when the target really returns an integer. 128-bit / vector / struct returns and stack-passed arguments are out of support scope and **currently neither detected nor warned** (not parsed; the caller judges by signature).
 
-### 8.2 libc / bionic 监控
+### 8.2 libc / bionic Monitoring
 
-| 函数 | 记录内容 |
+| Function | Recorded content |
 |------|----------|
-| `open` / `openat` | path、flags、fd、返回值 |
-| `read` / `write` | fd、长度、数据摘要 |
-| `pread` / `pwrite` | fd、offset、长度 |
+| `open` / `openat` | path, flags, fd, return value |
+| `read` / `write` | fd, length, data digest |
+| `pread` / `pwrite` | fd, offset, length |
 | `close` | fd |
-| `fopen` / `fread` / `fwrite` / `fclose` | 路径、模式 |
-| `access` / `stat` / `lstat` / `fstat` | 路径 / fd |
-| `mmap` / `munmap` / `mprotect` | 地址、大小、权限 |
-| `connect` / `send` / `recv` / `sendto` / `recvfrom` | fd、地址、数据摘要 |
+| `fopen` / `fread` / `fwrite` / `fclose` | path, mode |
+| `access` / `stat` / `lstat` / `fstat` | path / fd |
+| `mmap` / `munmap` / `mprotect` | address, size, permissions |
+| `connect` / `send` / `recv` / `sendto` / `recvfrom` | fd, address, data digest |
 
-### 8.3 linker 监控
+### 8.3 linker Monitoring
 
-| 函数 | 记录内容 |
+| Function | Recorded content |
 |------|----------|
-| `dlopen` / `android_dlopen_ext` | path、flags、handle |
-| `dlsym` | handle、symbol、resolved address |
+| `dlopen` / `android_dlopen_ext` | path, flags, handle |
+| `dlsym` | handle, symbol, resolved address |
 | `dlclose` | handle |
 
-**dlsym 重定向**（继承 iOS 思路）：
+**dlsym redirection** (inherited from the iOS idea):
 
-- 对已 hook 的 native 符号，`dlsym` 返回 wrapper 地址
-- 使通过函数指针的间接调用也能被捕获
-- 边界：目标在 Agent 注入前已缓存函数指针则无法重定向
+- For already-hooked native symbols, `dlsym` returns the wrapper address
+- So indirect calls through function pointers can also be captured
+- Boundary: if the target cached the function pointer before Agent injection, it cannot be redirected
 
-### 8.4 Native 加密库监控
+### 8.4 Native Crypto Library Monitoring
 
-> **现状（2026-11-29 校注）**：agent 内建 crypto 采集**仅 Java**——native 内建采集已整体退役
-> （`agent/src/capture/capture.c`：capture_start 不安装 native crypto wrappers，注释
-> "Crypto collection is Java-only / nativeCryptoRetired"）。下列 native 符号表是**未实现的规格目标**，
-> 不代表现状；native 侧唯一保留的内建采集是 TLS 明文（`SSL_read`/`SSL_write`，见 §10）。
-> 要观测 native crypto，现状用显式 `native_hook`（got/inline/sites/vtable）手工挂点。
+> **Current status (2026-11-29 annotation)**: The agent's built-in crypto capture is **Java-only** — native built-in capture has been retired entirely
+> (`agent/src/capture/capture.c`: capture_start does not install native crypto wrappers, comment
+> "Crypto collection is Java-only / nativeCryptoRetired"). The native symbol table below is an **unimplemented specification target**
+> and does not represent current status; the only remaining built-in capture on the native side is TLS plaintext (`SSL_read`/`SSL_write`, see §10).
+> To observe native crypto, the current approach is explicit `native_hook` (got/inline/sites/vtable) hooks placed manually.
 
-**（目标，未实现）OpenSSL / BoringSSL**：
+**(Target, unimplemented) OpenSSL / BoringSSL**:
 
 ```text
 EVP_EncryptInit_ex / EVP_DecryptInit_ex / EVP_CipherInit_ex
@@ -489,18 +480,18 @@ EVP_DigestInit/Update/Final
 HMAC_Init/Update/Final
 ```
 
-**Java JCA**（已实现，注入进程内采集——这是当前唯一的内建 crypto 采集面）：
+**Java JCA** (implemented, captured in-process by injection — this is the only built-in crypto capture surface at present):
 
 ```text
-javax.crypto.Cipher            init / update / doFinal（含 updateAAD、流式证据链）
+javax.crypto.Cipher            init / update / doFinal (including updateAAD, streaming evidence chain)
 javax.crypto.Mac               init / update / doFinal
 java.security.MessageDigest    digest / update
 java.security.Signature        initSign / initVerify / sign / verify / update
 ```
 
-记录算法名、操作（encrypt/decrypt/mac/digest/sign/verify）、key、iv、输入、输出，进同一条 `jcaptures`。原方法照常执行。流式事件带 object/flow id、input/output/AAD 总量、update 计数与初始化/doFinal 标志。依赖可选 LSPlant 后端（`ADH_HAVE_LSPLANT`），无后端时 `java_capture` 明确失败 `JAVA_BACKEND_UNAVAILABLE`。
+Record algorithm name, operation (encrypt/decrypt/mac/digest/sign/verify), key, iv, input, output, into the same `jcaptures`. The original method executes as usual. Streaming events carry object/flow id, input/output/AAD totals, update count, and init/doFinal flags. This depends on the optional LSPlant backend (`ADH_HAVE_LSPLANT`); without the backend, `java_capture` explicitly fails with `JAVA_BACKEND_UNAVAILABLE`.
 
-**（目标，未实现）其他 native**：
+**(Target, unimplemented) Other native**:
 
 ```text
 AES_encrypt / AES_decrypt
@@ -508,70 +499,70 @@ MD5_Update / SHA1_Update / SHA256_Update
 RSA_public_encrypt / RSA_private_decrypt
 ```
 
-### 8.5 JNI 监控
+### 8.5 JNI Monitoring
 
-| 监控点 | 记录内容 |
+| Monitoring point | Recorded content |
 |--------|----------|
-| `RegisterNatives` | class、methods 表（name/signature/fnPtr） |
-| `Call*Method` 系列 | class、method、参数 |
-| `NewStringUTF` / `GetStringUTFChars` | 字符串内容 |
-| `GetByteArrayElements` / `SetByteArrayRegion` / `GetByteArrayRegion` / `ReleaseByteArrayElements` / `Get|ReleasePrimitiveArrayCritical` | 数组数据摘要（含 in-place 回写后的最终内容） |
-| `FindClass` | class 名 |
-| `GetFieldID` / `GetStaticFieldID` | 字段所属类、name、签名 |
+| `RegisterNatives` | class, methods table (name/signature/fnPtr) |
+| `Call*Method` family | class, method, arguments |
+| `NewStringUTF` / `GetStringUTFChars` | string content |
+| `GetByteArrayElements` / `SetByteArrayRegion` / `GetByteArrayRegion` / `ReleaseByteArrayElements` / `Get|ReleasePrimitiveArrayCritical` | array data digest (including final content after in-place write-back) |
+| `FindClass` | class name |
+| `GetFieldID` / `GetStaticFieldID` | owning class of field, name, signature |
 
-> 实现状态（v4.18 / v4.19，真机 `aa165071` 验收）：JNI 监控通过 **JNIEnv 函数表槽位 hook**（替换表项指针，非函数体 patch）实现 —— 已实现 `RegisterNatives`（v4.14）、`FindClass` / `GetMethodID` / `GetStaticMethodID` / `NewStringUTF` / `GetStringUTFChars`（v4.18）、`GetFieldID` / `GetStaticFieldID` / `GetByteArrayElements` / `SetByteArrayRegion`（v4.19）。成员 ID 事件带所属类（`<class>#<name><sig>`），数组事件带长度 + 有界 hex 摘要（前 24 字节）。
-> `Call*Method` / `NewObject` 系列（v4.24–v4.27）已按三种入口 + 全部返回类型接入：**varargs / V / A**，共 76 个槽位，可用 `function:"*"` 或前缀通配（`"CallIntMethod*"`）一次装/卸；状态里每槽位除 `installed/active/hits/dropped/slotValue/original` 外还给出 `last`（最近一次事件文本），目标流量冲掉捕获环时仍可核对。这一点必须三种都装：NDK 的 C++ `JNIEnv_` 内联包装其实是把参数塞进 `va_list` 后调 `...V` 入口，C 代码调 varargs 入口，生成的代码常调 `...A` 入口——只 hook 一种会漏掉整类调用者。事件里给出 `class#name(sig)` 与实参渲染（字符串/整数/长整型/浮点/对象指针，最多 6 个参数），成员名通过反射反查 `jmethodID`（`runtime/jni_method_names.c`，带 mid 缓存与扫描上限）。
-> load-time `JNI_OnLoad`（v4.30）：`jni_onload watch module=...` 会挂 dlopen/`android_dlopen_ext` 钩子，在模块刚映射、VM 还没调用 `JNI_OnLoad` 时完成 patch；`skipOriginal+returnValue` 可以**替换**这次 load-time 调用（真机验证：插件自身 JNI_OnLoad 计数保持 0，而 `System.loadLibrary` 仍成功）。
-> 边界：只观察**经过 JNIEnv 表**的调用（native 库的正常用法），ART 内部 C++ 直调不经过该表；`CallNonvirtual*` / `CallByte|Char|Short|Float|Double*` 等其余族可按同一机制继续加。每个槽位有 256 条事件上限，超过后只累加 `dropped`，入 ring 走既有 try-lock。
-> 真机实测（`aa165071`）：debuggable 应用启用 **CheckJNI**，此时被替换的表项是 CheckJNI 包装（original 仍带检查）；wrapper 必须先 park 掉调用方的 pending exception 再做自己的反射调用，否则会吞掉目标的 `NoSuchMethodError` / `NoSuchFieldError`（装/不装/卸后同值的 A/B 验收见 `tools/verify_v60_jni_env_preserve.sh`）。反过来，在 pending exception 下调用 `GetMethodID` 这类非法用法会被 CheckJNI 直接 abort 进程，不在支持范围。
+> Implementation status (v4.18 / v4.19, verified on physical device `aa165071`): JNI monitoring is implemented via **JNIEnv function-table slot hook** (replacing table entry pointers, not patching function bodies) — implemented `RegisterNatives` (v4.14), `FindClass` / `GetMethodID` / `GetStaticMethodID` / `NewStringUTF` / `GetStringUTFChars` (v4.18), `GetFieldID` / `GetStaticFieldID` / `GetByteArrayElements` / `SetByteArrayRegion` (v4.19). Member ID events carry the owning class (`<class>#<name><sig>`), array events carry length + bounded hex digest (first 24 bytes).
+> The `Call*Method` / `NewObject` families (v4.24–v4.27) are wired in across the three entry points + all return types: **varargs / V / A**, 76 slots total, installable/uninstallable at once with `function:"*"` or a prefix wildcard (`"CallIntMethod*"`); in status, besides `installed/active/hits/dropped/slotValue/original`, each slot also gives `last` (most recent event text), so it can still be checked when target traffic flushes the capture ring. All three must be installed: the NDK C++ `JNIEnv_` inline wrappers actually put arguments into a `va_list` and call the `...V` entry, C code calls the varargs entry, and generated code often calls the `...A` entry — hooking only one misses an entire class of callers. Events give `class#name(sig)` and actual-argument rendering (string/integer/long/float/object pointer, up to 6 arguments), and member names are looked up via reflection from `jmethodID` (`runtime/jni_method_names.c`, with mid cache and scan cap).
+> load-time `JNI_OnLoad` (v4.30): `jni_onload watch module=...` installs dlopen/`android_dlopen_ext` hooks and patches when the module is just mapped and before the VM calls `JNI_OnLoad`; `skipOriginal+returnValue` can **replace** this load-time call (verified on device: the plugin's own JNI_OnLoad count stays 0 while `System.loadLibrary` still succeeds).
+> Boundary: only calls **through the JNIEnv table** are observed (the normal usage of native libraries); ART internal C++ direct calls bypass the table; other families such as `CallNonvirtual*` / `CallByte|Char|Short|Float|Double*` can be added by the same mechanism. Each slot has a 256-event cap, after which only `dropped` is incremented; ring entry uses the existing try-lock.
+> Measured on device (`aa165071`): debuggable apps enable **CheckJNI**, in which case the replaced table entries are CheckJNI wrappers (original still carries checks); the wrapper must first park the caller's pending exception before doing its own reflection calls, otherwise it swallows the target's `NoSuchMethodError` / `NoSuchFieldError` (A/B verification of same values with/without install/uninstall in `tools/verify_v60_jni_env_preserve.sh`). Conversely, illegal usage such as calling `GetMethodID` under a pending exception is aborted directly by CheckJNI and is out of support scope.
 
-### 8.6 Direct Syscall 覆盖（分级）
+### 8.6 Direct Syscall Coverage (graded)
 
-灰产/加固常用直接 `svc` 指令绕过 libc/PLT hook。不承诺完全拦截，按级别收口：
+Gray-market/hardened apps commonly use direct `svc` instructions to bypass libc/PLT hooks. Complete interception is not promised; it is closed down by level:
 
-| 级别 | 能力 | 边界 |
+| Level | Capability | Boundary |
 |------|------|------|
-| L0 声明 | libc/PLT/inline hook 可能漏 direct syscall；UI 明确标注事件来源 | 默认 |
-| L1 检测 | 扫描可执行段中 `svc #0` 指令热点，识别高频 syscall wrapper，输出疑似绕过 libc 的函数列表 | 静态，安全 |
-| L2 观测 | 对指定函数/地址范围用 DBI 记录 syscall 前后寄存器，与文件/网络事件弱关联 | 需指定范围 |
+| L0 declaration | libc/PLT/inline hooks may miss direct syscalls; UI clearly labels event source | default |
+| L1 detection | scan executable segments for `svc #0` instruction hot spots, identify high-frequency syscall wrappers, output a list of functions suspected of bypassing libc | static, safe |
+| L2 observation | use DBI to record registers before/after syscall for a specified function/address range, weakly correlate with file/network events | requires specified range |
 
-| L3 高风险实验 | SVC patch / seccomp-unotify / PTRACE_SYSEMU | **已决议不做（2026-10-01）**：ptrace/seccomp 本身是强指纹，与低可检测性目标冲突；归因需求由 L1/L2 的 svc-site hook 覆盖。出现"必须看到全部 syscall 且不在乎被检测"的授权场景再重新评估 |
+| L3 high-risk experiment | SVC patch / seccomp-unotify / PTRACE_SYSEMU | **Decided not to do (2026-10-01)**: ptrace/seccomp are themselves strong fingerprints, conflicting with the low-detectability goal; attribution needs are covered by L1/L2 svc-site hooks. Re-evaluate only if an authorized scenario appears where "all syscalls must be seen and detection does not matter" |
 
-> 实现状态（v4.117，**实现 + host 单测 + 真机门禁完成**）：**钩子内联的指令 trace `traceInsns` / `traceFrom`**。要解决的问题是"输入的产地"看不全：目标的关键状态常常是**请求作用域**的（解释器帧、描述符、参数向量），先抓参数、事后再 trace，等 trace 跑起来那块内存已经被释放（京东该案例上这条路线死了三次）。所以 trace 必须跑在**命中当刻、目标线程上**。语义：`traceInsns: N`（0 = 关，默认）时，该钩子**每条已发事件**多一个 `trace` 子对象——**同一条记录**，不另发（另发就要靠 seq 配对，而 memAfter 的教训是"多一条记录就多一种配错"）；`traceInsns: 0` 时事件里**连键都没有**（"没开"与"开了没看到"必须可分）。`traceFrom: x0..x9 | x29 | x30` 用该寄存器里的**代码地址**当起点（缺省用被钩入口）；与 `skipOriginal`/`returnSet` **互斥**（trace 会执行原件，而那两项存在的意义就是不让它跑）。`trace = {insns, seen, stopReason, start, stopPc, capped, error?, mnemonics[{mnemonic,count}], first["0x…: insn"]}`，`stopReason ∈ completed | instruction-budget | time-budget | ran-away | left-range | did-not-run | reentrant`。实现约束（红线）：**per-thread VM**（`pthread_getspecific`，**绝不引入全局锁**——钩子会并发命中，全局锁等于给目标装隐形瓶颈）；三条守卫一个都不能省（指令预算 / 墙钟 300 ms / exec-range），exec-range 快照改为**不可变发布 + 原子换指针**（并发 run 会同时读它）；inline 钩的入口是我们自己的分支，所以从 Dobby trampoline 起跑并把函数所在模块一起加进插桩范围（否则 `did-not-run`）；`pc == lr` 在 PREINST 里先停，都不匹配时报 `left-range` 而不是谎称 `completed`；线程内重入以 `reentrant` 拒绝。代价写在 `agent/src/trace/qbdi_trace.h`：被 trace 的函数会被**执行**（每次命中跑两遍）、栈参数与浮点参数不保证、VM 每线程常驻。Host：`normalizeTraceInsns`/`normalizeTraceFrom`/`nativeTracePayload`（默认 payload **不带**这两个键，有单测）、`native_look read` 把 trace 并成一行、`nativeHookIdentity` 的头部窗口 4096→16384 hex（带 trace 的事件 ~3 KB，`seq` 会掉出旧窗口）。验收：`daemon/test/native_hook_trace.test.ts` 6 条 + identity/native_look 各补 1/2 条（330→**339** 通过，`tsc` 0）；`tools/verify_v117_inhook_trace.sh`（device）断言 sites 钩 `traceInsns:32` 的事件 `first[0]` 地址 **== 被钩入口**、inline 钩从 trampoline 起跑且能跳回函数体、`traceInsns` 缺省**无** `trace` 键、`traceInsns+skipOriginal` 被拒、返回值两次不变、目标存活；回归 `v110/v115/v10_qbdi/v113/v107/v114` 全 PASS。
+> Implementation status (v4.117, **implementation + host unit tests + physical-device gate complete**): **in-hook inline instruction trace `traceInsns` / `traceFrom`**. The problem being solved is that the origin of inputs cannot be fully seen: a target's key state is often **request-scoped** (interpreter frame, descriptor, argument vector); if arguments are captured first and traced afterward, by the time the trace runs that memory has already been freed (on the JD case this route died three times). So the trace must run **at the hit instant, on the target thread**. Semantics: with `traceInsns: N` (0 = off, default), each event emitted by that hook gets an extra `trace` child object — **in the same record**, not emitted separately (separate emission would rely on seq pairing, and the memAfter lesson is "one more record means one more way to pair wrong"); with `traceInsns: 0` the event has **not even the key** ("not enabled" and "enabled but saw nothing" must be distinguishable). `traceFrom: x0..x9 | x29 | x30` uses the **code address** in that register as the start (default is the hooked entry); it is **mutually exclusive** with `skipOriginal`/`returnSet` (tracing runs the original, and those two exist precisely to stop it running). `trace = {insns, seen, stopReason, start, stopPc, capped, error?, mnemonics[{mnemonic,count}], first["0x…: insn"]}`, `stopReason ∈ completed | instruction-budget | time-budget | ran-away | left-range | did-not-run | reentrant`. Implementation constraints (red lines): **per-thread VM** (`pthread_getspecific`, **never introduce a global lock** — hooks hit concurrently, and a global lock is an invisible bottleneck on the target); none of the three guards may be omitted (instruction budget / 300 ms wall clock / exec-range), and the exec-range snapshot changes to **immutable publication + atomic pointer swap** (concurrent runs read it simultaneously); for inline hooks the entry is our own branch, so it starts from the Dobby trampoline and adds the function's module to the instrumentation range (otherwise `did-not-run`); `pc == lr` stops first in PREINST, and when nothing matches it reports `left-range` rather than falsely claiming `completed`; in-thread reentrancy is rejected with `reentrant`. The cost is documented in `agent/src/trace/qbdi_trace.h`: the traced function is **executed** (each hit runs twice), stack and floating-point arguments are not guaranteed, and the VM stays resident per thread. Host: `normalizeTraceInsns`/`normalizeTraceFrom`/`nativeTracePayload` (the default payload **does not carry** these two keys, unit-tested), `native_look read` merges trace into one line, `nativeHookIdentity`'s head window 4096→16384 hex (a traced event is ~3 KB, so `seq` would fall out of the old window). Verification: `daemon/test/native_hook_trace.test.ts` 6 cases + 1/2 added for identity/native_look (330→**339** passed, `tsc` 0); `tools/verify_v117_inhook_trace.sh` (device) asserts for a sites hook with `traceInsns:32` that `first[0]` address **== hooked entry**, that the inline hook starts from the trampoline and can jump back into the function body, that `traceInsns` default has **no** `trace` key, that `traceInsns+skipOriginal` is rejected, that the return value is unchanged across two runs, and that the target survives; regression `v110/v115/v10_qbdi/v113/v107/v114` all PASS.
 
-> 实现状态（v4.120，**实现 + host 单测 + 真机门禁完成**）：**可控回放 + 差分** `oracle`（MCP tool）。这是"未知参数"变成"小搜索空间"的那件原语，也是这一轮验证过"必须有"的东西——每做一次真实协议分析都要手写一遍（拼参数数组、回放、比两份捕获），而且很容易写错（改错字段、模板被污染、调用把会话拖死）。语义：`record` 用 **detached java_call** 调一次目标自己的门面并把**当次参数**存成模板（阻塞的方法只占一条线程，不占会话），`extract` 指定回复里要观察的值路径（默认 `result`，路径行走时**遇到像 JSON 的字符串会先解析**，所以 `result[0].b5` 对"返回 JSON 字符串的门面"照样成立）；`replay` 把补丁打到**记录下来的参数**上再跑（字节载荷仍是 `{"$bytesHex":…}`，所以 `[1][0].$bytesHex` 就是普通路径），回 `value`/`changed`；`diff` 每个 variant 跑一次并给出**依赖矩阵**：`sensitive` = 单字段改动**会**移动观察值的字段（即 preimage 的一部分），`insensitive` = 改了也不动的字段——多字段 variant 不参与归因（无法分辨是谁起的作用）。`list`/`drop` 管理模板。全部纯函数（`getPath`/`setPath`/`summarizeDiff`）有单测，agent 只负责执行。验收：`daemon/test/oracle.test.ts` 6 条（路径/不可变写/矩阵归因/模板不被污染/未知 id 报错/目标异常透传），**349 通过**、`tsc` 0；`tools/verify_v120_oracle_diff.sh`（device）用沙盒静态门面 `JniCallStatics.staticCombine(label,count)`（返回 `S:<label>:<count>`）证明 record→replay→diff 的每一步：baseline `S:ADH:7`、`[1]=8 → S:ADH:8`、两个 variant 都进 `sensitive`、无变化的补丁进 `insensitive`——PASS。
+> Implementation status (v4.120, **implementation + host unit tests + physical-device gate complete**): **controlled replay + differential** `oracle` (MCP tool). This is the primitive that turns "unknown arguments" into a "small search space", and this round verified it as a "must have" — every real protocol analysis had to hand-write it (assemble an argument array, replay, compare two captures), and it is very easy to get wrong (editing the wrong field, polluting the template, a call dragging the session to death). Semantics: `record` calls the target's own facade once with a **detached java_call** and saves **the arguments from that call** as a template (a blocking method occupies only one thread, not the session); `extract` specifies value paths to observe in the reply (default `result`; path walking **parses JSON-like strings first**, so `result[0].b5` works for a facade "returning a JSON string"); `replay` applies patches to the **recorded arguments** and runs again (byte payloads remain `{"$bytesHex":…}`, so `[1][0].$bytesHex` is an ordinary path), returning `value`/`changed`; `diff` runs each variant once and gives a **dependency matrix**: `sensitive` = fields whose single-field change **does** move the observed value (part of the preimage), `insensitive` = fields that do not move when changed — multi-field variants do not participate in attribution (impossible to tell who contributed). `list`/`drop` manage templates. All are pure functions (`getPath`/`setPath`/`summarizeDiff`) with unit tests; the agent only executes. Verification: `daemon/test/oracle.test.ts` 6 cases (paths/immutable writes/matrix attribution/template not polluted/unknown id errors/target exception pass-through), **349 passed**, `tsc` 0; `tools/verify_v120_oracle_diff.sh` (device) uses sandbox static facade `JniCallStatics.staticCombine(label,count)` (returns `S:<label>:<count>`) to prove every step record→replay→diff: baseline `S:ADH:7`, `[1]=8 → S:ADH:8`, both variants enter `sensitive`, a no-change patch enters `insensitive` — PASS.
 
-> 实现状态（v4.119，**实现 + host 单测 + 真机门禁完成**）：**命中点内的写观察点** `native_hook { traceWatch: "x0:32" }`（与 `mem` 同一套窗口文法：寄存器 + 有符号偏移 + 可选一层解引用）。存在理由很硬：硬件观察点要靠 `perf_event_open(PERF_TYPE_BREAKPOINT)`，而 app 域在这台设备上被拒（**errno 13**），于是"到底哪条 store 写了这块内存"此前**没有任何答案**——指令 trace 只知道跑了哪些代码，不知道哪次写落在哪。现在它是事实：trace 期间对 `[lo,hi)` 挂 QBDI 的 `qbdi_addMemRangeCB(QBDI_MEMORY_WRITE)`，回执 `traceWatch {lo, hi, count, truncated, hits:[{pc, insn, addr, size, value}], error?}`；范围在**命中当刻**由寄存器算出（所以调用方给寄存器，而不是会过期的绝对地址），**只在该次 run 内生效**（per-thread VM 会跨命中复用，因此 run 结束立刻 `qbdi_deleteInstrumentation`，否则下一次命中会替上一次的范围付钱）。三条守卫与 `traceInsns` 共用；`traceWatch` 必须配 `traceInsns`，否则拒绝（"装了钩却从不观察"是最坏的一种谎）。Host：`normalizeTraceWatch`（**恰好一个窗口**、canonical、非法即抛），默认 payload 不带该键；`native_hook` 的 status 回显 `traceWatch`。验收：`daemon/test/native_hook_trace.test.ts` 新增 3 条（默认无键 / 规范化与有符号偏移 / 拒多窗口与缺 traceInsns），**343 通过**、`tsc` 0；`tools/verify_v119_trace_watch.sh`（device）用一个通用夹具（读 8 字节并把 `buf[0]^=0xff`）断言事件里 `hit.addr == buf`、`size == 1`、`value == 0xbe`、`insn` 是 `strb`、`lo` 是解析后的范围起点；再把同一钩子**不带** `traceWatch` 重新激活，断言事件**没有**该键且 `trace` 仍在——PASS。回归 `v117/v118/v114` 全绿。**补充（同一轮）**：`traceWatch` 也接受**绝对地址** `0x7443113690:32`——"从某次命中里学到一块缓冲区、再去问谁写它"是常态，那时没有寄存器还指着它；`mem`/`memAfter` 仍然只接受寄存器并显式拒绝绝对地址（拷贝窗口必须每命中重读，否则会悄悄钉住一次命中的缓冲）。同时把 `traceInsns` 上限 4096 → **65536**（4096 条不足以越过一个解析循环，真正的守护是 300 ms 墙钟，谁先到谁停），host 常量与单测同步。
+> Implementation status (v4.119, **implementation + host unit tests + physical-device gate complete**): **write watchpoint inside the hit** `native_hook { traceWatch: "x0:32" }` (same window grammar as `mem`: register + signed offset + optional one-level dereference). The reason is hard: hardware watchpoints need `perf_event_open(PERF_TYPE_BREAKPOINT)`, and the app domain is rejected on this device (**errno 13**), so "which store wrote this memory" previously **had no answer** — an instruction trace only knows what code ran, not where a write landed. Now it is a fact: during the trace, attach QBDI `qbdi_addMemRangeCB(QBDI_MEMORY_WRITE)` to `[lo,hi)`, with receipt `traceWatch {lo, hi, count, truncated, hits:[{pc, insn, addr, size, value}], error?}`; the range is computed from registers **at the hit instant** (so the caller supplies registers rather than an expiring absolute address), and **only takes effect for that run** (the per-thread VM is reused across hits, so `qbdi_deleteInstrumentation` runs right after the run, otherwise the next hit pays for the previous range). The same three guards are shared with `traceInsns`; `traceWatch` must be paired with `traceInsns` or it is rejected ("installed a hook but never observes" is the worst kind of lie). Host: `normalizeTraceWatch` (**exactly one window**, canonical, throws on invalid), default payload does not carry the key; `native_hook` status echoes `traceWatch`. Verification: `daemon/test/native_hook_trace.test.ts` adds 3 cases (no key by default / normalization with signed offset / reject multiple windows and missing traceInsns), **343 passed**, `tsc` 0; `tools/verify_v119_trace_watch.sh` (device) uses a generic fixture (reads 8 bytes and does `buf[0]^=0xff`) to assert the event has `hit.addr == buf`, `size == 1`, `value == 0xbe`, `insn` is `strb`, `lo` is the resolved range start; then re-activates the same hook **without** `traceWatch` and asserts the event has **no** such key while `trace` remains — PASS. Regression `v117/v118/v114` all green. **Supplement (same round)**: `traceWatch` also accepts an **absolute address** `0x7443113690:32` — "learn a buffer from one hit, then ask who writes it" is common, and then no register points to it; `mem`/`memAfter` still accept only registers and explicitly reject absolute addresses (the copy window must be re-read on every hit, otherwise it silently pins one hit's buffer). At the same time, the `traceInsns` cap goes 4096 → **65536** (4096 instructions are not enough to cross a parsing loop; the real guardian is the 300 ms wall clock, whichever comes first stops), synchronized in the host constant and unit tests.
 
-> 实现状态（v4.118，**实现 + host 单测 + 真机门禁完成**）：**命中点窗口可以往回读** `x<reg>-<off>:<len>`（`x3-40:40`）。理由不是"方便"：模板解释器把指令记录放在**一整片连续数组**里，所以"产出这个值的那条指令"在 `pc-10`，**在处理函数拿到的指针之前**——只往前看的文法永远回答不了"上一条是什么"。实现：agent 的 `parse_window` 接受 `-`（`@#<n>` 的偏移仍是无符号的字节下标，负值是另一个问题，直接拒），命中时按有符号算地址，借位到 0 以下报 `underflow` 而不是变成巨大地址；canonical 拼写保留负号（`x0-8:16`），status 回显它。Host：`parseMemWindows` 同一文法、`±65535` 上限（错误文案写 `±`）、canonical 去零。验收：`daemon/test/native_hook_mem.test.ts` 新增 1 条（正负偏移、`-0` 归一、`@x1-8`、上限、`@#1-8` 被拒）+ 既有 1 条文案更新（340 通过、`tsc` 0）；`tools/verify_v118_negative_window.sh`（device）在已知 16 字节图案后调一个**冷**夹具（`buf+8`），要求记录里 `offset:-8`、`hex` 恰好是那 16 字节、status 回显 `x0-8:16`、目标存活——PASS。
+> Implementation status (v4.118, **implementation + host unit tests + physical-device gate complete**): **hit-point window can read backward** `x<reg>-<off>:<len>` (`x3-40:40`). The reason is not "convenience": the template interpreter stores instruction records in **one contiguous array**, so "the instruction that produced this value" is at `pc-10`, **before the handler receives the pointer** — a look-forward-only grammar can never answer "what was the previous instruction". Implementation: the agent's `parse_window` accepts `-` (the offset of `@#<n>` is still an unsigned byte index, negative values are a separate issue and are rejected directly), computes the address as signed on hit, and reports `underflow` on borrow below 0 rather than wrapping to a huge address; canonical spelling keeps the minus sign (`x0-8:16`), echoed in status. Host: `parseMemWindows` uses the same grammar, `±65535` cap (error text writes `±`), canonical strips zeros. Verification: `daemon/test/native_hook_mem.test.ts` adds 1 case (positive and negative offsets, `-0` normalization, `@x1-8`, cap, `@#1-8` rejected) + 1 existing text update (340 passed, `tsc` 0); `tools/verify_v118_negative_window.sh` (device) writes a known 16-byte pattern then calls a **cold** fixture (`buf+8`), requiring the record to have `offset:-8`, `hex` to be exactly those 16 bytes, status to echo `x0-8:16`, and the target to survive — PASS.
 
-> 实现状态（v4.43，**实现 + host 验收完成，真机验收待做**）：**系统调用监听从"发生了什么"推进到"是谁发的、发了多少次、挂对了没有"**。`syscall_digest`（MCP + `POST /api/syscall/digest`）读取本次会话的 `NATIVE_HOOK` 事件（`syscall_watch` 现在装钩时带 `backtrace:true`，事件里带命中当刻的调用链），按 **(syscall 号, 调用方帧)** 分组给出次数/首末时间/线程，并**优先取 libc 之外的第一帧**作为"发起者"（指纹采集排查要的就是这个）；同时把**运行期 x8 与静态归因号逐事件比对**，不一致时列出 `mismatches {hookId, attributed, observed, count}`——这正好补上"归因可能错但没人比对"的缺口。**参数解码**：`syscall_args.ts` 把寄存器翻译成路径/结构体/标志位（`openat` 路径 + flags 访问模式、`uname` 的 utsname、`connect` 的 IPv4/IPv6、`memfd_create` 名字、`ioctl/socket/read/write/getrandom/kill/prctl` 标量），指针由 Host 经 agent 有界读取（`decodeLimit` 默认 40，`decode:false` 可关），读不到写 `(unreadable)`；摘要额外给出 **`paths` 直方图**与每组 `example`。纯函数 `digestSyscallSamples` 有 10 条、`syscall_args` 有 9 条单测（libc 帧跳过、分组/时间窗/线程去重、号码未知不丢、名字表、错配检测、空输入说明、无符号按 offset、plan/路径/flags/uname/双栈 sockaddr/ioctl/不可读/垃圾串）；`tools/verify_v81_syscall_digest.sh`（host）跑全部 **44** 条 daemon 单测 + 合成命中断言 + 参数解码断言 + MCP schema，**PASS**。真机验收（对 `libc.so` 的 uname 站点跑 watch → 触发沙盒探针 → digest 必须给出 `adh_libc_uname_probe` 作为调用方且 `observed` 全为 160）待手机可用时补。
+> Implementation status (v4.43, **implementation + host verification complete, physical-device verification pending**): **syscall monitoring advances from "what happened" to "who issued it, how many times, and whether the hook is right"**. `syscall_digest` (MCP + `POST /api/syscall/digest`) reads the current session's `NATIVE_HOOK` events (`syscall_watch` now installs hooks with `backtrace:true`, and events carry the call chain at the hit instant), groups by **(syscall number, caller frame)** giving count/first and last time/thread, and **prefers the first frame outside libc** as the "originator" (exactly what fingerprint capture troubleshooting needs); it also compares **runtime x8 with the statically attributed number per event**, and lists mismatches as `mismatches {hookId, attributed, observed, count}` when they differ — precisely filling the gap "attribution may be wrong but nobody compares". **Argument decoding**: `syscall_args.ts` translates registers into path/struct/flags (`openat` path + flags access mode, `uname` utsname, `connect` IPv4/IPv6, `memfd_create` name, `ioctl/socket/read/write/getrandom/kill/prctl` scalars); pointers are read bounded by the Host through the agent (`decodeLimit` default 40, `decode:false` disables), unreadable writes `(unreadable)`; the digest additionally gives a **`paths` histogram** and per-group `example`. The pure function `digestSyscallSamples` has 10 unit tests and `syscall_args` has 9 (libc frame skipping, grouping/time window/thread deduplication, unknown number not lost, name table, mismatch detection, empty-input explanation, unsigned by offset, plan/path/flags/uname/dual-stack sockaddr/ioctl/unreadable/garbage string); `tools/verify_v81_syscall_digest.sh` (host) runs all **44** daemon unit tests + synthetic hit assertions + argument-decoding assertions + MCP schema, **PASS**. Physical-device verification (watch a libc.so uname site → trigger the sandbox probe → digest must give `adh_libc_uname_probe` as caller and all `observed` = 160) remains until the phone is available.
 
-> 实现状态（v4.41，**实现 + host 验收完成，真机验收待做**）：**trace 日志的 AI 友好摘要**。`qbdi_trace` 一次最多回 8192 条原始指令——精确但没法看。新增 `daemon/src/trace_digest.ts`（纯函数 `digestTrace`）：把指令流聚合成 **循环**（回边目标 + 体大小 + 迭代次数）、**调用目标**（次数；能取到模块 dump 时给出符号）、**内存访问形态**（`ldr/str [base+off]` 计数）、**立即数常量**（已知 crypto magic 自动标注，如 TEA 黄金比、MD5/SHA1/SHA256 初值）、**分支形态**（条件/无条件/间接 + 目标计数）、**热点指令**；并给诚实注释（命中 8192 上限、`blr` 目标未解析、无循环时说明可能是直线代码）。MCP `trace_digest`（+ `POST /api/trace/digest`）一次调用完成"跑 trace + 摘要 + 给调用点/热点符号化"。**已验收**：`tools/verify_v80_trace_digest.sh`（host，18 条单元测试 + 合成 trace 断言 + MCP schema）；**真机验收（对 `libadhdetect.so` 的 `adh_add_target` 跑一次并断言摘要内容）待手机空闲后补**——期间 `backtrace.ts` 的模块/符号解析抽到了 `module_symbols.ts`（供 digest 复用），`verify_v77/v78` 需要在真机上复跑确认无回归。
+> Implementation status (v4.41, **implementation + host verification complete, physical-device verification pending**): **AI-friendly summary for trace logs**. `qbdi_trace` returns at most 8192 raw instructions at once — precise but unreadable. Added `daemon/src/trace_digest.ts` (pure function `digestTrace`): aggregates the instruction stream into **loops** (back-edge target + body size + iteration count), **call targets** (count; gives symbols when a module dump is available), **memory access shapes** (`ldr/str [base+off]` counts), **immediate constants** (auto-labels known crypto magic, e.g. TEA golden ratio, MD5/SHA1/SHA256 initial values), **branch shapes** (conditional/unconditional/indirect + target counts), **hot instructions**; and gives honest annotations (hit the 8192 cap, `blr` target unresolved, no loop means it may be straight-line code). MCP `trace_digest` (+ `POST /api/trace/digest`) completes "run trace + summarize + symbolize call sites/hot spots" in one call. **Verified**: `tools/verify_v80_trace_digest.sh` (host, 18 unit tests + synthetic trace assertions + MCP schema); **physical-device verification (run against `adh_add_target` in `libadhdetect.so` and assert the digest content) remains until the phone is free** — meanwhile the module/symbol resolution in `backtrace.ts` was extracted to `module_symbols.ts` (reused by digest), and `verify_v77/v78` need a physical-device rerun to confirm no regression.
 
-> 实现状态（v4.48，**实现 + host 验收完成，真机验收待做**）：**native 事件限流 `throttleMs`** —— 热站点（`read`/`write`/`futex`）一秒能打出上万条 `NATIVE_HOOK`，事件环一满，摘要读起来就像"目标没动静"，所以限流解决的是**诚实性**问题而不是流量。每个钩子一个窗口：窗口内**最多发一条事件**，被压掉的命中**照样计数**——下一条事件带 `throttled`（这条事件代表多少次命中），`status` 带累计 `throttled`，于是恒等式 **`hits = 已发事件 + throttled`** 始终成立。窗口 0 = 每条都发（默认，行为与告警都不变），>0 夹紧到 **0..60000 ms** 且 status 回显生效值；槽位复用与软卸载后重新激活都会清零窗口与计数。**限流只压事件、不改行为**：`argIndex` 参数改写、`returnValue` 返回值替换、`skipOriginal` 在窗口内的命中上照常生效（`record_site` 照常回答"不要调原函数"）——限流永远不会把改行为的钩子变成"偶尔放行"；实现无锁（命中线程上一条 relaxed 时间戳读，窗口用 `CLOCK_MONOTONIC`，被压增量用 `exchange` 取，两个并发 emitter 不会重复报同一批命中），失败模式是"多发一条"，绝不阻塞目标线程。Host 侧新增纯函数 `daemon/src/native_hook_args.ts`（`normalizeThrottleMs`：缺省/≤0 = 0，>60000 夹紧，非数字**拒绝**而不是当 0；`nativeHookInstallPayload` 统一装配），`native_hook_all` 与 `syscall_watch` 都改走它——"throttleMs 真的上线了"从此是可单测的事实；`native_hook` / `native_hook_all` / `syscall_watch` / `syscall_trace`（MCP + REST）全部暴露 `throttleMs`，REST 对非法值回 **400**（参数错不是设备错）。验收：`daemon/test/native_hook_throttle.test.ts` 12 条单测（默认关闭/夹紧/截断/拒绝垃圾值/装配/不悄悄限流，外加**安装回路**：注入式 sender 断言两个 host 工具真实发出的 payload 带 `throttleMs`，中途失败必须把已装 hook 交回调用方）+ `tools/verify_v86_native_throttle.sh`（host：跑单测 + 断言 agent"先改写后限流、被压命中计数并照常回答 skipOriginal、status 带窗口与累计" + 断言 host 工具确实带上该字段 + MCP 四工具 schema），**PASS**；agent 零告警重建通过。
+> Implementation status (v4.48, **implementation + host verification complete, physical-device verification pending**): **native event throttling `throttleMs`** — hot sites (`read`/`write`/`futex`) can emit tens of thousands of `NATIVE_HOOK` events per second; once the event ring fills, the summary reads like "the target did nothing", so throttling solves an **honesty** problem, not traffic. Each hook has one window: at most **one event is emitted** per window, and suppressed hits **still count** — the next event carries `throttled` (how many hits this event represents), and `status` carries the cumulative `throttled`, so the identity **`hits = emitted events + throttled`** always holds. Window 0 = emit every one (default, behavior and warnings unchanged), >0 clamped to **0..60000 ms** with the effective value echoed in status; slot reuse and reactivation after soft uninstall both zero the window and counters. **Throttling only suppresses events, never changes behavior**: `argIndex` argument rewriting, `returnValue` replacement, and `skipOriginal` still take effect on hits inside the window (`record_site` still answers "do not call the original") — throttling never turns a behavior-changing hook into "sometimes passes through"; the implementation is lock-free (one relaxed timestamp read on the hit thread, window uses `CLOCK_MONOTONIC`, suppressed increment fetched with `exchange`, so two concurrent emitters never double-report the same batch of hits), and the failure mode is "emit one extra event", never blocking the target thread. On the Host side, new pure function `daemon/src/native_hook_args.ts` (`normalizeThrottleMs`: default/≤0 = 0, >60000 clamped, non-number **rejected** rather than treated as 0; `nativeHookInstallPayload` assembles uniformly); `native_hook_all` and `syscall_watch` both go through it — "throttleMs is really live" is henceforth a unit-testable fact; `native_hook` / `native_hook_all` / `syscall_watch` / `syscall_trace` (MCP + REST) all expose `throttleMs`, and REST returns **400** for invalid values (bad parameter is not a device error). Verification: `daemon/test/native_hook_throttle.test.ts` 12 unit tests (off by default/clamping/truncation/rejecting garbage values/assembly/no silent throttling, plus the **install round trip**: injected sender asserts the payloads truly emitted by the two host tools carry `throttleMs`, and mid-way failure must return already-installed hooks to the caller) + `tools/verify_v86_native_throttle.sh` (host: run unit tests + assert the agent "rewrites first then throttles, suppressed hits count and still answer skipOriginal, status carries window and cumulative" + assert host tools really carry the field + MCP four-tool schema), **PASS**; agent rebuild with zero warnings passes.
 
-> 实现状态（v4.47，**实现 + host 验收完成，真机验收待做**）：**一站式系统调用跟踪** `syscall_trace` —— `start` 调 `syscall_watch` 并把它响应里的归因**自动串成 `expected {hookId: nr}`**（错位会以 mismatch 暴露，而不是被手工抄错），`digest` 走共享 `drainSession` + `syscall_digest`（调用方/次数/`paths` 直方图/mismatch），`stop` 只卸传入 id（显式拒绝空列表与 0）。装不上任何钩时 fail-loud。MCP 工具数 → 71；纯装配单测 8 条 + `tools/verify_v85_syscall_trace.sh`（host，PASS）。
+> Implementation status (v4.47, **implementation + host verification complete, physical-device verification pending**): **one-stop syscall tracing** `syscall_trace` — `start` calls `syscall_watch` and **automatically chains its response's attribution into `expected {hookId: nr}`** (misalignment surfaces as mismatch, rather than being hand-copied wrong), `digest` goes through shared `drainSession` + `syscall_digest` (caller/count/`paths` histogram/mismatch), `stop` uninstalls only the passed ids (explicitly rejects empty list and 0). Fails loud if no hook can be installed. MCP tool count → 71; 8 pure assembly unit tests + `tools/verify_v85_syscall_trace.sh` (host, PASS).
 
-> 实现状态（v4.46，**实现 + host 验收完成，真机验收待做**）：**native 批量挂钩** `native_hook_all` —— 给 `module` + `prefix/contains/exact` 过滤，Host 从模块 dump 解析导出表、只挑 **STT_FUNC**（可 `exclude` 去噪），按地址序取前 `limit`（≤16）个逐个装 inline hook，返回 `hookIds` + `matched` vs `installedCount` + 每符号失败明细；`action:unhook` 只卸传入 id；`confirm:true` 必填。MCP 工具数 → 70，纯函数 7 条单测 + `tools/verify_v84_native_hook_all.sh`（host，PASS）。
+> Implementation status (v4.46, **implementation + host verification complete, physical-device verification pending**): **native batch hooking** `native_hook_all` — given `module` + `prefix/contains/exact` filters, the Host parses the module dump's export table, selects only **STT_FUNC** (can `exclude` noise), takes the first `limit` (≤16) in address order and installs inline hooks one by one, returning `hookIds` + `matched` vs `installedCount` + per-symbol failure details; `action:unhook` uninstalls only the passed ids; `confirm:true` is required. MCP tool count → 70, 7 pure-function unit tests + `tools/verify_v84_native_hook_all.sh` (host, PASS).
 
-> 实现状态（v4.45，**实现 + host 验收完成，真机验收待做**）：**Java 类级 trace 摘要** `java_trace` —— 三阶段 `start / digest / stop`。`start` 用 v4.44 的 `hook_all` 挂整个类（或指定方法的所有重载）并**保留**钩子；`digest` 先显式 `capture_drain`，再把这些 hookId 的 `JAVA_HOOK` 事件聚合成每方法次数/首末时间/线程/最后参数与返回值/错误计数、**时间线**（保留最新窗口）与**调用方直方图**（`stack:true` 时取 Java 调用链最内层 App 帧）；`stop` 只卸传入 id。MCP `java_trace` + `POST /api/java/trace`；纯函数 7 条单测 + `tools/verify_v83_java_trace.sh`（host，PASS）。
+> Implementation status (v4.45, **implementation + host verification complete, physical-device verification pending**): **Java class-level trace summary** `java_trace` — three phases `start / digest / stop`. `start` uses v4.44 `hook_all` to hook an entire class (or all overloads of a specified method) and **keeps** the hooks; `digest` first explicitly `capture_drain`, then aggregates these hookIds' `JAVA_HOOK` events into per-method count/first and last time/thread/last arguments and return value/error count, **timeline** (keeping the latest window), and **caller histogram** (with `stack:true`, takes the innermost App frames of the Java call chain); `stop` uninstalls only the passed ids. MCP `java_trace` + `POST /api/java/trace`; 7 pure-function unit tests + `tools/verify_v83_java_trace.sh` (host, PASS).
 
-> 实现状态（v4.44，**实现 + 构建完成，真机验收待做**）：**Java 侧批量挂钩 `action=hookAll`**（对标 Frida 的 `overloads.forEach(hook)`）。一次调用收集该类的全部匹配方法（**声明 + 继承链**，可选 `method` 与 `params` 过滤，`"*"` 即任意），逐个走**既有的单方法安装路径**（构造器限制、槽位上限、部分失败回滚等规则完全一致），返回 `hookIds[]` 与 **`matched`**（匹配到多少个）——被 `limit` 截断时一眼可见。去重键是 **(方法名, 参数列表)**：只按参数去重会把 `foo(int)` 与 `bar(int)` 里的一个悄悄丢掉（实现时自查出来的）。MCP `java_hook action:hookAll`（+ `limit`）与 HTTP 路由同名参数；agent 构建零告警。真机验收脚本 `tools/verify_v82_java_hook_all.sh` 已写好（两个 `ping` 重载各自产生事件；`limit=3` 的类级批次必须 `installed=3 < matched`；`unhook 0` 后进程存活），等手机接回执行。
+> Implementation status (v4.44, **implementation + build complete, physical-device verification pending**): **Java-side batch hooking `action=hookAll`** (compare Frida's `overloads.forEach(hook)`). One call gathers all matching methods of the class (**declaration + inheritance chain**, optional `method` and `params` filters, `"*"` meaning any), and takes the **existing single-method install path** one by one (constructor restrictions, slot cap, partial-failure rollback, and other rules exactly the same), returning `hookIds[]` and **`matched`** (how many matched) — truncation by `limit` is visible at a glance. The dedup key is **(method name, parameter list)**: dedup by parameters alone would silently drop one of `foo(int)` and `bar(int)` (found by self-check during implementation). MCP `java_hook action:hookAll` (+ `limit`) and the same-named HTTP route parameter; agent builds with zero warnings. The physical-device verification script `tools/verify_v82_java_hook_all.sh` is written (two `ping` overloads each produce events; a class-level batch with `limit=3` must have `installed=3 < matched`; process survives `unhook 0`), waiting for the phone to be reconnected.
 
-> 实现状态（v4.40，真机 `aa165071` 验收）：**Java hook 命中时带调用链**（native 版的姊妹能力，v4.39）。`java_hook stack:true` 时 `AdhJavaHookBridge` 在回调里采一条有界调用链（`Class#method:line`，最内层在前，最多 12 帧/512 字符），并**过滤掉采集自身与 hook 管线**（`java.lang.Thread`、`dalvik.system.VMStack`、`java.lang.reflect.Method`、`AdhJavaHookBridge`、LSPlant 的 `NativeBridge_` 合成类），因此事件里的 `stack` 就是"谁调用了目标方法"；per-hook status 同步给出 `stackCapture` 与 `lastStack`，status 顶层带 `stackCapture:true` 能力位。默认关闭（每次命中一次栈遍历）。真机验收 `tools/verify_v79_java_stack.sh`：hook `HookProbe.ping(String)`（stack:true）后经 `stackOuter → stackMiddle → ping` 调用，事件 `stack` 恰好是 `com.adh.sandbox.HookProbe#stackMiddle:33 <- com.adh.sandbox.HookProbe#stackOuter:36`（顺序正确、无管线帧），status.lastStack 一致；同一方法再以**不带 stack** 的方式 hook 时事件里**没有** stack 字段而功能不变，两次 unhook 后进程存活。
+> Implementation status (v4.40, verified on physical device `aa165071`): **Java hook hits carry a call chain** (sibling capability of the native version, v4.39). With `java_hook stack:true`, `AdhJavaHookBridge` collects a bounded call chain in the callback (`Class#method:line`, innermost first, at most 12 frames/512 chars) and **filters out capture itself and the hook pipeline** (`java.lang.Thread`, `dalvik.system.VMStack`, `java.lang.reflect.Method`, `AdhJavaHookBridge`, LSPlant's `NativeBridge_` synthetic class), so the event's `stack` is "who called the target method"; per-hook status gives `stackCapture` and `lastStack`, and status top level carries the `stackCapture:true` capability bit. Off by default (one stack walk per hit). Physical-device verification `tools/verify_v79_java_stack.sh`: hook `HookProbe.ping(String)` (stack:true) then call via `stackOuter → stackMiddle → ping`; the event `stack` is exactly `com.adh.sandbox.HookProbe#stackMiddle:33 <- com.adh.sandbox.HookProbe#stackOuter:36` (right order, no pipeline frames), status.lastStack matches; hooking the same method again **without stack** yields an event with **no** stack field while functionality is unchanged, and the process survives after two unhooks.
 
-> 实现状态（v4.39，真机 `aa165071` 验收）：**native hook 命中时带调用链**（对标 Frida `Thread.backtrace()`）。关键设计教训：**链必须在命中当刻采集**——第一版让 Host 事后去读目标栈，读到的是已经被进程复用/清零的内存（真机现象：`[fp]`/`[fp+8]` 全 0，只有 `lr` 可信）。现在 `native_hook backtrace:true` 让 agent 在命中线程上直接走 x29 链：先用 `pthread_attr_getstack` 拿到本线程栈边界（thread-local 缓存一次），再在边界内逐帧读 `[fp]`/`[fp+8]`，最多 8 帧，写进事件的 `bt`（`bt[0]` 就是 `x30` 立即调用者）。Host 侧 `native_backtrace`（MCP + `POST /api/native/backtrace`）把每帧按**包含它的 maps 区域**定位模块（原先 min/max 匹配会把沙盒帧错认成 `base.apk`），并用 PT_DYNAMIC 解析 `.dynsym` 给出"模块+偏移+最近符号（尺寸覆盖时标 exact）"，因此在**内存重建镜像（没有节头表）**上同样可用；来源是 APK 内映射的库如实报 `symbolSource=archive-mapped`。诚实的失败面：未映射的返回地址（`return-address-not-mapped`，列表到此为止）、栈不可读、fp 不在可写映射内、链不递增或成环——各自写进 `stopReason`，不编造帧。真机验收 `tools/verify_v78_hook_backtrace.sh`：`adh_bt_outer → adh_bt_mid1 → adh_bt_mid2 → adh_bt_target`（该沙盒库用 `-fno-omit-frame-pointer` 构建）三帧全部 `exact`，第 4/5 帧落到 `libadh_agent.so`（native_call 蹦床的调用方）；再用 `fp=0x1` 显式路径验证"停在第 1 帧 + 说明原因"。
+> Implementation status (v4.39, verified on physical device `aa165071`): **native hook hits carry a call chain** (compare Frida `Thread.backtrace()`). Key design lesson: **the chain must be collected at the hit instant** — the first version had the Host read the target stack afterward and got memory already reused/zeroed by the process (physical-device phenomenon: `[fp]`/`[fp+8]` all 0, only `lr` trustworthy). Now `native_hook backtrace:true` makes the agent walk the x29 chain directly on the hit thread: first `pthread_attr_getstack` to get this thread's stack bounds (thread-locally cached once), then within the bounds read `[fp]`/`[fp+8]` frame by frame, up to 8 frames, written into the event's `bt` (`bt[0]` is the `x30` immediate caller). Host-side `native_backtrace` (MCP + `POST /api/native/backtrace`) locates each frame's module by **the maps region containing it** (the former min/max match misidentified sandbox frames as `base.apk`), and parses `.dynsym` via PT_DYNAMIC to give "module+offset+nearest symbol (exact when size covers it)", so it also works on **memory-reconstructed images (no section header table)**; a library mapped inside an APK is truthfully reported as `symbolSource=archive-mapped`. Honest failure surface: unmapped return address (`return-address-not-mapped`, list ends there), unreadable stack, fp not in a writable mapping, chain not increasing or cyclic — each written into `stopReason`, no fabricated frames. Physical-device verification `tools/verify_v78_hook_backtrace.sh`: `adh_bt_outer → adh_bt_mid1 → adh_bt_mid2 → adh_bt_target` (this sandbox library is built with `-fno-omit-frame-pointer`) has all three frames `exact`, frames 4/5 land in `libadh_agent.so` (caller of the native_call trampoline); then an explicit path with `fp=0x1` verifies "stops at frame 1 + explains why".
 
-> 实现状态（v4.38，真机 `aa165071` 验收）：**L1 升级为"可归因 + 可按名筛选"，并把覆盖面从"目标自己的 direct svc"扩到 libc 封装**——普通 App 不自己发 `svc`，它调的是 bionic 包装函数，桩在 `libc.so` 里。Host 侧新增静态归因：对每个 `svc #0` 站点向前解码"把号写进 x8 的 MOV"(MOVZ x8/w8，#imm / MOVZ x8，#imm，lsl #16)，遇到控制流指令即停止（绝不借用邻桩的号）；解不出来就如实报 `unknown`，不猜。`syscall_watch` 因此支持 `syscalls: ["uname","openat",117]` 过滤（名字/十进制/十六进制都行），命中为 0 时 **fail-loud**；`native_syscall_scan` 同样返回每站点的号 + 名字。真机数据：bionic `libc.so` 224 个 `svc` 站点，223 个成功归因（`openat/getrandom/uname/getuid...`，1 个解不出）；`syscall_watch module=libc.so syscalls=["uname"]` 只挂那 1 个站点，沙盒探针走 libc `uname()` 后 `NATIVE_HOOK` 事件 `x8=0xa0` 命中，卸钩后进程存活（`tools/verify_v77_syscall_watch_libc.sh`）。归因解码器有真机无关的单元测试（`daemon/test/syscall_watch.test.ts`，7 条）——第一版就抓到一个致命 bug：JS 位与是**有符号 int32**，`0xd2800008 & mask` 落在负数域，等于正向字面量永不成立，归因**全空**而所有静态检查全绿。
+> Implementation status (v4.38, verified on physical device `aa165071`): **L1 upgraded to "attributable + filterable by name", with coverage extended from "the target's own direct svc" to libc wrappers** — an ordinary App does not issue `svc` itself; it calls bionic wrapper functions stubbed in `libc.so`. New Host-side static attribution: for each `svc #0` site, decode backward the "MOV that writes the number into x8" (MOVZ x8/w8,#imm / MOVZ x8,#imm,lsl #16), stopping at any control-flow instruction (never borrowing a neighbor stub's number); if undecodable, truthfully report `unknown`, no guessing. `syscall_watch` therefore supports `syscalls: ["uname","openat",117]` filtering (name/decimal/hex all accepted), and **fails loud** when 0 hits; `native_syscall_scan` likewise returns each site's number + name. Physical-device data: bionic `libc.so` has 224 `svc` sites, 223 attributed successfully (`openat/getrandom/uname/getuid...`, 1 undecodable); `syscall_watch module=libc.so syscalls=["uname"]` hooks only that 1 site, and after the sandbox probe calls libc `uname()` the `NATIVE_HOOK` event `x8=0xa0` hits, with the process surviving after unhook (`tools/verify_v77_syscall_watch_libc.sh`). The attribution decoder has unit tests independent of the physical device (`daemon/test/syscall_watch.test.ts`, 7 cases) — the first version caught a fatal bug: JS bitwise AND is a **signed int32**, so `0xd2800008 & mask` falls in the negative domain and the positive literal never holds, leaving attribution **all empty** while all static checks were green.
 
 ---
 
-## 9. F — 文件与系统 API 监控
+## 9. F — File and System API Monitoring
 
-本节是 **Java 层**文件/系统监控的独立视图（与 D.7.3、D.7.4 配合），侧重 Web UI 展示。
+This section is an independent view of **Java-layer** file/system monitoring (working with D.7.3 and D.7.4), focused on Web UI display.
 
-### 9.1 事件记录格式
+### 9.1 Event Record Format
 
 ```text
 FileEvent {
@@ -581,214 +572,214 @@ FileEvent {
   size, data_preview
   source: JAVA | LIBC | SYSCALL
   stacktrace
-  class_name, method_name  (若来自 Java)
+  class_name, method_name  (if from Java)
 }
 ```
 
-### 9.2 噪点过滤
+### 9.2 Noise Filtering
 
-继承 iOS 噪点过滤思路：
+Inheriting the iOS noise-filtering approach:
 
-- 系统路径白名单/黑名单
-- 高频无用路径自动降噪
-- 「查看噪声」模式：展示被过滤的事件
-- 用户可标记「非噪声」反馈给规则
+- System path whitelist/blacklist
+- Automatic noise reduction for high-frequency useless paths
+- "Show noise" mode: display filtered events
+- Users can mark "not noise" as feedback to rules
 
-### 9.3 文件浏览（可选进阶）
+### 9.3 File Browsing (optional advanced)
 
-- 列出 App 可访问目录（data/data/包名/...）
-- 读取 / 下载沙盒内文件（需权限声明与二次确认）
-- 与文件事件联动：点击路径查看相关事件
-
----
-
-## 10. G — 网络监控
-
-**功能**：捕获网络请求与响应，并与加密事件关联。
-
-### 10.1 Java 层网络
-
-| 框架 | 监控方式 |
-|------|----------|
-| `HttpURLConnection` | hook 输入/输出流 |
-| `OkHttp` | hook `RealCall.execute/enqueue`、`Request/Response` |
-| `Retrofit` | hook ServiceMethod 层 |
-| `WebView` | hook `loadUrl`、`shouldInterceptRequest` |
-| `SSLSocket` | 握手与读写 |
-| `HttpsURLConnection` | 同 HttpURLConnection |
-
-**记录内容**：
-
-- URL、method、request headers、request body
-- response status、response headers、response body
-- 耗时、线程、调用栈
-- 请求与响应**配对**为一条记录（继承 iOS 配对思路）
-
-### 10.2 Native 层网络
-
-| 函数 | 记录内容 |
-|------|----------|
-| `SSL_write` / `SSL_read` | 明文数据（App 自带 TLS 栈时） |
-| `connect` | 目标地址 |
-| Cronet / 自研协议 | 按 module 定制 hook |
-
-**边界**：系统 TLS 若不经 App import slot，可能不命中，UI 需说明。
-
-### 10.3 关联分析
-
-**功能**（继承 iOS `correlate_request`）：
-
-- 给定一条网络事件，在时间窗 + 线程维度查找相关的加密事件
-- 输出：该请求前/后发生了哪些 Cipher/MessageDigest/Mac 调用
-- 可视化：时间线上网络请求与加密调用的叠图
+- List directories accessible to the App (data/data/package name/...)
+- Read / download files inside the sandbox (requires permission declaration and secondary confirmation)
+- Linked with file events: click a path to view related events
 
 ---
 
-## 11. H — 加密算法观测与分析
+## 10. G — Network Monitoring
 
-### 11.1 动态通道（主力）
+**Function**: capture network requests and responses, and correlate them with crypto events.
 
-汇总 D.7.2 与 E.8.4 的 hook 输出，提供统一「算法观测台」：
+### 10.1 Java-Layer Network
 
-- 实时事件流
-- 按算法分类：Digest / HMAC / Symmetric / Asymmetric / Base64
-- 按操作分类：Init / Update / Final / Encrypt / Decrypt / Sign / Verify
-- 详情：Key / IV / 明文 / 密文 / Hex / HexDump / 调用栈
-- 流式拼包：多次 update 合并为完整输入输出
+| Framework | Monitoring method |
+|------|----------|
+| `HttpURLConnection` | hook input/output streams |
+| `OkHttp` | hook `RealCall.execute/enqueue`, `Request/Response` |
+| `Retrofit` | hook ServiceMethod layer |
+| `WebView` | hook `loadUrl`, `shouldInterceptRequest` |
+| `SSLSocket` | handshake and read/write |
+| `HttpsURLConnection` | same as HttpURLConnection |
 
-### 11.2 静态通道
+**Recorded content**:
 
-**DEX 扫描**（在 adhd 对已索引 dex 执行）：
+- URL, method, request headers, request body
+- response status, response headers, response body
+- elapsed time, thread, call stack
+- requests and responses **paired** into one record (inheriting the iOS pairing approach)
 
-- 引用 `javax.crypto.Cipher`、`java.security.MessageDigest` 等类的方法
-- `const-string` 中的算法名字符串（AES、RSA、MD5、HmacSHA256 等）
-- `invoke` 链：从入口方法到加密 API 的调用路径
+### 10.2 Native-Layer Network
 
-**Native 扫描**（对已 dump 的 so）：
+| Function | Recorded content |
+|------|----------|
+| `SSL_write` / `SSL_read` | plaintext data (when the App brings its own TLS stack) |
+| `connect` | destination address |
+| Cronet / in-house protocol | custom hook per module |
 
-- 导入符号：EVP_*、AES_*、MD5_*、SHA*_*
-- 字符串：算法名、密钥相关常量
-- 输出「疑似算法函数」列表
+**Boundary**: if system TLS does not go through App import slots, it may not hit; the UI must state this.
 
-### 11.3 静态 + 动态联立
+### 10.3 Correlation Analysis
+
+**Function** (inheriting iOS `correlate_request`):
+
+- Given a network event, find related crypto events in the time window + thread dimension
+- Output: which Cipher/MessageDigest/Mac calls happened before/after that request
+- Visualization: overlay of network requests and crypto calls on a timeline
+
+---
+
+## 11. H — Crypto Algorithm Observation and Analysis
+
+### 11.1 Dynamic Channel (mainstay)
+
+Aggregates hook output from D.7.2 and E.8.4 into a unified "algorithm observation console":
+
+- Real-time event stream
+- By algorithm category: Digest / HMAC / Symmetric / Asymmetric / Base64
+- By operation category: Init / Update / Final / Encrypt / Decrypt / Sign / Verify
+- Details: Key / IV / plaintext / ciphertext / Hex / HexDump / call stack
+- Streaming reassembly: multiple updates merged into complete input/output
+
+### 11.2 Static Channel
+
+**DEX scan** (performed in adhd on indexed dex):
+
+- Methods referencing `javax.crypto.Cipher`, `java.security.MessageDigest`, and similar classes
+- Algorithm name strings in `const-string` (AES, RSA, MD5, HmacSHA256, etc.)
+- `invoke` chain: call path from entry method to crypto API
+
+**Native scan** (on dumped so):
+
+- Imported symbols: EVP_*, AES_*, MD5_*, SHA*_*
+- Strings: algorithm names, key-related constants
+- Output a list of "suspected algorithm functions"
+
+### 11.3 Static + Dynamic Combination
 
 ```text
-静态定位疑似 sign() 方法
+Statically locate suspected sign() method
     ↓
-动态 hook 该方法 + Cipher.init
+Dynamically hook that method + Cipher.init
     ↓
-一次登录流程后输出完整算法链路
+After one login flow, output the complete algorithm chain
     ↓
-点击跳转 smali / native disasm
+Click to jump to smali / native disasm
 ```
 
-### 11.4 Stripped Native Crypto 常量签名扫描
+### 11.4 Stripped Native Crypto Constant Signature Scan
 
-灰产常把加密放 native、静态链接 + strip 符号，`EVP_*`/`AES_*` 符号 hook 落空。对 dump 出的 so 扫描**算法特征常量**定位疑似算法函数，再 inline hook 定点：
+Gray-market apps often put crypto in native code, statically linked + symbols stripped, so `EVP_*`/`AES_*` symbol hooks miss. Scan dumped so files for **algorithm characteristic constants** to locate suspected algorithm functions, then inline hook at fixed points:
 
-| 特征常量 | 识别对象 |
+| Characteristic constant | Recognized object |
 |----------|----------|
-| AES S-box / 逆 S-box、Rcon | AES |
-| `0x6a09e667…`（8 个初值） | SHA-256 |
-| MD5 init `0x67452301…`、T 表 | MD5 |
+| AES S-box / inverse S-box, Rcon | AES |
+| `0x6a09e667…` (8 initial values) | SHA-256 |
+| MD5 init `0x67452301…`, T table | MD5 |
 | SHA-1 init `0x67452301…0xC3D2E1F0` | SHA-1 |
-| Base64 字母表 `ABC…/+` | Base64 |
-| TEA/XTEA delta `0x9E3779B9` | TEA 系 |
-| CRC32 多项式表 | CRC |
+| Base64 alphabet `ABC…/+` | Base64 |
+| TEA/XTEA delta `0x9E3779B9` | TEA family |
+| CRC32 polynomial table | CRC |
 
-**输出**：疑似算法函数候选列表（module + offset + 命中常量），可一键 inline hook。
+**Output**: list of suspected algorithm function candidates (module + offset + matched constant), one-click inline hook.
 
-### 11.5 字符串解密例程观测
+### 11.5 String Decryption Routine Observation
 
-混淆器把常量字符串加密、运行时解密。能力：
+Obfuscators encrypt constant strings and decrypt them at runtime. Capabilities:
 
-- 识别/hook 字符串解密函数（Java 静态方法或 native），记录输入密文 → 输出明文。
-- 或对解密后内存 dump，重建**明文字符串表**。
-- 与 dex 索引联动：把解密后的明文回填到方法上下文，抵消字符串混淆。
+- Identify/hook string decryption functions (Java static methods or native), recording input ciphertext → output plaintext.
+- Or dump memory after decryption to reconstruct the **plaintext string table**.
+- Linked with the dex index: backfill decrypted plaintext into method context to cancel string obfuscation.
 
 ---
 
 ## 12. I — Trace Engine
 
-**功能**：观测真实执行路径。分三种，不混用。
+**Function**: observe real execution paths. Three kinds; do not mix them.
 
-### 12.1 Java 方法级 Trace（主线）
+### 12.1 Java Method-Level Trace (mainline)
 
-**记录**：
+**Records**:
 
-- 方法进入 / 退出
-- 参数 / 返回值 / 异常
-- 线程、调用栈、耗时
+- method entry / exit
+- arguments / return value / exceptions
+- thread, call stack, elapsed time
 
-**过滤**（必须支持，默认开启过滤）：
+**Filtering** (must be supported, filtering enabled by default):
 
-- 按包名 / 类名 / 方法名
-- 按关键词命中
-- 按 API 类型：加密 / 网络 / 文件 / 设备信息
-- 按线程
-- 按时间窗口（只 trace N 秒）
-- 按命中次数上限
+- By package name / class name / method name
+- By keyword hit
+- By API type: crypto / network / file / device info
+- By thread
+- By time window (trace only N seconds)
+- By hit count cap
 
-**输出**：
+**Output**:
 
-- 调用树
-- 线程时间线
-- 与 smali 对照跳转
+- Call tree
+- Thread timeline
+- Jump to compare with smali
 
-### 12.2 DEX 指令级 Trace（调试模式）
+### 12.2 DEX Instruction-Level Trace (debug mode)
 
-**边界**：ART 可能 JIT/AOT，不一定逐条执行 dex opcode。
+**Boundary**: ART may JIT/AOT and does not necessarily execute dex opcodes one by one.
 
-**定位**：小范围、指定方法、调试模式。
+**Positioning**: small scope, specified methods, debug mode.
 
-**能力**：
+**Capabilities**:
 
-- 指定 method_idx 的 opcode 级执行记录
-- 必要时强制解释执行 / 插桩
-- 与 smali 行号对照
+- Opcode-level execution record for a specified method_idx
+- Force interpreted execution / instrumentation when necessary
+- Compare with smali line numbers
 
-**禁止作为默认功能**：不做全进程 DEX 指令 trace。
+**Forbidden as a default feature**: no whole-process DEX instruction trace.
 
-### 12.3 Native Trace（QBDI）
+### 12.3 Native Trace (QBDI)
 
-**过滤维度**：
+**Filter dimensions**:
 
 ```text
 scope: module | address range | function | thread | duration | hit count | condition
 event: call | ret | basic block | instruction | mem read | mem write | register snapshot
 ```
 
-**模式**：
+**Modes**:
 
-| 模式 | 用途 |
+| Mode | Purpose |
 |------|------|
-| 函数级 trace | 默认，看调用关系 |
-| 基本块 trace | 分支分析 |
-| 指令级 trace | 算法逆向，指定地址范围 |
+| Function-level trace | default, see call relationships |
+| Basic-block trace | branch analysis |
+| Instruction-level trace | algorithm reverse engineering, specified address range |
 
-**输出 — TraceEvent**：
+**Output — TraceEvent**:
 
 ```text
 timestamp, pid, tid, module, pc, symbol, event_type
 asm, regs, mem_access, call_depth, correlation_id
 ```
 
-**Web UI**：
+**Web UI**:
 
-- 函数调用树
-- 线程时间线
-- 基本块图
-- 指令列表 + 反汇编
-- 寄存器变化
-- 内存读写热点
+- Function call tree
+- Thread timeline
+- Basic-block graph
+- Instruction list + disassembly
+- Register changes
+- Memory read/write hot spots
 
 ---
 
-## 13. J — 反汇编与二进制分析
+## 13. J — Disassembly and Binary Analysis
 
-**功能**：基于 Capstone，在 adhd 中做主要分析，Agent 仅提供轻量即时反汇编。
+**Function**: based on Capstone, main analysis happens in adhd; the Agent only provides lightweight on-the-fly disassembly.
 
-### 13.1 地址模型
+### 13.1 Address Model
 
 ```text
 Runtime Address = module_base + offset
@@ -796,104 +787,104 @@ File Offset     = ELF segment mapping
 Display         = libcrypto.so + 0x345678
 ```
 
-Web UI 优先显示 `module + offset` 或 `symbol + offset`，不仅显示裸绝对地址。
+The Web UI prefers showing `module + offset` or `symbol + offset`, not just a bare absolute address.
 
-### 13.2 反汇编能力
+### 13.2 Disassembly Capabilities
 
-- 按地址反汇编 N 条指令
-- 按字节 hex 反汇编
-- 按函数范围反汇编（已知起止地址）
-- 按 module 枚举可执行段并反汇编
-- 架构：ARM32 / ARM64（主线），可扩展 x86
+- Disassemble N instructions by address
+- Disassemble by byte hex
+- Disassemble by function range (known start/end address)
+- Enumerate executable segments per module and disassemble
+- Architectures: ARM32 / ARM64 (mainline), extensible to x86
 
-### 13.3 二进制分析
+### 13.3 Binary Analysis
 
 ```text
 BinaryAnalyzer
-├── module 列表
-├── 可执行段枚举
-├── 符号表 / 动态符号
+├── module list
+├── executable segment enumeration
+├── symbol table / dynamic symbols
 ├── imports / exports
-├── strings 提取
-├── 函数候选（entry / prologue 识别）
+├── strings extraction
+├── function candidates (entry / prologue recognition)
 ├── branch targets / call targets
-├── xref（谁调用了谁）
-└── 搜索索引
+├── xref (who calls whom)
+└── search index
 ```
 
-### 13.4 搜索能力
+### 13.4 Search Capabilities
 
-- 字符串搜索
-- 符号名搜索
-- 地址搜索
-- 汇编助记符搜索
-- 立即数搜索
-- call / jump 目标搜索
-- 函数交叉引用
+- String search
+- Symbol name search
+- Address search
+- Assembly mnemonic search
+- Immediate search
+- call / jump target search
+- Function cross-reference
 
-### 13.5 与 Trace 联动
+### 13.5 Integration with Trace
 
-- trace 命中 PC → 一键反汇编该地址
-- 反汇编 call 指令 → 跳转目标函数
-- 函数级 trace 树节点 → 展开为指令列表
+- Trace hit PC → one-click disassemble that address
+- Disassembled call instruction → jump to target function
+- Function-level trace tree node → expand into instruction list
 
 ---
 
-## 14. K — Dex 索引、搜索与反汇编
+## 14. K — Dex Indexing, Search, and Disassembly
 
-**功能**：按需反编译，不是全量 jadx。
+**Function**: on-demand decompilation, not full jadx.
 
-### 14.1 Dex 解析
+### 14.1 Dex Parsing
 
-解析标准 dex 结构：
+Parse the standard dex structure:
 
 ```text
 string_ids / type_ids / proto_ids / field_ids / method_ids / class_defs / code_item
 ```
 
-支持：标准 dex、多 dex、修复后的内存 dex。
+Supports: standard dex, multi-dex, repaired in-memory dex.
 
-### 14.2 索引
+### 14.2 Indexing
 
-| 索引 | 内容 |
+| Index | Content |
 |------|------|
-| string index | 全部字符串 |
-| class index | 类名、父类、接口、access flags |
-| method index | 类名、方法名、descriptor、access |
-| field index | 类名、字段名、类型 |
+| string index | all strings |
+| class index | class name, superclass, interfaces, access flags |
+| method index | class name, method name, descriptor, access |
+| field index | class name, field name, type |
 | invoke xref | method → callers / callees |
 | string xref | string → used_by_methods |
 | field xref | field → readers / writers |
 
-### 14.3 搜索（优先级高于全量反编译）
+### 14.3 Search (higher priority than full decompilation)
 
-| 搜索类型 | DEX 指令特征 |
+| Search type | DEX instruction feature |
 |----------|-------------|
-| 字符串 | `const-string`, `const-string-jumbo` |
-| API 调用 | `invoke-virtual/static/direct/interface` |
-| 字段 | `iget/iput/sget/sput` |
-| 类引用 | `new-instance`, `check-cast`, `instance-of`, `const-class` |
-| 加密特征 | Cipher, MessageDigest, Mac, SecretKeySpec, Base64 |
-| 网络特征 | OkHttp, Retrofit, WebView, HttpURLConnection |
+| String | `const-string`, `const-string-jumbo` |
+| API call | `invoke-virtual/static/direct/interface` |
+| Field | `iget/iput/sget/sput` |
+| Class reference | `new-instance`, `check-cast`, `instance-of`, `const-class` |
+| Crypto feature | Cipher, MessageDigest, Mac, SecretKeySpec, Base64 |
+| Network feature | OkHttp, Retrofit, WebView, HttpURLConnection |
 
-**典型工作流**：
+**Typical workflow**:
 
 ```text
-搜 "/api/login"
-  → 哪些方法用了这个字符串
-  → 这些方法调用了谁 / 谁调用了它们
-  → 一键看 smali
-  → 一键生成 Hook 模板
-  → 一键启动 crypto trace
+Search "/api/login"
+  → which methods use this string
+  → whom these methods call / who calls them
+  → one-click view smali
+  → one-click generate Hook template
+  → one-click start crypto trace
 ```
 
-### 14.4 反汇编输出
+### 14.4 Disassembly Output
 
-- **smali**：`dex_sha256 + method_idx → smali`（按需生成，缓存）
-- **伪 Java**：按需 method 级生成，非全量 decompile
-- **CFG**：基本块 + 分支可视化（进阶）
+- **smali**: `dex_sha256 + method_idx → smali` (generated on demand, cached)
+- **Pseudo-Java**: generated on demand at method level, not full decompile
+- **CFG**: basic blocks + branch visualization (advanced)
 
-### 14.5 缓存策略
+### 14.5 Caching Strategy
 
 ```text
 dex_sha256 + method_idx  -> smali
@@ -902,860 +893,865 @@ dex_sha256 + string_idx  -> used_by_methods[]
 dex_sha256 + method_idx  -> callers[] / callees[]
 ```
 
-不缓存全量反编译结果，避免内存爆炸。
+Do not cache full decompilation results, to avoid memory explosion.
 
 ---
 
-## 15. L — 脱壳辅助
+## 15. L — Unpacking Assistance
 
-**功能定位**：运行时 dex 捕获 / dump / 修复辅助，不是「万能脱壳」。
+**Positioning**: runtime dex capture / dump / repair assistance, not a "universal unpacker".
 
-### 15.1 一代整体加固
+### 15.1 First-Generation Whole-App Hardening
 
-壳把真实 dex 解密后加载。
+The shell decrypts the real dex and loads it.
 
-**工具能力**：
+**Tool capabilities**:
 
-- hook `DexClassLoader` path → 复制 dex
-- maps 扫描 dex magic → dump
-- classloader 监控 → 自动捕获
-- dex header 修复
-- 自动建索引
+- hook `DexClassLoader` path → copy dex
+- maps scan for dex magic → dump
+- classloader monitoring → automatic capture
+- dex header repair
+- automatic indexing
 
-### 15.2 二代抽取壳
+### 15.2 Second-Generation Extraction Shells
 
-方法体运行时才解密。
+Method bodies are decrypted only at runtime.
 
-**工具能力**：
+**Tool capabilities**:
 
-- 类加载后 dump
-- 方法首次执行后 dump
-- 执行前后 `code_item` 对比
-- 指定 class/method 定点 dump
-- 有效性检查：哪些方法已恢复、哪些仍为空
+- dump after class loading
+- dump after a method first executes
+- compare `code_item` before and after execution
+- targeted dump for a specified class/method
+- validity check: which methods are recovered, which are still empty
 
-### 15.3 内存 dex 型
+### 15.3 In-Memory Dex Type
 
-`InMemoryDexClassLoader` + `ByteBuffer`。
+`InMemoryDexClassLoader` + `ByteBuffer`.
 
-**工具能力**：
+**Tool capabilities**:
 
-- hook 构造 → dump ByteBuffer 全内容
-- 修 header → 索引 → 搜索
+- hook constructor → dump full ByteBuffer content
+- repair header → index → search
 
-### 15.4 VMP 虚拟化壳
+### 15.4 VMP Virtualization Shells
 
-**工具能力**（辅助，不承诺还原 Java）：
+**Tool capabilities** (assistance; no promise to restore Java):
 
 - trace VM dispatch
-- 识别 opcode handler
+- identify opcode handlers
 - dump vm bytecode
-- 记录输入输出
-- 定位关键 API 调用
+- record inputs and outputs
+- locate key API calls
 
-### 15.5 产品描述边界
+### 15.5 Product Description Boundary
 
 ```text
-支持：运行时 dex 捕获、内存 dex dump、方法体恢复辅助、抽取壳分析辅助
-不支持承诺：所有壳还原成可读的 Java 源码、VMP 完整语义还原
+Supported: runtime dex capture, in-memory dex dump, method body recovery assistance, extraction-shell analysis assistance
+Not promised: restoring every shell into readable Java source, complete VMP semantic recovery
 ```
 
-**口径（2026-10-01 确认）**：**覆盖所有场景类型都有对应工具与流程，不保证每个壳 100% 还原；
-恢复率如实上报**（分子/分母都来自真实解析，解不动的显式 `unresolvable` 并计入分母）。
-即：产品承诺的是"给你一套能对任何一类壳展开作业的方法与可验证的进度",
-不是"任何壳都能出可读源码"。**无真实样本的壳类型不进排期**（见 §22.3）。
+**Wording (confirmed 2026-10-01)**: **every scenario type has corresponding tools and processes; not every shell is guaranteed 100% recovery;
+recovery rate is reported truthfully** (numerator/denominator both come from real parsing; unsolvable ones are explicitly `unresolvable` and counted in the denominator).
+That is: the product promises "a set of methods and verifiable progress that can be used to work on any class of shell",
+not "any shell can produce readable source code". **Shell types without real samples do not enter the schedule** (see §22.3).
 
-### 15.6 ART 结构级 Dex 捕获（主力，优先级高）
+### 15.6 ART Structure-Level Dex Capture (mainstay, high priority)
 
-不依赖 dex magic、不依赖磁盘路径、不依赖 ClassLoader 构造参数，直接从 ART 运行时结构关联真实 DexFile。混淆/加固改不了已加载的字节码，这是最鲁棒的捕获路径。
+Does not depend on dex magic, disk paths, or ClassLoader constructor arguments; directly associates the real DexFile from ART runtime structures. Obfuscation/hardening cannot change already-loaded bytecode, so this is the most robust capture path.
 
-**能力**：
+**Capabilities**:
 
-- 遍历 `ClassLinker` / `DexCache` / `ClassLoader`，枚举已加载 Class ↔ DexFile 关系
-- 记录映射：`ClassLoader → DexFile → begin/size`
-- 从 ART DexFile 内存地址 dump（支持 CompactDex → 展开为标准 dex）
-- 与 maps magic scan 结果**交叉校验**
-- 按 Android API level 维护 resolver（ART 内部结构随版本变动；**优先覆盖测试设备 SDK 36**）
-- 失败时输出**结构探测报告**，不静默失败
+- Traverse `ClassLinker` / `DexCache` / `ClassLoader` to enumerate loaded Class ↔ DexFile relations
+- Record the mapping: `ClassLoader → DexFile → begin/size`
+- Dump from the ART DexFile memory address (supports CompactDex → expanding to standard dex)
+- **Cross-check** with maps magic scan results
+- Maintain resolvers per Android API level (ART internal structures change across versions; **prioritize covering test device SDK 36**)
+- On failure, output a **structure probe report**; do not fail silently
 
-**输出**：`DexIdentity.source = ART_DEXFILE`、`art_location`、`class_loader_id`、`begin`、`size`、`api_level`
+**Output**: `DexIdentity.source = ART_DEXFILE`, `art_location`, `class_loader_id`, `begin`, `size`, `api_level`
 
-### 15.7 Method Body Recovery 辅助
+### 15.7 Method Body Recovery Assistance
 
-针对二代抽取壳（方法体运行时才解密）。分两模式，**不做无脑全量主动 invoke**（避免触发风控/网络/删数据/自毁）：
+For second-generation extraction shells (method bodies decrypted only at runtime). Two modes, **no indiscriminate bulk active invoke** (to avoid triggering risk control/network/data deletion/self-destruction):
 
-**模式一 · 被动恢复**：
+**Mode 1 · Passive recovery**:
 
-- 方法真实执行前后对比 `code_item`
-- 命中 hook/trace 时自动 snapshot code_item
-- 标记每个方法的 body 恢复状态（已恢复 / 仍为空 / 未触发）
+- Compare `code_item` before and after the method really executes
+- Automatically snapshot code_item on hook/trace hit
+- Mark each method's body recovery state (recovered / still empty / not triggered)
 
-**模式二 · 受控触发**：
+**Mode 2 · Controlled triggering**:
 
-- 仅对 sandbox 或用户**显式选择**的方法启用
-- 默认跳过：构造函数、native 方法、同步方法、调用链含危险 API 的方法
-- 支持 dry-run 风险分析、one-shot、超时、线程隔离、异常捕获
-- 触发前后记录 `code_item` 差异
+- Enabled only for the sandbox or methods the user **explicitly selects**
+- Skipped by default: constructors, native methods, synchronized methods, methods whose call chain contains dangerous APIs
+- Supports dry-run risk analysis, one-shot, timeout, thread isolation, exception capture
+- Record `code_item` differences before and after triggering
 
-**边界**：不承诺无副作用；不默认全量 invoke；不对未知业务方法自动执行。
+**Boundary**: no promise of no side effects; no default bulk invoke; do not automatically execute unknown business methods.
 
 ---
 
-## 16. M — 事件中心与关联分析
+## 16. M — Event Center and Correlation Analysis
 
-**功能**：所有模块产生的数据统一进入事件中心。
+**Function**: data produced by all modules enters the event center uniformly.
 
-### 16.1 事件类型
+### 16.1 Event Types
 
-> **现状（2026-11-29 校注）**：实现是 **4 个采集类别**——`crypto` / `net` / `file` / `system`
-> （`daemon/src/host_types.ts` 的 `Capture.category`）。JAVA_HOOK/JNI/NATIVE 命中按 `func` 字段折进这四类；
-> DETECTION 不是事件类型，是从捕获流事后派生的分析（`detect_summary`）；AUDIT 无独立分类 ring，
-> 只有 Host 侧 `events.jsonl`。下列 12 类总线是**未实现的规格目标**。
+> **Current status (2026-11-29 annotation)**: The implementation has **4 capture categories** — `crypto` / `net` / `file` / `system`
+> (`Capture.category` in `daemon/src/host_types.ts`). JAVA_HOOK/JNI/NATIVE hits are folded into these four categories by the `func` field;
+> DETECTION is not an event type but analysis derived afterward from the capture stream (`detect_summary`); AUDIT has no separate category ring,
+> only the Host-side `events.jsonl`. The 12-category bus below is an **unimplemented specification target**.
 
 ```text
-（目标，未实现）
-CRYPTO      — 加密 API 调用
-FILE        — 文件读写
-NETWORK     — 网络请求/响应
-SYSTEM      — dlopen/dlsym/mmap 等
-JAVA_HOOK   — 自定义 Java hook 命中
-JNI         — JNI 调用
-NATIVE      — native hook 命中
-DEX         — dex 加载/捕获
-DUMP        — dump 完成
-TRACE       — trace 事件
-CLASS_LOAD  — 类加载
-DETECTION   — 目标的反分析检测（调试/root/签名/模拟器/完整性）
-AUDIT       — 工具自审计（hook 安装/RPC/错误，独立于目标事件流）
+(target, unimplemented)
+CRYPTO      — crypto API call
+FILE        — file read/write
+NETWORK     — network request/response
+SYSTEM      — dlopen/dlsym/mmap etc.
+JAVA_HOOK   — custom Java hook hit
+JNI         — JNI call
+NATIVE      — native hook hit
+DEX         — dex load/capture
+DUMP        — dump completed
+TRACE       — trace event
+CLASS_LOAD  — class load
+DETECTION   — target's anti-analysis detection (debug/root/signature/emulator/integrity)
+AUDIT       — tool self-audit (hook install/RPC/errors, independent of target event stream)
 ```
 
-### 16.2 事件记录格式
+### 16.2 Event Record Format
 
 ```text
 Event {
-  seq: u64                    — 全局递增序号
+  seq: u64                    — globally increasing sequence number
   type, category, timestamp_ns
   pid, tid
   source: JAVA | LIBC | SYSCALL | DBI
-  summary: string             — 列表展示用
-  detail: object              — 详情页完整数据
+  summary: string             — for list display
+  detail: object              — complete data for the detail page
   stacktrace: string[]
-  correlation_id: optional     — 关联组
+  correlation_id: optional     — correlation group
   related_dex: optional
   related_method: optional
-  noise: bool                  — 是否被噪点过滤
+  noise: bool                  — whether filtered as noise
 }
 ```
 
-### 16.3 事件浏览
+### 16.3 Event Browsing
 
-- 实时事件流（WebSocket 推送）
-- 按类型 / 时间 / 关键词 / 大小过滤
-- 暂停 / 恢复采集
-- 清空（内存 + 可选文件）
-- 单条详情展开
-- 批量导出
+- Real-time event stream (WebSocket push)
+- Filter by type / time / keyword / size
+- Pause / resume capture
+- Clear (memory + optional files)
+- Expand single record detail
+- Batch export
 
-### 16.4 关联分析
+### 16.4 Correlation Analysis
 
-- 网络请求 ↔ 加密调用（时间窗 + 线程）
-- dex 加载 ↔ 类加载 ↔ 方法 hook 命中
-- native dlopen ↔ 符号调用 ↔ crypto
-- 用户自定义：事件 A 后 N 秒内的事件 B
+- Network request ↔ crypto call (time window + thread)
+- dex load ↔ class load ↔ method hook hit
+- native dlopen ↔ symbol call ↔ crypto
+- User-defined: event B within N seconds after event A
 
 ---
 
-## 17. N — Web 观测台
+## 17. N — Web Observation Console
 
-**功能**：浏览器访问的实时控制台，不是简单文件下载页。
+**Function**: a browser-accessed real-time console, not a simple file download page.
 
-### 17.1 页面结构
+### 17.1 Page Structure
 
-| 页面 | 功能 |
+| Page | Function |
 |------|------|
-| **Dashboard** | 当前 session、进程信息、dex/so/hook/trace/dump 计数、健康状态 |
-| **Dex Browser** | dex 列表、class/method/string/API 搜索、xref、smali/伪 Java |
-| **Native Browser** | module 列表、symbols、imports/exports、strings、disasm、xref |
-| **Hook Center** | 安装/管理 Java/native hook、模板库、自定义规则 |
-| **Crypto Lab** | 算法观测台、Algorithm Session 详情、静态扫描报告 |
-| **Network** | 请求/响应列表、详情、与 crypto 关联 |
-| **File Monitor** | 文件事件流、路径搜索、噪点模式 |
-| **Trace Viewer** | 调用树、时间线、指令列表、寄存器、过滤配置 |
-| **Dump Center** | dump 任务、产物列表、下载、索引状态 |
-| **Memory Explorer** | maps 浏览、region 读取、magic 扫描、dump |
-| **Object Inspector** | 活体实例枚举、字段读取、堆内 String/byte[] 搜索、低风险 getter 调用（模块 T） |
-| **Anti-Analysis Radar** | 目标的调试/root/签名/模拟器/完整性检测事件、检测手段清单、行为分叉标注（模块 V） |
-| **Injection Center** | 注入后端选择、Zygisk/Gadget/模拟注入、agent 加载状态（模块 W） |
-| **Compatibility & Health** | 抗干扰诊断报告、hook 后端可用性、自审计日志、诊断包导出（模块 S + P） |
-| **MCP Center** | tool 列表、schema、调用历史、token 管理 |
-| **Settings** | 访问控制、过滤规则、导出、诊断 |
+| **Dashboard** | Current session, process info, dex/so/hook/trace/dump counts, health status |
+| **Dex Browser** | dex list, class/method/string/API search, xref, smali/pseudo-Java |
+| **Native Browser** | module list, symbols, imports/exports, strings, disasm, xref |
+| **Hook Center** | install/manage Java/native hooks, template library, custom rules |
+| **Crypto Lab** | algorithm observation console, Algorithm Session details, static scan reports |
+| **Network** | request/response list, details, correlation with crypto |
+| **File Monitor** | file event stream, path search, noise mode |
+| **Trace Viewer** | call tree, timeline, instruction list, registers, filter configuration |
+| **Dump Center** | dump tasks, artifact list, download, index status |
+| **Memory Explorer** | maps browsing, region reading, magic scan, dump |
+| **Object Inspector** | live instance enumeration, field reading, in-heap String/byte[] search, low-risk getter calls (module T) |
+| **Anti-Analysis Radar** | target's debug/root/signature/emulator/integrity detection events, detection-method list, behavior-branch annotation (module V) |
+| **Injection Center** | injection backend selection, Zygisk/Gadget/simulated injection, agent load status (module W) |
+| **Compatibility & Health** | interference-resistance diagnostic reports, hook backend availability, self-audit logs, diagnostic bundle export (modules S + P) |
+| **MCP Center** | tool list, schema, call history, token management |
+| **Settings** | access control, filter rules, export, diagnostics |
 
-### 17.2 通用 UI 能力
+### 17.2 Common UI Capabilities
 
-- 多 tab 架构
-- 左右分栏 master-detail（列表 + 详情）
-- 实时刷新 + 「N 条新事件」提示
-- 关键字搜索、分类过滤、大小过滤
-- 详情：Hex / HexDump / 调用栈 / 关联跳转
-- 暂停 / 清空 / 导出
-- 进程信息栏：包名、PID、UID、Android 版本、设备型号、内存
-- 健康状态横幅（红色 = 有 hook 失败或服务异常）
-- 离线断连提示
+- Multi-tab architecture
+- Left/right split master-detail (list + detail)
+- Live refresh + "N new events" hint
+- Keyword search, category filter, size filter
+- Details: Hex / HexDump / call stack / related jumps
+- Pause / clear / export
+- Process info bar: package name, PID, UID, Android version, device model, memory
+- Health status banner (red = hook failure or service abnormality)
+- Offline/disconnected hint
 
-### 17.3 进程内浮层（可选）
+### 17.3 In-Process Overlay (optional)
 
-继承 iOS 悬浮窗思路，Android 可选实现：
+Inheriting the iOS floating-window idea, optional on Android:
 
-- 系统 overlay 浮窗 / 通知栏常驻
-- 显示各分类事件计数
-- 显示 adhd 连接状态与服务地址
-- 点击跳转 Web 或展开简化日志
+- System overlay floating window / persistent notification bar
+- Show per-category event counts
+- Show adhd connection status and service address
+- Click to jump to Web or expand a simplified log
 
-### 17.4 诊断与反馈
+### 17.4 Diagnostics and Feedback
 
-继承 iOS「审查日志」思路：
+Inheriting the iOS "audit log" idea:
 
-- 一键生成诊断报告：版本、目标 App、hook 健康、事件统计
-- 复制 / 导出报告
-- 不含业务敏感数据（key/明文）的默认报告
-- 可选附带最近 N 条非敏感事件摘要
+- One-click diagnostic report: version, target App, hook health, event statistics
+- Copy / export report
+- Default report contains no business-sensitive data (key/plaintext)
+- Optionally attach a summary of the most recent N non-sensitive events
 
 ---
 
 ## 18. O — MCP Server
 
-**功能**：供 AI 客户端（Cursor、Claude 等）程序化操控工作台。
-**部署位置**：只在 `adhd`，不在目标进程。
+**Function**: lets AI clients (Cursor, Claude, etc.) programmatically operate the workbench.
+**Deployment location**: only in `adhd`, not in the target process.
 
-### 18.1 传输（2026-11-29 按代码改写）
+### 18.1 Transport (rewritten per code, 2026-11-29)
 
-现状：
+Current status:
 
-- **POST-only JSON-RPC**（`daemon/src/mcp.ts` + `POST /mcp`），无 GET、无 SSE 流式。
-- 读操作不鉴权；operator 写操作要 `x-adh-operator-key`（无通用 token 门禁）。
-- **AI 客户端不直连 HTTP `/mcp`**：接入走已发布 `adh` CLI 的 stdio 网关（`adh connect` → `adh mcp`）。
-- 实测 95 个工具（2026-11-29）；命名是 snake_case 整词（`memory_maps`/`process_list`），
-  非下文 §18.2 的点式（`memory.maps`）——§18.2 清单整体滞后，活清单以 `/api/mcp/doc` 实时生成为准。
+- **POST-only JSON-RPC** (`daemon/src/mcp.ts` + `POST /mcp`), no GET, no SSE streaming.
+- Read operations need no authentication; operator write operations require `x-adh-operator-key` (no generic token gate).
+- **AI clients do not connect directly to HTTP `/mcp`**: access goes through the published `adh` CLI's stdio gateway (`adh connect` → `adh mcp`).
+- Measured 95 tools (2026-11-29); naming is snake_case whole words (`memory_maps`/`process_list`),
+  not the dotted style in §18.2 below (`memory.maps`) — the §18.2 list is outdated as a whole; the live list is generated in real time by `/api/mcp/doc`.
 
-目标（未实现）：MCP Streamable HTTP（POST/GET + SSE 流式）；与 HTTP API 共享 Service Layer；Token 认证。
+Target (unimplemented): MCP Streamable HTTP (POST/GET + SSE streaming); shared Service Layer with the HTTP API; Token authentication.
 
-### 18.2 Tool 列表
+### 18.2 Tool List
 
-**进程管理**：
+**Process management**:
 
 ```text
 process.list / attach / detach / info
 ```
 
-**内存**：
+**Memory**:
 
 ```text
 memory.maps / read / search / dump / scan_magic
 ```
 
-**Dex**：
+**Dex**:
 
 ```text
 dex.list / dump / search_string / search_method / search_api
 dex.disassemble_method / xref / class_info
 ```
 
-**Java Hook**：
+**Java Hook**:
 
 ```text
 java.hook / unhook / list_hooks
 java.trace_method / crypto_watch
 ```
 
-**Native**：
+**Native**:
 
 ```text
 native.modules / symbols / disasm / disasm_function
 native.trace_function / trace_range / trace_stop
 ```
 
-**文件与系统**：
+**Files and system**:
 
 ```text
 file.watch_enable / events
 syscall.watch_enable / events
 ```
 
-**Dump**：
+**Dump**:
 
 ```text
 dump.list / download / status
 ```
 
-**Trace**：
+**Trace**:
 
 ```text
 trace.start / stop / query / export
 ```
 
-**事件**：
+**Events**:
 
 ```text
 events.query / get / correlate
 stats.get / health.get
 ```
 
-**反汇编**：
+**Disassembly**:
 
 ```text
 disassemble.bytes / address / function
 binary.search_string / search_symbol / imports / exports
 ```
 
-**活体对象自省（T）**：
+**Live object introspection (T)**:
 
 ```text
 object.find_instances / read_fields / search_heap / invoke_getter / get
 ```
 
-**反分析行为观测（V）**：
+**Anti-analysis behavior observation (V)**:
 
 ```text
 detect.watch_enable / events / summary
 ```
 
-**抗干扰与注入（S / W）**：
+**Interference resistance and injection (S / W)**:
 
 ```text
 compat.probe / report
 inject.backends / attach_zygisk / pack_gadget / status
 ```
 
-> 实现状态（v4.49，**实现 + host 验收完成，真机验收待做**）：**"MCP 完全可操作"从口号变成可机检的不变式**。此前没人检查"MCP 能不能做到 agent 能做的每一件事"，审计（40 个 agent 命令分支 × MCP 导入图可达性）抓到两类真问题：`ping` 自 v0.2 起就是**死代码**（agent 实现了，Host 侧从没发过，于是判断 agent 存活只能靠一条真命令等超时）；另有三个能力只有 REST/验收脚本能到——设备文件浏览（`list_dir`/`read_file`）、hook 引擎自检（`gothook_selftest`）、通道完整性自检（`frame_echo`）。本轮把它们做成工具：`agent_ping`（5s 存活 + 往返延迟）、`engine_selftest`（`ok` = **判定**：GOT hook 必须 `fired` 且 RELRO 页保护 `protRestored`，否则报"这个构建可被检测"）、`protocol_selftest`（超大帧 + 越过 8192 老上限的尾部标记）、`fs_list` / `fs_read`（设备文件系统，1MB 上限、`truncated` 如实、二进制/超大文件用 `textOmitted` 说明原因、base64 需显式开启）。实现只写一份：`daemon/src/agent_probe.ts` 与 `daemon/src/fs_browse.ts` 同时服务 MCP 与 REST（`/api/agent/ping` 新增；`/api/hook/selftest` 状态码跟随判定；`/api/fs/*` 保留 v25 依赖的 `text` 与 `ok:false`）。不变式由 `tools/verify_v87_mcp_operability.sh` 机检：**每个 agent op 必须能从 MCP 导入图到达，除非在 `INTERNAL_OPS` 里写明理由**（当前 3 个只剩验收脚本使用：`crypto_probe`/`jni_probe`/`inline_crypto_test`；**2026-10-01 更新：这三条命令连同 `capture_start`/`capture_stop` 一起重排 —— 前者已删除，后者做成了正式 MCP 工具，`INTERNAL_OPS` 只剩 `capture_drain`**），同时反向检查"daemon 发过 agent 不认识的 op"与五个工具的 schema。16 条单测（延迟/时钟注入、三种引擎判定 + 命令失败不冤枉引擎、尾部丢失/截断/padLen 回显、kb 夹紧、空路径不发送、二进制/超大 omission、坏 base64 拒绝）+ 全量 host 门禁 28 PASS / 0 FAIL / 75 SKIP。
+> Implementation status (v4.49, **implementation + host verification complete, physical-device verification pending**): **"MCP is fully operable" changed from a slogan into a machine-checkable invariant**. Previously nobody checked whether "MCP can do everything the agent can do"; an audit (40 agent command branches × reachability from the MCP import graph) caught two real classes of problems: `ping` had been **dead code** since v0.2 (implemented in the agent, never sent by the Host, so probing agent liveness could only wait for a real command to time out); and three capabilities were reachable only by REST/acceptance scripts — device file browsing (`list_dir`/`read_file`), hook engine self-test (`gothook_selftest`), channel integrity self-test (`frame_echo`). This round turned them into tools: `agent_ping` (5s liveness + round-trip latency), `engine_selftest` (`ok` = **verdict**: GOT hook must be `fired` and RELRO page protection must be `protRestored`, otherwise reports "this build can be detected"), `protocol_selftest` (oversized frame + tail marker past the old 8192 limit), `fs_list` / `fs_read` (device filesystem, 1MB cap, truthful `truncated`, binary/oversized files use `textOmitted` to explain why, base64 requires explicit enable). Implementation written once: `daemon/src/agent_probe.ts` and `daemon/src/fs_browse.ts` serve both MCP and REST (`/api/agent/ping` added; `/api/hook/selftest` status code follows the verdict; `/api/fs/*` keeps the `text` and `ok:false` that v25 depends on). The invariant is machine-checked by `tools/verify_v87_mcp_operability.sh`: **every agent op must be reachable from the MCP import graph unless `INTERNAL_OPS` states a reason** (currently the 3 remaining are used only by acceptance scripts: `crypto_probe`/`jni_probe`/`inline_crypto_test`; **2026-10-01 update: these three commands together with `capture_start`/`capture_stop` were re-arranged — the former were deleted, the latter made into formal MCP tools, and `INTERNAL_OPS` now contains only `capture_drain`**), while also reverse-checking "daemon sends an op the agent does not recognize" and the five tools' schemas. 16 unit tests (latency/clock injection, three engine verdicts + command failure not falsely blaming the engine, tail loss/truncation/padLen echo, kb clamping, empty path not sent, binary/oversized omission, bad base64 rejection) + full host gate 28 PASS / 0 FAIL / 75 SKIP.
 
-### 18.3 与 iOS 参考项目 MCP 的对照
+### 18.3 Comparison with the iOS Reference Project MCP
 
-iOS 已有：disassemble、analyze_function、list_imports、get_macho_info、query_events、correlate_request、get_event、get_stats、get_diag、dump_status 等。
+iOS already has: disassemble, analyze_function, list_imports, get_macho_info, query_events, correlate_request, get_event, get_stats, get_diag, dump_status, etc.
 
-Android 在此基础上增加：全套 dex 操作、Java hook、native trace、memory maps、classloader 信息等。
+Android adds on top: the full dex operation set, Java hook, native trace, memory maps, classloader information, etc.
 
 ---
 
-## 19. P — 自观测与审查日志
+## 19. P — Self-Observation and Audit Log
 
-**功能**：fail-loud，失效必须可见（继承 iOS 思路）；工具能长期自维护、可复现、可反馈。
+**Function**: fail-loud, failures must be visible (inheriting the iOS approach); the tool can self-maintain over the long term, be reproducible, and give feedback.
 
-### 19.0 两条独立事件流（关键）
+### 19.0 Two Independent Event Streams (key)
 
-- **目标事件流**：采集到的目标 App 行为（crypto/network/file/dex/detection…）。
-- **工具自审计流（AUDIT）**：Agent/adhd 自己干了什么。两套 ring buffer、两个视图、互不淹没。
+- **Target event stream**: captured behavior of the target App (crypto/network/file/dex/detection…).
+- **Tool self-audit stream (AUDIT)**: what the Agent/adhd itself did. Two ring buffers, two views, never drowning each other.
 
-**自审计内容**：每个 hook 安装成功/失败/跳过（原因，形成 hook 台账）、每次 dump 触发源与结果、每条 RPC、每次 Agent↔adhd 重连、ring buffer 溢出、流式 crypto 上下文丢失、trace 异常退出。
+**Self-audit content**: each hook install success/failure/skip (reason, forming a hook ledger), each dump trigger source and result, each RPC, each Agent↔adhd reconnect, ring buffer overflow, streaming crypto context loss, abnormal trace exit.
 
-**一键诊断包**：版本 + 目标 App 指纹 + hook 健康台账 + 最近 N 条自审计（默认脱敏，不含 key/明文），用于维护、复盘、issue 复现。
+**One-click diagnostic bundle**: version + target App fingerprint + hook health ledger + most recent N self-audit entries (redacted by default, no key/plaintext), for maintenance, postmortem, issue reproduction.
 
-### 19.1 监控项
+### 19.1 Monitored Items
 
-- 每个 hook 模块安装结果：成功 / 失败 / 跳过（及原因）
-- Agent ↔ adhd 连接状态
-- ring buffer 溢出次数
-- 事件落盘失败
-- trace 任务异常退出
-- adhd HTTP/MCP 服务状态
-- 流式加密上下文丢失（update 无对应 init）
+- Each hook module install result: success / failure / skip (and reason)
+- Agent ↔ adhd connection state
+- ring buffer overflow count
+- event disk-write failure
+- abnormal trace task exit
+- adhd HTTP/MCP service state
+- streaming crypto context loss (update without matching init)
 
-### 19.2 展示位置
+### 19.2 Display Locations
 
-- Web Dashboard 健康横幅
-- 进程内浮层（若启用）
-- Agent 日志 `[ADH/ERR]`
+- Web Dashboard health banner
+- In-process overlay (if enabled)
+- Agent log `[ADH/ERR]`
 - `GET /api/health` / MCP `health.get`
 
-### 19.3 行为原则
+### 19.3 Behavioral Principles
 
-- 失效可见，但**不崩溃宿主 App**
-- 废弃/不可用的 hook 目标（如已移除的 API）单独标记，不淹没真正告警
-- 递归保护：hook 回调内不再触发同类 hook
-
----
-
-## 20. Q — 安全与访问控制
-
-**功能**：工具能 dump 内存、读文件、hook 任意 API，必须防止未授权访问。
-
-### 20.1 网络监听（2026-11-29 按代码改写）
-
-现状：
-
-- Host ADH Daemon HTTP+WS `8088` 绑 `0.0.0.0`（`daemon/src/index.ts`）：读操作不鉴权，
-  operator 写操作要求 `x-adh-operator-key`。LAN 暴露面即本网段可读——这是现状不是推荐，
-  收紧为默认回环属产品决策。
-- **agent 命令口 TCP `8761` 已不存在**（2026-11-28 current-only）：agent 只 listen 本地抽象 UDS，
-  仅内核认证的 root broker 对端可连；远端访问必经认证 Device 通道（USB 或显式授权的 LAN TLS，
-  durable grant 逐次派发检查）。原「信任模型待决策」段落随端口删除而作废。
-- MCP 不经 HTTP 直接暴露给 AI 客户端；接入走 stdio 网关（`adh mcp`）。
-
-目标（未实现）：默认只监听 `127.0.0.1`；用户手动开启 LAN 访问；开启 LAN 后必须设置 token；
-可选一次性访问码、IP 白名单。
-
-### 20.2 危险操作
-
-以下操作需二次确认：
-
-- dump 全进程内存
-- 开启 instruction 级 trace
-- 读取其他 App 数据目录
-- 导出含 key/明文的事件日志
-- 关闭访问认证
-
-### 20.3 敏感数据
-
-- 事件详情含 key/明文时，Web UI 默认遮罩，点击才显示
-- 导出可选脱敏模式
-- MCP 默认不返回完整明文，需显式参数
+- Failures visible, but **never crash the host App**
+- Deprecated/unavailable hook targets (e.g. removed APIs) marked separately, not drowning real alarms
+- Recursion protection: do not trigger same-class hooks inside hook callbacks
 
 ---
 
-## 21. R — 数据存储与导出
+## 20. Q — Security and Access Control
 
-### 21.1 存储（adhd）
+**Function**: the tool can dump memory, read files, and hook arbitrary APIs; it must prevent unauthorized access.
 
-| 数据 | 存储方式 |
+### 20.1 Network Listening (rewritten per code, 2026-11-29)
+
+Current status:
+
+- Host ADH Daemon HTTP+WS `8088` binds `0.0.0.0` (`daemon/src/index.ts`): reads need no authentication,
+  operator writes require `x-adh-operator-key`. The LAN exposure surface is readable within this subnet — this is the current state, not a recommendation;
+  tightening the default to loopback is a product decision.
+- **The agent command port TCP `8761` no longer exists** (2026-11-28 current-only): the agent only listens on a local abstract UDS,
+  reachable only by a root broker peer authenticated by the kernel; remote access must go through the authenticated Device channel (USB or explicitly authorized LAN TLS,
+  durable grant checked on every dispatch). The former "trust model to be decided" paragraph is void with the port removal.
+- MCP is not exposed directly to AI clients over HTTP; access goes through the stdio gateway (`adh mcp`).
+
+Target (unimplemented): listen on `127.0.0.1` only by default; user manually enables LAN access; a token must be set after enabling LAN;
+optional one-time access code, IP allowlist.
+
+### 20.2 Dangerous Operations
+
+The following operations require secondary confirmation:
+
+- dump whole-process memory
+- enable instruction-level trace
+- read another App's data directory
+- export event logs containing keys/plaintext
+- disable access authentication
+
+### 20.3 Sensitive Data
+
+- When event details contain key/plaintext, the Web UI masks them by default and shows them on click
+- Export offers an optional redacted mode
+- MCP does not return full plaintext by default; an explicit parameter is required
+
+---
+
+## 21. R — Data Storage and Export
+
+### 21.1 Storage (adhd)
+
+| Data | Storage method |
 |------|----------|
-| 事件流 | SQLite + 滚动文件归档 |
-| dex 产物 | 文件系统 + sha256 索引 |
-| so 产物 | 文件系统 + module 索引 |
-| 索引 | SQLite / RocksDB |
-| smali/伪Java 缓存 | 文件 + LRU |
-| Capstone 反汇编缓存 | 文件 + LRU |
-| trace 数据 | 分段文件 + 索引 |
-| session 元数据 | SQLite |
+| Event stream | SQLite + rolling file archive |
+| dex artifacts | filesystem + sha256 index |
+| so artifacts | filesystem + module index |
+| Index | SQLite / RocksDB |
+| smali/pseudo-Java cache | files + LRU |
+| Capstone disassembly cache | files + LRU |
+| trace data | segmented files + index |
+| session metadata | SQLite |
 
-### 21.2 Agent 内存策略
+### 21.2 Agent Memory Policy
 
-- ring buffer 保留最近 N 条事件
-- 单条 blob 上限（如 64KB），防 OOM
-- 大 payload 走共享内存 fd 直传 adhd，不在 Agent 堆积
-- **钩子槽位写成产品语义（2026-10-01）**：单目标最多 **16 个并发 hook**（Java / native 各自独立计数）。
-  这是**产品语义而不是裸数字**：超出时 **fail-loud** 拒绝安装并给出具体原因（`too many native hooks (max 16)`），
-  **不静默排队、不静默丢弃老钩子**。当前占用由 `native_hook action:status` 给出（`slots.max/used/active/free/byMode`
-  + 每个钩子的 `id`/module/symbol），要腾槽就是照这份清单选一个 `unhook`——
-  **agent 目前不主动"建议卸哪个"**，能给的是这份可直接执行的清单。
-  `native_hook_all` 的批量安装按剩余槽位截断并回报 `limitReason`/`effectiveLimit`/`slotLimited`；
-  0 个空槽时整批失败而不是逐个失败。
+- ring buffer retains the most recent N events
+- per-record blob cap (e.g. 64KB) to prevent OOM
+- large payloads go directly to adhd via a shared-memory fd, not accumulated in the Agent
+- **Hook slots expressed as product semantics (2026-10-01)**: at most **16 concurrent hooks** per target (Java / native counted independently).
+  This is **product semantics, not a bare number**: exceeding it **fail-loud** rejects installation with a specific reason (`too many native hooks (max 16)`),
+  **no silent queueing, no silently dropping old hooks**. Current occupancy is given by `native_hook action:status` (`slots.max/used/active/free/byMode`
+  + each hook's `id`/module/symbol); to free a slot, pick one from this list and `unhook` —
+  **the agent currently does not proactively "suggest which one to uninstall"**; what it provides is this directly executable list.
+  `native_hook_all` batch installation truncates to remaining slots and reports `limitReason`/`effectiveLimit`/`slotLimited`;
+  with 0 free slots the whole batch fails rather than failing one by one.
 
-### 21.3 导出
+### 21.3 Export
 
-- 事件日志：JSON / JSONL / CSV
-- 审查/诊断报告：文本 / JSON
-- dump 产物：单文件 / zip 批量
-- trace：JSON / 自定义格式
-- dex 索引：可导出为独立数据库
+- Event logs: JSON / JSONL / CSV
+- Audit/diagnostic reports: text / JSON
+- dump artifacts: single file / zip batch
+- trace: JSON / custom format
+- dex index: exportable as a standalone database
 
 ---
 
-## 22. 沙盒测试 App 需求
+## 22. Sandbox Test App Requirements
 
-**功能**：不是 Hello World，而是覆盖全部模块的确定性测试宿主。
+**Function**: not Hello World, but a deterministic test host covering all modules.
 
-### 22.1 Activity 划分
+### 22.1 Activity Breakdown
 
-| Activity | 覆盖模块 |
+| Activity | Covered modules |
 |----------|----------|
 | `JavaCryptoActivity` | MD5, SHA-256, HMAC-SHA256, AES/CBC, AES/GCM, RSA sign/verify |
 | `FileIOActivity` | FileInputStream, FileOutputStream, RandomAccessFile, SharedPreferences, SQLite |
 | `DynamicDexActivity` | DexClassLoader, PathClassLoader, InMemoryDexClassLoader |
 | `NativeActivity` | dlopen, dlsym, native AES mock, native file R/W, call chain |
-| `NetworkActivity` | HttpURLConnection, OkHttp, HTTPS 请求 |
-| `DeviceInfoActivity` | TelephonyManager, Settings, Build 字段读取 |
+| `NetworkActivity` | HttpURLConnection, OkHttp, HTTPS requests |
+| `DeviceInfoActivity` | TelephonyManager, Settings, Build field reads |
 | `AntiDumpMockActivity` | mmap dex-like buffer, fake header, runtime restore mock |
 | `TraceActivity` | hot loop, branch, nested calls, memory R/W |
-| `AntiDebugMockActivity` | ptrace 自附加、/proc/self/status TracerPid、maps 自扫描、hook 序言校验 — 验证模块 S 存活 + 模块 V 观测 |
-| `PackerMockActivity` | 一/二代抽取壳、InMemoryDex、字符串解密 — 验证 L.6/L.7 |
-| `NativeCryptoStrippedActivity` | strip 符号的 native AES — 验证 H.4 常量扫描 + inline hook |
-| `ObfuscatedFlowActivity` | 混淆 + 加密 + 网络全链路 — 端到端验收 H+G+M |
-| `HeapObjectActivity` | 已知字段值的活体对象 — 验证 T 实例枚举与字段读取 |
-| `DetectionActivity` | 显式执行 root/签名/模拟器/完整性检测 — 验证 V 检测清单命中 |
+| `AntiDebugMockActivity` | ptrace self-attach, /proc/self/status TracerPid, maps self-scan, hook prologue check — verify module S survival + module V observation |
+| `PackerMockActivity` | first/second-generation extraction shells, InMemoryDex, string decryption — verify L.6/L.7 |
+| `NativeCryptoStrippedActivity` | stripped-symbol native AES — verify H.4 constant scan + inline hook |
+| `ObfuscatedFlowActivity` | obfuscation + encryption + network full chain — end-to-end verification of H+G+M |
+| `HeapObjectActivity` | live objects with known field values — verify T instance enumeration and field reading |
+| `DetectionActivity` | explicitly run root/signature/emulator/integrity detection — verify V detection list hits |
 
-### 22.2 自动化触发
+### 22.2 Automated Triggering
 
-- ADB intent 触发各 Activity 的指定操作
-- 每个操作有**预期输出**（如 AES key、密文 hash）
-- CI device test 可自动断言 hook 命中与数据正确性
+- ADB intent triggers the specified operation in each Activity
+- Each operation has an **expected output** (e.g. AES key, ciphertext hash)
+- CI device tests can automatically assert hook hits and data correctness
 
-### 22.3 验证标准
+### 22.3 Verification Criteria
 
 ```text
-每个 hook 模板        → 可自动验证命中
-每个 dump 类型        → hash 可对照
-每个 trace 模式       → 可回放调用树
-每个搜索类型          → 可命中已知样本
-每个 MCP tool         → 有对应测试用例
+Each hook template        → hit can be automatically verified
+Each dump type            → hash can be cross-checked
+Each trace mode           → call tree can be replayed
+Each search type          → known sample can be hit
+Each MCP tool             → has a corresponding test case
 ```
 
-**三条口径（2026-10-01 生效）**：
+**Three wordings (effective 2026-10-01)**:
 
-- **SKIP 语义分层**：**可选依赖**缺失（QBDI 库在但 VM 起不来、Gadget 资产没 fetch、grep 不到的 gradle/工具链）
-  = `SKIP:optional-dependency`；**产品路径**缺失（agent 连不上、能力装不上、断言不成立）= `FAIL`。
-  判据是"换一台达标的机器/环境它会不会必然通过"——会，就是前置缺失；不会，就是产品问题。
-  理由：QBDI 在本机 ROM 上起不来曾被算成红，读起来像产品坏了。
-- **验证必须写清"扫谁"**：任何扫描类断言都要写明作用域（哪一段映射、哪个模块、哪个 tag）。
-  沙盒夹具自带 log tag 与模块名，扫"整个进程"必然把夹具自己的痕迹算进结果——v88 已收窄到
-  agent 自己的 `r--p`/`r-xp` 段，同类断言照此办理。
-- **无样本的功能不进排期**：cdex/041 这类必须以真实样本为前提的能力，没有样本就不立项、不排期、
-  不用合成样本"证明"实现（2026-10-01 决议）。
+- **SKIP semantic layering**: missing **optional dependency** (QBDI library present but VM cannot start, Gadget asset not fetched, gradle/toolchain not found by grep)
+  = `SKIP:optional-dependency`; missing **product path** (agent cannot connect, capability cannot install, assertion does not hold) = `FAIL`.
+  The criterion is "would it necessarily pass on another machine/environment that meets the bar" — if yes, it is a missing prerequisite; if no, it is a product problem.
+  Reason: QBDI failing to start on the local ROM was once counted as red, reading like the product was broken.
+- **Verification must state clearly "what is scanned"**: any scan-type assertion must state its scope (which mapping range, which module, which tag).
+  Sandbox fixtures carry their own log tag and module name; scanning "the whole process" inevitably counts the fixture's own traces in the result — v88 narrowed it to
+  the agent's own `r--p`/`r-xp` segments, and similar assertions follow suit.
+- **Features without samples do not enter the schedule**: capabilities that must be premised on real samples, such as cdex/041, are not proposed, scheduled,
+  or "proven" implemented with synthetic samples when there is no sample (2026-10-01 decision).
 
 ---
 
-## 23. 能力边界总表
+## 23. Overall Capability Boundary Table
 
-### 23.1 能稳定做到
+### 23.1 Can Reliably Do
 
-- 枚举 `/proc/self/maps`
+- Enumerate `/proc/self/maps`
 - dex / so / memory dump
-- 加密 API 运行时观测（Java + OpenSSL）
-- 文件读写观测（Java + libc，带来源标注）
-- 网络请求/响应捕获（主流框架）
-- 指定范围 native trace（QBDI）
-- Capstone 反汇编与二进制搜索
-- dex 索引、字符串/API 搜索、smali、xref
-- Web + MCP 远程控制
-- 运行时 dex 捕获与脱壳辅助
-- ART 结构级 dex 捕获（不依赖 magic/路径）
-- 活体 Java 对象枚举与字段读取（模块 T）
-- 目标反分析检测的观测（调试/root/签名/模拟器，模块 V）
-- Zygisk + Gadget + 模拟注入（模块 W）
-- 明文边界加密观测（绕过加密与 pinning）
+- runtime observation of crypto APIs (Java + OpenSSL)
+- file read/write observation (Java + libc, with source labels)
+- network request/response capture (mainstream frameworks)
+- specified-range native trace (QBDI)
+- Capstone disassembly and binary search
+- dex indexing, string/API search, smali, xref
+- Web + MCP remote control
+- runtime dex capture and unpacking assistance
+- ART structure-level dex capture (independent of magic/path)
+- live Java object enumeration and field reading (module T)
+- observation of target anti-analysis detection (debug/root/signature/emulator, module V)
+- Zygisk + Gadget + simulated injection (module W)
+- plaintext-boundary crypto observation (bypassing encryption and pinning)
 
-### 23.2 不能承诺 100%
+### 23.2 Cannot Promise 100%
 
-- 所有加固壳还原成 Java 源码
-- 所有 native 函数都能 hook（direct syscall、静态链接、内联封装）
-- 全进程 instruction trace 不影响性能
-- stripped so 的函数边界全部准确
-- VMP 壳语义还原
-- 所有 Android 版本 ART 内部结构一致
-- 所有 HTTPS 明文（系统 TLS 栈不一定命中）
-- 目标在 Agent 注入前已缓存的函数指针
+- restoring all hardened shells into Java source
+- hooking all native functions (direct syscall, static linking, inline wrappers)
+- whole-process instruction trace without performance impact
+- all function boundaries in stripped so accurate
+- VMP shell semantic recovery
+- ART internal structures consistent across all Android versions
+- all HTTPS plaintext (system TLS stack may not hit)
+- function pointers the target cached before Agent injection
 
-- 对抗所有商用加固的注入存活（S 尽力而为，先诊断后韧性，不赌全胜）
+- injection survival against all commercial hardening (S is best-effort: diagnose first, then resilience; no bet on winning every time)
 
-### 23.3 推荐产品描述
+### 23.3 Recommended Product Description
 
 ```text
-通用 Android 运行时逆向分析工具：运行时观测、按需 trace、
-dex/so/memory dump、ART 结构级脱壳辅助、活体对象自省、
-明文边界加密观测、反分析行为观测、Java/native 分析工作流；
-Zygisk / Gadget 多注入路径。
+General-purpose Android runtime reverse-analysis tool: runtime observation, on-demand trace,
+dex/so/memory dump, ART structure-level unpacking assistance, live object introspection,
+plaintext-boundary crypto observation, anti-analysis behavior observation, Java/native analysis workflows;
+Zygisk / Gadget multiple injection paths.
 ```
 
 ---
 
-## 24. 功能原则复述
+## 24. Restatement of Feature Principles
 
 ```text
-按需反编译  →  看懂代码（搜什么看什么）
-trace       →  看真实执行（过滤后观测）
-dump        →  拿运行时真实内容
-脱壳辅助    →  把隐藏代码变成可索引 dex
-关联分析    →  把网络/加密/加载串成链路
+On-demand decompilation  →  understand the code (look at what you search for)
+trace                    →  see real execution (observe after filtering)
+dump                     →  get real runtime content
+unpacking assistance     →  turn hidden code into indexable dex
+correlation analysis     →  string network/crypto/loading into a chain
 ```
 
 ```text
-libadh_agent.so  →  采集与执行，越轻越好
-adhd             →  分析与服务，越强越好
-Web UI           →  观测与交互，实时可见
-MCP              →  AI 可编程操控，与 HTTP 同源
+libadh_agent.so  →  capture and execute, as light as possible
+adhd             →  analysis and services, as strong as possible
+Web UI           →  observation and interaction, visible in real time
+MCP              →  AI-programmable control, same source as HTTP
 ```
 
 ---
 
-## 25. 参考项目速查
+## 25. Reference Project Quick Reference
 
-| 项目 | 地址 | 关系 |
+| Project | Address | Relationship |
 |------|------|------|
-| ios-decrypt-helper | https://github.com/taisuii/ios-decrypt-helper | 产品形态与工程思路参考；Android 版全面扩展 |
-| Capstone | https://github.com/capstone-engine/capstone | 反汇编引擎 |
+| ios-decrypt-helper | https://github.com/taisuii/ios-decrypt-helper | Reference for product form and engineering approach; Android version fully extended |
+| Capstone | https://github.com/capstone-engine/capstone | Disassembly engine |
 | QBDI | https://github.com/QBDI/QBDI | Native DBI trace |
-| MCP | https://modelcontextprotocol.io | AI 操控协议 |
-| Frida Gadget | https://frida.re | 非 root 注入 so |
-| Zygisk (Magisk) | https://github.com/topjohnwu/Magisk | root early-inject 后端 |
+| MCP | https://modelcontextprotocol.io | AI control protocol |
+| Frida Gadget | https://frida.re | Non-root injection of so |
+| Zygisk (Magisk) | https://github.com/topjohnwu/Magisk | root early-inject backend |
 
 ---
 
-## 26. S — 目标兼容性与抗干扰采集
+## 26. S — Target Compatibility and Interference-Resistant Capture
 
-**目标**：授权取证环境中，提高 Agent 在主动反调试/反注入运行时下的**存活能力、采集稳定性与故障定位能力**。
+**Goal**: in authorized forensic environments, improve the Agent's **survival capability, capture stability, and fault localization capability** under active anti-debug/anti-injection runtimes.
 
-> 实现状态（v4.56，**实现 + host 验收完成，真机验收待做**）：**字段事件可归因 + JNIEnv 字段摘要**。v4.55 的访问事件只有 `field=0x..`，读不出字段名；现在 `GetFieldID`/`GetStaticFieldID` 的事件会带上它们交出去的 id（`Class#name:sig -> 0x..`），新增的 `jniFieldDigest`（MCP `jni_field_digest` + `POST /api/jni/field_digest`）用 id→名字表把访问按 (accessor, field) 聚合成"哪个字段被读写了几次、最后值是什么、哪些线程"，未解析的 id 保持原始指针并单独计数（不猜），空窗口明确提示需要先 hook 字段槽位；drain 走共享 `drainSession`。
+> Implementation status (v4.56, **implementation + host verification complete, physical-device verification pending**): **field events attributable + JNIEnv field digest**. v4.55 access events had only `field=0x..`, unable to read the field name; now `GetFieldID`/`GetStaticFieldID` events carry the id they handed out (`Class#name:sig -> 0x..`), and the new `jniFieldDigest` (MCP `jni_field_digest` + `POST /api/jni/field_digest`) uses the id→name table to aggregate accesses by (accessor, field) into "which field was read/written how many times, what the last value was, which threads"; unresolved ids keep the raw pointer and are counted separately (no guessing), and an empty window explicitly says field slots must be hooked first; drain goes through the shared `drainSession`.
 
-> 实现状态（v4.70，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 数组区域读写全族入表**。`Get<Type>ArrayRegion`（Java 数组 → native 缓冲）与 `Set<Type>ArrayRegion`（native → Java 数组）是批量数据通道，脱壳/校验/协议解析都经过它们，写回事件还是"目标改了数组内容"的直接证据。新增 14 槽（`Boolean/Char/Short/Int/Long/Float/Double` 各一对；ABI 里没有 `SetObjectArrayRegion`，`Byte` 那一对在 v4.19 就已覆盖），事件统一为 `array=0x.. start=N len=N first=[…]`（最多 4 个元素的有界预览）。失败即不采信：调用后仍有挂起异常时**不读缓冲区**，事件写 `<call failed>` 且 `ok=false`。签名由 14 条 `_Static_assert` 编译期钉死（`Set*` 的 `const <T> *` 形参由此暴露）、索引 199–214 由 `tools/verify_v90_jni_table_abi.sh` 对 NDK `jni.h` 机检；该脚本的覆盖口径同时补齐为「59 固定 + 36 字段访问器 + 21 族 ×3 = 158 表项」，与 spec 索引数一致，覆盖率 **158/229 = 69%**，门禁下限 158（只升不降）。同机制在 v4.67–v4.69 已补入异常流 + `GetJavaVM`、引用生命周期、类型自省/monitor/弱引用/`GetVersion`（覆盖率 115 → 125 → 133 → 144 → 158）。
+> Implementation status (v4.70, **implementation + host verification complete, physical-device verification pending**): **the full JNIEnv array-region read/write family enters the table**. `Get<Type>ArrayRegion` (Java array → native buffer) and `Set<Type>ArrayRegion` (native → Java array) are bulk data channels that unpacking/verification/protocol parsing all pass through, and write-back events are direct evidence that "the target changed array content". Added 14 slots (one pair each for `Boolean/Char/Short/Int/Long/Float/Double`; the ABI has no `SetObjectArrayRegion`, and the `Byte` pair was already covered in v4.19), events are unified as `array=0x.. start=N len=N first=[…]` (bounded preview of at most 4 elements). On failure, do not trust the data: if an exception is still pending after the call, **do not read the buffer**, the event writes `<call failed>` and `ok=false`. Signatures are pinned at compile time by 14 `_Static_assert`s (the `const <T> *` formal parameter of `Set*` is thus exposed), and indices 199–214 are machine-checked against NDK `jni.h` by `tools/verify_v90_jni_table_abi.sh`; the script's coverage wording is also completed to "59 fixed + 36 field accessors + 21 families ×3 = 158 table entries", consistent with the spec index count, coverage **158/229 = 69%**, gate floor 158 (only increases). The same mechanism added exception flow + `GetJavaVM`, reference lifecycle, type introspection/monitor/weak reference/`GetVersion` in v4.67–v4.69 (coverage 115 → 125 → 133 → 144 → 158).
 
-> 实现状态（v4.71，**实现 + host 构建通过，真机验收待做**）：数组区域族的**设备证据路径**（v4.63→v4.64 的老规矩）。沙盒 native 夹具 `Detection.jniArrayRegionProbe` 让七种类型各"写回读"一遍固定内容，全部往返成功才返回 `0xAD707F`；`tools/verify_v91_jni_env_fields.sh` 的 `(3g)` 段逐个安装 14 个表项、触发夹具、要求**每个表项自己的事件**里 `start=0 len=4 first=[…]` 与夹具内容精确匹配（Get/Set 两侧都要）、再逐个卸载，`pass` 表达式纳入 `arrayProbeOk`。夹具与声明已在 host 构建通过（`build_detect.sh` + `:app:assembleDebug`；`.so` 导出符号与 `Detection.class` 声明均已核对），真机跑 v91 即出证据。
+> Implementation status (v4.71, **implementation + host build passed, physical-device verification pending**): the array-region family's **device evidence path** (the same rule as v4.63→v4.64). The sandbox native fixture `Detection.jniArrayRegionProbe` makes each of the seven types "write-back then read" a fixed content round trip, returning `0xAD707F` only if all round trips succeed; section `(3g)` of `tools/verify_v91_jni_env_fields.sh` installs the 14 table entries one by one, triggers the fixture, requires each entry's own event to have `start=0 len=4 first=[…]` exactly matching the fixture content (both Get and Set sides), then uninstalls one by one; the `pass` expression includes `arrayProbeOk`. The fixture and declarations have passed host build (`build_detect.sh` + `:app:assembleDebug`; `.so` exported symbols and `Detection.class` declarations both checked), so running v91 on the physical device yields evidence.
 
-> 实现状态（v4.72，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 数组元素族（指针式 pin/写回）入表**。`Get<Type>ArrayElements` 把元素指针（真指针或副本，`isCopy` 标明）交给 native，`Release<Type>ArrayElements` 是写入落地处，`mode` 决定落地方式（0 copyback / 1 commit / 2 abort）。新增 14 槽（`Boolean/Char/Short/Int/Long/Float/Double` 各一对；`Byte` 那对 v4.19 已有），事件 `array=.. len=.. elements=.. isCopy=.. first=[…]`，Release 事件额外带 `mode=<n>(copyback|commit|abort)`。两条硬约束：长度只用 `GetArrayLength` 且**仅在不处于挂起异常时**取（有挂起异常再调 JNI 非法，CheckJNI 会 abort），预览按取回长度截断到 4 个元素；Release 预览在调用原函数**之前**读，`abort` 事件显示的正是被丢弃的值。`Byte` 那对保持 v4.19 的 `hex=` 文案（v59/v63 设备断言钉死），新类型用 `first=[…]`，差异是刻意的。签名由 14 条 `_Static_assert` 钉死、索引 183–198 由 v90 机检，覆盖率 **172/229 = 75%**，门禁下限 172。
+> Implementation status (v4.72, **implementation + host verification complete, physical-device verification pending**): **JNIEnv array-element family (pointer-style pin/write-back) enters the table**. `Get<Type>ArrayElements` hands an element pointer (real pointer or copy, indicated by `isCopy`) to native code; `Release<Type>ArrayElements` is where writes land, and `mode` decides the landing method (0 copyback / 1 commit / 2 abort). Added 14 slots (one pair each for `Boolean/Char/Short/Int/Long/Float/Double`; the `Byte` pair already existed in v4.19), events `array=.. len=.. elements=.. isCopy=.. first=[…]`, Release events additionally carry `mode=<n>(copyback|commit|abort)`. Two hard constraints: length is obtained only with `GetArrayLength` and **only when no exception is pending** (calling JNI with a pending exception is illegal and CheckJNI aborts), preview is truncated to 4 elements by the retrieved length; Release preview is read **before** calling the original function, so the `abort` event shows exactly the discarded values. The `Byte` pair keeps v4.19's `hex=` text (pinned by v59/v63 device assertions), new types use `first=[…]`, the difference is intentional. Signatures pinned by 14 `_Static_assert`s, indices 183–198 machine-checked by v90, coverage **172/229 = 75%**, gate floor 172.
 
-> 实现状态（v4.73，**实现 + host 验收完成**）：v4.70/v4.71 的**评审收口**（1×P1 + 5×P2，全部落在"验证脚本不许骗人"这一侧）。① v91 的 `fail()`/`skip()` 出口现在统一卸载（`installedSlots` + `installSlot`/`uninstallSlot`），失败时不再把改写的 JNIEnv 表槽位留给后续脚本；② 数组 region wrapper 对 `(arr, 0, 0, NULL)` 这类零长度无缓冲调用不再误报 `ok=false`；③ 数组区域段补能力前置检查——旧 agent（status 里没有这些槽位）或旧 APK（夹具方法不存在）走 SKIP，只有"夹具跑通但返回码不对"才 FAIL；④ 该段事件窗口加印 capture health（dropped/backlog/complete），缺事件时能直接区分"环被冲掉"；⑤ 夹具 `jniArrayRegionProbe` 每段分配失败立即清挂起异常并返回，不再带着异常继续调 JNI；⑥ v90 的字段访问器清单门禁从"非空"改为"恰好 36 条"。MCP `jni_env_hook` 描述同步补齐到当前能力面与通配写法。
+> Implementation status (v4.73, **implementation + host verification complete**): **review closure** of v4.70/v4.71 (1×P1 + 5×P2, all on the "verification scripts must not lie" side). ① v91's `fail()`/`skip()` exits now uninstall uniformly (`installedSlots` + `installSlot`/`uninstallSlot`), so failures no longer leave rewritten JNIEnv table slots for later scripts; ② array region wrappers no longer falsely report `ok=false` for zero-length no-buffer calls such as `(arr, 0, 0, NULL)`; ③ the array-region section adds capability prerequisite checks — old agent (status lacks these slots) or old APK (fixture method absent) goes SKIP, only "fixture ran through but return code is wrong" is FAIL; ④ the section's event window also prints capture health (dropped/backlog/complete), so missing events immediately distinguish "ring was flushed"; ⑤ fixture `jniArrayRegionProbe` clears the pending exception immediately and returns on any per-section allocation failure, no longer continuing to call JNI with an exception; ⑥ v90's field-accessor list gate changes from "non-empty" to "exactly 36 entries". MCP `jni_env_hook` description updated to the current capability surface and wildcard form.
 
-> 实现状态（v4.74，**实现 + host 构建通过，真机验收待做**）：数组元素族的**设备证据路径**。沙盒夹具 `Detection.jniArrayElementsProbe` 对七种类型各跑一遍「Set 种子 → `Get<Type>ArrayElements` → 改第 0 个元素 → `Release(...,0)` → `Get<Type>ArrayRegion` 回读」，回读用 `memcmp` 与"应该变成的值"逐字节比对（不是"不等于旧值就算过"）；另加一轮 `int[]` + `JNI_ABORT`，回读必须仍是旧值——**hook 不得把 abort 变成 commit**。全过返回 `0xAD80FF`。v91 新增 `(3h)` 段：能力前置（旧 agent → SKIP）、夹具缺失（旧 APK → SKIP）、逐条安装 14 个表项、断言每个表项自己的事件形状（`len`/`elements`/`isCopy` 或 `mode`/`first`）、copyback 预览逐类型精确匹配、abort 轮必须出现 `mode=2(abort)` 且预览带着被丢弃的值、逐条卸载；夹具与声明已 host 构建通过（`.so` 导出符号与 `Detection.class` 均已核对）。
+> Implementation status (v4.74, **implementation + host build passed, physical-device verification pending**): the array-element family's **device evidence path**. Sandbox fixture `Detection.jniArrayElementsProbe` runs, for each of the seven types, the cycle "Set seed → `Get<Type>ArrayElements` → modify element 0 → `Release(...,0)` → `Get<Type>ArrayRegion` read back", and the readback uses `memcmp` byte-by-byte against "the value it should have become" (not "different from the old value counts as pass"); plus one round of `int[]` + `JNI_ABORT`, whose readback must still be the old value — **the hook must not turn abort into commit**. All pass returns `0xAD80FF`. v91 adds section `(3h)`: capability prerequisite (old agent → SKIP), missing fixture (old APK → SKIP), install the 14 table entries one by one, assert each entry's own event shape (`len`/`elements`/`isCopy` or `mode`/`first`), exact per-type match of copyback preview, the abort round must show `mode=2(abort)` with the preview carrying the discarded values, then uninstall one by one; fixture and declarations have passed host build (`.so` exported symbols and `Detection.class` both checked).
 
-> 实现状态（v4.75，**实现 + host 验收完成，真机验收待做**）：**数组创建 / 长度 / 对象数组 / `AllocObject` 入表**。新增 13 槽：`NewBooleanArray`…`NewDoubleArray`（8 个，事件 `len=N -> 0x..`）、`NewObjectArray`（带元素类名 `elem=Class`）、`GetArrayLength`（`array=.. len=N`）、`GetObjectArrayElement`（`array=.. index=N -> 0x..`，**NULL 元素合法**故 `ok` 跟异常状态走、文案区分 `(null element)` 与 `<call failed>`）、`SetObjectArrayElement`（`array=.. index=N value=0x..`，`ArrayStoreException` 记为失败）、`AllocObject`（`class=Class -> 0x..`，不开构造器的分配）。`New*Array`/`AllocObject` 的 `ok` 取 `!failed && result != NULL`，不把"没造出来"记成成功。签名由 13 条 `_Static_assert` 钉死、索引 27/171–182 由 v90 机检，覆盖率 **185/229 = 81%**，门禁下限 185；剩余盲区（`CallNonvirtual*` 30、字符串 6、反射桥 4、`FatalError`/`UnregisterNatives`/`ExceptionCheck`）由 v90 的未覆盖名单跟踪。
+> Implementation status (v4.75, **implementation + host verification complete, physical-device verification pending**): **array creation / length / object arrays / `AllocObject` enter the table**. Added 13 slots: `NewBooleanArray`…`NewDoubleArray` (8, event `len=N -> 0x..`), `NewObjectArray` (with element class name `elem=Class`), `GetArrayLength` (`array=.. len=N`), `GetObjectArrayElement` (`array=.. index=N -> 0x..`, **NULL elements are legal** so `ok` follows exception state, text distinguishes `(null element)` and `<call failed>`), `SetObjectArrayElement` (`array=.. index=N value=0x..`, `ArrayStoreException` recorded as failure), `AllocObject` (`class=Class -> 0x..`, allocation without calling the constructor). `New*Array`/`AllocObject` take `ok` as `!failed && result != NULL`, not recording "did not create" as success. Signatures pinned by 13 `_Static_assert`s, indices 27/171–182 machine-checked by v90, coverage **185/229 = 81%**, gate floor 185; remaining blind spots (`CallNonvirtual*` 30, strings 6, reflection bridge 4, `FatalError`/`UnregisterNatives`/`ExceptionCheck`) tracked by v90's uncovered list.
 
-> 实现状态（v4.76，**实现 + host 验收完成，真机验收待做**）：**`CallNonvirtual*` 三形态全族 + 表/枚举一致性硬约束**。新增 30 槽（`CallNonvirtual{Object,Boolean,Byte,Char,Short,Int,Long,Float,Double}Method` + `CallNonvirtualVoidMethod`，各 varargs/V/A），事件在成员标签后追加 `via=<class>`（调用方指定的实现类——非虚调用的关键信息）。同时修掉两个真实缺陷：① **潜伏 bug**：`ENV_SLOT_CallStaticVoidMethod_end` 作为"算术锚点"仍会占用一个枚举值，使 36 个字段访问器的枚举值自 v4.55 起比其在 `g_env_hooks[]` 中的位置大 1；安装路径"按名字取表位置 → 按枚举值 switch 取表项"因此错位：**第一个字段槽 `GetObjectField` 落 `default` 被以 `table entry unavailable` 拒绝，其余 35 个静默绑定到"上一个字段"的表项与 wrapper**（请求 `GetIntField` 实际挂的是 `GetShortField` 的槽位与 wrapper），事件名却写成请求的字段——被点名字段的真实表项未被动过、其调用不会产生事件，即字段钩子、`setValue` 改写与字段摘要从未真正生效。v4.81 改为把最后家族的 V/A 写成真枚举，字段块落回 179–214 与表一一对应，并新增组基址断言（见 v4.81）；② Call* 族 varargs 形态缺 `g_env_hook_in_ours` 检查（V/A 有），agent 自身解析类名时的内部 `CallObjectMethod` 会被记成目标事件。安全网：`g_env_hooks[]` 改为不定长数组并新增两条编译期不变式（表长 == `ENV_HOOK_MAX`；最后一个字段槽 == `ENV_HOOK_MAX-1`），把枚举/表漂移从静默截断变成一行编译错误。索引 64–93 由 v90 机检，覆盖率 **215/229 = 94%**，门禁下限 215；剩余 14 项见 v90 未覆盖名单。
+> Implementation status (v4.76, **implementation + host verification complete, physical-device verification pending**): **the full `CallNonvirtual*` three-form family + table/enum consistency hard constraint**. Added 30 slots (`CallNonvirtual{Object,Boolean,Byte,Char,Short,Int,Long,Float,Double}Method` + `CallNonvirtualVoidMethod`, each varargs/V/A), events append `via=<class>` after the member label (the implementation class specified by the caller — key information for nonvirtual calls). Also fixed two real defects: ① **latent bug**: `ENV_SLOT_CallStaticVoidMethod_end` as the "arithmetic anchor" still occupied an enum value, making the 36 field accessors' enum values one larger than their positions in `g_env_hooks[]` since v4.55; the install path "look up table position by name → switch on enum value to get table entry" was therefore misaligned: **the first field slot `GetObjectField` fell into `default` and was rejected with `table entry unavailable`, while the other 35 silently bound to the "previous field's" table entry and wrapper** (requesting `GetIntField` actually hooked `GetShortField`'s slot and wrapper), yet the event name was written as the requested field — the named field's real table entry was untouched and its calls produced no events, meaning field hooks, `setValue` rewriting, and field digests never actually worked. v4.81 makes the last family's V/A real enums, the field block falls back to 179–214 matching the table one-to-one, and adds a group base address assertion (see v4.81); ② the Call* family varargs form lacked the `g_env_hook_in_ours` check (V/A had it), so the agent's own internal `CallObjectMethod` when resolving class names was recorded as a target event. Safety net: `g_env_hooks[]` changed to an unsized array with two new compile-time invariants (table length == `ENV_HOOK_MAX`; last field slot == `ENV_HOOK_MAX-1`), turning enum/table drift from silent truncation into a one-line compile error. Indices 64–93 machine-checked by v90, coverage **215/229 = 94%**, gate floor 215; remaining 14 items in v90's uncovered list.
 
-> 实现状态（v4.77–v4.79，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 表收尾**。v4.77 补字符串族 6 槽（`NewString` 带 `len/text` 预览、`GetStringLength`/`GetStringUTFLength`、`ReleaseStringUTFChars`、`GetStringCritical`/`ReleaseStringCritical`——critical 对**不在 critical 区内调用任何 JNI 函数**，用"NULL 即失败"代替 `ExceptionCheck`）；v4.78 补反射桥与注销侧 5 槽（`FromReflectedMethod`/`FromReflectedField` 输出 `mid`/`fid` 供 host 与 ID 查询事件连接、`ToReflectedMethod`/`ToReflectedField` 带类名与 static 标志、`UnregisterNatives`）；v4.79 补最后 2 槽：`FatalError`（事件先写、原函数永不返回，属 best effort）与 `ExceptionCheck`（目标自己的检查记 `pending=true/false`；**agent 自身所有异常检查改走 `adh_jni_exception_check()` 直调已保存的 original**（不仅本文件：另外 8 个模块共 52 处调用一并切换，声明在 `jni_env_hooks.h`），既不进表也不误记）。v90 的覆盖率口径随之封口：**228/229 表项可挂**，唯一未挂的 `RegisterNatives` 由 `jni_hooks.c` 的入口 inline hook 覆盖，脚本显式列它为 `COVERED_ELSEWHERE` 并对"未挂且未分类"的表项报 FAIL；索引逐条机检（`checked 228 indices`），下限 228。
+> Implementation status (v4.77–v4.79, **implementation + host verification complete, physical-device verification pending**): **JNIEnv table wrap-up**. v4.77 adds 6 string-family slots (`NewString` with `len/text` preview, `GetStringLength`/`GetStringUTFLength`, `ReleaseStringUTFChars`, `GetStringCritical`/`ReleaseStringCritical` — the critical pair **does not call any JNI function inside the critical region**, using "NULL means failure" instead of `ExceptionCheck`); v4.78 adds 5 reflection-bridge and unregister-side slots (`FromReflectedMethod`/`FromReflectedField` output `mid`/`fid` for linking with host ID-query events, `ToReflectedMethod`/`ToReflectedField` carry class name and static flag, `UnregisterNatives`); v4.79 adds the last 2 slots: `FatalError` (event written first, original never returns, best effort) and `ExceptionCheck` (the target's own checks record `pending=true/false`; **all of the agent's own exception checks switch to `adh_jni_exception_check()` calling the saved original directly** (not only this file: 52 calls across 8 other modules switch too, declared in `jni_env_hooks.h`), neither entering the table nor mis-recorded). v90's coverage wording is thus closed: **228/229 table entries hookable**, the sole unhooked `RegisterNatives` is covered by the entry inline hook in `jni_hooks.c`, and the script explicitly lists it as `COVERED_ELSEWHERE` and reports FAIL for "unhooked and unclassified" entries; indices machine-checked one by one (`checked 228 indices`), floor 228.
 
-> 实现状态（v4.81，**实现 + host 验收完成**）：**评审更正 + 让"整体平移"编译期失败**。① 事实更正（subagent 独立复算）：字段错位的症状不是"全部被拒"——只有首个字段落 `default` 被拒，其余 35 个静默绑定到上一个字段的表项与 wrapper（事件名却是请求的名字）；把这一句写对，比把 bug 说轻更重要。② 归因更正：总数断言抓不住整体平移（定长数组下恒真；错位下末字段断言也成立），真正报错的是中间态的 `-Warray-bounds`。③ 新增组基址断言（`CallObjectMethod == ENV_FIXED_SLOTS`、`CallNonvirtualObjectMethod == CallStaticVoidMethod + 3`、`GetObjectField == CallNonvirtualVoidMethod + 3`、`SetStaticDoubleField == GetObjectField + 35`），整体平移在此编译失败。④ 最后家族的 V/A 改为真枚举（删除算术别名）。⑤ 补齐 Call*/CallNonvirtual 家族的签名证明：31 家族 × 3 形态 = 93 条 `_Static_assert`（此前为 0，wrapper 是强转 `void*` 装表的，签名错误只会在目标调用时炸）。
-> 实现状态（v4.82，**实现 + host 验收完成，真机待做**）：**固定槽位单一来源 + 运行期布局自检**。① 固定槽位的枚举值与可安装名字表此前是两份手写清单（v90 只查"名字↔spec index"，查不出顺序差异），现改为一份 `ADH_FIXED_SLOT_LIST` 同时展开枚举、名字表与 `env_slot_name()` 期望名；**同时修掉 v4.75 引入的错位**：那 13 个新槽位在枚举与列表里的插入位置不同，导致 `GetArrayLength`/`NewObjectArray`/`GetObjectArrayElement`/`SetObjectArrayElement`/`AllocObject` **五个**槽位会命中隔壁 case（与字段族同类的静默错位）。② 新增运行期自检 `env_hook_layout_ok()`：逐位比较"枚举名 vs 表内名"，不一致即**拒绝 install/uninstall**（status 仍放行并在回复里报 `layout`/`layoutError`）并报出第 N 位与两个名字（结果缓存）。③ v90 改为解析新列表并断言固定槽位恰为 99 条。
+> Implementation status (v4.81, **implementation + host verification complete**): **review corrections + make "whole-block shifting" a compile-time failure**. ① Fact correction (independent recomputation by subagent): the symptom of field misalignment was not "all rejected" — only the first field fell into `default` and was rejected, while the other 35 silently bound to the previous field's table entry and wrapper (the event name was the requested one); stating this correctly matters more than understating the bug. ② Attribution correction: total-count assertions cannot catch whole-block shifting (always true for a fixed-length array; the last-field assertion also holds under misalignment), and what actually errors is the intermediate `-Warray-bounds`. ③ Added group base address assertions (`CallObjectMethod == ENV_FIXED_SLOTS`, `CallNonvirtualObjectMethod == CallStaticVoidMethod + 3`, `GetObjectField == CallNonvirtualVoidMethod + 3`, `SetStaticDoubleField == GetObjectField + 35`), so whole-block shifting fails compilation here. ④ The last family's V/A changed to real enums (arithmetic aliases deleted). ⑤ Added signature proof for the Call*/CallNonvirtual families: 31 families × 3 forms = 93 `_Static_assert`s (previously 0; wrappers cast `void*` into the table, so a signature error would only blow up on a target call).
 
-> 实现状态（v4.83，**实现 + host 构建通过，真机验收待做**）：**v4.75–v4.79 那 56 个槽位的设备证据路径**。沙盒夹具 `Detection.jniFamilyProbe` 用确定性取值走一遍：八种 `New<Type>Array` + `GetArrayLength`、`NewObjectArray` + 对象数组元素读写（含 NULL 元素合法）、`AllocObject`、`CallNonvirtualObjectMethod` 三种形态（新增 `JniNonvirtualBase/Child`，非虚调用必须返回父类实现 `base:t`——hook 若破坏派发立即暴露）、反射桥（`FromReflected*` 的 id 必须等于 `GetMethodID`/`GetFieldID` 的结果，`ToReflected*` 回来的名字必须正确）、字符串族（`NewString`/`GetStringLength`/`GetStringUTFLength`/`GetStringCritical`/`ReleaseStringCritical`/`ReleaseStringUTFChars`）与 `ExceptionCheck`；全过返回 `0xAD91FF`。`tools/verify_v91_jni_env_fields.sh` 的 `(3j)` 段安装 29 个槽位、触发夹具、逐条断言事件内容（`via=`、`(null element)`、`static=0 -> 0x`、`text="ADH42"`、`pending=false` 等）、再逐个卸载；`FatalError`/`UnregisterNatives` 只验证装卸（不能对活进程触发）。边界如实记录：CallNonvirtual 只触发 Object 形态，其余 27 个返回类型靠同一套宏生成 + 93 条签名断言覆盖。
+> Implementation status (v4.82, **implementation + host verification complete, physical-device pending**): **single source for fixed slots + runtime layout self-check**. ① The enum values of fixed slots and the installable name table were two hand-written lists (v90 only checked "name↔spec index" and could not find order differences); now one `ADH_FIXED_SLOT_LIST` expands the enum, name table, and `env_slot_name()` expected names together; **also fixes the misalignment introduced in v4.75**: those 13 new slots had different insertion positions in the enum and list, causing **five** slots `GetArrayLength`/`NewObjectArray`/`GetObjectArrayElement`/`SetObjectArrayElement`/`AllocObject` to hit the neighboring case (the same kind of silent misalignment as the field family). ② Added runtime self-check `env_hook_layout_ok()`: compare "enum name vs table name" position by position; on mismatch **refuse install/uninstall** (status still passes and reports `layout`/`layoutError` in the reply) and report index N and both names (result cached). ③ v90 parses the new list and asserts fixed slots are exactly 99 entries.
 
-> 实现状态（v4.84，**实现 + host 验收完成**）：**v90 的接线与发事件门禁**。① 接线：每个固定槽位必须在 `env_hook_slot()` 与 `env_hook_wrapper()` 两个 switch 里各有 case，字段访问器与全部 Call 家族要求相应宏展开存在——名字在列表里却没有 case 的错（真机才 fail-loud）从此在 host 门禁就失败（负对照：删掉 `FatalError` 的 slot case → `FAIL fixed slots with no dispatch case`）。② 发事件：每个 wrapper 生成宏与手写 wrapper 必须含 `env_note(`/`call_emit(`，防止"装了但从不发事件"的空壳槽位（当前 0 个）。
+> Implementation status (v4.83, **implementation + host build passed, physical-device verification pending**): **device evidence path for those 56 slots in v4.75–v4.79**. Sandbox fixture `Detection.jniFamilyProbe` walks through deterministic values: the eight `New<Type>Array` + `GetArrayLength`, `NewObjectArray` + object array element read/write (including legal NULL elements), `AllocObject`, the three forms of `CallNonvirtualObjectMethod` (added `JniNonvirtualBase/Child`; a nonvirtual call must return the parent implementation `base:t` — a hook breaking dispatch is exposed immediately), reflection bridge (`FromReflected*` id must equal `GetMethodID`/`GetFieldID` results, names returned by `ToReflected*` must be correct), string family (`NewString`/`GetStringLength`/`GetStringUTFLength`/`GetStringCritical`/`ReleaseStringCritical`/`ReleaseStringUTFChars`) and `ExceptionCheck`; all pass returns `0xAD91FF`. Section `(3j)` of `tools/verify_v91_jni_env_fields.sh` installs 29 slots, triggers the fixture, asserts event content one by one (`via=`, `(null element)`, `static=0 -> 0x`, `text="ADH42"`, `pending=false`, etc.), then uninstalls one by one; `FatalError`/`UnregisterNatives` only verify install/uninstall (cannot be triggered on a live process). Boundary truthfully recorded: CallNonvirtual triggers only the Object form; the other 27 return types rely on the same macro generation + 93 signature assertions.
 
-> 实现状态（v4.85，**实现 + host 验收完成，真机待做**）：**归因卫生**。`adh_jni_ours_enter()/adh_jni_ours_leave()`（可嵌套，保存/恢复）内建到 `jni.c` 三个 helper（`adh_jni_app_class_loader`/`adh_jni_class_name`/`adh_jni_load_app_class`）内部，使其**无论被谁调用**（wrapper、RegisterNatives 钩子回调、`java_call`/`object_inspect`/`java_trace` 等命令路径）产生的 JNI 查找都不再被记成目标事件——挂了 `FindClass`/`GetMethodID`/`CallObjectMethod` 等槽位后，仪表自身的类名解析原本会污染事件流。同时修掉 `adh_jni_load_app_class` 把 `FindClass` 结果未判空就交给 `GetMethodID` 的崩溃隐患（失败返回 NULL）。边界如实记录：agent 主动触发的那一次调用本身仍作为普通事件出现、暂无 origin 标记。
+> Implementation status (v4.84, **implementation + host verification complete**): **v90 wiring and event-emission gate**. ① Wiring: every fixed slot must have a case in both `env_hook_slot()` and `env_hook_wrapper()` switches, and field accessors and the whole Call family must have the corresponding macro expansions — an error such as "name in the list but no case" (which previously failed loud only on device) now fails at the host gate (negative control: delete `FatalError`'s slot case → `FAIL fixed slots with no dispatch case`). ② Event emission: every wrapper-generating macro and hand-written wrapper must contain `env_note(`/`call_emit(`, preventing empty-shell slots that "installed but never emit events" (currently 0).
 
-> 实现状态（v4.86，**实现 + host 验收完成，真机待做**）：**第四轮评审收口**。① **P1**：`adh_jni_exception_check()` 未覆盖两个 C++ 模块（`java_lsplant.cpp` 17 处、`java_enum.cpp` 11 处，且未 include 头文件；抑制标志是 C 侧 file-static）——现两文件均 include `jni_env_hooks.h` 并全部改走 helper；同时新增 `adh_jni_exception_clear()`（`ExceptionClear` 同为可挂槽位）并切换 C++ 侧 16+8 处，ADH 自身异常流量才真正不进事件流。② **P2**：`GetStringChars`/`GetStringCritical` 预览不再依赖"NUL 终止"假设——先取 `GetStringLength`（critical 区之外、带守卫）再按真实长度截断；固定槽的 dispatch case 改为列表驱动（消除"case 与 wrapper 配错但签名相同"的静默错位），v90 wiring 门禁改为校验宏体的名字↔字段/wrapper 配对（带负对照）；文档口径更正：家族 31 个/签名断言 93 条、布局自检拒绝 install/uninstall（status 放行并报 `layout`）、v4.75 受影响槽位 5 个（含 `AllocObject`）。
+> Implementation status (v4.85, **implementation + host verification complete, physical-device pending**): **attribution hygiene**. `adh_jni_ours_enter()/adh_jni_ours_leave()` (nestable, save/restore) are built into the three helpers in `jni.c` (`adh_jni_app_class_loader`/`adh_jni_class_name`/`adh_jni_load_app_class`), so that JNI lookups they produce **regardless of who calls them** (wrapper, RegisterNatives hook callback, `java_call`/`object_inspect`/`java_trace` command paths) are no longer recorded as target events — after hooking `FindClass`/`GetMethodID`/`CallObjectMethod` slots, the instrumentation's own class-name resolution originally polluted the event stream. Also fixes the crash hazard in `adh_jni_load_app_class` where the `FindClass` result was passed to `GetMethodID` without a null check (returns NULL on failure). Boundary truthfully recorded: the one call actively triggered by the agent still appears as an ordinary event, with no origin marker for now.
 
-> 实现状态（v4.87，**实现 + host 验收完成**）：**设备脚本的 HTTP 路由门禁**（`tools/verify_v94_device_script_routes.sh`，已接入 `verify_all.sh`）。daemon 声明 88 条 `/api/` 路由、验收脚本引用 82 条，逐条比对"脚本引用的每个 `/api/...` 都必须有路由服务"（前缀路由按前缀匹配；`/` 这种静态兜底路由被排除，否则任何路径都会"有服务"）；注释里的路径先剔除，避免把散文当端点。负对照：注入一条不存在的路由引用即 FAIL。同时报告"没有任何验收脚本引用的 api 路由"（当前 5 条：`/api/native/stealth`、`/api/native/hook_all`、`/api/native/backtrace`、`/api/file/probe`、`/api/skills`），只作信息提示。门禁规模变为 **116 脚本 = 32 host + 84 device**。
-> 实现状态（v4.88，**实现 + host 验收完成**）：**"wrapper 只能谈自己的槽位"门禁**。手写 wrapper 体内出现的每个 `ENV_SLOT_X` 必须与其自身名字一致，宏生成的 wrapper 体内不得出现字面量 `ENV_SLOT_<名字>`（槽位只能来自参数）——这堵住了"签名/接线/布局全对、但函数体写错槽位常量"的最后一类静默错误（此前只有真机证据段能发现）。负对照：把 `GetVersion_wrapper` 的 `env_note` 指向 `ENV_SLOT_FindClass` 即 FAIL。
-> 实现状态（v4.89，**实现 + host 验收完成，真机待做**）：**第五轮评审收口**。① `ExceptionClear` 的 C 侧归因缺口：60 处直接走表的调用（8 个 C 模块 52 处 + 本文件 7 处，helper 内部 1 处回退保留）改走 `adh_jni_exception_clear()`；vendored LSPlant 的两处（`art_method.hpp`/`jni_helper.hpp`）由 `tools/fetch_lsplant.sh` 新增的第 4 号补丁处理（注入声明 + 替换调用 + 未生效即退出），vendor 树 gitignored、补丁随 fetch 重放。② 家门禁两处假阴性：家族 base 形态配对正则改为分号锚定（原 `\b` 会匹配 `name##V`）并补 `&name##_wrapper;` 检查；安装路径新增 wrapper 指针判空（`adh_swap_pointer_in_ro_page` 接受 NULL，缺 case 时会把 NULL 写进 ART 表）。③ 预览长度预查询加 `env_budget_left()` 门；重新激活校验表项仍指向本 wrapper；v91 `(3i)` 断言 `layout == "ok"`。④ 口径更正：最后一处 "84 条" → 93，旧名 `env_exception_pending` → `adh_jni_exception_check`。
-> 实现状态（v4.90，**实现 + host 语法/门禁通过，真机验收待做**）：**`file_probe` 的设备证据路径**（v4.87 路由审计发现 5 条无人引用的 api 路由，其中 4 条的能力由 MCP 面覆盖，`file_probe` 是唯一真正没有验收路径的）。`verify_v87_device_probe_fs.sh` 新增第 5 段：断言五个符号都解析出非零地址、`modules` 非空且均为 `.so`、至少一个模块持有其中之一（按符号打印命中数；不断言具体模块，因为 import 结构随 ROM 变化）。
-> 实现状态（v4.91，**实现 + host 验收完成，真机待做**）：**能力面的"如实上报"收口**（第七轮评审的 3 条 P1）。① 内存链路：agent `read` 带 `requested/short`；daemon `readMemEx` 提供 `complete/requested/read`，`reconstructSo` 逐 PT_LOAD 校验整段读取（短读抛错），`dumpRegion` 校验 size 并在 meta 里带 `requestedSize/complete`，三个出口原样上报；`/api/module/dump` 的模块名匹配"精确 → 唯一宽松 → 歧义 409"。② syscall digest 的 `counters {hits, throttled, emitted, source}`：以 agent `native_hook` status 为权威，status 不可用时退回事件增量并标注来源。③ QBDI trace 的 `seen/cap/truncated`（`count` 恒等于携带条数）+ 生命周期调用全检查；daemon `traceCompleteness()` 把截断写成 digest note。
+> Implementation status (v4.86, **implementation + host verification complete, physical-device pending**): **fourth review closure**. ① **P1**: `adh_jni_exception_check()` missed two C++ modules (`java_lsplant.cpp` 17 places, `java_enum.cpp` 11 places, and did not include the header; the suppression flag is C-side file-static) — now both files include `jni_env_hooks.h` and all switch to the helper; also added `adh_jni_exception_clear()` (`ExceptionClear` is equally a hookable slot) and switched 16+8 C++ places, so ADH's own exception traffic truly stays out of the event stream. ② **P2**: `GetStringChars`/`GetStringCritical` previews no longer rely on the "NUL-terminated" assumption — first get `GetStringLength` (outside the critical region, with a guard) then truncate by the real length; fixed-slot dispatch cases become list-driven (removing the silent misalignment where "case and wrapper mismatched but signatures match"), v90 wiring gate checks macro-body name↔field/wrapper pairing (with negative control); doc wording corrected: 31 families/93 signature assertions, layout self-check refuses install/uninstall (status passes and reports `layout`), v4.75 affected slots 5 (including `AllocObject`).
 
-> 实现状态（v4.92，**实现 + host 验收完成，真机待做**）：**第七轮评审剩余 P2 收口**。① `native_call`：地址字符串严格要求整串被消费（`0x1234zz` 不再被当成 `0x1234`），调用后检查挂起 Java 异常并回 `ok:false, pendingException:true`（值仍回传但标明不可信）。② 模块名解析统一到 `resolveModule()`（精确 → 唯一后缀 → 唯一包含 → 歧义抛错），`liveDisasm`/`syscall_watch`/`/api/module/dump` 共用（后者歧义回 409 + candidates）；`liveDisasm` 拒绝非正/NaN size 与越界 offset。③ automation 要求设备回包 `ok === true`（省略 `ok` 的半截帧不再按成功 resolve）。④ `phone_task`/`phone_skill run` 新增总时限 `timeoutMs`（默认 120s，夹紧 5s–10min），每步/每次重试按剩余预算夹紧，耗尽返回 `timedOut:true` 与停在哪一步。⑤ `/api/module/dump` 的 meta 标注"内存重组、非磁盘复刻"。边界（未修，如实记录）：原始地址路径的 `native_call` 不做存活性校验且无调用超时。
+> Implementation status (v4.87, **implementation + host verification complete**): **HTTP route gate for device scripts** (`tools/verify_v94_device_script_routes.sh`, wired into `verify_all.sh`). The daemon declares 88 `/api/` routes and acceptance scripts reference 82; it checks one by one that "every `/api/...` referenced by a script has a serving route" (prefix routes match by prefix; static fallback routes like `/` are excluded, otherwise every path would "have a service"); paths in comments are stripped first so prose is not treated as an endpoint. Negative control: injecting a nonexistent route reference makes it FAIL. Also reports "api routes not referenced by any acceptance script" (currently 5: `/api/native/stealth`, `/api/native/hook_all`, `/api/native/backtrace`, `/api/file/probe`, `/api/skills`), informational only. Gate scale becomes **116 scripts = 32 host + 84 device**.
 
-> 实现状态（v4.93，**实现 + host 验收完成**）：**daemon 侧事件环淘汰入 digest 口径**。`state.ts` 新增 `captureStoreStats()`（累计 pushed / evicted、当前 retained / retain、最老保留记录时间戳），`syscall_digest` 在 note 中把"agent 环丢包"与"daemon 存储淘汰"分开报告，并且只在请求窗口确实受影响时提示（无窗口时=全部保留记录；`sinceMs` 早于最老保留记录时点名）。新单测 `capture_store.test.ts` 覆盖淘汰计数与还原。
+> Implementation status (v4.88, **implementation + host verification complete**): **"a wrapper may only talk about its own slot" gate**. Every `ENV_SLOT_X` appearing inside a hand-written wrapper must match its own name, and macro-generated wrapper bodies must not contain the literal `ENV_SLOT_<name>` (the slot can only come from the parameter) — this closes the last class of silent error: "signatures/wiring/layout all right, but function body writes the wrong slot constant" (previously only the device evidence section could catch it). Negative control: pointing `GetVersion_wrapper`'s `env_note` at `ENV_SLOT_FindClass` makes it FAIL.
 
-> 实现状态（v4.94，**实现 + host 验收完成，真机待做**）：**`native_call` 原始地址的活体校验**。新增纯函数 `classifyAddress()`（mapped/executable/path，end 不包含、非法输入不映射），`native_call` 处理原始 `addr` 时先取 maps：未映射或不可执行一律 `ok:false` 并说明原因（此前会直接跳进去崩在目标里）；`module+symbol` 路径本就每次重解析 maps。仍未做：调用本身没有超时（daemon 放弃等待但 agent 会阻塞在被调函数里，需 agent 侧看门狗）。
+> Implementation status (v4.89, **implementation + host verification complete, physical-device pending**): **fifth review closure**. ① C-side attribution gap for `ExceptionClear`: 60 direct table calls (52 across 8 C modules + 7 in this file, 1 fallback inside the helper retained) switch to `adh_jni_exception_clear()`; the two places in vendored LSPlant (`art_method.hpp`/`jni_helper.hpp`) are handled by patch No. 4 newly added in `tools/fetch_lsplant.sh` (inject declaration + replace calls + exit if ineffective); the vendor tree is gitignored and the patch replays on fetch. ② Two false negatives in the home gate: family base form pairing regex now semicolon-anchored (the old `\b` matched `name##V`) plus an `&name##_wrapper;` check; install path adds a wrapper pointer null check (`adh_swap_pointer_in_ro_page` accepts NULL, so a missing case would write NULL into the ART table). ③ Preview-length pre-query gets an `env_budget_left()` gate; reactivation verifies the table entry still points to this wrapper; v91 `(3i)` asserts `layout == "ok"`. ④ Wording correction: the last "84 entries" → 93, old name `env_exception_pending` → `adh_jni_exception_check`.
 
-> 实现状态（v4.95，**实现 + host 构建/门禁通过，真机验收待做**）：**`native_call` 看门狗**。目标调用改在独立线程执行，命令线程以 15s（早于 host 的 20s）`pthread_cond_timedwait` 等待；超时回 `ok:false, timedOut:true, watchdogSeconds:15`（调用仍在目标里跑、结果不可用、会话保持可用），成功回带 `timedOut:false`。挂起 Java 异常的检查移入 worker（异常是 per-thread 的）；超时路径刻意让 job 泄漏以避免 use-after-free。沙盒夹具 `adh_slow_leaf()` + `verify_v49` 新段断言 `timedOut` 与"随后的 ping 仍然成功"。worker 无法被取消（等目标函数自己返回）——本版保证的是会话可用与如实上报。**代价（v5.00 补齐口径）**：超时后再发起一次 `native_call`，目标里可能同时有两个调用在跑；未回收的 worker 每个占一个线程栈，v5.00 起 agent 用 `ADH_NATIVE_CALL_MAX_OUTSTANDING=4` 计数，超过就拒绝新调用（fail-loud），而不是把目标慢慢塞满线程。
+> Implementation status (v4.90, **implementation + host syntax/gate passed, physical-device verification pending**): **device evidence path for `file_probe`** (the v4.87 route audit found 5 unreferenced api routes; 4 of their capabilities are covered by the MCP surface, and `file_probe` was the only one truly without an acceptance path). `verify_v87_device_probe_fs.sh` adds section 5: assert all five symbols resolve to nonzero addresses, `modules` is non-empty and all `.so`, and at least one module holds one of them (prints hit counts per symbol; does not assert a specific module because import structure varies by ROM).
 
-> 实现状态（v4.96，**实现 + host 验收完成**）：**第八轮评审收口**。① dump 的 dedup 按**本次**请求重算 `size/requestedSize/complete`（此前命中旧工件会借旧 meta，把短读又变成"完整"）。② `phone_task`/`phone_skill` 的超时与重试解析全部改走 NaN-safe 的 `finiteNumber()`（`Number('abc')` 曾让 deadline 失效并让 wait 无限轮询；MCP 层不做 schema 校验）。③ syscall `counters` 增加 `basis`（自安装累计 / 窗口下界）并写进 note；`qbdi_trace` 补回复缓冲过小的早退；`phone_task` 在预算耗尽时回报 `timedOut:true` 而不是普通步骤失败；`captureStoreStats(session)` 支持按 session 统计，淘汰说明抽成 `storeLossNote()` 供 syscall/java/field 三个 digest 共用。
+> Implementation status (v4.91, **implementation + host verification complete, physical-device pending**): **truthful reporting on the capability surface** (3 P1s from the seventh review). ① Memory path: agent `read` carries `requested/short`; daemon `readMemEx` provides `complete/requested/read`, `reconstructSo` validates each PT_LOAD by full-range read (short read throws), `dumpRegion` validates size and includes `requestedSize/complete` in meta, all three exits report as-is; `/api/module/dump` module name matching is "exact → unique lenient → ambiguous 409". ② syscall digest `counters {hits, throttled, emitted, source}`: agent `native_hook` status is authoritative; when status is unavailable fall back to event deltas and label the source. ③ QBDI trace `seen/cap/truncated` (`count` always equals the carried count) + all lifecycle calls checked; daemon `traceCompleteness()` writes truncation as a digest note.
 
-> 实现状态（v4.97，**实现 + host 验收完成**）：**`native_call` 地址守卫单一来源**。v4.94 只给 MCP handler 加了活体校验，REST 路由（设备脚本走的路径）仍是透传；现抽出共享 `assertCallableAddress(sid, addr)`（空地址放行给 module+symbol；否则取 maps 判"未映射/不可执行"）供 MCP 与 REST 共用，两端不再分叉。
+> Implementation status (v4.92, **implementation + host verification complete, physical-device pending**): **remaining P2 closure of the seventh review**. ① `native_call`: address strings strictly require the whole string to be consumed (`0x1234zz` no longer treated as `0x1234`), and after the call a pending Java exception is checked and returns `ok:false, pendingException:true` (value still returned but marked untrustworthy). ② Module name resolution unified in `resolveModule()` (exact → unique suffix → unique contains → ambiguous throws), shared by `liveDisasm`/`syscall_watch`/`/api/module/dump` (the latter returns 409 + candidates on ambiguity); `liveDisasm` rejects non-positive/NaN size and out-of-range offset. ③ automation requires device reply `ok === true` (a partial frame omitting `ok` no longer resolves as success). ④ `phone_task`/`phone_skill run` add an overall limit `timeoutMs` (default 120s, clamped 5s–10min), each step/retry clamped by remaining budget, exhaustion returns `timedOut:true` and which step it stopped at. ⑤ `/api/module/dump` meta is labeled "memory-reconstructed, not a disk copy". Boundary (not fixed, truthfully recorded): the raw-address path of `native_call` has no liveness check and no call timeout.
 
-> 口径修订（**已于 2026-10-01 确认并并入正文**，不再留第二份计划）：① 去特征对手面 → §26.3；
-> ② 问题对齐（不做 Frida 功能表对齐）→ §1.3；③ SKIP 语义分层 + ⑤ 验证写清"扫谁" + ④ 无样本不进排期 → §22.3；
-> ⑥ 钩子槽位写成产品语义 → §21.2；⑦ agent 命令口信任模型 → §20.1（已随 TCP 8761 删除结案：命令口只存在于本机抽象 UDS，由 Device Daemon 认证拨入）。
+> Implementation status (v4.93, **implementation + host verification complete**): **daemon-side event ring eviction enters the digest wording**. `state.ts` adds `captureStoreStats()` (cumulative pushed / evicted, current retained / retain, oldest retained record timestamp); `syscall_digest` reports "agent ring loss" and "daemon store eviction" separately in notes, and only warns when the requested window is actually affected (no window = all retained records; names it when `sinceMs` is earlier than the oldest retained record). New unit test `capture_store.test.ts` covers eviction counting and restoration.
+
+> Implementation status (v4.94, **implementation + host verification complete, physical-device pending**): **liveness check for raw addresses in `native_call`**. New pure function `classifyAddress()` (mapped/executable/path, end-exclusive, invalid input unmapped); when `native_call` handles raw `addr` it first reads maps: unmapped or non-executable is always `ok:false` with a reason (previously it jumped straight in and crashed in the target); the `module+symbol` path already re-resolved maps each time. Still not done: the call itself has no timeout (the daemon gives up waiting but the agent blocks inside the called function; an agent-side watchdog is needed).
+
+> Implementation status (v4.95, **implementation + host build/gate passed, physical-device verification pending**): **`native_call` watchdog**. The target call now runs on a separate thread; the command thread waits with `pthread_cond_timedwait` for 15s (earlier than host's 20s); timeout returns `ok:false, timedOut:true, watchdogSeconds:15` (the call still runs in the target, result unavailable, session remains usable), success returns `timedOut:false`. The pending-Java-exception check moves into the worker (exceptions are per-thread); the timeout path deliberately leaks the job to avoid use-after-free. Sandbox fixture `adh_slow_leaf()` + new `verify_v49` section assert `timedOut` and "subsequent ping still succeeds". The worker cannot be cancelled (waits for the target function to return) — what this version guarantees is session usability and truthful reporting. **Cost (wording completed in v5.00)**: issuing another `native_call` after a timeout may leave two calls running in the target at once; each unreclaimed worker occupies one thread stack; starting in v5.00 the agent counts with `ADH_NATIVE_CALL_MAX_OUTSTANDING=4` and rejects new calls beyond it (fail-loud), rather than slowly filling the target with threads.
+
+> Implementation status (v4.96, **implementation + host verification complete**): **eighth review closure**. ① dump dedup recomputes `size/requestedSize/complete` for **this** request (previously hitting an old artifact borrowed the old meta, turning a short read back into "complete"). ② All `phone_task`/`phone_skill` timeout and retry parsing switch to NaN-safe `finiteNumber()` (`Number('abc')` once disabled the deadline and made wait poll forever; the MCP layer does no schema validation). ③ syscall `counters` adds `basis` (cumulative since install / window lower bound) and writes it into notes; `qbdi_trace` adds early exit for a too-small reply buffer; `phone_task` reports `timedOut:true` rather than an ordinary step failure when the budget runs out; `captureStoreStats(session)` supports per-session statistics, and the eviction explanation is extracted as `storeLossNote()` shared by syscall/java/field digests.
+
+> Implementation status (v4.97, **implementation + host verification complete**): **single source for `native_call` address guard**. v4.94 only added the liveness check to the MCP handler; the REST route (the path device scripts use) still passed through; now the shared `assertCallableAddress(sid, addr)` is extracted (empty address passes through to module+symbol; otherwise read maps and judge "unmapped/non-executable") shared by MCP and REST, so the two sides no longer diverge.
+
+> Wording revisions (**confirmed 2026-10-01 and merged into the body**, no second plan kept): ① removing signature-facing adversary surface → §26.3;
+> ② problem alignment (no Frida feature-table alignment) → §1.3; ③ SKIP semantic layering + ⑤ verification states clearly "what is scanned" + ④ no samples, no schedule → §22.3;
+> ⑥ hook slots expressed as product semantics → §21.2; ⑦ agent command-port trust model → §20.1 (closed with the TCP 8761 deletion: the command port exists only on the local abstract UDS, dialed in with authentication by the Device Daemon).
 >
-> 实现状态（v5.03，**实现 + host 验收完成，真机待做**）：**第十一轮评审收口（1 条 P1 + 7 条 P2）**。① 原始 `map_list` 读不全时**抛错**（此前会带着读到的条目继续重建并报 `mapRebuilt:true`，新 map 静默缺类型）；② `verifyDexLayout` 增加 `file_size` 与 `data_off+data_size` 一致性，并要求 header 中非零的固定区（string/type/proto/field/method/class_def + string_data）以及所有被引用的 class_data/code_item 区都出现在 map 里；③ 重复 midx 的 capture 回报 `duplicateCaptures`；④ `/api/dex/rebuild`、`/api/dex/recover` 与 MCP `dex_recover` 的回复补齐 `mapRebuilt/mapEntries/relocated*/unmatchedCaptures/skippedCaptures/duplicateCaptures/layout`；⑤ 5 个内联 class_data 循环加 `p > buf.length` 边界（恶意 `dm/vm` 曾可让请求线程空转约 60s/类）；⑥ REST 的 `native_call`/`native_hook` 也把原始 addr 交给守卫（`addr:0` 的回退此前只在 MCP 生效）；⑦ `num.ts:cursorNumber()` 统一 cursor 语义（null/''/[] 与非有限值都视为未给，避免 `Number(null)===0` 把时间窗变成全量）。
+> Implementation status (v5.03, **implementation + host verification complete, physical-device pending**): **eleventh review closure (1 P1 + 7 P2s)**. ① **Throw** when raw `map_list` is incomplete (previously it continued rebuilding with the entries read and reported `mapRebuilt:true`, silently missing types in the new map); ② `verifyDexLayout` adds `file_size` and `data_off+data_size` consistency, requiring the non-zero fixed areas in the header (string/type/proto/field/method/class_def + string_data) and all referenced class_data/code_item areas to appear in the map; ③ captures with duplicate midx report `duplicateCaptures`; ④ replies of `/api/dex/rebuild`, `/api/dex/recover`, and MCP `dex_recover` complete with `mapRebuilt/mapEntries/relocated*/unmatchedCaptures/skippedCaptures/duplicateCaptures/layout`; ⑤ add `p > buf.length` bounds to 5 inline class_data loops (a malicious `dm/vm` could once spin the request thread for ~60s/class); ⑥ REST `native_call`/`native_hook` also send raw addr through the guard (`addr:0` fallback previously only took effect in MCP); ⑦ `num.ts:cursorNumber()` unifies cursor semantics (null/''/[] and non-finite values all treated as absent, avoiding `Number(null)===0` turning the time window into full range).
 >
-> 实现状态（v5.02，**实现 + host 验收完成，真机待做**）：**第十轮评审收口（1 条 P1 + 9 条 P2）**。① `/api/dex/method_code` 的 `recovered` 只数真正走得通的 item，`empty = count - recovered - unresolvable`（三者之和恒等于 `count`）；② `extractMethodCode` 先校验 item 再读 header——越界 `code_off` 不再把"每条方法各自如实报告"变成 500；③ 新增 `codeItemEnd()`（只走不拷贝 hex）供覆盖率与布局自检使用；④ LEB 解码补 `p < buf.length` 边界与 EOF 哨兵；⑤ `missingTotal` 与封顶 5000 的 `missing` 列表分离，`stillMissing` 用它计算；⑥ rebuild 返回 `skippedCaptures`（空 capture 不再静默丢弃）；⑦ agent 侧 `native_call` 的 outstanding 计数改为先计数后创建（create 失败回退）；⑧ phone 面最后两处 NaN 走 `finiteNumber`，`phone_wait` 的 cursor 非数字视为未给；⑨ `addr:0` 视为未给地址，回退 module+symbol；⑩ `/api/dex/recover` 的 rebuild 抛错映射 422。
+> Implementation status (v5.02, **implementation + host verification complete, physical-device pending**): **tenth review closure (1 P1 + 9 P2s)**. ① `/api/dex/method_code`'s `recovered` counts only items that truly walk through, `empty = count - recovered - unresolvable` (the three always sum to `count`); ② `extractMethodCode` validates the item before reading the header — an out-of-range `code_off` no longer turns "each method reports truthfully" into a 500; ③ added `codeItemEnd()` (walks without copying hex) for coverage and layout self-check; ④ LEB decoding adds `p < buf.length` bounds and an EOF sentinel; ⑤ `missingTotal` is separated from the `missing` list capped at 5000, and `stillMissing` uses it; ⑥ rebuild returns `skippedCaptures` (empty captures are no longer silently dropped); ⑦ agent-side `native_call` outstanding count now counts before creating (rolls back on create failure); ⑧ the last two NaN spots on the phone surface use `finiteNumber`, `phone_wait` treats a non-numeric cursor as absent; ⑨ `addr:0` is treated as no address and falls back to module+symbol; ⑩ rebuild errors in `/api/dex/recover` map to 422.
 >
-> 实现状态（v5.01，**实现 + host 验收完成，真机待做**）：**WS-E 第二片：重建 dex 的 map_list**。重建从"追加到旧 map 之后"改为：把**每个被引用**的 code_item（4 字节对齐）与 class_data item 写到文件末尾，追加一份新的 map_list 列出这两个区域，并把每个 `class_def.class_data_off`、每个方法 `code_off` 指到新副本（旧副本成为不再被 map 列出的 slack，文件随之变大：9,604,000 → 13,215,556 B）。新增 `readClassDataItem()` 与 `verifyDexLayout()`：map 唯一且有序、两个区域逐条走得通、class_def 与 code_off 都落在被列出的条目上、checksum/signature 与字节一致；重建回复带 `layout{ok,errors,mapEntries,classDataItems,codeItems}` 与 `mapRebuilt/mapEntries/relocatedCodeItems/relocatedClassData/unmatchedCaptures`。验收：`verify_v96_dex_map.sh`（含截断/篡改两个负对照）+ v12/v13/v95。WS-E 只剩 cdex/041（需样本 → PENDING）。
+> Implementation status (v5.01, **implementation + host verification complete, physical-device pending**): **WS-E slice 2: rebuild the dex map_list**. Rebuild no longer "appends after the old map"; instead it writes **every referenced** code_item (4-byte aligned) and class_data item to the end of the file, appends a new map_list listing these two areas, and points each `class_def.class_data_off` and each method's `code_off` at the new copy (old copies become unlisted slack, growing the file: 9,604,000 → 13,215,556 B). Added `readClassDataItem()` and `verifyDexLayout()`: map unique and ordered, both areas walk through item by item, class_def and code_off land on listed entries, checksum/signature match the bytes; rebuild reply carries `layout{ok,errors,mapEntries,classDataItems,codeItems}` and `mapRebuilt/mapEntries/relocatedCodeItems/relocatedClassData/unmatchedCaptures`. Verification: `verify_v96_dex_map.sh` (including truncation/tampering negative controls) + v12/v13/v95. WS-E has only cdex/041 left (needs samples → PENDING).
 >
-> 实现状态（v5.00，**实现 + host 验收完成，真机待做**）：**第九轮评审收口（1 条 P1 + 9 条 P2）**。**P1**：宿主守卫与 agent 解析地址的规则不同（守卫 `parseAddress()` 裸数字串=十进制，agent `strtoull(...,0)` 前导 0=八进制），`"010000000000"` 会被校验成 `0x2540be400` 而调用到 `0x40000000`——`assertCallableAddress()` 现在返回**归一化后的 `0x…`**（`normalizeAddressForAgent()`），MCP/REST 都改发这个串，空白串 trim 后走 module+symbol；agent 的 `native_call` addr 分支同时补 `adh_addr_is_executable()`（agent 端口可直连，不能只靠宿主守卫）。**P2**：守卫覆盖 sites/vtable 裸 addr、只在 `action=hook` 生效、守卫与下发同 session；agent 侧未回收 worker 计数上限 4（对永不返回的函数重试不再堆积线程）；看门狗窗口只覆盖调用本身——worker 先发布 `call_done`+结果再跑 JNI 探测，探测未在窗口内完成时回 `exceptionProbe:"unavailable"` + 调用结果（不再把已返回的调用报成"还在跑"），attach 失败也不再静默当"无异常"；`/api/module/dump` 的 dedup 命中按本次请求重算 source/complete/session/tag/addr；phone 面剩余 NaN（intervalMs/lookbackMs/stableMs/maxScrolls/maxNodes/maxTextLength）统一走 `num.ts: finiteNumber()`；修正"未映射地址装 inline hook 会崩"的旧文案（agent 自 `88e8e75` 起先拒绝，宿主守卫的价值是更早更一致地报错）。
+> Implementation status (v5.00, **implementation + host verification complete, physical-device pending**): **ninth review closure (1 P1 + 9 P2s)**. **P1**: host guard and agent address parsing rules differed (guard `parseAddress()` parses bare digit strings as decimal, agent `strtoull(...,0)` treats leading 0 as octal), so `"010000000000"` was validated as `0x2540be400` while calling `0x40000000` — `assertCallableAddress()` now returns the **normalized `0x…`** (`normalizeAddressForAgent()`), both MCP/REST send this string, and whitespace-trimmed empty strings go to module+symbol; the agent's `native_call` addr branch also adds `adh_addr_is_executable()` (the agent port can be dialed directly, so it cannot rely only on the host guard). **P2**: guard covers raw addr in sites/vtable, only effective on `action=hook`, guard and dispatch share the same session; agent-side unreclaimed worker cap 4 (retries against a function that never returns no longer pile up threads); watchdog window covers only the call itself — the worker publishes `call_done`+result before running the JNI probe, and if the probe does not finish in the window returns `exceptionProbe:"unavailable"` + the call result (no longer reporting a returned call as "still running"), and attach failure is no longer silently treated as "no exception"; `/api/module/dump` dedup hit recomputes source/complete/session/tag/addr for this request; remaining NaN on the phone surface (intervalMs/lookbackMs/stableMs/maxScrolls/maxNodes/maxTextLength) uniformly goes through `num.ts: finiteNumber()`; corrected the old text "hooking an unmapped address crashes" (the agent has rejected it first since `88e8e75`; the value of the host guard is earlier, more consistent error reporting).
 >
-> 实现状态（v4.99，**实现 + host 验收完成，真机待做**）：**WS-E 第一片：try/catch 的 code_item**。`readCodeItem()` 按规范走完 header + insns + 4 字节对齐的 `tries[]` + `encoded_catch_handler_list`（sleb128 handler size、type/addr 对、catch-all）；`tries!=0` 的方法不再被静默跳过（沙盒 dex 1166/46228）。解不动的 item 走**显式 `unresolvable`**：覆盖率里不计入 present、列进 `missing` 并带理由（上限 200 条），恢复报告同样列出失败理由；`rebuildStandardDex` 注入前校验 capture 是完整 code_item（半截件 → 422），不再把半截字节追加进新 dex。`/api/dex/method_code` 支持 `limit`（默认 200、上限 5000）。验收：`verify_v95_dex_trycatch.sh`（host，含负对照）+ `daemon/test/dex_codeitem.test.ts`。仍未做：rebuild 的 map_list 重建、cdex/041（需样本，PENDING）。
+> Implementation status (v4.99, **implementation + host verification complete, physical-device pending**): **WS-E slice 1: try/catch code_item**. `readCodeItem()` walks the full header + insns + 4-byte-aligned `tries[]` + `encoded_catch_handler_list` per spec (sleb128 handler size, type/addr pairs, catch-all); methods with `tries!=0` are no longer silently skipped (sandbox dex 1166/46228). Unsolvable items go through **explicit `unresolvable`**: not counted present in coverage, listed in `missing` with a reason (cap 200 entries), and the recovery report likewise lists failure reasons; `rebuildStandardDex` validates before injection that a capture is a complete code_item (truncated → 422), no longer appending partial bytes into the new dex. `/api/dex/method_code` supports `limit` (default 200, max 5000). Verification: `verify_v95_dex_trycatch.sh` (host, including negative control) + `daemon/test/dex_codeitem.test.ts`. Still not done: rebuild's map_list reconstruction, cdex/041 (needs samples, PENDING).
 >
-> 实现状态（v4.98，**实现 + host 验收完成**）：**同一守卫覆盖 `native_hook mode=inline addr`**。MCP 与 REST 两条路径都先调用共享的 `assertCallableAddress()`，守卫文案改为中性以服务"调用或挂钩"两种动作；`jni_onload action=call` 只接受 module（内部解析符号）故不需要该守卫。（v5.00 更正：agent 自 `88e8e75` 起在任何 patch 之前就用 `adh_addr_is_executable()` 拒绝未映射/不可执行的 inline 目标，"会崩在目标里"不是事实——宿主守卫的价值是**更早、更一致**地报错；`mode=sites|vtable` 同样接受裸 addr，v5.00 起也过守卫。）
+> Implementation status (v4.98, **implementation + host verification complete**): **same guard covers `native_hook mode=inline addr`**. Both the MCP and REST paths first call the shared `assertCallableAddress()`, with guard text made neutral to serve both "call or hook" actions; `jni_onload action=call` accepts only module (resolves symbol internally) and therefore does not need the guard. (v5.00 correction: the agent has rejected unmapped/non-executable inline targets with `adh_addr_is_executable()` before any patch since `88e8e75`, so "crashes in the target" is not a fact — the value of the host guard is **earlier, more consistent** error reporting; `mode=sites|vtable` also accept raw addr and have gone through the guard since v5.00.)
 
-> 实现状态（v4.80，**实现 + host 验收完成，真机验收待做**）：**JNIEnv status 可过滤、并自报完整性**。表项涨到 228 后，整表回复超出旧的 32 KB 缓冲会被**静默截断**（只回一部分槽位且不说明——验证者会把"缺条目"读成"未安装"）。现在 `action:status` 用 `function` 当过滤器（与安装同语法：精确名 / 前缀 / `*后缀` / `*包含*` / `all`·`*`），另支持关键字 `installed`(仅已挂槽位)；解析与匹配和安装路径共用同一实现，回复带 `total`/`matched`/`emitted`/`truncated`，缓冲 128 KB（协议长度分帧、上限 64 MB）足够整表一次带回。安装/卸载对 `installed` 关键字显式报错（它是 status 过滤器，不是槽位名）。MCP 描述同步；v91 新增 `(3i)` 设备段断言三种视角的自洽性。
+> Implementation status (v4.80, **implementation + host verification complete, physical-device verification pending**): **JNIEnv status is filterable and self-reports completeness**. After table entries grew to 228, the whole-table reply exceeded the old 32 KB buffer and was **silently truncated** (only some slots returned with no explanation — a verifier would read "missing entries" as "not installed"). Now `action:status` uses `function` as a filter (same syntax as install: exact name / prefix / `*suffix` / `*contains*` / `all`·`*`), plus keyword `installed` (installed slots only); parsing and matching share the install path's implementation, the reply carries `total`/`matched`/`emitted`/`truncated`, and the 128 KB buffer (protocol length framing, 64 MB cap) is enough to bring the whole table back at once. Install/uninstall explicitly error on the `installed` keyword (it is a status filter, not a slot name). MCP description updated; v91 adds a `(3i)` device section asserting consistency of the three views.
 
-> 实现状态（v4.66，**实现 + host 验收完成**）：**JNIEnv 覆盖率成为数字** + 两条评审 P1 收口。① 事件可信度：字符串拷贝/ pin 的 wrapper 在调用抛异常时**不再读缓冲区**（越界时 ART 不写 buf，读了就是拿未初始化内存当证据），失败事件写明 `<copy failed, buffer untouched>` 且 `ok=false`；`capacity=0` 显式标注歧义。② v91 对三个字符串读取器**逐个**断言（独立代码路径必须各自证明），并去掉魔数。③ `verify_v90_jni_table_abi.sh` 输出 `coverage: N/229` 与未覆盖名单（当时 119/229 = 52%，下限 115），"JNIEnv 全表可挂"从此有可跟踪的数字与待办清单。
+> Implementation status (v4.66, **implementation + host verification complete**): **JNIEnv coverage becomes a number** + two review P1 closures. ① Event trustworthiness: string copy/pin wrappers **no longer read the buffer** when the call throws (on out-of-bounds ART does not write buf, so reading it treats uninitialized memory as evidence), failure events state `<copy failed, buffer untouched>` and `ok=false`; `capacity=0` is explicitly marked ambiguous. ② v91 asserts the three string readers **individually** (independent code paths must each be proven), and magic numbers are removed. ③ `verify_v90_jni_table_abi.sh` outputs `coverage: N/229` and the uncovered list (then 119/229 = 52%, floor 115), so "the whole JNIEnv table is hookable" now has a trackable number and a to-do list.
 
-> 实现状态（v4.65，**实现 + host 验收完成，真机验收待做**）：**pin 住 Java 字符串的一对**。`GetStringChars`（事件带 `string=.. isCopy=.. text="…"`，有界预览最多 24 字符且遇字符串自带终止符即停）与 `ReleaseStringChars`（事件带 `string=/chars=`）补齐"直接拿内部指针"这条读字符串路径；JNIEnv 表 117 → **119 槽**，索引 165/166 由 `verify_v90_jni_table_abi.sh` 对 NDK `jni.h` 机检、签名由 `_Static_assert` 编译期钉死。沙盒探针与 v91 的 `(3f)` 同步扩展。
+> Implementation status (v4.65, **implementation + host verification complete, physical-device verification pending**): **the pinned Java string pair**. `GetStringChars` (event carries `string=.. isCopy=.. text="…"`, bounded preview up to 24 chars stopping at the string's own terminator) and `ReleaseStringChars` (event carries `string=/chars=`) complete the "get internal pointer directly" string-reading path; JNIEnv table 117 → **119 slots**, indices 165/166 machine-checked against NDK `jni.h` by `verify_v90_jni_table_abi.sh`, signatures pinned at compile time by `_Static_assert`. Sandbox probe and v91's `(3f)` section extended in sync.
 
-> 实现状态（v4.64，**实现 + host 验收完成，真机验收待做**）：v4.63 那 5 个表项的设备验证路径补齐——沙盒 native 探针 `Detection.jniStringProbe`（`GetStringRegion`/`GetStringUTFRegion` 各拷一次 + `NewDirectByteBuffer`/`GetDirectBufferAddress`/`GetDirectBufferCapacity` 各一次）与 Kotlin 声明已在 host 构建通过（`build_detect.sh` + `:app:assembleDebug`）；v91 的 `(3f)` 段逐个安装/触发/断言事件内容（`text="…"`、`address=`、`capacity=64`）/卸载，并纳入 pass。
+> Implementation status (v4.64, **implementation + host verification complete, physical-device verification pending**): device verification path completed for the 5 table entries from v4.63 — sandbox native probe `Detection.jniStringProbe` (one copy each via `GetStringRegion`/`GetStringUTFRegion` + one each of `NewDirectByteBuffer`/`GetDirectBufferAddress`/`GetDirectBufferCapacity`) and Kotlin declarations have passed host build (`build_detect.sh` + `:app:assembleDebug`); v91's `(3f)` section installs/triggers/asserts event content (`text="…"`, `address=`, `capacity=64`)/uninstalls one by one, and includes it in pass.
 
-> 实现状态（v4.63，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 再补 5 个表项**——`GetStringRegion`/`GetStringUTFRegion`（native 把 Java 字符串拷进自己的缓冲区；事件带 `string=0x.. start/len` 与有界文本预览，UTF-16 24 字符 / UTF-8 48 字节、不可打印转 `.`）与直接缓冲三件套 `NewDirectByteBuffer`/`GetDirectBufferAddress`/`GetDirectBufferCapacity`（事件带 `address/capacity`）。槽位 112 → **117**（18 固定 + 21 族 ×3）；签名由 `_Static_assert` 编译期钉死、索引由 `verify_v90_jni_table_abi.sh` 对 NDK `jni.h` 机检（`checked 117 indices`）。其余表项（`GetStringChars`/`ReleaseStringChars`、`GetJavaVM`、`NewWeakGlobalRef`、`ExceptionOccurred` 等）仍是盲区，同机制可加。
+> Implementation status (v4.63, **implementation + host verification complete, physical-device verification pending**): **JNIEnv adds 5 more table entries** — `GetStringRegion`/`GetStringUTFRegion` (native copies a Java string into its own buffer; events carry `string=0x.. start/len` and bounded text preview, UTF-16 24 chars / UTF-8 48 bytes, non-printable as `.`) and the direct-buffer trio `NewDirectByteBuffer`/`GetDirectBufferAddress`/`GetDirectBufferCapacity` (events carry `address/capacity`). Slots 112 → **117** (18 fixed + 21 families ×3); signatures pinned at compile time by `_Static_assert`, indices machine-checked against NDK `jni.h` by `verify_v90_jni_table_abi.sh` (`checked 117 indices`). Remaining table entries (`GetStringChars`/`ReleaseStringChars`, `GetJavaVM`, `NewWeakGlobalRef`, `ExceptionOccurred`, etc.) are still blind spots and can be added by the same mechanism.
 
-> 实现状态（v4.61，**实现 + host 验收完成**）：**字段摘要区分"被改写的写入"**。`jni_field_digest` 现在解析 `value=<应用值> requested=<原值>`：顶层给出 `rewrittenSamples`，每组给出 `rewritten` 与 `lastRequested`，`lastValue` 固定为**目标最终存下的值**，并在 notes 里点名"有 N 次写入被激活的 setValue 覆盖改写"——"目标想写 7、被我们写成 42"本身就是这类分析的结论，不能再混进普通写入里。单测 5 → 7 条；MCP 描述同步。
+> Implementation status (v4.61, **implementation + host verification complete**): **field digest distinguishes "rewritten writes"**. `jni_field_digest` now parses `value=<applied value> requested=<original value>`: top level gives `rewrittenSamples`, each group gives `rewritten` and `lastRequested`, `lastValue` is fixed to **the value the target finally stored**, and notes name "N writes were overwritten by active setValue" — "the target wanted to write 7, we wrote 42" is itself a conclusion of this kind of analysis and must not be mixed into ordinary writes. Unit tests 5 → 7; MCP description updated.
 
-> 实现状态（v4.60，**实现 + host 验收完成**）：**覆盖功能的收口**。REST `/api/jni/env_hook` 补上 `setValue` 转发（v4.58 只接了 MCP，设备脚本走 REST 因此永远不可能通过），并在 host 侧加了通用参数面检查——MCP schema 的每个属性名必须在对应 REST handler 里出现（v92 现在会打印 `forwards all N MCP parameters`）。`setValue` 改为严格解析（整串必须是数字，只有浮点可解析时同步到整数槽），并按目标字段类型做范围检查（Boolean 0/1、Byte/Char/Short/Int 各自区间、Float/Double 必须有限），越界 fail-loud 而不是静默取模；`override_active` 改为 release/acquire 发布，status 读覆盖时持同一把锁。
+> Implementation status (v4.60, **implementation + host verification complete**): **closure of the coverage feature**. REST `/api/jni/env_hook` adds `setValue` forwarding (v4.58 only wired MCP; device scripts use REST and therefore could never pass), and a generic parameter-surface check is added on the host side — every property name in the MCP schema must appear in the corresponding REST handler (v92 now prints `forwards all N MCP parameters`). `setValue` switches to strict parsing (the whole string must be a number; sync to the integer slot only when float-parseable), and range-checks by target field type (Boolean 0/1, Byte/Char/Short/Int respective ranges, Float/Double must be finite), out-of-range fails loud rather than silently taking modulo; `override_active` changes to release/acquire publication, and status holds the same lock when reading override.
 
-> 实现状态（v4.58，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 字段写入可改写**。`jni_env_hook` 新增 `setValue`（数字，单槽）：`Set<Type>Field` wrapper 在调用原函数前替换写入值，事件给出 `value=<应用值> requested=<原值>`，覆盖状态随卸载清除；只支持 boolean/byte/char/short/int/long/float/double（对象字段需要 agent 不持有的引用，直接拒绝），`setValue` + 通配模式亦拒绝。覆盖值安装时解析成整数与浮点各一份，热路径零解析。同时收口评审 P2：ID 查询在"无异常但返回 NULL"时不再报 ok:1、预算耗尽不再把成功的调用标成 ok:false、两个 ID wrapper 补 `_Static_assert` 签名检查。
+> Implementation status (v4.58, **implementation + host verification complete, physical-device verification pending**): **JNIEnv field writes can be rewritten**. `jni_env_hook` adds `setValue` (numeric, single slot): the `Set<Type>Field` wrapper replaces the written value before calling the original function, the event gives `value=<applied value> requested=<original value>`, and the override state is cleared on uninstall; only boolean/byte/char/short/int/long/float/double are supported (object fields need references the agent does not hold, rejected directly), and `setValue` + wildcard mode is also rejected. The override value is parsed at install time into one integer and one float copy, zero parsing on the hot path. Also closes review P2s: ID queries no longer report ok:1 on "no exception but NULL returned", budget exhaustion no longer marks a successful call ok:false, and two ID wrappers add `_Static_assert` signature checks.
 
-> 实现状态（v4.57，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 钩子选择器补齐后缀/包含匹配**。此前只有前缀通配（`CallIntMethod*`），36 个字段访问器没有一次装上的写法。现在 `"*"`/`all` = 全部、`Call*` = 前缀、**`*Field` = 后缀**（一次挂上整个字段族）、**`*Field*` = 包含**（同时命中 `GetFieldID`/`GetStaticFieldID` 与访问器——字段摘要解析名字所需的组合）；匹配用有界比较（不依赖子串 NUL 终止），命中/失败数与首个失败原因照旧上报，MCP 描述里写明四种模式。设备脚本 v91 增加断言：`*Field` 一次安装后 status 中名字以 `Field` 结尾且 `installed` 的槽位 ≥ 36，再用同一模式整体卸载。
+> Implementation status (v4.57, **implementation + host verification complete, physical-device verification pending**): **JNIEnv hook selector adds suffix/contains matching**. Previously only prefix wildcard (`CallIntMethod*`), with no way to install all 36 field accessors at once. Now `"*"`/`all` = all, `Call*` = prefix, **`*Field` = suffix** (hook the entire field family at once), **`*Field*` = contains** (hits both `GetFieldID`/`GetStaticFieldID` and accessors — the combination field-digest name resolution needs); matching uses bounded comparison (no reliance on substring NUL termination), hit/failure counts and first failure reason are reported as before, and the four modes are stated in the MCP description. Device script v91 adds an assertion: after one install with `*Field`, status shows ≥ 36 slots whose names end in `Field` and are `installed`, then uninstalls them all with the same pattern.
 
-> 实现状态（v4.55，**实现 + host 验收完成，真机验收待做**）：**JNIEnv 字段访问器 36 槽**。native 代码通过 `env->Get/Set<Type>Field`（instance + static，9 种类型）读写字段的路径此前不可见——`object_set` 只覆盖反射路径。槽位从 76 扩到 **112**：一份列表宏同时驱动枚举、名字表、结构体字段 case 与 wrapper 派发；每个 wrapper 转发原函数并记录 `field=0x.. value=..` 事件，保留重入守卫 / 事件预算 / RELRO 还原。安全性三层：`_Static_assert` 把 wrapper 签名钉死在编译期、`tools/verify_v90_jni_table_abi.sh` 把索引钉死在 SDK `jni.h`、安装期偏移不符即拒绝 patch。沙盒新增 `HeapProbe.sCounter` 与 native 探针 `Detection.jniFieldProbe`，设备脚本 `tools/verify_v91_jni_env_fields.sh` 验证事件内容、表页只读与卸载还原。
+> Implementation status (v4.55, **implementation + host verification complete, physical-device verification pending**): **36 JNIEnv field-accessor slots**. The path where native code reads/writes fields through `env->Get/Set<Type>Field` (instance + static, 9 types) was previously invisible — `object_set` only covered the reflection path. Slots expand from 76 to **112**: one list macro drives enum, name table, struct field case, and wrapper dispatch together; each wrapper forwards to the original and records a `field=0x.. value=..` event, retaining the reentrancy guard / event budget / RELRO restore. Three layers of safety: `_Static_assert` pins wrapper signatures at compile time, `tools/verify_v90_jni_table_abi.sh` pins indices to SDK `jni.h`, and install-time offset mismatch rejects the patch. Sandbox adds `HeapProbe.sCounter` and native probe `Detection.jniFieldProbe`; device script `tools/verify_v91_jni_env_fields.sh` verifies event content, table page read-only, and uninstall restore.
 
-> 实现状态（v4.54，**实现 + host 验收完成**）：**JNIEnv 槽位表的 ABI 机检**。索引写错会打到相邻 JNI 函数（影响目标里每一次 JNI 调用），所以在扩展槽位前先把索引正确性变成可机检的证据：`tools/verify_v90_jni_table_abi.sh` 解析 NDK `jni.h` 的 `JNINativeInterface` 字段序（233 槽），与 agent 的 `env_hook_spec_index()`（含两套调用族宏展开）逐条对照，并检查每个要安装的槽位都有索引；同时把下一步要用的 36 个字段访问器索引也钉住，防止实现或文档手抄出错。
+> Implementation status (v4.54, **implementation + host verification complete**): **ABI machine-check of the JNIEnv slot table**. A wrong index hits a neighboring JNI function (affecting every JNI call in the target), so before extending slots, turn index correctness into machine-checkable evidence: `tools/verify_v90_jni_table_abi.sh` parses the `JNINativeInterface` field order from NDK `jni.h` (233 slots), compares it entry by entry with the agent's `env_hook_spec_index()` (including both call-family macro expansions), and checks every slot to install has an index; it also pins the indices of the 36 field accessors to be used next, preventing hand-copying errors in implementation or docs.
 
-> 实现状态（v4.53，**实现 + host 验收完成，真机验收待做**）：**活体对象从"能读、能调"补到"能写"**。`object_set{className, field, targetField, value}`（MCP + `POST /api/object/set`）沿用 inspect/invoke 的静态持有者约定，按字段声明类型**严格解析**（boolean 只认 true/false/1/0/yes/no；int/long/float/double 走全量解析 + 范围与 `isfinite` 检查——typo、越界、部分解析一律拒绝，不会静默写 0），返回 before/after 并回读验证；final 字段（Kotlin `val`）先经 `Modifier.isFinal` 判定后明确报错，参数超长也 fail-loud 而不是写入被截断的值。设备脚本 `tools/verify_v89_object_set.sh` 在 `HeapProbe.sConfig` 上翻转三个可变字段并复读，另要求 final 字段 fail-loud。字段查找与 `object_inspect` 的枚举都**沿父类链**（`getSuperclass()` 上溯），每条记录带声明类；边界：只覆盖反射可见字段，直接 `iget/iput` 与 JNIEnv `Get/Set*Field` 仍未纳入观察面（后者是 v4.54+ 的 JNIEnv 槽位候选）。
+> Implementation status (v4.53, **implementation + host verification complete, physical-device verification pending**): **live objects go from "can read, can call" to "can write"**. `object_set{className, field, targetField, value}` (MCP + `POST /api/object/set`) follows the static-holder convention of inspect/invoke and **strictly parses** by declared field type (boolean accepts only true/false/1/0/yes/no; int/long/float/double use full parsing + range and `isfinite` checks — typos, overflow, partial parsing are all rejected, never silently writing 0), returning before/after with read-back verification; final fields (Kotlin `val`) are first checked with `Modifier.isFinal` and explicitly errored, and overly long arguments also fail loud rather than writing a truncated value. Device script `tools/verify_v89_object_set.sh` flips three mutable fields on `HeapProbe.sConfig` and reads them back, and also requires final fields to fail loud. Field lookup and `object_inspect` enumeration both **walk the superclass chain** (`getSuperclass()` upward), each record carries its declaring class; boundary: only reflection-visible fields are covered, direct `iget/iput` and JNIEnv `Get/Set*Field` are still outside the observation surface (the latter is the candidate JNIEnv slot work in v4.54+).
 
-> 实现状态（v4.52，**实现 + host 验收完成，真机验收待做**）：**hook 槽位预算从"藏在失败里"变成可见、可被工具遵守**。agent 的 `native_hook status` 新增 `slots{max,used,active,free,byMode{got,inline,sites,vtable}}`，其中 **`used` = 已消耗槽位**（软卸载的 inline 钩子保留 stub、槽位直到硬卸载才释放），`free = max - used` 才是真实余量、`java_hook status` 新增 `maxHooks`；host 的 `native_hook_all` 先读一次 status，用纯函数 `effectiveBatchLimit(requested, freeSlots)` 决定这一批装几个——`free < requested` 时截断并由 `limitReason` 说明，**`free == 0` 直接 fail-loud**（"unhook something first"）而不是逐符号失败，老 payload 不上报预算时回退到请求值并注明，负数预算按"agent 报告损坏"拒绝（不再伪装成 0 空闲），响应带 `effectiveLimit`/`requestedLimit`。**安装失败不再烧槽位**：预留位（`active==2`，从未发布）在失败路径归还 `used`，否则 16 次失败就能吃光整个预算。单测 7 → 9 条（截断/阻断/回退/夹紧/损坏预算），`tools/verify_v84_native_hook_all.sh` 增加"agent 必须上报 slots、daemon 必须走 status 取预算、响应必须带 limitReason"的断言。
+> Implementation status (v4.52, **implementation + host verification complete, physical-device verification pending**): **hook slot budget goes from "hidden in failures" to visible and honored by tools**. Agent `native_hook status` adds `slots{max,used,active,free,byMode{got,inline,sites,vtable}}`, where **`used` = consumed slots** (soft-unhooked inline hooks keep stubs and slots until hard unhook releases them), `free = max - used` is the real headroom, and `java_hook status` adds `maxHooks`; host `native_hook_all` reads status once first and decides how many to install in this batch with pure function `effectiveBatchLimit(requested, freeSlots)` — when `free < requested` it truncates and explains via `limitReason`, **and `free == 0` fails loud directly** ("unhook something first") rather than failing per symbol; old payloads that do not report a budget fall back to the requested value with a note, negative budgets are rejected as "agent report corrupted" (no longer disguised as 0 free), and the response carries `effectiveLimit`/`requestedLimit`. **Install failure no longer burns slots**: reserved slot (`active==2`, never published) returns `used` on the failure path, otherwise 16 failures would eat the whole budget. Unit tests 7 → 9 (truncation/blocking/fallback/clamping/corrupted budget), and `tools/verify_v84_native_hook_all.sh` adds assertions that "agent must report slots, daemon must get budget via status, response must carry limitReason".
 
-> 实现状态（v4.51，**实现 + host 验收完成**）：**vendored LSPlant 的字符串也清掉了**——`tools/patch_vendor_signatures.sh`（幂等 + `--check`，由 `tools/fetch_lsplant.sh` 调用）把 `ScopedSuspendAll("LSPlant Hook")`、LSPlant 的 log tag、以及**运行时生成 dex 的 source name `"lsplant"`** 改成中性；扫描器把 `LSPlant`/`lsplant` 提为 MUST_BE_ABSENT，门禁额外跑 vendor check（重新 fetch 忘打补丁会现形）。Dobby（预编译 AAR）与导出/Java bridge 仍在预算内。
+> Implementation status (v4.51, **implementation + host verification complete**): **strings in vendored LSPlant are cleaned too** — `tools/patch_vendor_signatures.sh` (idempotent + `--check`, called by `tools/fetch_lsplant.sh`) changes `ScopedSuspendAll("LSPlant Hook")`, LSPlant's log tag, and the **runtime-generated dex source name `"lsplant"`** to neutral values; the scanner promotes `LSPlant`/`lsplant` to MUST_BE_ABSENT, and the gate additionally runs a vendor check (forgetting to patch after re-fetch surfaces it). Dobby (prebuilt AAR) and exported/Java bridge remain within budget.
 
-> 实现状态（v4.50，**实现 + host 验收完成，真机验收待做**）：**字符串层去特征 + 签名门禁**。agent 跑在目标进程里，`.rodata` 就是目标能自己读的内存，所以「还残留哪些串」必须是**可测**的：`tools/scan_agent_signatures.sh` 分两类——MUST_BE_ABSENT（我们自己的身份串，必须为 0）与 BUDGETED（还动不了的，带只许降的上限 + stage 2 修法）。stage 1 已清零：7 个 `ADH_*` 日志 tag → 中性 `rt.*`；自己文案里的 Host ADH Daemon / ADH wrapper / `lsplant::` / `Dobby*` / `fetch_*_dobby|lsplant.sh` → 中性；fixture 默认值在**整条链路上**删除：agent 的 `qbdi_trace` 缺 symLib/symbol 直接 fail-loud，MCP 的 `qbdi_trace`/`trace_digest` schema 也把 symLib 改成必填、REST 路由缺参回 400（此前默认值只是搬到了 daemon，真实目标上表现为 "symbol not found"）；`verify_v02_so.sh` 的 soname 断言随之翻成「必须没有」；`got.c` 自名 fallback 改 XOR 混淆（volatile 表+key 防常量折叠）；CMake 关掉 DT_SONAME（我们从不用 soname 加载）。门禁 `tools/verify_v88_agent_signatures.sh` 带**负对照**：往 .so 副本植入一个 token，扫描器必须报 FAIL。仍预算中的（`adh_agent_start`/`adh_agent_set_package` 导出、Java bridge 类名与 dex 文件名、`adh.reporter.class`、预编译 Dobby/LSPlant 符号、`libQBDI.so`、`libzygisk.so`）各自写明 stage 2 修法，数字只许降。
+> Implementation status (v4.50, **implementation + host verification complete, physical-device verification pending**): **string-level signature removal + signature gate**. The agent runs inside the target process, and `.rodata` is memory the target can read itself, so "which strings remain" must be **measurable**: `tools/scan_agent_signatures.sh` splits into two classes — MUST_BE_ABSENT (our own identity strings, must be 0) and BUDGETED (cannot be changed yet, with a decrease-only cap + stage 2 fix). Stage 1 is at zero: 7 `ADH_*` log tags → neutral `rt.*`; Host ADH Daemon / ADH wrapper / `lsplant::` / `Dobby*` / `fetch_*_dobby|lsplant.sh` in our own copy → neutral; fixture defaults removed **across the whole chain**: agent's `qbdi_trace` fails loud directly when symLib/symbol is missing, MCP `qbdi_trace`/`trace_digest` schema also makes symLib required, REST route returns 400 on missing params (previously defaults merely moved to the daemon, manifesting as "symbol not found" on real targets); `verify_v02_so.sh`'s soname assertion flips accordingly to "must be absent"; `got.c` self-name fallback switches to XOR obfuscation (volatile table + key to prevent constant folding); CMake turns off DT_SONAME (we never load by soname). Gate `tools/verify_v88_agent_signatures.sh` has a **negative control**: plant a token in a copy of the .so and the scanner must report FAIL. Still budgeted (`adh_agent_start`/`adh_agent_set_package` exports, Java bridge class names and dex filename, `adh.reporter.class`, prebuilt Dobby/LSPlant symbols, `libQBDI.so`, `libzygisk.so`) each state their stage 2 fix, numbers may only decrease.
 
-### 26.1 诊断层
+### 26.1 Diagnostics Layer
 
-- 检测目标是否存在：hook 冲突、maps 自扫描、ptrace 占用、seccomp 限制、linker namespace 限制、inline-hook 序言校验、Zygisk/框架痕迹检测
-- 对每个 hook 后端给出可用性检测结果
-- 发现目标行为分叉（注入后闪退/走不同分支）时生成诊断事件
-- 生成**兼容性报告**：哪些能力可用、哪些被限制、哪些可能触发崩溃
+- Detect whether the target has: hook conflicts, maps self-scan, ptrace occupation, seccomp limits, linker namespace limits, inline-hook prologue check, Zygisk/framework trace detection
+- Give availability detection results for each hook backend
+- Generate a diagnostic event when target behavior branches (crash on injection / takes a different branch)
+- Generate a **compatibility report**: which capabilities are available, which are limited, which may trigger crashes
 
-### 26.2 韧性层（授权环境，默认关闭）
+### 26.2 Resilience Layer (authorized environments, off by default)
 
-- **early-inject**：抢在目标反调试布防之前完成加载与关键 hook（配合 W 的 Zygisk 后端）
-- **与目标 ptrace 自附加共存**：目标 `PTRACE_TRACEME` 占位时的采集策略。
-  ⚠️ **现状**：**观测**由持续捕获的 `system` 类提供。Manager Hook 配置的「系统检测」（policy `y`，默认关）
-  打开后，`capture_start` 才装这些钩子；`sysModule`（逗号分隔，最多 8 个）为空时 Host 对该包跑
-  `detect_modules` 自动选库，按名改 `ptrace` / `access` / `faccessat` / `__system_property_get` /
-  `__system_property_read_callback` 的 GOT。事件带返回值、路径或属性值、以及调用点的 `lr`。
-  Host 的 `detect_summary` 把它们收成反调试 / root / 签名 / 模拟器 / 完整性清单（Web 用白话展示）；
-  `open`/`openat` 只有打到 `/proc/self/status|maps` 或 su 路径才计入。`detect_java` 在 `confirm:true`
-  时按调用方点名的 family 安装 Java 钩子（`File.exists` 不在默认 family 里）。**中和**（伪造 TRACEME
-  返回值）仍然没有控制面。
-- **最小侵入模式**：只启用 maps/dex/classloader/crypto 等低痕迹模块，关闭高痕迹 hook
-- **hook 自校验对抗**：应对目标周期性校验函数序言字节、检测 GOT 改写
+- **early-inject**: complete loading and key hooks before the target arms anti-debug (works with W's Zygisk backend)
+- **Coexist with target ptrace self-attach**: capture strategy when the target occupies `PTRACE_TRACEME`.
+  ⚠️ **Current status**: **observation** is provided by continuously captured `system` category. Manager Hook config's "system detection" (policy `y`, off by default)
+  only installs these hooks when enabled and after `capture_start`; when `sysModule` (comma-separated, max 8) is empty the Host runs
+  `detect_modules` for that package to auto-select libraries, rewriting GOT by name for `ptrace` / `access` / `faccessat` / `__system_property_get` /
+  `__system_property_read_callback`. Events carry return value, path or property value, and call-site `lr`.
+  Host `detect_summary` collects them into anti-debug / root / signature / emulator / integrity lists (the Web shows plain-language summaries);
+  `open`/`openat` count only when hitting `/proc/self/status|maps` or an su path. `detect_java` with `confirm:true`
+  installs Java hooks for the family named by the caller (`File.exists` is not in the default family). **Neutralization** (faking the TRACEME
+  return value) still has no control surface.
+- **Minimal-intrusion mode**: enable only low-trace modules such as maps/dex/classloader/crypto, disable high-trace hooks
+- **Hook self-check adversarial**: counter the target periodically verifying function prologue bytes and detecting GOT rewriting
 
-> 实现状态（v4.37，真机 `aa165071` 验收）：**Zygisk 注入的 agent 不再以文件路径出现在目标 maps** —— 伴生进程把 agent 复制进 `memfd:jit-cache`，并在 **post-specialize（App 域）** 由 linker 从该 fd 加载（pre-specialize 创建的 memfd 因域切换会被 linker 拒绝，真机实测），失败则回退模块路径并记录；scope 判定改由 **root 伴生进程**代读 `/data/adb/adh/scope.json`（`scope <pkg>` 协议）；注入决策写 `/data/adb/adh/zygisk_inject.log`（实例在 App 域时经伴生转发）。真机 `com.android.settings`：maps 中 `libadh_agent.so` 计数为 0、agent 以三个小 `/memfd:jit-cache (deleted)` 映射出现、daemon 侧在线 `entry=start`；验收脚本 `tools/verify_v75_zygisk_memfd.sh` 额外要求"决策日志有注入决策 + 会话必须是本次冷启动新建（pid 全新、`entry=start`、同 pid 唯一）+ 目标内自证（agent 自己的 maps 里是私有 r-xp 的 `/memfd:jit-cache (deleted)`、inode 与 ART 自己的 jit-cache 不同、offset 0 处头 4 字节为 `7f 45 4c 46`、`compat_probe.agentExecMappings>=1`）"，避免"没注入"也能满足"maps 里没有 libadh_agent"；缺前置条件时脚本只打印 `SKIP`（不打 `RESULT:PASS`），`verify_all.sh` 记为 skip。单实例身份用 **GNU build ID**（PT_NOTE 内存读取）判定"同一个文件的另一个副本"，PT_LOAD span 仅作回退。
+> Implementation status (v4.37, verified on physical device `aa165071`): **the Zygisk-injected agent no longer appears by file path in target maps** — the companion process copies the agent into `memfd:jit-cache` and in **post-specialize (App domain)** the linker loads it from that fd (a memfd created in pre-specialize is rejected by the linker due to domain switching, measured on device); on failure it falls back to the module path and records it; scope determination now uses the **root companion process** to read `/data/adb/adh/scope.json` on its behalf (`scope <pkg>` protocol); injection decisions are written to `/data/adb/adh/zygisk_inject.log` (forwarded through the companion when the instance is in the App domain). On physical device `com.android.settings`: `libadh_agent.so` count in maps is 0, agent appears as three small `/memfd:jit-cache (deleted)` mappings, daemon side online with `entry=start`; acceptance script `tools/verify_v75_zygisk_memfd.sh` additionally requires "decision log has an injection decision + session must be newly created by this cold start (brand-new pid, `entry=start`, unique for the same pid) + self-proof inside the target (agent's own maps show private r-xp `/memfd:jit-cache (deleted)`, inode differs from ART's own jit-cache, first 4 bytes at offset 0 are `7f 45 4c 46`, `compat_probe.agentExecMappings>=1`)", avoiding "not injected" also satisfying "no libadh_agent in maps"; when prerequisites are missing the script only prints `SKIP` (not `RESULT:PASS`), and `verify_all.sh` records it as skip. Single-instance identity uses **GNU build ID** (PT_NOTE memory read) to determine "another copy of the same file", with PT_LOAD span only as fallback.
 
-> 实现状态（v4.36，真机 `aa165071` 验收）：指针槽后端覆盖到**真实对象虚调用**（对象持 vptr、表在 RELRO、`ldr vptr/ldr slot/blr`）与**可写函数指针**（回调变量）：默认只改只读槽，可写槽需 `slotsWritable:true`（默认安装会明确报"writable slots were skipped"，成功路径也会回传 `skippedWritable`）；revert 只还原"仍等于我们 thunk"的槽，目标自己改写过的槽保留并回传 `slotChangedByTarget`；验收断言对象虚调用的命中归因（只调该探针时 hits 增长）、被改槽确是函数地址、函数 24 字节前后逐位相同、槽位逐位还原与 thunk 页消失。
+> Implementation status (v4.36, verified on physical device `aa165071`): pointer-slot backend covers **real object virtual calls** (object holds vptr, table in RELRO, `ldr vptr/ldr slot/blr`) and **writable function pointers** (callback variables): by default only read-only slots are changed; writable slots require `slotsWritable:true` (default install explicitly reports "writable slots were skipped", and the success path also returns `skippedWritable`); revert restores only slots "still equal to our thunk", slots rewritten by the target are kept and returned as `slotChangedByTarget`; verification asserts hit attribution for object virtual calls (hits grow when only that probe is called), changed slot is indeed the function address, the 24 bytes before/after the function are bit-identical, slot-by-slot restore, and thunk page disappearance.
 
-> 实现状态（v4.35，真机 `aa165071` 验收）：**指针槽（vtable/回调表/GOT）hook**——`native_hook mode=vtable` 扫描可读非可执行 data 段里等于目标地址的 8 字节槽，改槽不改码：函数入口、调用点、指令缓存都不动，间接调用（函数指针表，内存形态与 C++ vtable 相同；真实对象分派未单独验收）因此也能拦。逐槽回传 `kind`（只有 GLOB_DAT/JUMP_SLOT 算 `got`，vtable 里的 RELATIVE 指针算 `data`）与所在模块/映射权限；真机断言"直接读函数地址的 24 字节安装前后逐位相同" + "间接调用命中" + "相邻槽未被改" + "hard unhook 逐位还原且 thunk 页 munmap"。**已知副作用（验收里如实断言）**：改模块自己的 GOT 槽会改变该模块内 `&symbol` 的解析结果，目标自查可因此发现重定向（代码本身没有变）。默认只改只读映射里的槽，`slotsWritable:true` 才改可写槽；回滚失败时保留 thunk 页并把 `pageKept` 报到 status。
+> Implementation status (v4.35, verified on physical device `aa165071`): **pointer-slot (vtable/callback table/GOT) hook** — `native_hook mode=vtable` scans readable non-executable data segments for 8-byte slots equal to the target address, changes the slot without changing code: function entry, call sites, and instruction cache are untouched, so indirect calls (function pointer tables, same memory shape as C++ vtables; real object dispatch not separately verified) can be intercepted too. Per-slot `kind` is returned (only GLOB_DAT/JUMP_SLOT count as `got`; RELATIVE pointers in vtable count as `data`) along with owning module/mapping permission; physical-device assertions: "the 24 bytes directly read at the function address are bit-identical before/after install" + "indirect call hits" + "neighboring slots unchanged" + "hard unhook restores bit-for-bit and thunk page munmapped". **Known side effect (truthfully asserted in verification)**: changing a module's own GOT slot changes the resolution result of `&symbol` inside that module, so a target self-check can discover the redirection (the code itself is unchanged). By default only slots in read-only mappings are changed; writable slots only with `slotsWritable:true`; when rollback fails the thunk page is kept and `pageKept` is reported in status.
 
-> 实现状态（v4.34，真机 `aa165071` 验收）：**跨模块调用点拦截**：`scope` 选择扫描范围（`module` 默认 / `all` 所有文件映射可执行段 / 单个模块名），每个调用点各自分配 near thunk 页（跨模块调用点常超出单页的 BL 范围）；扫描按"目标模块 → /data 应用自有模块 → 系统库"排序，128 MB 预算，`scanned`/`truncated` 如实回传。沙盒新增跨模块 fixture（插件库调用目标库），真机断言 3 站点/2 模块全部命中、目标入口审计仍然干净、hard unhook 后逐位还原且所有 thunk 页 munmap。生成 thunk 后先自检（pc 相对分支与字面量）才允许安装。
+> Implementation status (v4.34, verified on physical device `aa165071`): **cross-module call-site interception**: `scope` selects the scan range (`module` default / `all` executable segments of all file mappings / a single module name), and each call site allocates its own near thunk page (cross-module call sites often exceed a single page's BL range); scanning is ordered "target module → /data app-owned modules → system libraries", 128 MB budget, `scanned`/`truncated` truthfully returned. Sandbox adds a cross-module fixture (plugin library calls target library); physical-device assertions: 3 sites/2 modules all hit, target entry audit still clean, bit-for-bit restore after hard unhook, and all thunk pages munmapped. After generating a thunk, self-check (pc-relative branch and literal) before allowing installation.
 
-> 实现状态（v4.33，真机 `aa165071` 验收）：**"序言不变也能拦"** 已落地：`native_hook mode=sites` 不改目标函数，只改同模块内调用它的 `B`/`BL`（含一层 PLT/尾调用解析）到自家 near thunk（memfd 页、±128 MB 内解析、按原指令形态写回 `b`/`bl`），因此目标自校验序言时看到的是**原始字节**。验收断言"拦截真的发生"（两种形态 b/bl 各命中、hits≥1、返回值正确）、"入口审计干净"（目标自己的 24 字节序言比对 + 入口首指令不外跳 + 无匿名可执行页），并在 hard unhook 后独立读回两个调用点的字节 == agent 记录的原值、确认 thunk 页已 munmap、同进程重装仍可用。边界：只覆盖同模块直接调用（含一层 PLT/尾调用 stub）；调用点自身字节可被检查；最多 8 个调用点/hook；sites 模式**不支持** skipOriginal/returnSet（返回值 bank 依目标而定，直接 fail-loud）。
+> Implementation status (v4.33, verified on physical device `aa165071`): **"can intercept even when the prologue is unchanged"** has landed: `native_hook mode=sites` does not modify the target function, only changes `B`/`BL` calls to it within the same module (including one layer of PLT/tail-call resolution) to our own near thunk (memfd page, resolved within ±128 MB, written back as `b`/`bl` per the original instruction form), so when the target self-checks the prologue it sees the **original bytes**. Verification asserts "interception really happens" (both b/bl forms hit, hits≥1, return value correct), "entry audit clean" (target's own 24-byte prologue comparison + entry first instruction does not jump outside + no anonymous executable pages), and after hard unhook independently reads back the two call sites' bytes == original values recorded by the agent, confirms thunk pages munmapped, and re-install in the same process still works. Boundary: covers only same-module direct calls (including one layer of PLT/tail-call stub); the call site's own bytes can be inspected; at most 8 call sites/hook; sites mode **does not support** skipOriginal/returnSet (return value bank depends on the target, fails loud directly).
 
-> 实现状态（v4.32，真机 `aa165071` 验收）：**hook 自校验对抗**落地一半，且是可测量的。开启 `stealth` 后，inline hook 后端不再留下"无路径的可执行页"：Dobby 的 trampoline arena 被重定向到 ART 风格的 `/memfd:jit-cache` 映射（Dobby 的 mmap 走本模块 GOT；重定向窗口线程本地；任何失败回退真 mmap 并如实报 errno）。沙盒 `Detection.antiHookProbe`（目标自己扫 maps + 自校验序言）在开启前后给出可对账的数字：`anonExec 2 → 0`。但**入口序言被改写无法隐藏**（同一审计在 stealth 下仍报 `prologueDiffers/entryBranchesOutside=true`，v69 已断言这一点）——要"序言也不变"必须改用 GOT/表项 hook 或 ART 层 Java hook（LSPlant 不改 .text）。默认关闭，开启需 Host `confirm:true`。
+> Implementation status (v4.32, verified on physical device `aa165071`): **hook self-check adversarial** half landed, and measurable. After enabling `stealth`, the inline hook backend no longer leaves "pathless executable pages": Dobby's trampoline arena is redirected to an ART-style `/memfd:jit-cache` mapping (Dobby's mmap goes through this module's GOT; the redirection window is thread-local; any failure falls back to real mmap and truthfully reports errno). Sandbox `Detection.antiHookProbe` (target scans maps itself + self-checks prologue) gives reconcilable numbers before/after enabling: `anonExec 2 → 0`. But **an overwritten entry prologue cannot be hidden** (the same audit still reports `prologueDiffers/entryBranchesOutside=true` under stealth, which v69 asserts) — to have "the prologue unchanged" one must switch to GOT/table-entry hooks or ART-layer Java hooks (LSPlant does not modify .text). Off by default; enabling requires Host `confirm:true`.
 
-### 26.3 边界
+### 26.3 Boundaries
 
-- **对手面已写死（2026-10-01）**：只针对「**目标进程内**的字符串扫描 + `anon r-x` 扫描 + 线程名 + 已加载模块名」。
-  文件系统上的模块名、Zygisk 目录名、包名痕迹**明确不在范围**——不定义对手面这就是无界任务。
-- 不承诺绕过所有反调试/反注入
-- 默认不自我隐藏
-- 韧性能力默认关闭，需在会话中显式开启并二次确认
-- 验证：sandbox `AntiDebugMockActivity` 作为工具自身稳定性回归
+- **Adversary surface is fixed (2026-10-01)**: only targets "**in-process** string scanning + `anon r-x` scanning + thread names + loaded module names".
+  Module names on the filesystem, Zygisk directory names, and package-name traces are **explicitly out of scope** — without defining the adversary surface this is an unbounded task.
+- No promise to bypass all anti-debug/anti-injection
+- No self-hiding by default
+- Resilience capabilities are off by default and require explicit enablement in the session plus secondary confirmation
+- Verification: sandbox `AntiDebugMockActivity` serves as a regression for the tool's own stability
 
 ---
 
-## 27. T — Runtime Object Inspector（活体对象自省）
+## 27. T — Runtime Object Inspector (live object introspection)
 
-**目标**：对当前 ART 堆中的活体 Java 对象做授权范围内的运行时自省。回答 Hook 无法回答的「当前活着的对象里有什么」。
+**Goal**: runtime introspection of live Java objects in the current ART heap within authorized scope. Answer what Hook cannot: "what is inside currently live objects".
 
-### 27.1 能力
+### 27.1 Capabilities
 
-- 按 class name 枚举存活实例（`Java.choose` 式）
-- 读取对象字段：基本类型 / String / 数组 / `byte[]` / 集合摘要
-- 为对象生成 `object_id`，支持后续继续查看、跨事件引用
-- 堆内搜索：String / `byte[]` / Map key-value 命中（如「含 token 的 String」）
-- 对选中对象调用低风险方法（getter/toString/size/length）
-- 展示对象所属 ClassLoader / Dex / 创建线程线索
-- 与 Hook 事件联动：命中事件里的参数对象可一键展开字段
+- Enumerate live instances by class name (`Java.choose` style)
+- Read object fields: primitive types / String / arrays / `byte[]` / collection summary
+- Generate `object_id` for an object, supporting further viewing and cross-event references
+- In-heap search: String / `byte[]` / Map key-value hits (e.g. "String containing token")
+- Call low-risk methods on a selected object (getter/toString/size/length)
+- Show the object's owning ClassLoader / Dex / creation-thread leads
+- Linked with Hook events: parameter objects in a hit event can be expanded into fields in one click
 
-### 27.2 安全边界
+### 27.2 Safety Boundaries
 
-- 默认只读；方法调用必须显式确认，默认仅允许无副作用调用
-- 禁止默认递归全堆深扫
-- 上限：对象数量、字段深度、字符串长度、超时
+- Read-only by default; method calls require explicit confirmation, and by default only side-effect-free calls are allowed
+- No default recursive deep scan of the whole heap
+- Limits: object count, field depth, string length, timeout
 
-**取证价值**：加密混淆目标里 key/token/配置常以活体对象存在于堆中，Hook 抓不到静止状态，Object Inspector 直接捞出。
-
----
-
-## 28. U — 非标准运行时识别与扩展点
-
-**目标**：识别非 Java 主线运行时，先给观测入口，不承诺语义还原。
-
-### 28.1 第一阶段（仅识别）
-
-- Flutter：`libflutter.so`、Dart snapshot、资源布局；BoringSSL 静态链接边界
-- Unity：`libil2cpp.so`、`global-metadata.dat`、mono runtime
-- React Native / Hermes：Hermes bytecode、JS bundle、SoLoader
-- Cronet / 自研 TLS 栈识别
-
-### 28.2 第二阶段（观测入口）
-
-- 记录模块加载、关键符号、字符串、网络/crypto 边界
-- 允许用户对识别出的 runtime 下发专用 hook/trace 模板
-
-### 28.3 边界
-
-- 不承诺还原 Dart/IL2CPP/Hermes 高级语义；第一版不做成 Flutter/Unity 逆向平台
-- **不进 MVP**
+**Forensic value**: in crypto-obfuscated targets, keys/tokens/configs often exist in the heap as live objects; Hook cannot capture stationary state, while Object Inspector pulls them out directly.
 
 ---
 
-## 30. W — 注入后端与打包
+## 28. U — Non-standard Runtime Identification and Extension Points
 
-**目标**：把「能否注入真实目标」这个高风险变量，与「每个功能模块是否正确」解耦，覆盖 root 与非 root，并保证 CI 可持续验证。
+**Goal**: identify non-Java mainline runtimes; provide observation entry points first, without promising semantic recovery.
 
-### 30.1 注入后端
+### 28.1 Phase One (identification only)
 
-| 后端 | 环境 | 说明 |
+- Flutter: `libflutter.so`, Dart snapshot, resource layout; BoringSSL static-linking boundary
+- Unity: `libil2cpp.so`, `global-metadata.dat`, mono runtime
+- React Native / Hermes: Hermes bytecode, JS bundle, SoLoader
+- Cronet / in-house TLS stack identification
+
+### 28.2 Phase Two (observation entry points)
+
+- Record module loading, key symbols, strings, network/crypto boundaries
+- Allow users to dispatch dedicated hook/trace templates to identified runtimes
+
+### 28.3 Boundaries
+
+- No promise to recover high-level Dart/IL2CPP/Hermes semantics; the first version is not a Flutter/Unity reverse-engineering platform
+- **Not in MVP**
+
+---
+
+## 30. W — Injection Backends and Packaging
+
+**Goal**: decouple the high-risk variable "can it inject into a real target" from "is each feature module correct", covering root and non-root, and ensuring CI can verify continuously.
+
+### 30.1 Injection Backends
+
+| Backend | Environment | Description |
 |------|------|------|
-| **Zygisk 插件** | root（Magisk） | 主线，zygote fork 后 early-inject，配合 S 韧性；配套 **ADH Manager** 管理作用域白名单（`/data/adb/adh/scope.json`） |
-| **模拟注入** | 无需 root | sandbox 自身 `dlopen` 加载 agent（开发/CI 主路径） |
-| ~~Frida Gadget~~ | — | **已退出产品面**（2026-10-20）；仓库可残留历史脚本，不进 UI / 门禁 / 发布物 |
+| **Zygisk module** | root (Magisk) | mainline, early-inject after zygote fork, paired with S resilience; with **ADH Manager** managing the scope allowlist (`/data/adb/adh/scope.json`) |
+| **Simulated injection** | no root needed | sandbox loads the agent itself via `dlopen` (main dev/CI path) |
+| ~~Frida Gadget~~ | — | **retired from the product surface** (2026-10-20); historical scripts may remain in the repo, not in UI / gates / release artifacts |
 
-### 30.2 打包交付物
+### 30.2 Packaging Deliverables
 
-- `libadh_agent.so`（arm64-v8a 主线，设备 ABI）
-- Zygisk 模块包（root 版）+ ADH Manager APK（作用域：选哪些 App 注入）；另提供 Magisk 可直接安装、自动安装 Manager 的组合包
-- 双 bootstrap 入口：`JNI_OnLoad`/构造函数（被加载）与 `adh_agent_start()`（被宿主主动调用，唯一对外入口），行为一致
+- `libadh_agent.so` (arm64-v8a mainline, device ABI)
+- Zygisk module package (root edition) + ADH Manager APK (scope: which Apps to inject); also a combined package Magisk can install directly that auto-installs Manager
+- Dual bootstrap entry points: `JNI_OnLoad`/constructor (loaded) and `adh_agent_start()` (actively called by the host, sole external entry), consistent behavior
 
-### 30.3 模拟注入回路（CI 主路径）
-
-```text
-sandbox-app 启动 → System.loadLibrary("adh_agent") → JNI_OnLoad；注入器 → adh_agent_start()
-  → 连 ADH Daemon → 跑通全部模块断言 → 再打真实目标
-```
-
-无需 root、确定性、可回归。真机注入只在联调/实战启用。
-
-### 30.4 Zygisk + Manager（设备侧作用域）
+### 30.3 Simulated Injection Loop (main CI path)
 
 ```text
-ADH Manager（普通 APK、无 Root）→ 受认证 AIDL Binder
-Root Device Daemon（模块随 boot 启动）→ 读写 /data/adb/adh/scope.json（allowlist）
-Zygisk 模块 (id=adh) → preAppSpecialize 读 scope/open agent fd/set package → postAppSpecialize android_dlopen_ext → DLCLOSE companion
-Agent listen 抽象 UDS（adh.runtime/adh.bulk）← Device Daemon 认证拨入 ← Host 经认证 Device 通道路由（无 TCP，无 adb reverse 业务通道）
+sandbox-app starts → System.loadLibrary("adh_agent") → JNI_OnLoad; injector → adh_agent_start()
+  → connect ADH Daemon → run all module assertions → then hit a real target
 ```
 
-交付物：`injector/zygisk/dist/adh-zygisk.zip`、`device/manager` APK，以及二者合一且可由 Magisk 直接安装的版本化 `injector/zygisk/dist/adh-bundle-vX.Y.Z.zip`。Gadget 直载路径已落地（见 §30.5）。
+No root needed, deterministic, regressable. Physical-device injection is enabled only for integration/real operations.
 
-- Zygisk `.so` 必须导出未改名且默认可见的 C 符号 `zygisk_module_entry`；有 root companion 时同样要求 `zygisk_companion_entry`，打包阶段必须自动验证。
-- Agent 必须在 `preAppSpecialize` 内用 `getModuleDir()` + `openat` 打开 `libadh_agent.so`；`postAppSpecialize` 只用 `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` 加载，禁止在 post 阶段调 `getModuleDir()`（Zygisk Next 会死锁）。
-- Companion 必须在 `adh_agent_start()` 前调用 `adh_agent_set_package()` 传真实包名；early inject 不得把 `zygote64` 当目标包名上报。
-- scope 读取失败必须 fail-loud/no-inject；KernelSU 由 `post-fs-data.sh` 应用 `allow zygote adb_data_file` 的最小规则，Magisk 使用模块根 `sepolicy.rule`。
-- **逐包 Hook 策略（2026-11-29 按代码改写）**：`scope.json` 的可选 `policy` 段仍存在为数据形态，但**不再是安装权威**。真实现状（`injector/zygisk/jni/main.cpp`）：companion 的 `policy` 动词分支仍在，但实例侧**不发送** policy 请求——specialize 时硬编码全 0 族标志（`d=0,h=0,s=0,a=0,t=0,e=0,y=0`）传给 `adh_agent_set_policy()`，随后由 early-plan 在 agent start 前重算并覆盖（`agent/src/bootstrap/early_plan.cpp`）；完整策略来自 Host 或经校验的分阶段缓存——Device 侧只在 validated cache、scope authority、绑定与 UID 全部匹配时才下发（`device/daemon/.../HookPlanCache.kt`）。源码注释原话："legacy family fields remain reversible data, never install authority."。**agent 只持有策略，不自己装钩子**：GOT 补丁需要模块名而 agent 不携带模块名（WS-B 红线），策略应用到下一次由调用方发起的安装。观察不再需要控制租约：v2.1.0 起专用观察接口不申请/续签租约即可读采集快照。下文 v15 的 `MIN_POLICY_VERSION` 门禁、`b` 旁路段（v16）、`setHostEndpoint`/host.endpoint（v17）在现行 device 代码中均已不存在，相关描述作废。
-- **SSL 绕过默认开**：应用被注入（已在作用域里）之后，agent 放行 Java 侧证书校验，让外部代理能看到 HTTPS。装钩前先 `Class.forName(name, true, loader)`。Android 12 及以上不钩 `Class::SetStatus`，也不钩 `ClassLinker::RegisterNative`（这台 Android 15 上钩了它，目标会在 `JNI_OnLoad` / `RegisterNatives` 里被 SIGSEGV）。每次握手走 `TrustManagerImpl.checkServerTrusted` / `getTrustedChainForServer` / `Platform.checkServerTrusted`（返回链的重载把对端证书当可信链返回，void 的直接跳过），另外改 `SSLContext.init`、`TrustManagerFactory.getTrustManagers`、OkHttp `CertificatePinner.check` 和 HostnameVerifier。类不存在就跳过。采集族 `t` 的 native `SSL_read` / `SSL_write` 照旧，和这次放行是两件事。
-- Companion 应设置 `DLCLOSE_MODULE_LIBRARY`，post-specialize 后卸载自身映射；agent `.so` 保持加载服务会话。
-- **作用域按包名匹配，覆盖该包的每一个进程**。Zygisk 交给模块的是**进程名**（`nice_name`），次要进程形如 `com.example.app:core`；模块必须把它拆出包名，再按"先进程名、后包名"向 companion 问 `scope` / `policy`（窄的优先，于是"只想盯某一个进程"仍然可用），hard-exclude 对两个 key 都要判。agent 上报的 `hello.package` 是包名、`hello.process` 是进程名，因此多进程 App 在 daemon/面板里归到一个包下、每个 session 仍能溯源到进程。**这条不是可选的**：按字面匹配进程名时，勾一个包只能覆盖它的主进程，而目标的网络栈可能在 `:core` 之类的次要进程里——抓包成不成功由"你碰巧写的是哪个名字"决定（2026-10-13 真机判定，见下）。
-- 模块作者固定为 `decrypthub.com`；root 管理器中的模块描述只显示“等待重启 / 运行中 / 未加载”这类简洁工作状态，不展示内部路径、架构说明或开发备注。
-- ADH Manager 的设备控制能力只限注入作用域、模块状态、系统证书，以及经 Device Daemon 终止/重启目标应用进程；界面默认中文，已有系统语言资源时跟随系统语言，并跟随系统深浅色主题。首页保留运行状态、Web UI 访问地址、作用域入口和版本信息。Manager 可直接探测 Host ADH Daemon `/health` 来显示并打开局域网优先的 Web UI 地址，但不得把该请求转交 Device Daemon，也不得在设备侧承载 HTTP 服务或分析逻辑。目标进程启停/打开必须走受认证 AIDL（`controlPackage`），当前 Device Daemon AIDL 为 v18（v15 增加逐包 Hook 策略、v16 曾增加 `b` 旁路段，都走同一个 scope JSON；v17 新增 `setHostEndpoint`，把 Manager 已经从 `/health` 得到的 `ipv4:port` 写到 `/data/adb/adh/host.endpoint`，Device Daemon 自己不扫描网络；v18 让 Manager 导入 PEM/DER，Daemon 只把带 CA 标记的证书写到 `/data/adb/adh/cacerts/<subject_hash_old>.N`，`post-fs-data.sh` 在 zygote 起来前并入系统信任库，未导入时不挂载。重启须经用户确认后由 Daemon 执行）。旧版 v7-v12 的 AccessibilityService、设备电源状态与受限 UI 输入方法已从当前协议删除。Manager 不得自己调用 `am`/`su`。不得对 Manager、Device Daemon、`system_server`、System UI 或 `android` 执行终止/重启。
-- “运行中”必须来自本次启动中 Zygisk 实际加载模块的标记，不能仅以模块目录存在作为成功依据；标记由 root companion 写入，启动时先清除旧状态。
-- Manager 不得直接调用 `su` 或访问 `/data/adb`。模块以 root `app_process` 启动 Device Daemon，Manager 仅通过 AIDL Binder 读取状态和作用域；daemon 必须校验调用 UID、`com.adh.manager` 包归属和构建时固定的 APK 签名证书。
-- Binder 交接入口只接受 UID 0 发布，并核对 AIDL descriptor；Manager 必须区分 Device Daemon 未连接、模块未安装、模块已安装但未加载、运行中四种状态。服务未连接时不得用空配置冒充真实作用域，也不得显示“模块未安装”。
+### 30.4 Zygisk + Manager (device-side scope)
 
-### 30.5 可选注入后端（Gadget / eCapture）— 实验性，不进发布物
+```text
+ADH Manager (ordinary APK, no Root) → authenticated AIDL Binder
+Root Device Daemon (module starts with boot) → read/write /data/adb/adh/scope.json (allowlist)
+Zygisk module (id=adh) → preAppSpecialize read scope/open agent fd/set package → postAppSpecialize android_dlopen_ext → DLCLOSE companion
+Agent listen abstract UDS (adh.runtime/adh.bulk) ← Device Daemon authenticated dial-in ← Host routed via authenticated Device channel (no TCP, no adb reverse business channel)
+```
 
-> **范围收口（2026-10-01 决议）**：**官方注入路径只有 Zygisk**（CI 走模拟注入）。
-> Frida Gadget = **开发/调试用**（移出发布物）；
-> eCapture = **实验脚本**，且已**移出 `verify_all.sh` 门禁**。判定细则见 `DEVELOPMENT_PLAN.md §6.10`。
+Deliverables: `injector/zygisk/dist/adh-zygisk.zip`, `device/manager` APK, and the combined versioned `injector/zygisk/dist/adh-bundle-vX.Y.Z.zip` that Magisk can install directly. The Gadget direct-load path has landed (see §30.5).
 
-两个可选后端（Gadget / eCapture）都**不是默认路径**，必须显式调用；默认注入仍是 Zygisk（root）与模拟注入（CI）。两者都是开源生态里现成的机制，ADH 只借它把 agent/JS hook 或明文观测送进目标，不把分析与存储搬进目标进程（架构红线不变）。
+- The Zygisk `.so` must export the unmangled, default-visible C symbol `zygisk_module_entry`; with a root companion, `zygisk_companion_entry` is likewise required, and packaging must verify this automatically.
+- The Agent must open `libadh_agent.so` in `preAppSpecialize` using `getModuleDir()` + `openat`; `postAppSpecialize` loads only via `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)`, and calling `getModuleDir()` in the post phase is forbidden (Zygisk Next would deadlock).
+- The companion must call `adh_agent_set_package()` before `adh_agent_start()` to pass the real package name; early inject must not report `zygote64` as the target package name.
+- Scope read failure must fail-loud/no-inject; KernelSU applies the minimal rule `allow zygote adb_data_file` via `post-fs-data.sh`, Magisk uses module root `sepolicy.rule`.
+- **Per-package Hook policy (rewritten per code, 2026-11-29)**: The optional `policy` section of `scope.json` still exists as data shape, but is **no longer install authority**. Actual current state (`injector/zygisk/jni/main.cpp`): the companion's `policy` verb branch still exists, but the instance side **does not send** a policy request — at specialize time it hardcodes all-zero family flags (`d=0,h=0,s=0,a=0,t=0,e=0,y=0`) passed to `adh_agent_set_policy()`, which early-plan then recomputes and overwrites before agent start (`agent/src/bootstrap/early_plan.cpp`); the complete policy comes from the Host or a validated staged cache — the Device side only delivers when validated cache, scope authority, binding, and UID all match (`device/daemon/.../HookPlanCache.kt`). Source comment verbatim: "legacy family fields remain reversible data, never install authority.". **The agent only holds the policy and does not install hooks itself**: GOT patching needs module names and the agent carries none (WS-B red line), and the policy is applied to the next caller-initiated install. Observation no longer needs a control lease: since v2.1.0, the dedicated observation interface reads capture snapshots without requesting or renewing a lease. The v15 `MIN_POLICY_VERSION` gate, `b` bypass section (v16), and `setHostEndpoint`/host.endpoint (v17) below no longer exist in current device code; related text is void.
+- **SSL bypass on by default**: after an app is injected (already in scope), the agent allows Java-side certificate verification so an external proxy can see HTTPS. Call `Class.forName(name, true, loader)` before installing hooks. Android 12 and above hook neither `Class::SetStatus` nor `ClassLinker::RegisterNative` (hooking it on this Android 15 causes the target to SIGSEGV in `JNI_OnLoad` / `RegisterNatives`). Each handshake goes through `TrustManagerImpl.checkServerTrusted` / `getTrustedChainForServer` / `Platform.checkServerTrusted` (the overload returning a chain returns the peer certificate as a trusted chain; the void one is skipped), plus rewriting `SSLContext.init`, `TrustManagerFactory.getTrustManagers`, OkHttp `CertificatePinner.check`, and HostnameVerifier. Missing classes are skipped. Capture family `t`'s native `SSL_read` / `SSL_write` remains as before and is separate from this bypass.
+- The companion should set `DLCLOSE_MODULE_LIBRARY` and unload its own mapping after post-specialize; the agent `.so` stays loaded to service the session.
+- **Scope matches by package name and covers every process of that package**. What Zygisk gives the module is the **process name** (`nice_name`), with secondary processes shaped like `com.example.app:core`; the module must split out the package name, then ask the companion for `scope` / `policy` in the order "process name first, then package name" (narrower wins, so "only watch one process" still works), and hard-exclude must check both keys. The agent's reported `hello.package` is the package name and `hello.process` is the process name, so a multi-process App is grouped under one package in the daemon/panel while each session remains traceable to its process. **This is not optional**: when matching process names literally, ticking a package covers only its main process, while the target's network stack may live in a secondary process like `:core` — whether packet capture succeeds is decided by "which name you happened to write" (physical-device determination 2026-10-13, see below).
+- Module author is fixed as `decrypthub.com`; the module description in the root manager shows only concise working status like "waiting for reboot / running / not loaded", and does not show internal paths, architecture notes, or development remarks.
+- ADH Manager's device control capabilities are limited to injection scope, module status, system certificates, and terminating/restarting target app processes via the Device Daemon; the UI is Chinese by default, follows the system language when system language resources exist, and follows system light/dark theme. The home page retains running status, Web UI access URL, scope entry, and version info. Manager may directly probe the Host ADH Daemon `/health` to display and open a LAN-preferred Web UI address, but must not forward that request to the Device Daemon, and must not host an HTTP service or analysis logic on the device side. Target process start/stop/open must go through authenticated AIDL (`controlPackage`); current Device Daemon AIDL is v18 (v15 added per-package Hook policy, v16 once added the `b` bypass section, both through the same scope JSON; v17 added `setHostEndpoint`, writing the `ipv4:port` Manager already obtained from `/health` to `/data/adb/adh/host.endpoint`, with the Device Daemon itself not scanning the network; v18 has Manager import PEM/DER, with the Daemon only writing CA-flagged certificates to `/data/adb/adh/cacerts/<subject_hash_old>.N`, and `post-fs-data.sh` merges them into the system trust store before zygote starts, with no mount when nothing is imported. Restart must be confirmed by the user and executed by the Daemon). Old v7-v12 AccessibilityService, device power state, and restricted UI input methods have been removed from the current protocol. Manager must not call `am`/`su` itself. Do not terminate/restart Manager, the Device Daemon, `system_server`, System UI, or `android`.
+- "Running" must come from the marker that Zygisk actually loaded the module in this boot, not merely from the module directory existing; the marker is written by the root companion, and old state is cleared at startup.
+- Manager must not directly call `su` or access `/data/adb`. The module starts the Device Daemon with root `app_process`; Manager only reads status and scope through AIDL Binder; the daemon must verify calling UID, `com.adh.manager` package ownership, and the build-time pinned APK signing certificate.
+- The Binder handoff entry accepts only UID 0 publication and checks the AIDL descriptor; Manager must distinguish four states: Device Daemon not connected, module not installed, module installed but not loaded, running. When the service is not connected it must not use an empty configuration to impersonate the real scope, nor display "module not installed".
 
-**Frida Gadget（已落地并真机验证，2026-09-15）**
+### 30.5 Optional Injection Backends (Gadget / eCapture) — Experimental, Not in Release Artifacts
 
-- 只走官方 release：`tools/fetch_frida_gadget.sh <version|latest> [--abi arm64] [--list] [--print-url]`，缓存到 gitignore 的 `agent/third_party/frida/<version>/<abi>/`；压缩包 sha256 固定在 `tools/frida_gadget_versions.json`（离线可复现，切换版本只换参数）。
-- **Frida 17 起语言桥不再内置在 Gadget runtime**：`Java.perform()` 这类 hook 必须先打包。`tools/compile_frida_script.sh` 用 esbuild 把 hook 与 `frida-java-bridge` 打成单文件（经典写法自动注入 `globalThis.Java`；已是 module 写法则原样打包；已打包文件幂等直通）。**不用 `frida-compile`**：其 CLI 依赖原生 `frida` 绑定，Windows 上要 MSVC。
-- `tools/load_frida_gadget.sh <hook.js> [...]`：官方 so → 按需打包 → 落进 `<pkg>/code_cache`（app uid + selinux ctx；配置名必须是 `<soname>.config.so`，否则 Gadget 静默回退默认 listen）→ `POST /api/agent/load_so` dlopen。**Gadget 由构造函数自启动，没有入口符号可调**，`symbolFound` 仅信息性；随后轮询 `/proc/<pid>/task` 等 `frida-gadget` 线程，可选 `--marker` 断言脚本真的跑到（只有"线程起来"不等于脚本跑通）。
-- `--watch` 写 `on_change: reload`：改 `code_cache/adh_hook.js` 即热重载，无需重启目标进程。
-- 验收：`tools/verify_v30_fridagadget.sh`（真机：官方 gadget → dlopen → 打包后的 Java hook 写 marker；gadget 或打包依赖缺失时 SKIP，因为两者都在 gitignore 缓存里）。实测开销：so 25,220,848 B、目标进程 +9 行 maps、+2 个线程。
+> **Scope closure (2026-10-01 decision)**: **the only official injection path is Zygisk** (CI uses simulated injection).
+> Frida Gadget = **for development/debugging** (removed from release artifacts);
+> eCapture = **experimental script**, and has been **removed from the `verify_all.sh` gate**. See `DEVELOPMENT_PLAN.md §6.10` for judgment details.
 
-**eCapture（可选，root + eBPF，2026-09-16 真机验证）**
+Neither optional backend (Gadget / eCapture) is a **default path**; both require explicit invocation. Default injection remains Zygisk (root) and simulated injection (CI). Both are existing mechanisms in the open-source ecosystem; ADH only borrows them to deliver agent/JS hooks or plaintext observation into the target, and does not move analysis and storage into the target process (the architecture red line is unchanged).
 
-- 用途：eBPF uprobe 在 `SSL_write/SSL_read` 边界读明文，**不需要证书/代理**，与 agent 的 GOT hook 互补（同一次请求里 agent GOT hook 可能 0 命中，eCapture 仍抓到请求+响应明文）。
-- 只走官方发布：`tools/fetch_ecapture.sh`（版本固定在 `tools/ecapture_versions.json`，sha256 取自发布自带的 `checksum-<ver>.txt`），缓存于 gitignore 的 `agent/third_party/ecapture/<ver>/<abi>/`。
-- 运行：`tools/ecapture_capture.sh --package <pkg> | --pid N [--seconds N]`；固定使用已验证的 text 模式。`--preflight-only` 输出 root/内核/`CONFIG_BPF_SYSCALL`/`CONFIG_UPROBES`/BTF 能力并给判定，运行后按输出里的 `probe started successfully` 给结论（失败打印首条错误）。
-- 门槛：root + aarch64 内核 ≥ 5.5 + eBPF；**内核 BTF 不是必需**（本机 5.10 / `CONFIG_DEBUG_INFO_BTF=n` 实测 OpenSSL probe 正常启动），因此 BTF 只作为提示，真正的能力信号是 probe 是否启动。
-- 验收：`tools/verify_v34_ecapture.sh`（真机：官方二进制 → 预检 → 对 sandbox 起 probe → **用 MCP `net_capture` 驱动一次真实 HTTPS** → 断言抓到 `ADH_NET_MARKER_v1` 请求明文与 `ADH_NET_RESPONSE_v1` 响应明文）；内核不支持时 SKIP 并给出原因。
+**Frida Gadget (landed and verified on physical device, 2026-09-15)**
 
-**控制面（注入中心）**
-- 注入中心（已落地，2026-09-15；2026-11-21 起不进人用设置）：主机侧 `GET /api/backends` 给出会话分类与设备侧后端；人用设置只勾选算法。验收 `tools/verify_v33_backends.sh`。
-- MCP 面（2026-09-16）：`backends` 工具与 REST *同源*（`daemon/src/backends.ts`）；带 `session` 参数按 agent 自身 maps 判定该进程真实存在的注入路径（`zygisk`/`frida_gadget`/`self_load`）—— AI 客户端与控制台看到的是同一份真相；验收并入 `tools/verify_v33_backends.sh`。
-- Gadget 在控制台里只做"命令模板 + 检测"，一键下发仍走主机工具（daemon 无 adb）。
+- Official releases only: `tools/fetch_frida_gadget.sh <version|latest> [--abi arm64] [--list] [--print-url]`, cached in gitignored `agent/third_party/frida/<version>/<abi>/`; archive sha256 is fixed in `tools/frida_gadget_versions.json` (reproducible offline; switching versions only changes the argument).
+- **Since Frida 17 the language bridge is no longer built into the Gadget runtime**: hooks like `Java.perform()` must be bundled first. `tools/compile_frida_script.sh` uses esbuild to bundle the hook and `frida-java-bridge` into one file (classic style auto-injects `globalThis.Java`; if already a module style, bundle as-is; already-bundled files pass through idempotently). **Do not use `frida-compile`**: its CLI depends on the native `frida` binding, which needs MSVC on Windows.
+- `tools/load_frida_gadget.sh <hook.js> [...]`: official so → bundle on demand → place in `<pkg>/code_cache` (app uid + selinux ctx; config name must be `<soname>.config.so`, otherwise Gadget silently falls back to default listen) → `POST /api/agent/load_so` dlopen. **Gadget self-starts from its constructor; there is no entry symbol to call**, so `symbolFound` is informational only; then poll `/proc/<pid>/task` for the `frida-gadget` thread, optionally `--marker` to assert the script really ran (just "thread came up" does not mean the script works).
+- `--watch` writes `on_change: reload`: editing `code_cache/adh_hook.js` hot-reloads without restarting the target process.
+- Verification: `tools/verify_v30_fridagadget.sh` (physical device: official gadget → dlopen → bundled Java hook writes marker; SKIP when gadget or bundling dependencies are missing, since both are in the gitignored cache). Measured cost: so 25,220,848 B, target process +9 maps lines, +2 threads.
+
+**eCapture (optional, root + eBPF, verified on physical device 2026-09-16)**
+
+- Purpose: eBPF uprobe reads plaintext at the `SSL_write/SSL_read` boundary, **no certificate/proxy needed**, complementary to the agent's GOT hook (in the same request the agent GOT hook may have 0 hits while eCapture still captures request+response plaintext).
+- Official releases only: `tools/fetch_ecapture.sh` (version fixed in `tools/ecapture_versions.json`, sha256 taken from the release-supplied `checksum-<ver>.txt`), cached in gitignored `agent/third_party/ecapture/<ver>/<abi>/`.
+- Run: `tools/ecapture_capture.sh --package <pkg> | --pid N [--seconds N]`; always uses the verified text mode. `--preflight-only` outputs root/kernel/`CONFIG_BPF_SYSCALL`/`CONFIG_UPROBES`/BTF capabilities and gives a verdict; after running, conclude from `probe started successfully` in the output (on failure print the first error).
+- Requirements: root + aarch64 kernel ≥ 5.5 + eBPF; **kernel BTF is not required** (measured on this machine's 5.10 / `CONFIG_DEBUG_INFO_BTF=n` the OpenSSL probe starts normally), so BTF is only a hint; the real capability signal is whether the probe starts.
+- Verification: `tools/verify_v34_ecapture.sh` (physical device: official binary → preflight → start probe for sandbox → **drive one real HTTPS via MCP `net_capture`** → assert capture of `ADH_NET_MARKER_v1` request plaintext and `ADH_NET_RESPONSE_v1` response plaintext); SKIP with reason when the kernel does not support it.
+
+**Control Surface (Injection Center)**
+- Injection Center (landed 2026-09-15; does not enter user settings since 2026-11-21): host side `GET /api/backends` gives session classification and device-side backends; user settings only select algorithms. Verification `tools/verify_v33_backends.sh`.
+- MCP surface (2026-09-16): the `backends` tool is *same-source* with REST (`daemon/src/backends.ts`); with a `session` parameter it determines the injection path really present in that process from the agent's own maps (`zygisk`/`frida_gadget`/`self_load`) — AI clients and the console see the same truth; verification merged into `tools/verify_v33_backends.sh`.
+- Gadget in the console only does "command template + detection"; one-click dispatch still uses host tools (the daemon has no adb).
 ---
 
 
-## 31. X — 手机 UI 自动化（已退役）
+## 31. X — Phone UI Automation (Retired)
 
-2026-09-23 产品范围决议：移除 ADH 自带的手机 UI 自动化能力。Host 不再提供 AccessibilityService 桥接、phone_* MCP 工具、通知读取、手机电源/音量/剪贴板控制或自动化配方；Manager 不再声明或管理 AccessibilityService / NotificationListenerService。AI Agent 需要操作连接手机时直接调用 adb。
+2026-09-23 product scope decision: remove ADH's built-in phone UI automation capability. The Host no longer provides AccessibilityService bridging, phone_* MCP tools, notification reading, phone power/volume/clipboard control, or automation recipes; Manager no longer declares or manages AccessibilityService / NotificationListenerService. When an AI Agent needs to operate a connected phone, it calls adb directly.
 
-保留范围：ADH Manager / Device Daemon 继续管理注入作用域、模块状态和目标 App 进程启停；adb 仍是 AI 与测试脚本操作手机的通道。不得因移除 UI 自动化而把 HTTP/MCP/分析搬入设备端。
+Retained scope: ADH Manager / Device Daemon continue to manage injection scope, module status, and target App process start/stop; adb remains the channel for AI and test scripts to operate the phone. Removing UI automation must not move HTTP/MCP/analysis to the device side.
 
 ---
 
-*本文档是唯一权威功能规格（模块 A–X）。开发步骤与排期见 `DEVELOPMENT_PLAN.md`，跨会话进度见 `PROGRESS.md`。*
+*This document is the sole authoritative functional specification (modules A–X). See `DEVELOPMENT_PLAN.md` for development steps and schedule, and `PROGRESS.md` for cross-session progress.*

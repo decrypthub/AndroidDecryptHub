@@ -1,43 +1,43 @@
-# ADH 1.1.0 面板反馈与双机整套验收
+# ADH 1.1.0 Panel Feedback and Two-Device Full Verification
 
-## 已实施
-- 设备窗口改为居中、680px 上限，窄屏受视口约束；设备选择采用带串号和选中态的原生按钮。
-- 应用选择仅保留个人应用/系统应用、搜索及卡片右侧注入胶囊。权限只影响下次冷启动，不冒充当前采集状态；范围读取失败时禁用开关并允许重读。
-- 加解密、系统、网络导航显示当前设备+应用的保留事件数量。切换身份重置，外设备/重复事件不混入。
-- 设置改为弹窗，一级加解密/系统/网络，内有功能总开关和方法选择。总开关关闭保留子项；草稿、仅保存和实际应用继续区分。其他偏好收纳在次级入口。
-- 沿用官网配色、字体及交互；未修改官网或擅换 Logo。高频事件批处理，弹窗开启时冻结后台记录绘制，关闭后追上新记录。
+## Implemented
+- The device window is centered with a 680px max width, constrained by the viewport on narrow screens; device selection uses native buttons showing serial and selected state.
+- App selection keeps only personal apps / system apps, search, and an injection pill on the right side of the card. Permission only affects the next cold start and does not pretend to be current capture state; when scope reading fails, the toggles are disabled and re-read is allowed.
+- Crypto, system, and network navigation shows the retained event count for the current device + app. Switching identity resets it; other-device / duplicate events are not mixed in.
+- Settings changed to a modal dialog, with top-level crypto / system / network and feature master switches and method selection inside. Turning the master switch off preserves sub-items; draft, save-only, and actual apply remain distinct. Other preferences are tucked into a secondary entry.
+- Keep the official website's color palette, font, and interactions; the official website was not modified and the Logo was not swapped arbitrarily. High-frequency events are batched; while the modal is open, background record rendering is frozen and catches up with new records after it closes.
 
-## 原故障与修复
-旧 8088 进程仍加载旧后端，页面却来自新构建。旧接口没有新协议标志、设备归属及方法控制接口。未放宽归属过滤或把旧无来源记录指给当前设备。保留停止后的原数据与逐文件哈希备份后，重启为当前 Host；新版健康协议不匹配时显示明确错误。
+## Original Fault and Fix
+The old 8088 process still loaded the old backend while the page came from the new build. The old interface had no new protocol flag, device ownership, or method control interface. Ownership filtering was not loosened, nor were old source-less records assigned to the current device. After keeping the stopped original data and a per-file hash backup, it was restarted as the current Host; when the new health protocol does not match, an explicit error is shown.
 
-## 已执行的验收
-| 面 | 输入/动作 | 观测 |
+## Verification Performed
+| Area | Input/action | Observation |
 |---|---|---|
-| 面板回归 | 全部 panel 测试、类型、构建 | 140/140；类型与 Vite 退出0 |
-| Host 回归 | 隔离数据根全部 test/*.test.ts | 880/880，0失败、0跳过 |
-| 设备单测 | core debug/release、daemon、manager | 107项，0失败 |
-| 双机更新 | 同一 bundle，保留数据逐台安装与重启 | 两个新 boot_id；正式模块、DeviceDaemon、Manager、Sandbox均1.1.0 |
-| 真实注入 | 临时只给自有 Sandbox 加范围并冷启 | 两台均 HELLO entry=start、memfd Agent 1.1.0；范围恢复原值 |
-| 方法控制 | 31 Native + 31 Java 目录 | 每台62项逐项读回一致，30 Native/31 Java选中生效；未选openat也确认未启用 |
-| UI 写回 | 摘要方法开/关/恢复、总开关关/恢复 | 每次 applied；父关时子项保留，运行态确实停用 |
-| 胶囊 | 真浏览器切换Sandbox注入权限再恢复 | 只有选中设备变化；双机范围读回均恢复 |
-| 归属隔离 | 双机分别查询记录、跨设备记录详情与会话 | 每台加解密/系统文件/网络均有记录；外设备详情404、外设备会话400 |
-| Manager | 双机实际打开并读取界面 | ADH运行中，模块/应用1.1.0，Web UI在线 |
-| 独立体验 | 无历史上下文子Agent亲自操作 | 原3项缺陷修复后独立复测通过，原始意见与截图保留 |
+| Panel regression | All panel tests, types, build | 140/140; type check and Vite exit 0 |
+| Host regression | All test/*.test.ts with isolated data root | 880/880, 0 failures, 0 skipped |
+| Device unit tests | core debug/release, daemon, manager | 107 items, 0 failures |
+| Two-device update | Same bundle, install and restart per device preserving data | Two new boot_ids; formal module, DeviceDaemon, Manager, Sandbox all 1.1.0 |
+| Real injection | Temporarily add scope only for own Sandbox and cold-start | Both devices HELLO entry=start, memfd Agent 1.1.0; scope restored to original values |
+| Method control | 31 Native + 31 Java catalog | On each device all 62 items read back consistently; 30 Native/31 Java selected take effect; unselected openat also confirmed not enabled |
+| UI write-back | Summary method on/off/restore, master switch off/restore | applied each time; sub-items preserved when parent is off, runtime is indeed disabled |
+| Pill | Real browser toggles Sandbox injection permission and restores | Only the selected device changes; both devices' scopes read back as restored |
+| Ownership isolation | Query records separately on both devices, plus cross-device record details and sessions | Each device has crypto/system file/network records; other-device details 404, other-device session 400 |
+| Manager | Actually open and read the UI on both devices | ADH running, module/app 1.1.0, Web UI online |
+| Independent experience | SubAgent with no historical context operates hands-on | Independent retest passed after fixing the original 3 defects; original feedback and screenshots kept |
 
-第一台既有 API/File Demo 变体也以保留数据方式更新1.1.0；第二台原有P5隔离夹具不属于正式组件，未擅自卸载或修改。既有Host数据、注入范围、endpoint和安装身份均保留；敏感备份仅在外部私有验收目录，不入Git。既有非ADH反向映射不动。
+The first device's existing API/File Demo variant was also updated to 1.1.0 preserving data; the second device's original P5 isolation fixture is not a formal component and was not uninstalled or modified without authorization. Existing Host data, injection scope, endpoint, and installation identity were all preserved; sensitive backups are only in an external private verification directory and are not committed to Git. Existing non-ADH reverse mappings were left untouched.
 
-## 独立体验带来的修正
-1. 系统列表 faccessat，详情却显示 access 且路径缺失：详情与列表统一使用已记录的真实方法，路径从明确原始字段解码，不猜未知路径。
-2. 设备行只有鼠标可选：改为原生按钮，Tab/Enter实测切设备。
-3. 390px Hex 的字节/ASCII列被断开：单宽字节块保留预格式并可实际横向滚动，整页不横向溢出。
-后续还修正了窄屏标题独占行、来源操作让位，以及目录分母明确为“已载入”。这两项由主Agent补验，不冒称独立Agent已复验。
+## Corrections from the Independent Experience
+1. The system list showed faccessat while the detail showed access with a missing path: detail and list now uniformly use the recorded real method, and the path is decoded from explicit raw fields; unknown paths are not guessed.
+2. Device rows were selectable only with the mouse: changed to native buttons; Tab/Enter switching devices was tested.
+3. At 390px the Hex byte/ASCII columns were broken: single-width byte blocks keep preformatting and can actually scroll horizontally, and the page does not overflow horizontally.
+Later also fixed: the title occupies its own row on narrow screens, source actions yield space, and the directory denominator is explicitly "loaded". These two items were additionally verified by the main Agent and are not claimed to have been re-verified by the independent Agent.
 
-## 边界与回滚
-- openat 在当前测试模块没有相应导入，未把“目录存在”当成“已经安装”。启动突发记录曾溢出，不能宣称所有数据无丢失。
-- 结果限定本次两台Android15/root设备和自有Demo；不等于全部MCP工具、任意第三方App、其它ROM或LAN部署均通过。
-- 配置仅保存不自动应用，进程重启后须重新确认当前进程。未扩大监听范围，Host仍为loopback，双机USB使用不同Agent监听路由。
-- 源码累计修改包、二进制补丁、验证流水和可执行回滚脚本沿用同一四角色集合；回滚只在独立验证副本执行并核哈希，再重建修改包。
-- 手机原APK/模块/配置/应用数据已备份；没有为测试而做整机降级恢复，不把源码回滚测试称为手机回滚已验证。
+## Boundaries and Rollback
+- openat has no corresponding import in the current test module; "the directory exists" was not treated as "already installed". Startup burst records overflowed at one point, so it cannot be claimed that no data was lost.
+- Results are limited to these two Android 15/root devices and the own Demo; they do not mean all MCP tools, arbitrary third-party Apps, other ROMs, or LAN deployment passed.
+- Configuration is save-only and not auto-applied; after a process restart the current process must be confirmed again. The listening scope was not expanded; the Host remains loopback, and the two devices' USB use different Agent listening routes.
+- The cumulative source change package, binary patches, verification run log, and executable rollback scripts use the same four-role set; rollback is executed only on an independent verification copy with hash checks, then the change package is rebuilt.
+- The phone's original APK/module/configuration/app data were backed up; no whole-device downgrade recovery was done for testing, and the source rollback test is not called a verified phone rollback.
 
-原始命令、stdout/stderr/退出码、哈希、截图和冷体验报告在工作区外部验收目录，避免把捕获内容、凭据或APK/SO/ZIP构建物提交进源码。
+Raw commands, stdout/stderr/exit codes, hashes, screenshots, and the cold experience report are in a verification directory outside the workspace, to avoid committing capture content, credentials, or APK/SO/ZIP build outputs into the source.

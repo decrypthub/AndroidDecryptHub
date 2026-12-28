@@ -1,45 +1,45 @@
-> 阶段历史：本文件是 M1 冻结合同，不代表当前默认构建/只读限制或兼容策略。当前 Runtime/controller/bulk 已演进；现行约束见 AGENTS.md 的 Current-only architecture、当前源码契约与 docs/PROGRESS.md。不得据本页恢复实验开关、旧 TCP/POP 或旧客户端兼容。
+> Phase history: this document is the M1 frozen contract and does not represent the current default build/read-only restrictions or compatibility policy. The current Runtime/controller/bulk has evolved; current constraints are in AGENTS.md's Current-only architecture, the current source contracts, and docs/PROGRESS.md. Do not use this page to restore experimental switches, old TCP/POP, or old client compatibility.
 
-# M1能力契约（版本2，D06安全收窄，2026-11-28）
+# M1 capability contract (version 2, D06 safety narrowing, 2026-11-28)
 
-本版本只读；写能力和消耗型事件读取未交付。`compat_probe`实际会dlopen库，已由三方共同从M1移除；不改变旧PC处理器语义。只读并非零分配/零JNI attach，仍须限量、限帧、限时。
+This version is read-only; write capability and consuming event reads are not delivered. `compat_probe` actually dlopens a library, and has been jointly removed from M1 by all three parties; removal does not change old PC handler semantics. Read-only does not mean zero-allocation/zero-JNI attach; limits on quantity, frames, and time still apply.
 
-## 1. Agent本地适配
+## 1. Agent local adapter
 
-- 显式CMake选项 `ADH_AGENT_LOCAL_RUNTIME=ON`；默认OFF，默认兼容行为不变。本阶段仅受控隔离构建开启，不修改loader或全局property。
-- abstract UNIX socket：`adh.runtime.<pid>.<starttimeTicks>`。仅root SO_PEERCRED，最多1个本地执行连接；新握手最多250ms等待旧serve真实收尾，未结束则拒绝，不重放；设备服务还必须校验peer PID/UID与所选进程一致。
-- 帧沿用Agent格式：4byte BE JSON payload长度＋1byte type=1＋UTF-8 JSON。请求上限64KiB，响应上限768KiB。超限/非法type/无效身份/不完整帧不得截断为成功。帧I/O超时与忙状态有界；5秒不是handler执行硬截止，关闭socket不等于停止内核/JNI执行。
-- 本地与旧Host共用真实单条dispatcher；命令共享状态串行化。Host全局发送锁不得无限阻塞本地回复。本地不重定向capture sender。
-- 首帧：`{t:"runtimeHello",protocol:"adh.runtime/1",package,process,pid,uid,starttimeTicks,agentInstanceId,readOps,limits}`。agentInstanceId是每次Agent实例随机16byte的32位小写hex，不用PID代替。
-- 请求：`{t:"cmd",id,op,...args,target:{package,process,pid,uid,starttimeTicks,agentInstanceId}}`。target必须精确匹配hello；args不得覆盖t/id/op/target等保留字段。不得依赖松散子串解析而允许嵌套字段覆盖分发。
-- readOps唯一冻结集合：`ping,maps,read,list_dir,read_file`。不开放泛型action状态方法，尤其不含write、Hook修改、java_capture、capture_methods、capture_start/stop/drain、qbdi_read(release)。
+- Explicit CMake option `ADH_AGENT_LOCAL_RUNTIME=ON`; default OFF, and default compatible behavior is unchanged. This phase is enabled only in controlled isolated builds, without modifying the loader or global property.
+- abstract UNIX socket: `adh.runtime.<pid>.<starttimeTicks>`. Root SO_PEERCRED only, at most 1 local execution connection; a new handshake waits up to 250ms for the old serve to really finish, rejects if not finished, and does not replay; the device service must also verify the peer PID/UID matches the selected process.
+- Frames follow the Agent format: 4-byte BE JSON payload length + 1-byte type=1 + UTF-8 JSON. Request limit 64KiB, response limit 768KiB. Over-limit/invalid type/invalid identity/incomplete frames must not be truncated into success. Frame I/O timeout and busy state are bounded; 5 seconds is not a hard deadline for handler execution, and closing the socket does not equal stopping kernel/JNI execution.
+- Local and old Host share the same real single dispatcher; commands with shared state are serialized. The Host global send lock must not block local replies indefinitely. Local does not redirect the capture sender.
+- First frame: `{t:"runtimeHello",protocol:"adh.runtime/1",package,process,pid,uid,starttimeTicks,agentInstanceId,readOps,limits}`. agentInstanceId is a random 16-byte, 32 lowercase hex digits per Agent instance, not replaced by PID.
+- Request: `{t:"cmd",id,op,...args,target:{package,process,pid,uid,starttimeTicks,agentInstanceId}}`. target must exactly match hello; args must not override reserved fields such as t/id/op/target. Do not rely on loose substring parsing that lets nested fields override dispatch.
+- The sole frozen readOps set: `ping,maps,read,list_dir,read_file`. No generic action state method is opened, especially no write, Hook modification, java_capture, capture_methods, capture_start/stop/drain, qbdi_read(release).
 
-## 2. Device能力服务
+## 2. Device capability service
 
-继续使用 `adh.device/1`，不新增手机MCP。
+Continue using `adh.device/1`; no new phone MCP.
 
-新增READ：
-- `agent.routes`，params=`{package}`。必须是明确允许的APP；仅发现本机真实/开启本地入口的进程，返回目标描述与限制；空结果/未启用不得伪装成已连接。
-- `agent.request.read`，params=`{target:{deviceId,bootId,package,process,pid,uid,starttimeTicks,agentInstanceId},op,args}`。target每项必需，deviceId/bootId等于认证设备；前后/proc证明、包归属、scope、peer、Agent实例都要匹配。
+New READ:
+- `agent.routes`, params=`{package}`. Must be an explicitly allowed APP; only discovers processes on this device that are real/have the local entry enabled, returns target description and limits; empty result/not enabled must not masquerade as connected.
+- `agent.request.read`, params=`{target:{deviceId,bootId,package,process,pid,uid,starttimeTicks,agentInstanceId},op,args}`. Every target field is required, deviceId/bootId equal the authenticated device; before/after /proc proof, package ownership, scope, peer, and Agent instance must all match.
 
-M1不注册、不广告 `agent.request.write`。不支持的Agent操作必须先拒绝再派发；Agent与Device双侧白名单是信任边界，不是让Host复制业务编排。
+M1 does not register or advertise `agent.request.write`. Unsupported Agent operations must be rejected before dispatch; the Agent and Device two-sided whitelist is a trust boundary, not a way for Host to duplicate business orchestration.
 
-可信本地SDK经既有设备服务认证与DeviceOperations请求，无电脑Host依赖；远程请求也进入同一实现。高频事件/大Dump不通过无限MCP JSON结果传送。
+The trusted local SDK goes through existing device service authentication and DeviceOperations requests without desktop Host dependency; remote requests enter the same implementation. High-frequency events/large dumps are not transmitted as unbounded MCP JSON results.
 
-## 3. 电脑接入
+## 3. Desktop access
 
-Host复用既有MCP `devices(action=call)` → deviceAction → Devices.call → DeviceRpcClient。CLI继续stdio代理Host。新增强类型target校验和文档，不再写一套Python编排或另起MCP服务。Host保留既有CAS/epoch/unknown语义，按设备广告能力决定可用性，不自动回退。
+Host reuses existing MCP `devices(action=call)` → deviceAction → Devices.call → DeviceRpcClient. CLI continues to be a stdio proxy to Host. Add strongly typed target validation and documentation, and do not write another Python orchestration layer or start another MCP service. Host retains existing CAS/epoch/unknown semantics, decides availability from device-advertised capabilities, and does not fall back automatically.
 
-## 4. M2/M3前置条件
+## 4. M2/M3 prerequisites
 
-写接口只有在Agent级controller lease、旧Host写fence、断开后的未确认状态和精确资源清理可验收后才能加入。单命令mutex不是owner；root也不是重放未知写的许可。事件消费者必须独立租约或非消耗游标，不能转发capture_drain来偷取既有Host记录。
+Write interfaces can be added only after Agent-level controller lease, old Host write fence, unconfirmed state after disconnect, and precise resource cleanup are acceptable. A single-command mutex is not an owner; root is not a license to replay unknown writes either. Event consumers must have an independent lease or non-consuming cursor and must not forward capture_drain to steal existing Host records.
 
-## 5. 冷审修正（D06）
+## 5. Cold review fixes (D06)
 
-新通道不开放got_enum/search/scan_magic/art_dexfiles：这些现有复杂引擎涉及ELF元数据、全内存扫描或目标VM锁，不能把传输超时当成执行可取消。旧PC处理器和能力清单保留。
+The new channel does not open got_enum/search/scan_magic/art_dexfiles: these existing complex engines involve ELF metadata, full-memory scans, or target VM locks, and transport timeout cannot be treated as canceling execution. Old PC handlers and capability lists are retained.
 
-本地read_file/list_dir仅支持普通本地数据文件／目录：固定inode、类型及文件系统检查；拒绝最终符号链接、FIFO、设备、proc/sysfs/FUSE/NFS等。读上限256KiB，目录上限256项，truncated如实标注；协作预算不是系统调用硬抢占。这两个无共享命令状态的handler不持Host全局命令锁。maps/read仍依赖目标／内核，不承诺恶意内核、长期缺页或映射锁下的硬执行截止；不自动重试。
+Local read_file/list_dir only support ordinary local data files/directories: fixed inode, type, and filesystem checks; reject final symlinks, FIFO, device, proc/sysfs/FUSE/NFS, etc. Read limit 256KiB, directory limit 256 entries, truncated is truthfully annotated; the cooperative budget is not a hard syscall preemption. These two handlers without shared command state do not hold the Host global command lock. maps/read still depend on the target/kernel, and no hard execution deadline under a malicious kernel, long page faults, or mapping locks is promised; there is no automatic retry.
 
-身份以真实/proc/self/cmdline为process。显式package必须与真实base一致；兼容现有loader传入的完整nice_name时，必须与完整真实process逐字节一致，不能把子进程伪装成主进程。
+Identity uses real /proc/self/cmdline as process. Explicit package must match the real base; when compatible with the complete nice_name passed by the existing loader, it must match the complete real process byte for byte; a subprocess cannot masquerade as the main process.
 
-文本帧为严格UTF-8 JSON，Device不得替换非法编码后声称成功。本地普通读集合与EVENTS.md的专用事件扩展分开；payload的文本截断／非法编码字段见实际serializer，二进制内容仍按原hex／base64保留。
+Text frames are strict UTF-8 JSON, and Device must not replace invalid encoding and then claim success. The local ordinary read set is separate from the dedicated event extension in EVENTS.md; payload text truncation/invalid encoding fields are per the actual serializer, and binary content is still preserved as original hex/base64.

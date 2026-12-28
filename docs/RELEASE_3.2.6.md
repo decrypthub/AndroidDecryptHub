@@ -1,30 +1,30 @@
-# ADH v3.2.6 — ART ClassLinker 动态 ClassLoader 遍历、Chunked+Gzip 中文流式重组、TLS 提供方排除自槽与采集诊断增强
+# ADH v3.2.6 — ART ClassLinker dynamic ClassLoader traversal, Chunked+Gzip Chinese-text streaming reassembly, TLS provider self-slot exclusion, and capture diagnostics enhancements
 
-> 发布日期：2026-12-22｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.2.6**（`versionCode 48`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.5.4**
+> Release date: 2026-12-22 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.2.6** (`versionCode 48`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.5.4**
 
-## 本版修复与增强
+## Fixes and enhancements in this release
 
-### 一、Agent 运行时与动态 ClassLoader
+### I. Agent runtime and dynamic ClassLoader
 
-1. **以真实 ART `ClassLinker::VisitClassLoaders` 替换失效的 `VMDebug` 查找**：
-   - 新增 `agent/src/runtime/art_classloaders.cpp`：通过 `libart.so` 导出的 `_ZTVN3art11ClassLinkerE` 在 `Runtime::instance_` 中零硬编码偏移定位 `art::ClassLinker*`，在 `ScopedGCCriticalSection` + `ScopedSuspendAll` 保护下遍历 `ClassLinker::VisitClassLoaders`，并经 `JNIEnvExt::NewLocalRef` 转出 GC 安全局部引用，真正覆盖未挂在线程或 `ActivityThread` 上的动态 `DexClassLoader` / `InMemoryDexClassLoader`（插件、动态 DEX、风控 SDK）。
-   - `collect_secondary_loaders` 将 ART `ClassLinker` 遍历前置为首选热路径，命中后跳过昂贵的 `Thread.getAllStackTraces()`，并在兜底链中补齐 `android.app.ApplicationLoaders.mLoaders`。
-2. **TLS 提供方自动解析排除自身 GOT 槽并支持多映射库**：
-   - 新增 `adh_capture_got_replace_excluding` 与 `adh_resolve_sym_all`：当 `modules.crypto` 指向导出方库（如 `libssl.so`）时，自动遍历进程中所有可执行映射并仅挂载外部调用方模块的 GOT 槽，排除提供方自身内部槽，避免“0 调用方命中却回报 installed”的假成功。
+1. **Replace the broken `VMDebug` lookup with the real ART `ClassLinker::VisitClassLoaders`**:
+   - Added `agent/src/runtime/art_classloaders.cpp`: locates `art::ClassLinker*` in `Runtime::instance_` with zero hardcoded offsets via the `_ZTVN3art11ClassLinkerE` exported by `libart.so`, traverses `ClassLinker::VisitClassLoaders` under `ScopedGCCriticalSection` + `ScopedSuspendAll` protection, and converts GC-safe local references via `JNIEnvExt::NewLocalRef`, truly covering dynamic `DexClassLoader` / `InMemoryDexClassLoader` instances not attached to a thread or `ActivityThread` (plugins, dynamic DEX, risk-control SDKs).
+   - `collect_secondary_loaders` moves ART `ClassLinker` traversal to the front as the preferred hot path; on a hit it skips the expensive `Thread.getAllStackTraces()`, and completes the fallback chain with `android.app.ApplicationLoaders.mLoaders`.
+2. **TLS automatic provider resolution excludes its own GOT slots and supports multi-mapped libraries**:
+   - Added `adh_capture_got_replace_excluding` and `adh_resolve_sym_all`: when `modules.crypto` points to an exporter library (such as `libssl.so`), automatically traverse all executable mappings in the process and mount only the GOT slots of external caller modules, excluding the provider's own internal slots, avoiding the false success of "0 caller hits yet reporting installed".
 
-### 二、Host HTTP 重组、Java Trace 与采集控制
+### II. Host HTTP reassembly, Java Trace, and capture control
 
-3. **`http_exchanges` 完善 `chunked + gzip` 中文流式重组与容错**：
-   - 截断的 `Transfer-Encoding: chunked` 响应先剥离分块帧再送入流式前缀解压（`Z_SYNC_FLUSH` / `BROTLI_OPERATION_FLUSH`），修复分块帧头导致流式解压必败的问题。
-   - 截断或达到文本上限时安全裁剪末尾 1–3 字节不完整多字节 UTF-8 序列，避免中文 JSON 被误判为 `binary: true` 导致 `bodyText: ""`。
-   - 0 字节 `Content-Encoding: gzip` 响应不再误报解压失败；分块尾损坏时保留已解析的状态行、响应头及前序完整分块。
-4. **`JAVA_HOOK` 实例 `this` 透出到 `java_trace` 与显示投影**：
-   - `java_trace` 的 `JavaTraceMethod.lastThis` / `timeline[].this` 与 `captureDisplayFields` 补齐 `this` 字段渲染，无参实例方法（如 `URL.openConnection()`）在列表与轨迹中均可见调用对象。
-5. **`capture_controls` 分步耗时诊断与过期凭据自回传**：
-   - `capture_controls(action="apply")` 新增分步 `timingsMs`（`preflight` / `drain` / `stop` / `select` / `policy` / `start` / `readback` / `total`）便于定位耗时瓶颈。
-   - `STALE_CAPTURE_CONFIG` 失败时直接透出 `currentRevision`，`STALE_CAPTURE_RUNTIME` 失败时同时透出 `currentRevision` 与 `currentRuntimeToken`，减少重查往返。
+3. **`http_exchanges` improved `chunked + gzip` Chinese-text streaming reassembly and fault tolerance**:
+   - For truncated `Transfer-Encoding: chunked` responses, strip chunk frames first before streaming prefix decompression (`Z_SYNC_FLUSH` / `BROTLI_OPERATION_FLUSH`), fixing the guaranteed streaming decompression failure caused by chunk frame headers.
+   - On truncation or reaching the text limit, safely trim 1–3 trailing bytes of an incomplete multibyte UTF-8 sequence, preventing Chinese JSON from being misclassified as `binary: true` and yielding `bodyText: ""`.
+   - 0-byte `Content-Encoding: gzip` responses no longer falsely report decompression failure; when the chunk tail is corrupted, the parsed status line, response headers, and preceding complete chunks are retained.
+4. **`JAVA_HOOK` instance `this` exposed to `java_trace` and display projection**:
+   - `JavaTraceMethod.lastThis` / `timeline[].this` in `java_trace` and `captureDisplayFields` now render the `this` field, so argument-free instance methods (such as `URL.openConnection()`) show the calling object in both lists and traces.
+5. **`capture_controls` per-step timing diagnostics and stale credential echo**:
+   - `capture_controls(action="apply")` adds per-step `timingsMs` (`preflight` / `drain` / `stop` / `select` / `policy` / `start` / `readback` / `total`) to help locate timing bottlenecks.
+   - On `STALE_CAPTURE_CONFIG` failure it directly exposes `currentRevision`; on `STALE_CAPTURE_RUNTIME` failure it exposes both `currentRevision` and `currentRuntimeToken`, reducing re-query round trips.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.2.6.zip` 并重启。
-- **电脑端**：下载配套 `adh-host-v3.2.6-{windows-x64,darwin-arm64,linux-x64}.zip`（内置 `adh 0.5.4`），或运行 `pip install -U android-decrypt-hub`。
+- **Phone**: update online via OTA in KernelSU / SukiSU / Magisk, or flash `adh-bundle-v3.2.6.zip` and reboot.
+- **Desktop**: download the matching `adh-host-v3.2.6-{windows-x64,darwin-arm64,linux-x64}.zip` (built-in `adh 0.5.4`), or run `pip install -U android-decrypt-hub`.

@@ -1,12 +1,12 @@
 # ADH (Android DecryptHub) — As-Built Architecture
 
-> 本文档描述**当前代码实际实现**的架构（2026-11-29 按源码重写）。
-> 规格：`REQUIREMENTS.md`；进度：`PROGRESS.md`；设备运行时契约：`capability-platform/CONTRACT.md`。
-> 2026-11-28 起为 current-only 架构：Agent TCP/POP、`ADH_LEGACY_DEVICE_COMPAT`、旧独立工作台已删除，
-> 不存在 Host 侧 Agent TCP 监听，也没有 adb reverse 业务通道（ADB 仅作 USB bootstrap/install/forward 适配器）。
+> This document describes the architecture **actually implemented by the current code** (rewritten from source on 2026-11-29; re-checked against source for v3.6.0 on 2026-12-27).
+> Specification: `REQUIREMENTS.md`; progress: `PROGRESS.md`; current Device runtime contract: the three-party source and capability catalogue (`DeviceOperations.capabilities()`); the M1 `capability-platform/CONTRACT.md` is a historical freeze.
+> Since 2026-11-28 the architecture is current-only: Agent TCP/POP, `ADH_LEGACY_DEVICE_COMPAT`, and the standalone browser workbench have been removed;
+> there is no Host-side Agent TCP listener and no `adb reverse` business channel (ADB is only a USB bootstrap/install/forward adapter).
 
-> 2026-11-30 用户裁定：手机局域网开关开启后 IP＋端口直连；无配对码/电脑审批/ADB。Binder24 成对更新，TLS 保留加密而非首次信任证明，写入保护与 unknown 不重放保留。
-> 导航：[文档库](INDEX.md) · [连接与纯 LAN 直连](implementation/CONNECTIONS.md) · [状态/控制链](implementation/STATE_AND_OPERATIONS.md)。改动架构后同步本页、对应 MAP 和实现索引。
+> 2026-11-30 user decision: once the phone's LAN switch is on, the computer connects directly by IP + port; no pairing code, computer approval, or ADB. Binder24 is updated as a pair; TLS provides encryption rather than first-contact trust; write protection and unknown-no-replay remain.
+> Navigation: [Documentation library](INDEX.md) · [Connections and pure-LAN direct connect](implementation/CONNECTIONS.md) · [State/control chain](implementation/STATE_AND_OPERATIONS.md). After changing the architecture, update this page, the matching MAP, and the implementation index.
 
 ## Layers (red line honored)
 
@@ -23,7 +23,7 @@ Host ADH Daemon (PC)          daemon/ (adhd)      analysis · storage · HTTP ·
 AI / MCP client / adh CLI      machine clients    observe · search · drive
 ```
 
-- **Agent** (`agent/`, C/C++ NDK): loaded via `System.loadLibrary` (模拟注入) or Zygisk injector.
+- **Agent** (`agent/`, C/C++ NDK): loaded via `System.loadLibrary` (simulated injection) or the Zygisk injector.
   Dual entry `JNI_OnLoad` / `adh_agent_start`. The first loaded copy owns bootstrap; later copies stay inert.
   **Listens** on two abstract Unix-domain sockets (kernel-authenticated root broker peers only);
   it never dials out. Device Daemon connects in; Host orchestration reaches it through the
@@ -31,13 +31,14 @@ AI / MCP client / adh CLI      machine clients    observe · search · drive
 - **Device Daemon** (`device/:daemon`, root `app_process` APK on phone): scope/module-state/process-control
   Binder for Manager + Device RPC surface for Host: agent routing (`agent.routes/request/events`),
   AgentControl, AgentBulk (`agent.bulk.events/read`), scoped files (`files.list/read/writeText`),
-  runtime diagnostics (read-only `/proc`), fixed SHA-pinned rootWatch collector, early/hook-plan cache.
+  runtime diagnostics (`/proc` inspection, Mode-0 out-of-process maps/memory reads, explicit
+  `cgroup.freeze` thaw), fixed SHA-pinned rootWatch collector (eBPF V2 / perf), early/hook-plan cache.
   Not an analysis service.
 - **Host ADH Daemon** (`daemon/`, npm `adhd`, Node 24 + TypeScript, no build step):
   runtime gateway/discovery/commands/event pipeline, device bridge (USB + opt-in direct LAN TLS),
   agent registry, capture store (RAM + SQLite + JSONL), dex parser/indexer, ELF analysis,
   dump storage, REST+WS on `8088` (**binds `0.0.0.0`**; operator writes gated by `x-adh-operator-key`),
-  MCP server (POST-only JSON-RPC). There is no browser console; package-pinned MCP remains at `http://<host>:8088/<package>/mcp`.
+  MCP server (POST-only JSON-RPC, 100 tools). There is no browser console; package-pinned MCP remains at `http://<host>:8088/<package>/mcp`.
 - **Browser panel**: removed on 2026-12-08. Host no longer serves `/` or `/index.html` as a workbench;
   clients use MCP, the `adh` CLI, or explicit HTTP APIs. There is no panel-only write shortcut.
 - **Injector** (`injector/zygisk/`): Magisk/KernelSU module zip; starts Device Daemon at boot,
@@ -45,69 +46,78 @@ AI / MCP client / adh CLI      machine clients    observe · search · drive
   memfd-stealth loads the agent (`memfd:jit-cache`), enforces hard excludes and allowlist scope.
 - **Shared** (`shared/`): pure view contracts (`capture_boards.ts`, `capture_snapshot.ts`,
   `crypto_view.ts`, package `@adh/shared`) consumed by Host and machine-facing projections.
-- **CLI**: `adh`（`daemon/src/cli.ts`，`npm run adh`）是 adhd 的客户端与目标 agent 解析的唯一实现。
-  AI/MCP 接入用**已发布的** `adh` CLI（PyPI `android-decrypt-hub`，本仓 `cli/` 目录）：
-  `adh connect <host:8088>` 然后 `adh mcp`（stdio）。AI 客户端不直接配置 HTTP `/mcp`。
+- **CLI**: `adh` (`daemon/src/cli.ts`, `npm run adh`) is the single implementation of the adhd client and target-agent resolution.
+  AI/MCP access uses the **published** `adh` CLI (PyPI `android-decrypt-hub`, in-repo `cli/` directory):
+  `adh connect <host:8088>` then `adh mcp` (stdio). The CLI also exposes 9 shared PC-side `vmp_*` tools
+  (static VMP analysis/disassembly, Unicorn ARM64 emulation, trace folding, Oracle verification) with an
+  offline fallback when Host port `8088` is unreachable. AI clients do not configure the HTTP `/mcp` endpoint directly.
 
 Do **not** confuse **Host ADH Daemon** (`daemon/` on PC) with **Device Daemon** (`device/:daemon` on phone).
 
 ## Wire protocol (current)
 
-帧格式沿用 legacy：`u32 len BE` + `u8 type` + payload；`FRAME_JSON (0x01)` 携带一个 JSON 对象。
-传输层的其它部分已全部改变：
+The frame format is inherited from the legacy protocol: `u32 len BE` + `u8 type` + payload; `FRAME_JSON (0x01)` carries one JSON object.
+The rest of the transport layer has changed completely:
 
-- **Control channel**（`adh.runtime/1`）：Device 侧主动连接 agent 的 UDS。首帧 agent→peer
-  `{"t":"runtimeHello","protocol":"adh.runtime/1",...,"legacyTcp":false,"controller":...,"bulk":{...}}`。
-  命令 `cmd {id, op, ...}` / 结果 `cmdResult` 走请求-响应。有界：入站最大 64 KiB，出站最大 768 KiB。
-- **Bulk channel**（`adh.bulk/1`）：独立 UDS，首帧 `bulkHello`，sources `events/memory/file/trace`，
-  最大请求 64 KiB / 响应 96 KiB / 分片 64 KiB，分页（capacity 128，maxPage 8）。
-- **身份**：进程代际身份（`pid`、`uid`、`starttimeTicks`、`agentInstanceId`）——
-  没有 Host 分配的 sessionId；过期代际被拒绝。
-- **本地通道收窄（D06）**：本地 UDS 上重型检查 op（`got_enum`/`search`/`scan_magic`/`art_dexfiles`）
-  直接拒绝为 `UNSUPPORTED_OPERATION`；复杂 ELF/JNI/全内存检查是经认证 Device 路径的 Host 侧功能。
-- 没有 `ack`/`pong`/推送式 `maps` 消息帧；`ping`/`maps` 以有界读 op 形式存在。
+- **Control channel** (`adh.runtime/1`): the Device side connects in to the agent's UDS. First frame agent→peer
+  `{"t":"runtimeHello","protocol":"adh.runtime/1",...,"legacyTcp":false,"controller":...,"bulk":{...}}`.
+  Commands `cmd {id, op, ...}` / results `cmdResult` use request-response. Bounded: inbound max 64 KiB, outbound max 768 KiB.
+- **Bulk channel** (`adh.bulk/1`): separate UDS, first frame `bulkHello`, sources `events/memory/file/trace`,
+  max request 64 KiB / response 96 KiB / chunk 64 KiB, paging (capacity 128, maxPage 8).
+- **Identity**: process-generation identity (`pid`, `uid`, `starttimeTicks`, `agentInstanceId`) —
+  there is no Host-assigned sessionId; stale generations are rejected.
+- **Local-channel narrowing (D06)**: heavy inspection ops (`got_enum`/`search`/`scan_magic`/`art_dexfiles`) are rejected directly on the
+  local UDS with `UNSUPPORTED_OPERATION`; complex ELF/JNI/full-memory inspection is a Host-side function over the authenticated Device path.
+- There are no `ack`/`pong`/push-style `maps` message frames; `ping`/`maps` exist as bounded read ops.
 
 ## Agent commands (collect/execute)
 
-权威清单是 `agent/src/bootstrap/agent_cmds.c` 的分发表（`ADH_AGENT_OPS`，42 个 op）：
+The authoritative list is the dispatch table in `agent/src/bootstrap/agent_cmds.c` (`ADH_AGENT_OPS`, 43 ops):
 
 `maps · read · write · search · scan_magic · mem_backend · list_dir · read_file · art_dexfiles ·
 ping · frame_echo · compat_probe · file_probe · load_so · trigger · capture_start · capture_stop ·
 capture_policy · capture_methods · java_capture · java_hook · java_enum · java_call · java_call_result ·
 javahook_probe · jni_hook · jni_onload · jni_env_hook · native_hook · native_call · got_enum ·
 gothook_selftest · stealth · module_watch · hw_watch · object_inspect · object_set · object_invoke ·
-qbdi_trace · qbdi_read · bulk_prepare · bulk_release`
+qbdi_trace · qbdi_read · bulk_prepare · bulk_release · script_eval`
 
-采集现实：**crypto 采集仅 Java**（JCA 注册表：Cipher/Mac/MessageDigest/Signature，含流式证据链）；
-native crypto 采集（含 EVP 全家族）已退役——native `EVP_AEAD_*` 移除于 2026-11-27 经用户裁定。
-TLS 明文采集（`SSL_write`/`SSL_read`，有界复制，过滤 HTTP/2 控制帧）与文件读写采集
-（`open/openat/read/write` + syscall/chk 变体，经 `/proc/self/fd` 还原真实路径）仍是内建。
-其余一切皆显式 hook：`native_hook`（got/inline/sites/vtable）、`java_hook`/`java_capture`
-（可选 LSPlant 后端）、`jni_env_hook`。
+Capture reality: **crypto capture is Java-only** (JCA registry: Cipher/Mac/MessageDigest/Signature, with a streaming evidence chain);
+native crypto capture (including the whole EVP family) is retired — native `EVP_AEAD_*` was removed on 2026-11-27 by user decision.
+TLS plaintext capture (`SSL_write`/`SSL_read`, bounded copy, filtering HTTP/2 control frames) and file read/write capture
+(`open/openat/read/write` plus syscall/chk variants, resolving the real path via `/proc/self/fd`) remain built in.
+Everything else is an explicit hook: `native_hook` (got/inline/sites/vtable), `java_hook`/`java_capture`
+(optional LSPlant backend), `jni_env_hook`.
 
-核心原语：`got_replace()`（GOT/PLT 引擎）、Dobby inline 后端（可选编译）、`resolve_sym()`、
-`load_app_class()`、capture/trace 有界缓冲、tagged-pointer untagging、QBDI 命中点 trace
-（每线程 VM，300ms/65536 条有界）+ 软件写观察点、`hw_watch`（perf_event_open）、
-stealth memfd 可执行内存池（`memfd:jit-cache`）。
+Core primitives: `got_replace()` (GOT/PLT engine), Dobby inline backend (optional build), `resolve_sym()`,
+`load_app_class()`, bounded capture/trace buffers, tagged-pointer untagging, QBDI hit-point trace
+(per-thread VM, bounded to 300 ms / 65536 instructions) + software write watchpoint, `hw_watch` (`perf_event_open`),
+stealth memfd executable memory pool (`memfd:jit-cache`). The kernel-side `root_watch` collector runs in a separate
+root process (perf hardware watchpoints / eBPF uprobe V2, zero `ptrace`), not inside the target.
 
 ## adhd analysis (heavy work)
 
-- **Dump engine**：maps、memory read/search/scan_magic、region dump + sha256 去重、
-  SO 重建、ART dex 捕获；compact dex 原样落盘（不展开）。
-- **Dex**：完整解析（string/type/method/class/code_item）、SQLite 索引（string/class/method/field
-  + invoke/string/field xref + 反射索引）、crypto 静态扫描。**无伪 Java 输出**；
-  smali 依赖外部 SDK `dexdump -d`。
-- **Native**：Capstone 5 WASM 反汇编（**仅 ARM64**）、llvm-readelf/objdump imports/exports/strings、
-  crypto 常量扫描、direct-svc 扫描与归因、ELF xref（adrp+add/ldr 三形态）。
-- **关联**：crypto ↔ net 按线程+时间窗 join（`flow.ts`；共现关系，非内容哈希证明）。
-- **事件**：4 个采集类别（`crypto`/`net`/`file`/`system`）；detection 是派生分析而非事件类型。
-  存储：RAM ring + SQLite（`capture-history.sqlite`）+ 逐包 JSONL 滚动归档。
+- **Dump engine**: maps, memory read/search/scan_magic, region dump + sha256 dedup,
+  SO reconstruction, ART dex capture; compact dex is stored as-is (not expanded).
+- **Dex**: full parse (string/type/method/class/code_item), SQLite index (string/class/method/field
+  + invoke/string/field xref + reflection index), static crypto scan. **No pseudo-Java output**;
+  smali relies on the external SDK `dexdump -d`.
+- **Native**: Capstone 5 WASM disassembly (**ARM64 only**), llvm-readelf/objdump imports/exports/strings,
+  crypto constant scan, direct-svc scan and attribution, ELF xref (`adrp+add`/`ldr` forms).
+- **Trace & VMP analysis**: persisted QBDI traces (`trace_store.ts`, `trace_session`) and offline VMP analysis
+  (`vmp_trace_analyzer.ts`: taint slicing, trace diff, dispatcher/handler folding, lookup-table hotspots);
+  the CLI additionally ships the shared `vmp_core/` static/emulation/Oracle workbench.
+- **Correlation**: crypto ↔ net joins on thread + time window (`flow.ts`; a co-occurrence clue, not a content-hash proof).
+- **Events**: 4 capture categories (`crypto`/`net`/`file`/`system`); detection is derived analysis, not an event type.
+  Storage: RAM ring + SQLite (`capture-history.sqlite`) + per-packet JSONL rolling archive.
+- **Root watch / Mode-0**: `root_watch` supports perf and eBPF uprobe V2 backends (kernel-side filtering, bounded
+  binary/text output frames); Device runtime diagnostics provide out-of-process `/proc` maps and memory reads and
+  explicit cgroup thaw independent of Agent injection.
 
 ## Verified capability map (module → verify script)
 
-`tools/verify_all.sh` 注册表是当前权威（139 条 = 43 host + 96 device，2026-11-29 实测）。
-逐能力对照见 `docs/FEATURE_STATUS.md` §1。`verify_v30_fridagadget`/`verify_v34_ecapture`
-是有意 archive-only 不注册；`verify_v131_root_watch_mem.sh` 当前未注册（待裁决补登或标注）。
+The `tools/verify_all.sh` registry is authoritative (139 entries = 43 host + 96 device; counted 2026-12-27).
+See `docs/FEATURE_STATUS.md` §1 for the per-capability mapping. `verify_v30_fridagadget` and `verify_v34_ecapture`
+are intentionally archive-only and not registered; `verify_v131_root_watch_mem.sh` is currently not registered.
 
 ## Build & verify
 
@@ -118,4 +128,4 @@ tools/verify_all.sh               # full regression; device checks auto-skip if 
 node tools/verify_pick.mjs        # pick affected checks from git status (prefer this)
 ```
 
-Device: rooted flashable test phone（PGP110 / API 35 arm64 主力；ART resolver 以 SDK 35 为主、36 为辅校验）。
+Device: rooted flashable test phone (PGP110 / API 35 arm64 primary; ART resolver validated primarily on SDK 35, secondarily on 36).

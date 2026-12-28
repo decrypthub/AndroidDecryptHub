@@ -1,19 +1,19 @@
-# M2 控制权与执行契约（2026-11-28）
+# M2 control and execution contract (2026-11-28)
 
-本文件是本轮 C / Kotlin / TypeScript 的共同实现合同。M1 的五个普通安全读、完整 RuntimeTarget 和 adh.runtime/1 保持兼容；不能把本文当作已完成的验收报告。范围、分工与最终门禁见 CLOSEOUT.md。
+This document is the common implementation contract for C / Kotlin / TypeScript in this round. M1's five ordinary safe reads, full RuntimeTarget, and adh.runtime/1 remain compatible; this document must not be treated as a completed acceptance report. For scope, responsibilities, and final gates see CLOSEOUT.md.
 
-## 权限与身份
+## Permissions and identity
 
-- RuntimeTarget 仍为 `{deviceId,bootId,package,process,pid,uid,starttimeTicks,agentInstanceId}`。Device 逐次验证设备、boot、scope、PM UID、proc 代际、Agent kernel peer 与 hello；传到进程内只删除 deviceId/bootId，不能从客户端放宽目标。
-- DevicePrincipal 只能由认证后的 RPC 会话或已验证 Binder UID/签名构造。USB/root bootstrap 是可信管理凭据，不证明电脑上的自然人或 AI 身份；不同服务端 session 的 owner 不同。LAN 权限取当前 durable grant，每次派发复核。JSON actor 只可作审计提示，不能选择 operator/manage、owner 或权限。
-- Agent 的实际控制证明是随机 256-bit token、单调 epoch、完整进程代际及 SO_PEERCRED 的 broker PID/UID 与 pidfd（或可验证 starttime）。principalId 是 Device 派生的审计归属，不替代 token/kernel proof。恶意 root 可替换进程/读 root 凭据，不属于隔离承诺；不以 first-root-wins 冒充安装服务认证。
-- Device 对外只给随机 opaque handle，绑定 principal、session、完整 target；raw Agent token 只留 Device 内存，不落盘、不回页面/CLI、不写日志。Device 重启不能靠持久 raw token 偷续旧控制权。
+- RuntimeTarget remains `{deviceId,bootId,package,process,pid,uid,starttimeTicks,agentInstanceId}`. Device verifies device, boot, scope, PM UID, proc generation, Agent kernel peer, and hello on every call; when passed into the process only deviceId/bootId are removed, and the target cannot be relaxed from the client.
+- DevicePrincipal can only be constructed by an authenticated RPC session or a verified Binder UID/signature. USB/root bootstrap is a trusted management credential and does not prove the identity of a person or AI on the desktop; different server-side sessions have different owners. LAN permission takes the current durable grant and is rechecked on every dispatch. JSON actor can only be an audit hint and cannot choose operator/manage, owner, or permissions.
+- The Agent's actual control proof is a random 256-bit token, monotonic epoch, full process generation, and SO_PEERCRED broker PID/UID plus pidfd (or verifiable starttime). principalId is a Device-derived audit attribution and does not replace token/kernel proof. A malicious root can replace the process or read root credentials and is outside the isolation promise; do not use first-root-wins to masquerade as installation service authentication.
+- Device externally only gives a random opaque handle bound to principal, session, and full target; the raw Agent token stays only in Device memory, never on disk, never returned to the page/CLI, and never written to logs. Device restart cannot quietly continue old control via a persisted raw token.
 
-## 方法与线协议
+## Methods and wire protocol
 
-Device READ：`agent.controller.status`、`agent.operations.get`、`agent.request.controlledRead`。前两项必须限制敏感结果归属；manage inspect 是显式权限。controlledRead 必须提供现存 handle，不能自动 claim。
+Device READ: `agent.controller.status`, `agent.operations.get`, `agent.request.controlledRead`. The first two must restrict ownership of sensitive results; manage inspect is an explicit permission. controlledRead must provide an existing handle and cannot auto-claim.
 
-Device WRITE：`agent.controller.claim`、`agent.controller.renew`、`agent.controller.release`、`agent.controller.recover`、`agent.request.write`。WRITE 继续走 shared DeviceOperations 的认证、目标、expectedRevision 与 durable operation；lease-only 更新若独立 CAS/去重实现，须明确保持 write 权限，不能伪装 READ。恢复需 manage、观察版本、acknowledge；正常 AI write 不能自报 operator 恢复。
+Device WRITE: `agent.controller.claim`, `agent.controller.renew`, `agent.controller.release`, `agent.controller.recover`, `agent.request.write`. WRITE continues to go through shared DeviceOperations authentication, target, expectedRevision, and durable operation; if lease-only updates are implemented with independent CAS/deduplication, they must explicitly retain write permission and not masquerade as READ. Recovery requires manage, observed version, and acknowledge; a normal AI write cannot self-report operator recovery.
 
 ```text
 ControllerHandle = opaque 64 lowercase hex
@@ -25,43 +25,43 @@ Request = {target,handle,op,args}
 WriteMeta = {operationId,expectedRevision,budgetMs}
 ```
 
-Agent 顶层普通 cmd framing 不变，新增 controller_acquire/status/renew/revoke/recover/operation_get/dispatch。C 适配层可以为这些字段使用严格 DTO，但以下语义与名字必须跨端一致：`principalId,controllerId,epoch,leaseToken,leaseMs,expectedControllerVersion,operationId,operationSeq,intentFingerprint,command`；command 是 `{op,args}`，不能覆盖顶层 id/op/target/controller 保留字段。claim/recover 等最终确切字段需在同一提交同步本文件的 conformance 表，不允许三方各自广告不一致接口。
+The Agent top-level ordinary cmd framing is unchanged; controller_acquire/status/renew/revoke/recover/operation_get/dispatch are added. The C adapter layer may use strict DTOs for these fields, but the following semantics and names must be consistent across sides: `principalId,controllerId,epoch,leaseToken,leaseMs,expectedControllerVersion,operationId,operationSeq,intentFingerprint,command`; command is `{op,args}` and cannot override top-level reserved fields id/op/target/controller. The final exact fields for claim/recover etc. must be synchronized into this document's conformance table in the same commit; three parties advertising inconsistent interfaces is not allowed.
 
-默认 lease 60,000 ms，允许 1,000..120,000 ms；epoch、controllerVersion、operationSeq 均 canonical uint64 十进制字符串，不经浮点数。token 为 64 lowercase hex。lease proof 必须绑定同一 broker 内核代际，不能仅绑定可重用 PID 或一次短连接 fd。
+Default lease 60,000 ms, allowed 1,000..120,000 ms; epoch, controllerVersion, operationSeq are canonical uint64 decimal strings, not via floating point. token is 64 lowercase hex. lease proof must bind the same broker kernel generation, not merely a reusable PID or a one-time short-connection fd.
 
-Agent hello 广告 controller 协议、受控原始 op 集合及限制。无此扩展的 Agent 仅显式 legacy-compat，不能失败后回退。M1 safe-read 集合保持五项；其余命令只有 Runtime 权威的纯操作表可经 controller_dispatch（不带 operation 元数据，仅权威纯表），要求现存 controller 但不占 effect ledger。status/read/list 等 action 需按实际副作用分类；`java_call`、`compat_probe`、release/POP、安装 worker 不是普通读。Host/Device 不能通过自报 mode 把写降权。
+Agent hello advertises the controller protocol, the controlled raw op set, and limits. An Agent without this extension is only explicit legacy-compat and cannot fall back after failure. The M1 safe-read set keeps five operations; other commands can go through controller_dispatch only if in the Runtime authoritative pure-operation table (no operation metadata, authoritative pure table only), requiring an existing controller but not occupying the effect ledger. Actions such as status/read/list must be classified by actual side effects; java_call, compat_probe, release/POP, and install worker are not ordinary reads. Host/Device cannot downgrade writes through self-reported mode.
 
-## 不重放与持久记账
+## No replay and durable accounting
 
-1. Device durable fingerprint 覆盖完整 target、真实 principal、controller epoch 和业务 op/args；Agent intentFingerprint 为 compact exact command JSON 的 SHA256，target/principal/controller/epoch 另外由 proof 与 ledger key 强绑定；与外部 operationId 绑定。副作用前先 durable reserve，保存失败不派发。
-2. Agent 再验证 proof，按严格递增（大于 highWater，不要求连续）的 operationSeq + operationId + fingerprint 进入同一真实 dispatcher。有效 effect 信封的明确拒绝也保留 failed-before-dispatch tombstone；误投纯读、未知 op 或旧 POP 不消耗业务副作用，但其序号不可复用。结构错误在 broker 预留后形成的 hole 永久禁止重放；不倒退或猜测复用可能已派发的序号。重复同意图返回原结果；同 ID 不同意图拒绝。highWater 以下且结果已淘汰返回 RESULT_EXPIRED/DO_NOT_REPLAY，绝不再次执行；unknown/running 不能自动淘汰。
-3. 写出后断连、超时、不可核验 ACK 均 unknown。查询原操作只读，不重发业务；不能把“not found”当未执行，不能换 TCP/ADB/设备重试。普通 failed 与 uncertain 必须区分。
-4. 账本不能因每秒状态轮询写满。已完成结果若压缩/外置，至少保留不可重放 tombstone 和原 fingerprint；不因清理结果允许旧 operationId 再执行。持久化、授权失败及容量上限明确拒绝，不悄悄遗忘 unknown。
+1. The Device durable fingerprint covers the complete target, real principal, controller epoch, and business op/args; Agent intentFingerprint is the SHA256 of compact exact command JSON, while target/principal/controller/epoch are separately strongly bound by proof and ledger key; bound to external operationId. Durable reserve happens before side effects; if saving fails, do not dispatch.
+2. Agent re-verifies proof and enters the same real dispatcher with strictly increasing (greater than highWater, not required contiguous) operationSeq + operationId + fingerprint. Explicit rejection of a valid effect envelope also keeps a failed-before-dispatch tombstone; misdelivered pure read, unknown op, or old POP do not consume business side effects, but their sequence numbers cannot be reused. Holes formed by structural errors after broker reservation permanently forbid replay; do not go backward or guess/reuse a sequence number that may have been dispatched. Duplicate same intent returns the original result; same ID with different intent is rejected. Below highWater with evicted result returns RESULT_EXPIRED/DO_NOT_REPLAY and never executes again; unknown/running cannot be automatically evicted.
+3. Disconnect after writing, timeout, and unverifiable ACK are all unknown. Querying the original operation is read-only and does not resend business work; "not found" cannot be treated as not executed, and retry must not switch TCP/ADB/device. Ordinary failed and uncertain must be distinguished.
+4. The ledger must not fill up due to per-second status polling. If completed results are compacted/externalized, at least keep the non-replayable tombstone and original fingerprint; cleaning up results must not allow an old operationId to execute again. Persistence failure, authorization failure, and capacity limits are explicitly rejected, and unknown is never silently forgotten.
 
-## 共享资源、legacy 与恢复
+## Shared resources, legacy, and recovery
 
-- 初版为每进程独占 controller。families、capture、Java/Native Hook、trace 等共享状态不能假装按 slot 已隔离。旧 TCP 的所有非安全读也必须进入同一仲裁；legacy connection generation 是隐式 owner，不允许绕过新控制权。
-- report/断连只清理该 owner 的 sender；短 UDS capture_start 只启 producer，不绑定 sender，不重设另一消费者的 cursor。旧 POP 只供明确 legacy-owner compatibility，不能进入新 bulk 数据面。
-- 异步安装 worker 也携带 epoch，发布资源前再次 fence。capture/Java manual 机制角色不是 controller owner。撤销按真实 owner 的资源 ID/安装代际执行，禁止 unhook(0)/全局 stop 冒充精确撤销。
-- 只自动还原可证明仍为本 owner patch 的资源；GOT CAS、inline 当前 patch 比对、异步 publish 都要有反证。无法证明时软停并报告 residual/ownership-lost，不声称已恢复原字节。write/native_call/trigger/load_so/object_invoke 等不可逆效果保留审计，不自动反向调用。
-- lease expiry、断线、Device 重启均不替 unknown 或残留资源洗白。bootstrap early plan 注册明确 bootstrap owner；允许在无 inflight、观察版本一致、显式确认 retain/adopt 后接管，不能静默制造 unowned effects。
-- recover 要求观察 controllerVersion 与 resourceVersion 均匹配、无 inflight、manage+acknowledge；retain 与 cleanup 同样做资源版本 CAS。资源版本来自 status.controller.resourceVersion（canonical uint64 字符串），Device observedResourceVersion 转 Agent expectedResourceVersion。旧 Agent 缺字段或类型不符明确 UNSUPPORTED_AGENT_OPERATION，不猜 0。cleanup 逐资源精确撤销，任何无法证明项返回 RESIDUAL_REMAINS，不 grant 新 owner；旧 epoch/token 永失效，原 unknown 证据保留。不能仅清 mutex 就称恢复。RootWatch.assertNoActive 仍在 Device 恢复前置。
+- The initial version is an exclusive controller per process. Shared state such as families, capture, Java/Native Hook, and trace cannot pretend to be isolated per slot. All non-safe reads on old TCP must also enter the same arbitration; legacy connection generation is the implicit owner and is not allowed to bypass the new control.
+- report/disconnect only cleans that owner's sender; short UDS capture_start only starts the producer, does not bind a sender, and does not reset another consumer's cursor. Old POP is only for explicit legacy-owner compatibility and cannot enter the new bulk data plane.
+- Asynchronous install workers also carry the epoch and fence again before publishing resources. capture/Java manual mechanism roles are not controller owners. Revocation executes by the real owner's resource ID/install generation; unhook(0)/global stop masquerading as precise revocation is forbidden.
+- Only automatically restore resources provably still patched by this owner; GOT CAS, inline current-patch comparison, and asynchronous publish must all have counterevidence. When it cannot be proven, soft-stop and report residual/ownership-lost without claiming original bytes were restored. Irreversible effects such as write/native_call/trigger/load_so/object_invoke retain audit and are not automatically reverse-called.
+- lease expiry, disconnect, and Device restart do not whitewash unknown or residual resources. The bootstrap early plan registers an explicit bootstrap owner; takeover is allowed only with no inflight, matching observed versions, and explicit retain/adopt confirmation, and must not silently create unowned effects.
+- recover requires observed controllerVersion and resourceVersion to both match, no inflight, and manage+acknowledge; retain and cleanup likewise do resource-version CAS. The resource version comes from status.controller.resourceVersion (canonical uint64 string), and Device observedResourceVersion maps to Agent expectedResourceVersion. An old Agent missing fields or with wrong type explicitly gets UNSUPPORTED_AGENT_OPERATION; do not guess 0. cleanup revokes precisely per resource; any unprovable item returns RESIDUAL_REMAINS and does not grant a new owner; old epoch/token are permanently invalid, and original unknown evidence is retained. Clearing a mutex alone cannot be called recovery. RootWatch.assertNoActive remains a Device recovery precondition.
 
-## 验收
+## Acceptance
 
-真实生产 dispatcher 验证：双 caller 冲突、伪 actor/handle/token、过期/旧 epoch、PID 复用、旧 TCP 绕过、bootstrap/adopt、同 ID 去重/冲突、高水位过期、丢 ACK/进程重启 unknown、异步 worker 发布 fence、精确资源撤销与 residual。三端测试不得只运行互相复刻的假模型。
-
-
+Real production dispatcher verification: dual-caller conflict, fake actor/handle/token, expired/old epoch, PID reuse, old TCP bypass, bootstrap/adopt, same-ID dedup/conflict, high-watermark expiry, lost ACK/process-restart unknown, asynchronous worker publish fence, precise resource revocation and residual. Three-side tests must not only run fake models copied from each other.
 
 
-## Device 实现 conformance（M2，2026-11-28）
 
-- Device `Renew` 精确为 `{target,handle,leaseMs,expectedRenewalVersion}`；expectedRenewalVersion 是 canonical uint64 字符串。claim/recover 的公开 controller 初值 `renewalVersion:"0"`。每次成功独立 CAS 递增；立即重复同意图回旧结果不延长期限，旧版本拒绝 STALE_RENEWAL；不占普通持久业务操作行，重启/断连 handle 失效，绝不续旧 token。
-- Runtime acquire：`{principalId,leaseMs,expectedControllerVersion,operationId}`；recover：`{principalId,expectedControllerVersion,expectedResourceVersion,acknowledge:true,disposition:"retain"|"cleanup",leaseMs,operationId}`；renew：proof + leaseMs + operationId + operationSeq；revoke：proof + expectedControllerVersion + cleanup:"owned-only" + operationId。
-- proof 为服务内存的 `{principalId,controllerId,epoch,leaseToken}`。principalId=SHA256(真实 DevicePrincipal.id + NUL + server sessionId)，不是客户端 actor。Agent broker peer PID/UID 与 pidfd 生命周期（或可验证 starttime）另由内核校验。
-- dispatcher 外层为 `controller_dispatch`，`command={op,args}`。纯读省略 operationId/operationSeq/intentFingerprint；effect 必须带全套。指纹是发送的 compact exact command JSON UTF-8 的 SHA256；Device durable 指纹还绑定完整 target、Device 主体/session、handle/epoch意图和预期版本。
-- Runtime响应 `cmdResult.op` 始终是外层 controller op。dispatch effect 在 `operation={operationId,operationSeq,epoch,intentFingerprint,state,mayHaveExecuted,response:业务cmdResult}`；纯读在 `response:业务cmdResult`。已取到业务失败/partial不是“未派发”；未知 ACK 不重放。
-- claim/recover 的 Runtime token 精确在 `controller.leaseToken`，Device删除它并替换为 opaque `controller.handle` 和 renewalVersion。token不入 operations.json / CLI / UI。所有 Device WRITE沿原ledger record包装：`{operationId,state,stateRevision,result:{target,response:RuntimeResult}}`；renew附leaseMetadataOnly:true。
-- Device READ result为 `{target,response:RuntimeResult,stateRevision}`；`agent.operations.get={target,operationId}` 只接受原 Device operationId，由持久runtime evidence取旧epoch/operationSeq/principalId调用确切 Runtime op `operation_get`，返回 `{target,operationId,originalState,response,replayed:false,deviceStateUnchanged:true}`，不改原unknown历史。
-- 每个Device Session只选择control或bulk一个数据平面（info/capabilities/state不选平面）；Agent bulk events/read、rootWatch.read、files.list/read与catalog/icon/metadata使用DATA，authorizations/status/真正effects使用CONTROL；混用返回BULK_CONNECTION_REQUIRED。bulk必须另建相同认证的RPC连接，不继承controller handle。
-- file/trace的第二连接不放宽handle session归属：base经agent.bulk.authorize给有界30秒/16MiB dataTicket，绑定主体、base会话、完整source与epoch；首次使用只绑定一个数据会话，base断开/撤权/lease expiry立即失效。RootWatch独立run以rootWatch.authorize同样委托。详见DATA.md的Device conformance与SDK RuntimeBulkGrant。
+
+## Device implementation conformance (M2, 2026-11-28)
+
+- Device `Renew` is exactly `{target,handle,leaseMs,expectedRenewalVersion}`; expectedRenewalVersion is a canonical uint64 string. The public controller initial value for claim/recover is `renewalVersion:"0"`. Each success increments independently via CAS; immediate duplicate same-intent returns the old result without extending the deadline, old version is rejected with STALE_RENEWAL; it does not occupy an ordinary persistent business operation row; handle becomes invalid on restart/disconnect and never renews an old token.
+- Runtime acquire: `{principalId,leaseMs,expectedControllerVersion,operationId}`; recover: `{principalId,expectedControllerVersion,expectedResourceVersion,acknowledge:true,disposition:"retain"|"cleanup",leaseMs,operationId}`; renew: proof + leaseMs + operationId + operationSeq; revoke: proof + expectedControllerVersion + cleanup:"owned-only" + operationId.
+- proof is the in-service memory `{principalId,controllerId,epoch,leaseToken}`. principalId=SHA256(real DevicePrincipal.id + NUL + server sessionId), not the client actor. Agent broker peer PID/UID and pidfd lifecycle (or verifiable starttime) are additionally verified by the kernel.
+- The dispatcher outer layer is `controller_dispatch` with `command={op,args}`. Pure reads omit operationId/operationSeq/intentFingerprint; effects must carry the full set. The fingerprint is SHA256 of the sent compact exact command JSON UTF-8; the Device durable fingerprint also binds complete target, Device subject/session, handle/epoch intent, and expected version.
+- Runtime response `cmdResult.op` is always the outer controller op. dispatch effect is in `operation={operationId,operationSeq,epoch,intentFingerprint,state,mayHaveExecuted,response:business cmdResult}`; pure read is in `response:business cmdResult`. A business failure/partial already obtained is not "not dispatched"; unknown ACK is not replayed.
+- The Runtime token for claim/recover is exactly at `controller.leaseToken`; Device removes it and replaces it with opaque `controller.handle` and renewalVersion. token never enters operations.json / CLI / UI. All Device WRITEs are wrapped along the original ledger record: `{operationId,state,stateRevision,result:{target,response:RuntimeResult}}`; renew attaches leaseMetadataOnly:true.
+- Device READ result is `{target,response:RuntimeResult,stateRevision}`; `agent.operations.get={target,operationId}` only accepts the original Device operationId, takes old epoch/operationSeq/principalId from persistent runtime evidence to call the exact Runtime op `operation_get`, returns `{target,operationId,originalState,response,replayed:false,deviceStateUnchanged:true}`, and does not alter original unknown history.
+- Each Device Session selects only one data plane, control or bulk (info/capabilities/state do not select a plane); Agent bulk events/read, rootWatch.read, files.list/read, and catalog/icon/metadata use DATA, while authorizations/status/real effects use CONTROL; mixing returns BULK_CONNECTION_REQUIRED. bulk must establish a separate RPC connection with the same authentication and does not inherit the controller handle.
+- The second connection for file/trace does not relax handle session ownership: base gives a bounded 30-second/16MiB dataTicket via agent.bulk.authorize, bound to subject, base session, complete source, and epoch; first use binds one data session only, and base disconnect/revocation/lease expiry invalidates it immediately. Independent RootWatch runs delegate the same way via rootWatch.authorize. See DATA.md's Device conformance and SDK RuntimeBulkGrant.

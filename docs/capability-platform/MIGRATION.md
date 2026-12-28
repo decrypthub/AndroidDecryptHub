@@ -1,37 +1,37 @@
-# 2.0.0 调用方无关能力迁移表
+# 2.0.0 caller-agnostic capability migration table
 
-状态：代码已集成；最终放行只看 FINAL_ACCEPTANCE.md，不将模拟端点当成真机。当前不开发手机AI或新手机分析UI。
+Status: code is integrated; final sign-off is governed only by FINAL_ACCEPTANCE.md, and simulated endpoints are not treated as physical devices. No phone AI or new phone analysis UI is being developed currently.
 
 ```text
-面板 ─┐
-CLI/MCP ─ Host：共享操作层／编排／分析／PC日志持久化
-      └─ Device认证连接（USB或显式配对LAN） ─┐
-可信手机SDK／未来客户端 ─ 同一Device能力服务 ├─ Agent控制面 + 独立bulk
-                                           ┘   Hook／内存／dump／trace原始能力
+Panel ─┐
+CLI/MCP ─ Host: shared operation layer / orchestration / analysis / PC log persistence
+      └─ Device authenticated connection (USB or explicit paired LAN) ─┐
+Trusted phone SDK / future client ─ same Device capability service ├─ Agent control plane + independent bulk
+                                           ┘   Hook / memory / dump / trace raw capabilities
 ```
 
-| 原功能 | 统一入口／实际去向 | 收敛结果 |
+| Original feature | Unified entry / actual destination | Convergence result |
 |---|---|---|
-| 设备发现／连接 | Devices + USB/LAN adapter；installation deviceId优先，connectionId/boot/daemon代际固定 | ADB仅显式连接／安装适配；业务失败不换通道或手机 |
-| APP列表、图标、版本、进程、作用域、启停 | Device applications/processes/scope能力；MCP/面板共用device_bridge | 真实stateRevision与expectedProcesses；未知不冒充停止；稳定deviceId缓存，不以空LAN串号共享 |
-| Hook方法、板块总开关、两级设置 | capture_controls → runtime_gateway → agent.request.write / controlledRead | 显式controller；精确目录／版本；同一shared Host/Device操作证据，不用UI过滤冒充停抓 |
-| 加解密 | Java加解密预设；Native自定义逆向能力独立保留 | EVP/HMAC/ECDSA冷门Native算法预设不恢复；算法着色与输入预览仍保留 |
-| 系统／网络／文件记录 | 独立Agent journal消费者 → Device DATA → PC事务提交后发布 | 不读共享POP；确切source/序号/gap、背压、清空代际；不承诺无限离线无损 |
-| 内存／文件／指令大数据 | 64KiB分块、独立DATA、受限ticket、Host临时文件fsync/hash/rename | MCP回小receipt，完整数据留电脑；来源改变明确失败，不重prepare或trace |
-| APP沙盒与文本编辑 | Device typed files（PM roots、nofollow、revision/hash CAS） | 在线／离线同一路径解释；未知／权限失败不回退su-shell |
-| runtime_diagnostics | Device有界原始proc快照；Host做判断 | 设备不做分析，不依赖已冻结Agent来证明自己未冻结 |
-| RootWatch | 固定已pin helper与有界手机scratch；Host落原始数据、投影和SHA | 精确nonce停自己的run，未知不猜PID；跨重启scratch有总预算及诊断，电脑历史不清理 |
-| 脱壳／dump／trace及原MCP工具 | service.sendCmd单一Runtime网关，现有Host分析服务保留 | 真实写分类与controller；QBDI页留Host，旧大JSON／旧socket旁路不进入新路径 |
-| Manager | APP范围、连接／授权、版本／模块维护 | 移除算法开关和分析UI；AIDL旧事务号保留，新能力附加 |
-| 本地SDK | TrustedLocalDeviceClient + RuntimeController/RuntimeBulkGrant | 与USB/LAN共用DeviceOperations；无电脑Host也可调用；无手机HTTP/MCP/数据库 |
-| 已退役通道 | 无兼容入口；旧 Host 开关、Agent TCP/POP 与 standalone workbench 源码已删除 | 仅保留当前 Device Runtime；能力不支持时明确失败，不换通道 |
+| Device discovery/connection | Devices + USB/LAN adapter; installation deviceId preferred, connectionId/boot/daemon generation fixed | ADB is only an explicit connection/install adapter; business failure does not switch channel or phone |
+| APP list, icons, version, processes, scope, start/stop | Device applications/processes/scope capabilities; MCP/panel share device_bridge | Real stateRevision and expectedProcesses; unknown does not masquerade as stopped; stable deviceId cache, not shared by empty LAN serial number |
+| Hook methods, board master switch, two-level settings | capture_controls → runtime_gateway → agent.request.write / controlledRead | Explicit controller; exact directory/version; same shared Host/Device operation evidence, and UI filtering does not masquerade as stopping capture |
+| Crypto | Java crypto presets; Native custom reverse-engineering capability retained independently | Obscure Native algorithm presets EVP/HMAC/ECDSA are not restored; algorithm coloring and input preview are still retained |
+| System/network/file records | Independent Agent journal consumer → Device DATA → publish after PC transaction commit | Does not read shared POP; exact source/sequence/gap, backpressure, clear generation; no promise of lossless infinite offline |
+| Memory/file/instruction large data | 64KiB chunks, independent DATA, bounded ticket, Host temp-file fsync/hash/rename | MCP returns a small receipt and full data stays on the PC; source changes fail explicitly without re-prepare or trace |
+| APP sandbox and text editing | Device typed files (PM roots, nofollow, revision/hash CAS) | Online/offline use the same path interpretation; unknown/permission failure does not fall back to su-shell |
+| runtime_diagnostics | Device bounded raw /proc snapshot; Host makes the judgment | Device does no analysis and does not rely on a frozen Agent to prove it is not frozen |
+| RootWatch | Fixed pinned helper and bounded phone scratch; Host persists raw data, projection, and SHA | Precise nonce stops its own run, unknown does not guess PID; cross-restart scratch has a total budget and diagnostics, and PC history is not cleared |
+| Unpacking/dump/trace and original MCP tools | service.sendCmd single Runtime gateway; existing Host analysis services retained | Real write classification and controller; QBDI pages stay on Host, old large JSON/old socket bypasses do not enter new paths |
+| Manager | APP scope, connection/authorization, version/module maintenance | Algorithm switches and analysis UI removed; old AIDL transaction numbers retained, new capabilities added |
+| Local SDK | TrustedLocalDeviceClient + RuntimeController/RuntimeBulkGrant | Shares DeviceOperations with USB/LAN; callable without desktop Host; no phone HTTP/MCP/database |
+| Retired channels | No compatibility entry; old Host switches, Agent TCP/POP, and standalone workbench source have been deleted | Only current Device Runtime retained; when a capability is unsupported, fail explicitly without switching channels |
 
-## 真实边界
+## Real boundaries
 
-- 控制权为每进程独占，不把Hook slot指针所有权当调用方身份。raw Agent token只在Device内存；USB管理凭据不证明电脑上的自然人/AI。
-- 有效拒绝操作也有不可重放tombstone；unknown不重放、不靠超时洗白。严格递增序号允许不可复用空洞，recover同时观察controller/resource版本。
-- Agent journal为有界128记录源，覆盖必须可见；PC提交cursor与记录同一事务。浏览器缓存不是唯一真源。
-- Host HTTP/数据目录面向可信本机/受信网络；不要暴露到不可信公网。手机授权、Host operator角色与浏览器同源限制不是同一种边界。
-- 旧USB历史保留原分区，不暗中改标成新安装deviceId；可按原scope读取，不把身份不明历史混进当前会话。
-- Windows、协议夹具与一台已连接手机的证据分别记录；第二台离线不能写成双机实测。性能测试规模/读字节/丢失区间诚实报告。
-- 本轮为本机交付；公开Release/PyPI发布不是默默发生的副作用。
+- Control is exclusive per process; Hook slot pointer ownership is not treated as caller identity. raw Agent token is only in Device memory; USB management credentials do not prove a natural person/AI on the PC.
+- Valid rejected operations also have a non-replayable tombstone; unknown is not replayed and is not whitewashed by timeout. Strictly increasing sequence numbers allow non-reusable holes; recover observes both controller/resource versions.
+- Agent journal is a bounded 128-record source; overwrite must be visible; PC committed cursor and records are in the same transaction. Browser cache is not the sole source of truth.
+- Host HTTP/data directory is for trusted local machine/trusted network; do not expose to untrusted public network. Phone authorization, Host operator role, and browser same-origin restrictions are not the same boundary.
+- Old USB history retains its original partition and is not secretly relabeled as a new installation deviceId; it can be read by original scope, and history with unclear identity is not mixed into the current session.
+- Evidence for Windows, protocol fixtures, and one connected phone is recorded separately; a second offline device cannot be written up as dual-device testing. Performance test scale/read bytes/loss interval are reported honestly.
+- This round is a local delivery; public Release/PyPI publication is not a side effect that happens silently.

@@ -1,58 +1,58 @@
-# 状态、控制与操作结果：跨层实现导航
+# State, control, and operation results: cross-layer implementation navigation
 
-> 当前实现；2026-11-30 核对。入口：[文档索引](../INDEX.md)。线协议见 [协议现状](../../proto/PROTOCOL.md)，业务契约以当前三方源码与能力目录为准；旧 M1 CONTRACT 是历史冻结。
+> Current implementation; checked against source 2026-12-27. Entry: [Documentation index](../INDEX.md). Wire protocol: [protocol status](../../proto/PROTOCOL.md); the business contract is governed by the current three-party source and capability catalogue; the old M1 CONTRACT is a historical freeze.
 
-## 1. 观察和写入分路
+## 1. Observation and writes take separate paths
 
 ```text
 MCP / CLI / explicit API callers
   ├─ capture_controls observe → CaptureControls.status(observationOnly)
-  │    → CaptureObserver → agent.capture.snapshot → Device 完整身份/权限校验
-  │    → Agent capture_snapshot → 已确认状态 / resourceVersion / changing / sample age
-  └─ 修改意图 → executeManaged / Operations → Runtime gateway
-       → DeviceOperations / Agent controller → 真正改变资源的位置再次围栏
-       → 持久权威回执，或 unknown
+  │    → CaptureObserver → agent.capture.snapshot → Device full identity/permission checks
+  │    → Agent capture_snapshot → confirmed state / resourceVersion / changing / sample age
+  └─ modification intent → executeManaged / Operations → Runtime gateway
+       → DeviceOperations / Agent controller → fence again at the place that really changes resources
+       → durable authoritative receipt, or unknown
 ```
 
-- [CaptureControls.status](../../daemon/src/capture_controls.ts) 把观察快照与写入用 `runtime()` 分开。
-  只读没有 controller 也能看已确认实况；不把通用 `controlledRead` 整体放开。
-- [CaptureObserver](../../daemon/src/capture_observation.ts) 使用窄 RPC；不 discover、不创建 worker、不 claim / renew。
-  缓存仅在允许的失败场景下标为历史，权限/身份拒绝不回退旧缓存。
-- [AgentCaptureSnapshot](../../device/core/src/main/java/com/adh/core/AgentCaptureSnapshot.kt) 与
-  [shared DTO](../../shared/capture_snapshot.ts) 定义有界快照；它不提供写入所需 runtimeToken。
-- 观察状态、控制权、上次操作结果是三个维度。`fresh` 是带采样年龄的实况，不是某次写入成功证明。
+- [CaptureControls.status](../../daemon/src/capture_controls.ts) separates observation snapshots from writes with `runtime()`.
+  Read-only can see confirmed live state without a controller; it does not open up generic `controlledRead` wholesale.
+- [CaptureObserver](../../daemon/src/capture_observation.ts) uses narrow RPC; it does not discover, create workers, or claim / renew.
+  Cache is marked historical only under allowed failure scenarios; permission/identity rejection does not fall back to old cache.
+- [AgentCaptureSnapshot](../../device/core/src/main/java/com/adh/core/AgentCaptureSnapshot.kt) and the
+  [shared DTO](../../shared/capture_snapshot.ts) define the bounded snapshot; it does not provide the runtimeToken needed for writes.
+- Observed state, control ownership, and the last operation result are three separate dimensions. `fresh` is live state with a sampling age, not proof that a particular write succeeded.
 
-## 2. 哪层持有什么
+## 2. What each layer owns
 
-| 层 / 入口 | 所有权 | 不能做 |
+| Layer / entry | Ownership | Must not |
 |---|---|---|
-| [operation_host](../../daemon/src/operation_host.ts)：`executeManaged` / `targetResource` | Host 意图、设备/APP 归属、协调与结果投影 | 用另一 APP 的控制锁拦住当前 APP |
-| [operation_scope](../../daemon/src/operation_scope.ts) | 明确的设备与包名冲突关系 | 单纯按任意字符串前缀扩大冲突域 |
-| [runtime_gateway](../../daemon/src/runtime_gateway.ts)：`maintainRuntimeController` | 当前租约 / 代际、有界续租与命令编排 | 续租变认领、过期自动接管、unknown 自动重发 |
-| [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision、操作去重/回执、派发前容量检查 | 已执行却把回执丢失当作未执行 |
-| [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | 完整目标代际、控制 epoch、资源变更位置的围栏 | 只检查入口，不检查排队后真正生效的位置 |
-| shared / client projections | 展示数据和纯投影 | 自行发控制请求来“确认”只读状态 |
+| [operation_host](../../daemon/src/operation_host.ts): `executeManaged` / `targetResource` | Host intent, device/APP ownership, coordination and result projection | Block the current APP with another APP's control lock |
+| [operation_scope](../../daemon/src/operation_scope.ts) | Explicit device and package-name conflict relationships | Widen the conflict domain by arbitrary string prefixes |
+| [runtime_gateway](../../daemon/src/runtime_gateway.ts): `maintainRuntimeController` | Current lease / generation, bounded renewal and command orchestration | Turn renewal into a claim, auto-takeover after expiry, or auto-resend of unknown |
+| [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision, operation dedup / receipts, pre-dispatch capacity checks | Treat an executed write whose receipt was lost as not executed |
+| [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | Full target generation, control epoch, fenching at resource-mutation sites | Check only the entry point, not the place that takes effect after queueing |
+| shared / client projections | Display data and pure projections | Send control requests to "confirm" read-only state on their own |
 
-锁范围：同设备、同 APP 多进程仍冲突；整机写入与本机 APP 写入有交叉；其他设备 / APP 不误锁。
-Host 显式全局暂停与操作员写授权保留，不能和目标控制锁混为一谈。
+Lock scope: multiple processes of the same device and same APP still conflict; whole-device writes intersect with that machine's APP writes; other devices / APPs do not lock by mistake.
+Host explicit global pause and operator write authorization remain, and must not be confused with target control locks.
 
-## 3. 失败和重连语义
+## 3. Failure and reconnect semantics
 
-- 连接恢复只恢复已授权观察/查询，不隐式创建控制权或重放写入。
-- 有效原租约才能走原身份、同目标代际/epoch、匹配版本的窄续租（按 Device 能力上限协商租约时长，最高 120s，瞬时繁忙/离线不提前放弃续期）；失效后需通过 `capture_controls(action="recover", disposition="retain"|"cleanup")` 或 `adh control recover --session <sid>` 显式恢复，无需杀死目标进程即可保住现场证据。
-- `checkedResponse` 逐层解包内嵌业务错误（包括 `operation.state="partial"` / `"failed-before-dispatch"` 下的 `operation.response.error`）并保留真实内层错误码（`CLASS_NOT_FOUND` / `METHOD_NOT_FOUND` / `AMBIGUOUS_METHOD` / `CONTROLLER_BUSY` 等，避免 `DEVICE_OPERATION_FAILED` 套娃或 `without detail (runtimeState=partial)` 吞错）。
-- 派发后断连 / 超时保留 `unknown`；`found=false` 不代表未发送。只有对应权威回执才能确认那笔操作。2026-12-25 起，操作员显式执行 `operations(action="resolve", ..., acknowledge=true)` 成功后，Host 通过 `clearResolvedRuntimeController` 同步解除对应会话内存态 `controllers` 的 `unknown` 隔离（绝不自动重放、续租或认领），以便随后显式执行 `capture_controls(action="recover")` 继续工作而无需强杀目标进程；对已离线/崩溃会话执行控制面 `snapshot`/`resolve` 时允许通过 `--session <sid>` 定位其既有 `target:<sid>:<pid>:<uid>:<ticks>` 资源。
-- APP 重启即使复用 PID，也必须区分 `uid/starttimeTicks/agentInstanceId/boot`；旧快照不冒充新进程。
-- Device 账本当前预算 **8 MiB / 1024 条 / 每条结果 32 KiB**；派发前预留回执空间，容量不足先拒绝。
-  不自动删除历史记录来腾空间。容量边界、序列化和实际效果见 `DeviceLedgerCapacityTest.kt`。
+- Connection recovery only restores already-authorized observation/query; it does not implicitly create control rights or replay writes.
+- Only a valid original lease can take the narrow renewal on the original identity, same target generation/epoch, and matching version (lease duration negotiated from Device capability limits, up to 120s; transient busy/offline does not abandon renewal early); after it expires, explicit recovery via `capture_controls(action="recover", disposition="retain"|"cleanup")` or `adh control recover --session <sid>` is required to preserve on-site evidence without killing the target process.
+- `checkedResponse` unwraps nested business errors layer by layer (including `operation.response.error` under `operation.state="partial"` / `"failed-before-dispatch"`) and preserves the real inner error code (`CLASS_NOT_FOUND` / `METHOD_NOT_FOUND` / `AMBIGUOUS_METHOD` / `CONTROLLER_BUSY` etc.), avoiding `DEVICE_OPERATION_FAILED` nesting or `without detail (runtimeState=partial)` swallowing errors.
+- Disconnect / timeout after dispatch preserves `unknown`; `found=false` does not mean unsent. Only the corresponding authoritative receipt can confirm that operation. Since 2026-12-25, after the operator explicitly runs `operations(action="resolve", ..., acknowledge=true)`, the Host synchronously clears the in-memory `unknown` quarantine in `controllers` for that session via `clearResolvedRuntimeController` (never automatic replay, renewal, or claim), so an explicit `capture_controls(action="recover")` can continue without force-killing the target; when running control-plane `snapshot`/`resolve` against an offline/crashed session, `--session <sid>` may locate its existing `target:<sid>:<pid>:<uid>:<ticks>` resource.
+- Even if an APP restarts and reuses the PID, `uid/starttimeTicks/agentInstanceId/boot` must be distinguished; old snapshots do not impersonate a new process.
+- Device ledger current budget **8 MiB / 1024 entries / 32 KiB per result**; reserve receipt space before dispatch and reject first when capacity is insufficient.
+  Do not automatically delete historical records to make room. Capacity boundary, serialization, and actual effects are in `DeviceLedgerCapacityTest.kt`.
 
-32 KiB 只限制持久账本结果；新执行的同步回执保留完整 `result`，含 `target` / `response`，
-但完整 UTF-8 RPC envelope 仍不得超过 1 MiB。持久摘要保留有界 Runtime `target`、CAS 字段、
-`ok`、原始 UTF-8 字节数及 SHA-256。重查/重复意图返回原持久摘要，不重放效果。
-超帧结果在持久结算后返回 `RESULT_TOO_LARGE` / uncertain，调用者必须查原操作，不能重发。
-Host `checkedResponse` 保留 Agent 字符串或 `{code,message}` 业务错误的原始消息；
-人类消息使用 `AGENT_REJECTED`，不把消息当作错误码，也不覆盖目标/unknown 围栏。
-本机回归见 `DeviceLiveReceiptTest`、`runtime_receipts.test.ts`；不等于手机 AOSP/ART 验收。
+The 32 KiB limit applies only to persisted ledger results; a newly executed synchronous receipt keeps the full `result`, including `target` / `response`,
+but the full UTF-8 RPC envelope still must not exceed 1 MiB. The persisted summary keeps bounded Runtime `target`, CAS fields,
+`ok`, original UTF-8 byte count, and SHA-256. Re-query / duplicate intent returns the original persisted summary without replaying effects.
+Oversize-frame results return `RESULT_TOO_LARGE` / uncertain after persistent settlement; callers must query the original operation and must not resend.
+Host `checkedResponse` preserves the original Agent string or `{code,message}` business error message;
+human-facing messages use `AGENT_REJECTED`, the message is not treated as an error code, and the target/unknown fence is not overridden.
+Local regression see `DeviceLiveReceiptTest`, `runtime_receipts.test.ts`; this is not phone AOSP/ART acceptance.
 
 Cross-layer fixture clarification (2026-12-11): independent Device receipt readers no longer wait
 behind a delayed effect, so reconciliation may correctly observe `running`. LAN tests poll only
@@ -67,19 +67,19 @@ required. Recovery closes bootstrap permanently, does not adopt retained wrapper
 does not reopen epoch zero. The authorization fixture tests this boundary with unchanged production
 controller code; it does not grant remote callers an epoch-zero bypass.
 
-后台 bulk/事件定时器不继承创建它的已完成操作上下文；仅这一只读生命周期使用 `detached`。固定 target/connection 与授权检查继续执行，前台 `poll()` 与 Runtime 写入围栏不放开。测试见 `runtime_event_store.test.ts`。
+Background bulk/event timers do not inherit the completed operation context that created them; only this read-only lifecycle uses `detached`. Fixed target/connection and authorization checks continue to execute; foreground `poll()` and the Runtime write fence are not opened. Tests in `runtime_event_store.test.ts`.
 
-## 4. 定向检查
+## 4. Targeted checks
 
-从 `daemon/`：
+From `daemon/`:
 
 ```bash
 node test/run.mjs test/capture_observation.test.ts test/capture_status_semantics.test.ts test/operation_scope.test.ts test/runtime_lease_gateway.test.ts
 ```
 
-Android：`:daemon:testReleaseUnitTest`（重点 `DeviceLedgerCapacityTest`、`AgentControllersTest`）。
-夹具应含可控时钟、执行屏障、交接后的迟到旧写、ACK 丢失、代际改变与撤权反例。
-真机验收需两个独立授权调用方和自有沙盒；不能拿夹具替代部署证明。
+Android: `:daemon:testReleaseUnitTest` (focus on `DeviceLedgerCapacityTest`, `AgentControllersTest`).
+Fixtures should include a controllable clock, execution barriers, late old writes after handoff, lost ACKs, generation changes, and revocation negative cases.
+Physical-device acceptance requires two independent authorized callers and our own sandbox; do not use fixtures as deployment proof.
 
-历史设计及当次范围：[观察与控制域专题](../CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md)、[P1](../P1_OPERATIONS.md)、[LAN 操作对账](../P4_LAN_AUTH.md)。
-其发布时态以 [最新进度](../PROGRESS.md) 为准，不能照旧“候选 / 未发布”措辞判断当前版本。
+Historical design and scope at the time: [observation and control domain topic](../CAPTURE_OBSERVATION_AND_SCOPED_CONTROL.md), [P1](../P1_OPERATIONS.md), [LAN operation reconciliation](../P4_LAN_AUTH.md).
+Their release status is governed by the [latest progress](../PROGRESS.md); do not judge the current version from old "candidate / unreleased" wording.

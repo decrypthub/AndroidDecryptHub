@@ -1,86 +1,86 @@
-# 京东 jdgs b5 / b6：当前交接（2026-10-23，第五十二轮）
+# JD jdgs b5 / b6: current handover (2026-10-23, round 52)
 
-## 1. 当前结论与交付范围
+## 1. Current conclusions and delivery scope
 
-**计算链已经独立复现**。同一份设备/库参数配置下，13 组新 oracle 调用的 b5、b6 各 **13/13**
-逐字节对上；另有历史完整真机捕获的请求行 **12/12**、签名 JSON **13/13** 对上。
-复现器使用标准 MD5、HMAC-SHA256 和两组逐字节变换，计算时不调用目标，不查询已捕获的输出。
+**The computation chain has been independently reproduced.** Under the same device/library parameter configuration, b5 and b6 from 13 sets of new oracle calls each match **13/13**
+byte-for-byte; in addition, historical complete on-device captures match **12/12** for request lines and **13/13** for signed JSON.
+The reproducer uses standard MD5, HMAC-SHA256, and two byte-wise transforms; it does not call the target or query captured outputs during computation.
 
-必须分清范围：**参数的运行时取值已取得，初始化/派生链尚未全部还原**。
-36 字节 HMAC key、16/32 字节变换各自的两组参数来自本机取证，不能据此宣称所有设备、所有库版本
-共用这些值。不同请求与多个历史进程的验证说明本配置跨请求/进程稳定，不是跨设备验证。
+The scope must be kept clear: **runtime values of the parameters have been obtained, but the initialization/derivation chain has not been fully recovered**.
+The 36-byte HMAC key and the two parameter sets for the 16/32-byte transforms come from forensic capture on this machine; this does not justify claiming that all devices and all library versions
+share these values. Validation across different requests and multiple historical processes shows that this configuration is stable across requests/processes; it is not cross-device validation.
 
-本机私有交付（均 gitignored，**不要提交或公开内容**）：
+Local private deliverables (all gitignored; **do not commit or publish the contents**):
 
-- `dumps/jdgs-b5/reproduce.mjs`：纯离线计算器，CLI 接受 profile JSON + 原始消息文件。
-- `dumps/jdgs-b5/profile.json`：本机参数配置，含密钥；必须与代码分开保管。
-- `dumps/jdgs-b5/validation.json`：13 组受控调用与复算结果。
-- `dumps/jdgs-b5/historical-validation.json`：历史捕获的匹配/缺配对统计。
-- `adhd-data/_verify/codex_*.mjs/json`：本轮实验与原始证据；不是产品代码。
+- `dumps/jdgs-b5/reproduce.mjs`: pure offline calculator; the CLI accepts a profile JSON + raw message file.
+- `dumps/jdgs-b5/profile.json`: local parameter configuration, contains keys; must be kept separate from the code.
+- `dumps/jdgs-b5/validation.json`: 13 sets of controlled calls and recomputation results.
+- `dumps/jdgs-b5/historical-validation.json`: match/missing-pair statistics for historical captures.
+- `adhd-data/_verify/codex_*.mjs/json`: this round's experiments and raw evidence; not product code.
 
-## 2. 实测公式
+## 2. Measured formula
 
-令 `T_n(v)[i] = ((v[i] + A_n[i]) mod 256) XOR B_n[i]`。
-`A_16/B_16` 与 `A_32/B_32` 是不同的参数数组，不要混用。
+Let `T_n(v)[i] = ((v[i] + A_n[i]) mod 256) XOR B_n[i]`.
+`A_16/B_16` and `A_32/B_32` are different parameter arrays; do not mix them.
 
 ```
-H = MD5(message)                       // 16 个原始字节，不是 hex 文本
-P = T_16(H)                           // 16 个原始字节
-Q = HMAC_SHA256(K, P)                  // K 为本路径的 36 字节原始 key
-result = lowercase_hex(T_32(Q))        // 64 个 hex 字符
+H = MD5(message)                       // 16 raw bytes, not hex text
+P = T_16(H)                           // 16 raw bytes
+Q = HMAC_SHA256(K, P)                  // K is the 36-byte raw key for this path
+result = lowercase_hex(T_32(Q))        // 64 hex characters
 
-b5 = result(原始请求行字节)
-b6 = result(不含 b6 的签名 JSON 的原始字节)
+b5 = result(raw request-line bytes)
+b6 = result(raw bytes of the signed JSON without b6)
 ```
 
-b6 的 JSON 顺序、大小写、空白和编码都是输入的一部分。本轮从目标实际送入 MD5 的 JSON
-取证核对；新 oracle 的 JSON 顺序为 `b1,b2,b3,b4,b5,b7`，不带空白。
-**旧结论“b6 = md5(JSON)”错误**：那是中间原语的输出，不是最终 b6。
+For b6, the JSON order, case, whitespace, and encoding are all part of the input. This round verified this forensically against the JSON
+actually fed into MD5 by the target; the new oracle's JSON order is `b1,b2,b3,b4,b5,b7`, with no whitespace.
+**The old conclusion “b6 = md5(JSON)” is wrong**: that is the output of an intermediate primitive, not the final b6.
 
-13 组验证包含 8 条不同请求、一次重复请求，以及分别只改变 eid 独立参数、e5、uuid、第二参数。
-上述独立参数保持请求行字节不变时，b5 不变；**此前同时改 eid 参数和请求行 `eid=`，不能证明二者
-分别进入 preimage**。当前证据支持本路径 b5 直接以请求行作为消息，不能扩展成对所有入口的声明。
+The 13 validation sets include 8 different requests, one repeated request, and cases that individually change only the eid independent parameter, e5, uuid, and the second parameter.
+When the above independent parameters are changed while the request-line bytes stay unchanged, b5 does not change; **the earlier change of both the eid parameter and the request line's `eid=`, cannot prove that the two
+separately enter the preimage**. Current evidence supports that on this path b5 uses the request line directly as the message; this cannot be extended into a claim about all entry points.
 
-历史证据：
+Historical evidence:
 
-| 捕获 | 完整请求行 → b5 | 完整签名 JSON → b6 | 限制 |
+| Capture | Full request line → b5 | Full signed JSON → b6 | Limitation |
 |---|---|---|---|
-| `b5full.json`，旧 pid 434 | 12/12 | 13/13 | 同 tid 的编码器记录精确匹配 |
-| `hash_out.json`，旧 pid 32041 | 请求行被截断，未纳入 | 6/6 | 不用截断输入得出否定结论 |
-| `b5after.json`，旧 pid 6228 | 6 条有精确匹配 | 6 条有精确匹配 | 另外 4 个完整输入没有可配对编码器记录，不能算算法不匹配 |
+| `b5full.json`, old pid 434 | 12/12 | 13/13 | exact match with encoder records on the same tid |
+| `hash_out.json`, old pid 32041 | request line truncated, not included | 6/6 | do not draw negative conclusions from truncated input |
+| `b5after.json`, old pid 6228 | 6 entries have exact matches | 6 entries have exact matches | the other 4 complete inputs have no pairable encoder records; cannot be counted as algorithm mismatch |
 
-## 3. 找到它的证据链
+## 3. Evidence chain that found it
 
-1. `native_hook` 观察 MD5 边界、HMAC 边界、hex 编码器；用 `(pid, tid, hookId, seq)` 对齐。
-2. app 域 `perf_event_open` 的 errno 13 不代表 root 域也不可用。
-   本轮在 **SELinux Enforcing** 下，从独立 root 进程成功观察真实写入，没有降低安全策略。
-3. 数据观察点定位到 `libjdg+0xff40c: strb w9,[x8]`。两段程序交替写同一字节，最后写入的
-   前 8 字节分别与同次 b5/b6 **8/8** 对上。
-4. `PERF_SAMPLE_REGS_USER` + `PERF_SAMPLE_STACK_USER` 给出内核在事件处保存的寄存器和线程栈。
-   栈中的三段 32 字节材料经字节加法、模 256、异或，与 b5 **32/32** 对上；换请求后两组参数不变。
-5. `libjdg+0x8b408` 是六参数 HMAC 包装入口：key/keyLen、message/messageLen、out/outLen。
-   本路径分别观察到 keyLen=36、messageLen=16；标准 HMAC-SHA256 对该次实际参数与输出完全一致。
-6. 对 HMAC 的 16 字节输入另设观察点；内核栈中的原始消息正是同次 `MD5(请求行)`，经过另一组
-   16 字节变换后 **16/16** 对上。随后写离线计算器并做未参与推导的新请求验证。
+1. `native_hook` observes the MD5 boundary, HMAC boundary, and hex encoder; aligned using `(pid, tid, hookId, seq)`.
+2. errno 13 for `perf_event_open` in the app domain does not mean it is also unavailable in the root domain.
+   This round, under **SELinux Enforcing**, real writes were successfully observed from an independent root process without lowering the security policy.
+3. The data watchpoint located `libjdg+0xff40c: strb w9,[x8]`. Two program segments alternately write the same byte; the first 8 bytes of the final write
+   match the corresponding b5/b6 **8/8**.
+4. `PERF_SAMPLE_REGS_USER` + `PERF_SAMPLE_STACK_USER` provide the registers and thread stack that the kernel saved at the event.
+   Three 32-byte materials in the stack, after byte addition, mod 256, and XOR, match b5 **32/32**; after changing requests, the two parameter sets remain unchanged.
+5. `libjdg+0x8b408` is a six-argument HMAC wrapper entry: key/keyLen, message/messageLen, out/outLen.
+   On this path, keyLen=36 and messageLen=16 were observed respectively; standard HMAC-SHA256 matches the actual arguments and output of that occurrence exactly.
+6. A separate watchpoint was set on the 16-byte HMAC input; the raw message in the kernel stack is exactly the same occurrence's `MD5(request line)`, and after another
+   16-byte transform it matches **16/16**. An offline calculator was then written and validated with new requests that did not participate in the derivation.
 
-库偏移只属于这份已分析版本，不进任何产品默认值：
+Library offsets belong only to this analyzed version and do not go into any product defaults:
 
-| 偏移 | 实测用途 |
+| Offset | Measured use |
 |---|---|
-| `0x8c1f8` | MD5 包装，不能把它当作全部摘要原语的普查点 |
-| `0x8b408` | HMAC 包装（6 个寄存器参数） |
-| `0x98c1c` | hex 编码器 |
-| `0xff40c` | 解释器的字节写指令，具体操作由程序数据决定 |
-| `0xf643c` | printf 式模板解释器；“不是格式化器”的早期记录已被后续实验纠正 |
+| `0x8c1f8` | MD5 wrapper; cannot be treated as a census point for all digest primitives |
+| `0x8b408` | HMAC wrapper (6 register arguments) |
+| `0x98c1c` | hex encoder |
+| `0xff40c` | Interpreter's byte-write instruction; the specific operation is determined by program data |
+| `0xf643c` | printf-style template interpreter; the earlier record saying “not a formatter” was corrected by later experiments |
 
-## 4. 本轮新增的通用能力
+## 4. General capabilities added this round
 
-`root_watch`（Host MCP，源注册表第 82 个工具）由 Host 启动独立 root collector：
+`root_watch` (Host MCP, tool 82 in the source registry) has the Host launch an independent root collector:
 
 ```
 bash tools/build_root_watch.sh
-root_watch { action: "prepare", serial: "<设备>" }
-root_watch { action: "start", session: "<明确会话>", tid: <已有线程>,
+root_watch { action: "prepare", serial: "<device>" }
+root_watch { action: "start", session: "<explicit session>", tid: <existing thread>,
              addr: "0x...", width: 8, mode: "w", durationMs: 5000,
              maxEvents: 128, stackBytes: 8192 }
 root_watch { action: "status", id: "..." }
@@ -89,46 +89,46 @@ root_watch { action: "read", id: "...", afterSeq: 0, limit: 8,
 root_watch { action: "stop", id: "..." }
 ```
 
-- 只覆盖**一个已存在的 TID**，不继承未来线程。Host 独立核对 session 的真实 PID/进程名/UID。
-- 不用 ptrace、不改目标代码、不重放函数、不改 SELinux；不在 Agent 或 Device Daemon 中做分析。
-- 只保存内核事件中的 GPR/调用链/栈；**异步读 heap 不是命中时快照**，本轮已遇到对象释放后
-  被 Java 渲染缓冲复用的例子，所以产品没有把这种读法伪装成原子证据。
-- 有时间/事件数/内存边界；丢失、节流、损坏、主动停止及事件上限均明说。
-  `event-limit` 的 `complete` 为 false；时间结束先关事件、再最终 drain。
-- 真机 `verify_v121_root_watch.sh` PASS：独立硬件自检、沙盒实际 2 次写、GPR/栈、分页、停止、
-  事件上限、错误 TID；r/rw 未单独验，x 在本轮探索中未捕获到命中，不能承诺可用。
+- Covers only **one existing TID** and does not inherit future threads. The Host independently verifies the session's real PID / process name / UID.
+- Does not use ptrace, does not modify target code, does not replay functions, does not change SELinux; no analysis is done in the Agent or Device Daemon.
+- Saves only the GPR/call chain/stack from kernel events; **asynchronous heap reads are not snapshots at hit time**—this round encountered an example where an object was released and then
+  its memory was reused by a Java rendering buffer, so the product does not disguise such reads as atomic evidence.
+- Has time/event-count/memory bounds; losses, throttling, corruption, deliberate stops, and event limits are all stated explicitly.
+  For `event-limit`, `complete` is false; when time expires, events are disabled first and then finally drained.
+- On-device `verify_v121_root_watch.sh` PASS: independent hardware self-check, sandbox actually performs 2 writes, GPR/stack, paging, stop,
+  event limit, wrong TID; r/rw were not separately verified, and x did not catch a hit during this round's exploration, so it cannot be promised as usable.
 
-**当前运行状态（2026-10-24，第五十四轮更新）**：日常 HTTP 8088 / Agent 8761 已切换当前源码，
-实际 MCP 返回 **85 工具，包含 root_watch**，1 个已有设备会话重连；通过日常服务调用 prepare 的
-硬件自检 complete=true、samples=1。此前结束旧进程被自动审批拒绝的运行限制已解除。
-新 agent 仍只在新建 ARM64 自加载测试宿主验证，未替换已安装应用或京东进程；没有发布新 bundle。
+**Current running state (2026-10-24, round 54 update)**: the daily HTTP 8088 / Agent 8761 services have switched to the current source;
+the actual MCP returns **85 tools, including root_watch**, with 1 existing device session reconnected; calling prepare through the daily service reports
+hardware self-check complete=true, samples=1. The earlier running restriction in which ending old processes was rejected by automatic approval has been lifted.
+The new agent is still verified only in the newly created ARM64 self-loading test host; it has not replaced the installed app or the JD process, and no new bundle has been released.
 
-## 5. 必须撤回的历史排除与操作坑
+## 5. Historical exclusions that must be retracted and operational pitfalls
 
-- 现有 in-hook QBDI 是**虚拟栈重放**，之后原函数还会再跑一次，不是原始执行的完整录制。
-  它没有完整的调用点寄存器/栈；`0x97144` 的反汇编实际以 `bl` 开头，是函数中段。
-  不能把这些重放里“未见写入”提升为对真实整条路径的排除。
-- `memory_read` 返回 **`b64`**。旧分析 helper 只看 `hex`，把成功读取报成 `no hex`；这些失败不能
-  用作“内存失效/平台拒绝”的证据。具体错误与 `short/requested` 仍必须逐次读。
-- `native_call` 在**短命 watchdog worker** 上执行，调用 `gettid` 得到的线程随后会退出。
-  root 观察点若要配受控调用，用同步 `java_call` 的持久命令线程；`android.os.Process.myTid()` 可确认。
-- 命中后再从 root 读 heap 会竞争：本轮内核寄存器里的 bank 地址，等 root 读时内容已经变成
-  Java 类名文本。只能使用内核寄存器/栈、或另有时序保证的现场拷贝。
-- 暂停式 ptrace 原型出现未正确处理的 `TRAP_HWBKPT`，导致目标退出；未纳入产品。不能归因为
-  “京东完整性校验/反调试”，产品实现仅使用不接管信号的 perf 路径。
-- 后台冻结会使 session socket 看似在线但命令不回应；本轮 `wchan=do_freezer_trap`、
-  `TracerPid=0`，前台启动目标后恢复。不要把它当作 agent 死锁。
-- 原有身份、捕获完整性规则仍适用：按 `(hookId, seq)` 配对，先对计数/输入长度，丢失窗口内
-  只能报告留下来的记录；真实数据不进仓库。
+- The existing in-hook QBDI is **virtual-stack replay**; afterward the original function runs again, so it is not a complete recording of the original execution.
+  It lacks complete call-site registers/stack; the disassembly at `0x97144` actually begins with `bl` and is mid-function.
+  “No write observed” in these replays cannot be promoted to an exclusion of the real full path.
+- `memory_read` returns **`b64`**. The old analysis helper looked only at `hex` and reported a successful read as `no hex`; those failures cannot
+  be used as evidence of “memory invalid/platform rejected”. Specific errors and `short/requested` still must be read for each occurrence.
+- `native_call` executes on a **short-lived watchdog worker**; the thread obtained from calling `gettid` exits afterward.
+  To pair a root watchpoint with a controlled call, use the persistent command thread of a synchronous `java_call`; `android.os.Process.myTid()` can confirm it.
+- Reading the heap from root after a hit races: the bank address in the kernel registers this round already contained
+  Java class-name text by the time root read it. Only kernel registers/stack or an otherwise timing-guaranteed copy of the scene can be used.
+- The stop-mode ptrace prototype encountered an improperly handled `TRAP_HWBKPT`, causing the target to exit; it was not included in the product. This cannot be attributed to
+  “JD integrity checks/anti-debugging”; the product implementation uses only the perf path that does not take over signals.
+- Background freezing can make the session socket look online while commands do not respond; this round `wchan=do_freezer_trap`,
+  `TracerPid=0`, and it recovered after bringing the target to the foreground. Do not treat this as an agent deadlock.
+- The existing identity and capture-integrity rules still apply: pair by `(hookId, seq)`, check counts/input lengths first, and within a loss window
+  report only the records that remain; real data does not enter the repository.
 
-## 6. 真正剩下的工作
+## 6. What actually remains
 
-1. 继续还原 K 与两组长度参数的初始化/派生，验证换设备/换 b1/换库版本时哪些值变化。
-   当前计算器依赖私有 profile，这一限制不能隐去。
-2. 将本机私有参数提取流程整理成可重复取证步骤；产品保持通用，不能内置京东偏移或参数。
-3. 日常 8088 已于第五十四轮加载 `root_watch` 并通过硬件自检；旧 AI 客户端需刷新 MCP 工具列表、
-   重新选择会话。新 helper 尚未纳入旧 v0.5.0 发布包，下一次正式发版需按仓库版本规则打包。
-4. 2026-10-24 已补有界 active-call trace 的 Host 落盘/分页/查询/统计/保守寄存器切片，
-   `crypto_evidence` 动态证据台账与随机参数参考挑战，详见 `ANALYSIS_WORKFLOW.md`。
-   原始整次执行全路径录制、完整内存污点、未知 VM 自动还原依然没有完成；
-   新能力没有解决上述私有 profile 初始化，也不能把已给定参数的挑战当成盲解证明。
+1. Continue recovering the initialization/derivation of K and the two sets of length parameters, and verify which values change when switching devices / switching b1 / switching library versions.
+   The current calculator depends on a private profile; this limitation cannot be hidden.
+2. Organize the local private parameter extraction process into repeatable forensic steps; the product remains generic and must not embed JD offsets or parameters.
+3. The daily 8088 service loaded `root_watch` in round 54 and passed the hardware self-check; old AI clients need to refresh their MCP tool list and
+   reselect the session. The new helper has not yet been included in the old v0.5.0 release package; the next formal release needs packaging according to the repository's versioning rules.
+4. On 2026-10-24, bounded active-call trace Host persistence/paging/query/statistics/conservative register slicing,
+   the `crypto_evidence` dynamic evidence ledger, and random-parameter reference challenges were added; see `ANALYSIS_WORKFLOW.md` for details.
+   Full-path recording of the original entire execution, complete memory tainting, and automatic recovery of unknown VMs are still not complete;
+   the new capabilities do not solve the private profile initialization above, nor can a challenge with parameters already given be treated as proof of blind solving.

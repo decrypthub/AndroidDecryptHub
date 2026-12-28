@@ -1,22 +1,22 @@
 # Agent source map
 
-> 任务先从[文档库索引](../../docs/INDEX.md)路由到本页；职责/入口变化时同一提交维护本 MAP 与机器索引。
+> Route to this page from the [documentation library index](../../docs/INDEX.md) first; when responsibilities or entry points change, maintain this MAP and the machine index in the same commit.
 
 `libadh_agent.so` stays collect/execute-only. HTTP, MCP, storage, indexing, and heavy analysis belong to the Host ADH Daemon.
 
 ## Layout
 
-2026-11-17工具收尾：`trace/qbdi_trace.c`的Hook内回放始终使用私有栈/有界快照，
-栈watch显式标记replay-stack。原生4/4、v51/v117/v118/v119通过；回放仍是不完整上下文，
-不等于完整进程快照。见[沙盒收尾](../../docs/TOOL_SANDBOX_CLOSEOUT_2026-11-17.md)。
+2026-11-17 tool wrap-up: in-hook replay in `trace/qbdi_trace.c` always uses a private stack / bounded snapshot,
+with stack watch explicitly marked replay-stack. Native 4/4 and v51/v117/v118/v119 passed; replay is still incomplete context,
+not a full process snapshot. See [sandbox closeout](../../docs/TOOL_SANDBOX_CLOSEOUT_2026-11-17.md).
 
-2026-11-17后续：全模块扫描改用当前映射linker身份，处理RELRO填充区，按名称匹配支持空模块；
-值匹配验证APS2函数重定位。原生夹具11/11，crypto/TLS/文件隔离实测通过，见
-[捕获扫描验收](../../docs/CAPTURE_SCAN_ACCEPTANCE_2026-11-17.md)。
+2026-11-17 follow-up: full-module scanning now uses the current mapping's linker identity, handles RELRO padding, and supports empty modules in name matching;
+value matching verifies APS2 function relocations. Native fixture 11/11; crypto/TLS/file isolation passed physical tests; see
+[capture scan acceptance](../../docs/CAPTURE_SCAN_ACCEPTANCE_2026-11-17.md).
 
-2026-11-17发布准备：`hook/got.c`的值匹配只接受linker加载ELF的函数重定位槽，安全按页读取，
-禁止不可信重定位退回任意文件扫描。真机原生夹具9/9；全模块capture_start仍超时，
-未宣称完整修复，见[发布准备收尾](../../docs/RELEASE_PREPARATION_CLOSEOUT_2026-11-17.md)。
+2026-11-17 release preparation: value matching in `hook/got.c` only accepts function relocation slots of linker-loaded ELFs, reads safely page by page,
+and forbids untrusted relocations from falling back to arbitrary file scanning. Physical-device native fixture 9/9; full-module capture_start still timed out,
+so a complete fix was not claimed; see [release preparation closeout](../../docs/RELEASE_PREPARATION_CLOSEOUT_2026-11-17.md).
 
 2026-11-17: `hook/got.c` also owns `adh_restore_pointer_if_owned`: native GOT unhook uses
 atomic compare/exchange and refuses another writer's pointer. Status reports `slotOwned` and
@@ -101,7 +101,7 @@ the build you think you flashed. Both the module zip and the agent must be rebui
 - `compat_probe` reports bootstrap vs current exec/anon-exec/RWX counters; base injection and GOT hooks must not add true anonymous executable pages.
 # P5 early-plan/1 addition
 
-Real Android acceptance caught and fixed an invalid errno default in the early GOT consumer; failures now include a bounded reason. (历史记录：legacy TCP 时代。`ADH_AGENT_CONNECT_PORT` 与 8761/18761 端口已随 2026-11-28 current-only 移除，agent 不再外连任何 TCP。) Before-agent-connect GOT hits are verified on Android, full Zygisk delivery is still unverified. See [P5_ANDROID_ACCEPTANCE.md](../../docs/P5_ANDROID_ACCEPTANCE.md).
+Real Android acceptance caught and fixed an invalid errno default in the early GOT consumer; failures now include a bounded reason. (Historical note: legacy TCP era. `ADH_AGENT_CONNECT_PORT` and ports 8761/18761 were removed with the 2026-11-28 current-only decision; the agent no longer makes any outbound TCP connection.) Before-agent-connect GOT hits are verified on Android, full Zygisk delivery is still unverified. See [P5_ANDROID_ACCEPTANCE.md](../../docs/P5_ANDROID_ACCEPTANCE.md).
 
 `bootstrap/early_wire.h` is the shared bounded native validator and SHA implementation; `bootstrap/early_plan.cpp` consumes only verified named capture/GOT observation steps before `adh_agent_start`, stops on an unconfirmed installation and adds agent-reported receipts to hello. `capture_policy` explicitly sets/reads family eligibility. No .init_array timing guarantee. Full contract: [P5_HOOK_PLANS.md](../../docs/P5_HOOK_PLANS.md).
 

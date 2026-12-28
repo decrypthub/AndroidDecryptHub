@@ -1,70 +1,50 @@
-# P5 正式 Zygisk 扩展验收（2026-11-17）
+# P5 Official Zygisk Extended Acceptance (2026-11-17)
 
-最终 **15 PASS / 0 FAIL**，`cleanupVerified=true`、`originalHostAndFilesUnchanged=true`。
-使用独立 `feat/adh-completion-20261117`，Agent 源码基准为0ad72ef，包含GOT卸载所有权修复。
-测试夹具和脚本为本次提交。设备仍为获准可重启的aa165071、PGP110 / API35 / arm64-v8a /
-KernelSU / Zygisk Next1.5.2，SELinux enforcing。
+Final **15 PASS / 0 FAIL**, `cleanupVerified=true`, `originalHostAndFilesUnchanged=true`.
+Used independent `feat/adh-completion-20261117`, Agent source baseline 0ad72ef, including the GOT uninstall ownership fix.
+Test fixtures and scripts are this commit. Device is still the authorized rebootable aa165071, PGP110 / API35 / arm64-v8a / KernelSU / Zygisk Next1.5.2, SELinux enforcing.
 
-正式默认命名空间的部署/升级尚未进行；本次临时模块使用同一Zygisk main.cpp、真实框架回调、
-companion、Root broker、缓存校验与Agent消费路径，状态目录/broker/Host端口独立，作用域仅测试包。
-加载和卸载各重启一次；默认生产目录六个文件SHA及原reverse映射前后一致。
-本轮开始及结束时原8088 Host均未监听，没有为满足夹具前提而启动或重启原服务。
+Deployment/upgrade of the official default namespace has not yet been performed; this temporary module uses the same Zygisk main.cpp, real framework callbacks, companion, Root broker, cache verification and Agent consumption path, with independent state directory/broker/Host port and scope only the test package.
+Each round reboots once for loading and once for unloading; the six files in the default production directory have identical SHA and the original reverse mapping is identical before and after.
+At the start and end of this round the original 8088 Host was not listening; the original service was not started or restarted to satisfy fixture preconditions.
 
-## 正式捕获链的八项实测
+## Eight Measured Items of the Official Capture Chain
 
-每个新进程只启用一个捕获族，七族代表性探针仍全部运行；最后再全部禁用。
-cache经真实companion交付，Agent在post-specialize、start之前执行capture_start，
-探针在Application.onCreate内发起，不由App加载Agent或调用early export，不做启用前warmup。
-此ROM的libjavacrypto/libssl/libjavacore已由Zygote预载；未声明未加载模块也能提前Hook。
+Each new process enables only one capture family, with all seven family representative probes still running; finally all are disabled.
+The cache is delivered via the real companion, and the Agent executes capture_start in post-specialize, before start;
+probes are initiated inside Application.onCreate, neither loading the Agent from the App nor calling early export, with no pre-enable warmup.
+This ROM's libjavacrypto/libssl/libjavacore are already preloaded by Zygote; this does not claim the ability to hook early when a module is not loaded.
 
-| 启用族 | 代表性输入与实际事件 | 本族标记命中 |
+| Enabled family | Representative input and actual event | Marker hits for this family |
 | --- | --- | --- |
 | digest | SHA-256 / EVP_DigestUpdate | 1 |
-| hmac | HmacSHA256 / HMAC_Update或EVP_DigestSignUpdate | 1 |
+| hmac | HmacSHA256 / HMAC_Update or EVP_DigestSignUpdate | 1 |
 | symmetric | AES-CBC / EVP_CipherUpdate | 1 |
-| asymmetric | SHA256withECDSA / 签名原文或ECDSA_sign_digest的已计算摘要 | 1 |
-| tls | 测试包→私有Root loopback TLS / SSL_write中的唯一标记 | 1 |
-| aead | AES-GCM / AEAD原文 | 2 |
-| system | android.system.Os.access / access唯一路径 | 1 |
-| 全部禁用 | 七种探针仍全部成功 | 0，整个会话捕获数也为0 |
+| asymmetric | SHA256withECDSA / signing plaintext or computed digest of ECDSA_sign_digest | 1 |
+| tls | Test package → private Root loopback TLS / unique marker in SSL_write | 1 |
+| aead | AES-GCM / AEAD plaintext | 2 |
+| system | android.system.Os.access / unique access path | 1 |
+| All disabled | All seven probes still succeed | 0, and the whole-session capture count is also 0 |
 
-每项还验证：启用族实际安装计数>0，其他族未布防；共享DigestSign符号仅在HMAC/签名需要时布防；
-其他族唯一标记命中为0。命中必须属于本次session，在本次Application探针起止nanoTime窗口内，
-并匹配实际执行TID。TLS在Application创建并等待的自身工作线程运行，其TID单独记录；
-其他显式探针在主线程。所有会话窗口完整读取，dropped/jdropped/backlog均0，complete=true。
-这里的“0”针对禁用族的指定探针标记；不声称启用族不会捕获其他初始化流量。
-全部禁用时安装confirmed=0、回执为partial-or-failed，不把零安装包装成applied。
+Each item also verifies: the enabled family's actual install count > 0, and other families are not armed; the shared DigestSign symbol is only armed when HMAC/signature needs it; other families' unique marker hits are 0. Hits must belong to this session, fall within the nanoTime window of this Application probe's start and end, and match the actual executing TID. TLS runs in its own worker thread created and awaited by the Application, with its TID recorded separately; other explicit probes are on the main thread. All session windows are read completely, with dropped/jdropped/backlog all 0 and complete=true. The "0" here refers to the designated probe markers of disabled families; it does not claim an enabled family will not capture other initialization traffic.
+When all are disabled, install confirmed=0 and the receipt is partial-or-failed; zero install is not packaged as applied.
 
-## 其余七项实测
+## Remaining Seven Measured Items
 
-- 原正式链六项重跑：投递/应用/首次GOT调用窗口命中；真实TTL到期；显式缓存撤销；
-  卸载重装产生实际UID变化；仅临时模块Agent文件字节/SHA变化；Root broker不可用。
-  所有拒绝都经真实companion，新进程earlyPlan=null、native Hook数0；绑定反例前有成功正例。
-- 新增真实Wi-Fi LAN授权撤销：USB配对后，经实际TLS连接staging，缓存sourceGrant匹配该grant，
-  先证明正式Zygisk命中；USB撤销grant后，已有进程同一GOT的slotOwned仍true，未自动卸载或重装；
-  再冷启测试包，真实companion拒绝旧缓存，earlyPlan=null、无Hook。
+- Original official chain six items rerun: delivery/application/first GOT call window hit; real TTL expiry; explicit cache revocation; uninstall/reinstall producing an actual UID change; only the temporary module's Agent file bytes/SHA changing; Root broker unavailable. All rejections go through the real companion, with new process earlyPlan=null and native Hook count 0; there is a successful positive case before the binding negative cases.
+- Added real Wi-Fi LAN authorization revocation: after USB pairing, staging via an actual TLS connection, the cache sourceGrant matches that grant, first proving the official Zygisk hit; after revoking the grant via USB, the existing process's same GOT slotOwned is still true, with no automatic uninstall or reinstall; then cold-starting the test package, the real companion rejects the old cache, earlyPlan=null, no Hook.
 
-LAN撤销验证的是未来缓存投递，不承诺撤销会回滚已经运行的进程。
-GOT正例还验证最新Agent的slotOwned=true及当前slot=replacement，不能只凭历史hits。
-GOT卸载冲突RPC仍未由本轮触发；其底层恢复函数8/8实测保留于[NATIVE_GOT_CLOSEOUT.md](NATIVE_GOT_CLOSEOUT.md)。
+LAN revocation verifies future cache delivery and does not promise that revocation rolls back an already running process.
+The GOT positive case also verifies the latest Agent's slotOwned=true and current slot=replacement; one cannot rely only on historical hits.
+The GOT uninstall conflict RPC was still not triggered in this round; the underlying recovery function's 8/8 measurement is retained in [NATIVE_GOT_CLOSEOUT.md](NATIVE_GOT_CLOSEOUT.md).
 
-## 失败历史、清理与回归
+## Failure History, Cleanup and Regression
 
-首轮expanded-01前三项通过，捕获项因测试Application在主线程进行网络请求，触发
-NetworkOnMainThreadException而失败；读取自身崩溃记录确认，未归因为Agent捕获问题。
-修复为测试App自己的线程，未修改系统或业务App线程策略。首轮cleanupVerified=false还来自
-夹具把被signal终止的Host之exitCode=null误判为未退出；修复为同时检查exitCode/signalCode。
-模块/测试包已卸载，端口释放及原文件一致的事实独立核对，未倒改首轮结果。
+In the first round expanded-01, the first three items passed, and the capture item failed because the test Application performed a network request on the main thread, triggering NetworkOnMainThreadException; reading its own crash record confirmed this, and it was not attributed to an Agent capture problem. It was fixed to use the test App's own thread, without modifying system or business App thread policy. The first round's cleanupVerified=false also came from the fixture misjudging a Host terminated by signal with exitCode=null as not exited; it was fixed to check both exitCode/signalCode. The module/test package was uninstalled, port release and original-file identity were independently verified, and the first round results were not retroactively altered.
 
-清理改为各步骤分别记录失败并继续其他独立步骤，防止卸载包失败跳过自身模块清理；
-nonce所有权、原Host无在线会话与原进程身份检查仍约束模块删除/重启，不靠忽略异常变绿。
-原Host可以不存在；若存在则必须可查询、无在线会话，且重启前再次核对身份。
+Cleanup was changed so each step separately records failure and continues with other independent steps, preventing failure to uninstall the package from skipping own module cleanup; nonce ownership, the original Host having no online session and original process identity checks still constrain module deletion/reboot, rather than going green by ignoring exceptions. The original Host may not exist; if it exists it must be queryable, have no online session, and identity is rechecked before reboot.
 
-最终expanded-02报告和逐族窗口证据保留在聚合工作区私有
-`.tmp/adh-p5-zygisk-expanded-02/`；失败报告保留在expanded-01，APK/so/捕获均不提交。
-回归：默认与隔离Agent构建、opt-in APK构建、Host类型检查、Host561/561（0 skip，显式CLI源码路径）、
-入口拒绝门禁通过。此前Android JVM73/73仍为相同生产Kotlin代码的实测，本轮未重跑JVM套件。
+The final expanded-02 report and per-family window evidence are retained in the aggregate workspace private `.tmp/adh-p5-zygisk-expanded-02/`; the failure report is retained in expanded-01, and APKs/so/captures are not committed.
+Regression: default and isolated Agent builds, opt-in APK build, Host typecheck, Host 561/561 (0 skip, explicit CLI source path), entry rejection gate passed. The earlier Android JVM 73/73 remains a measurement of the same production Kotlin code; this round did not rerun the JVM suite.
 
-仍未验证：默认模块/Manager/生产RootDaemon部署与升级、其他ROM/Root/架构、真实业务App、
-全部算法/模块组合、热升级、init_array之前的保证。Java/inline early仍明确unsupported。
-此前libandroid_runtime/getpid被后续覆盖的具体成因也未由本轮定位。
+Still unverified: default module/Manager/production RootDaemon deployment and upgrade, other ROMs/Root/architectures, real business Apps, all algorithm/module combinations, hot upgrades, guarantees before init_array. Java/inline early remains explicitly unsupported. The specific cause of the earlier libandroid_runtime/getpid being overwritten later was also not located by this round.

@@ -1,48 +1,48 @@
-# M2～M4：完整解耦与迁移交付计划
+# M2-M4: complete decoupling and migration delivery plan
 
-用户于2026-11-28追加授权：继续全部后续解耦、迁移、独立验收和统一收尾，不能把M1原型当最终交付。基座1f450bf；M1验收历史保留，本文是当前执行入口。
+The user added authorization on 2026-11-28: continue all subsequent decoupling, migration, independent acceptance, and unified closeout; the M1 prototype must not be treated as final delivery. Base 1f450bf; M1 acceptance history is retained, and this document is the current execution entry point.
 
-## 本轮交付合同
+## Delivery contract for this round
 
-1. M2：Agent级进程控制权、真实写围栏、旧TCP写不可绕过、操作去重与unknown不重放、精确资源撤销；同一Device能力服务向本地SDK与Host开放。
-2. M3：控制面与bulk数据面分开；独立消费者不偷POP；电脑端持久落盘、cursor重连和显式gap、背压、崩溃恢复；修正现有大日志整文件恢复及同步热路径问题。不宣称无限断网无损。
-3. M4：现有Host/CLI/面板功能迁入同一调用网关，手机Manager只负责连接／授权／APP范围等当前产品入口；不复制业务编排、不做手机AI或新分析UI。所有未迁移旧路径必须逐项有明确去向，不能以隐式ADB兜底假装迁移。
-4. 工程收尾：保持现有数据和未提交字节；核对旧逻辑／旧门禁／工作树，合并有用变更、保留可恢复来源；版本与构建／运行态对齐；所有源码、迁移表、责任、命令和已知边界落盘。
-5. 最终验收：新建不继承实现上下文的子Agent，按产品使用路径和反例独立执行；修复其发现后复验，统一构建、实际运行、更新原四角色并验证回滚后再交付。此次不能停在M2或只给计划。
+1. M2: Agent-level process control, real write fence, old TCP writes that cannot bypass, operation deduplication and no replay of unknown, precise resource revocation; the same Device capability service opens to local SDK and Host.
+2. M3: separate control plane and bulk data plane; independent consumers do not steal POP; desktop-side persistent disk writes, cursor reconnect and explicit gaps, backpressure, crash recovery; fix existing whole-file recovery of large logs and synchronous hot-path issues. No claim of lossless behavior under unlimited disconnection.
+3. M4: move existing Host/CLI/panel features into the same invocation gateway; phone Manager only handles connection/authorization/APP scope and other current product entry points; do not duplicate business orchestration, and do not build phone AI or new analysis UI. Every unmigrated old path must have an explicit destination item by item; do not pretend migration with implicit ADB fallback.
+4. Engineering closeout: preserve existing data and uncommitted bytes; reconcile old logic/old gates/worktrees, merge useful changes, and keep recoverable sources; align versions with build/runtime state; put all source, migration tables, responsibilities, commands, and known boundaries on disk.
+5. Final acceptance: create a new subagent that does not inherit implementation context, and have it execute independently along product usage paths and counterexamples; after fixing its findings, re-verify, then deliver after unified build, actual run, updating the original four roles, and rollback verification. This time cannot stop at M2 or only provide a plan.
 
-## 不变量
+## Invariants
 
-- 手机Runtime提供能力，Device服务仅轻量授权／路由／传输；MCP及当前日志编排／分析／持久业务在电脑。
-- Actor不能来自不可信JSON自报；写必须同时满足真实目标代际、认证调用者、controller epoch／lease、Host和Device操作围栏。
-- 同一进程先采用独占controller，因为families、capture sender、Java/Native Hook与trace共享状态；不能把slot指针所有权或mutex当调用方所有权。
-- 断连／超时不等于未执行。未知操作不自动重放、不静默转另一设备、旧通道或shell；lease过期不能替未知副作用洗白。
-- 事件读取与控制权分离；保留窗口／覆盖区间／已持久cursor有明确含义。大数据不用无限MCP JSON。
-- 默认不打断其他APP；真机操作先核在线名册、服务来源与目标归属。部署按Host→Device→Agent能力协商，保留原数据并核运行版本。
+- The phone Runtime provides capabilities; the Device service only does lightweight authorization/routing/transport; MCP and current log orchestration/analysis/persistence live on the desktop.
+- Actor cannot come from untrusted JSON self-report; a write must simultaneously satisfy the real target generation, authenticated caller, controller epoch/lease, and Host and Device operation fences.
+- Use an exclusive controller per process first, because families, capture sender, Java/Native Hook, and trace share state; slot pointer ownership or mutex must not be treated as caller ownership.
+- Disconnect/timeout does not mean not executed. Unknown operations are not automatically replayed, nor silently routed to another device, old channel, or shell; lease expiry cannot whitewash unknown side effects.
+- Event reads are separated from control; the retention window/overwritten range/persisted cursor have clear meanings. Large data does not use unbounded MCP JSON.
+- Do not interrupt other APPs by default; physical-device operations first check the online roster, service source, and target ownership. Deployment negotiates by Host -> Device -> Agent capability, preserving original data and checking running versions.
 
-## 分工与顺序
+## Responsibilities and order
 
-| 责任 | 工作区 | 首项动作 | 后续实现 |
+| Responsibility | Workspace | First action | Follow-up implementation |
 |---|---|---|---|
-| root | AndroidDecryptHub主目录 | 冻结契约、保留基线与四角色 | 集成、迁移矩阵、风险裁决、构建部署、独立验收与统一收尾 |
-| Runtime负责人 | <isolated-worktree>/adh-runtime-closeout-20261128 | 审查全部dispatcher副作用和资源生命周期，给owner／data通道最小可执行设计 | Agent controller／旧通道fence、幂等执行、capture与sender分离、bulk／消费者 |
-| Device负责人 | <isolated-worktree>/adh-device-closeout-20261128 | 审查认证principal、DeviceOperations／Binder／RPC、Manager边界 | 本地／USB／LAN同授权控制与bulk、SDK、Manager迁移及Android验收 |
-| Host负责人 | <isolated-worktree>/adh-host-closeout-20261128 | 梳理session／agentCmd／存储／面板与CLI全部调用 | 单一网关、持久接收／恢复、产品功能迁移、去兜底与面板体验 |
-| 新独立验收者 | 最终候选、只读验收空间 | 只给产品入口和验收任务，不继承开发对话 | 冷体验、反例、问题分级、修后复验 |
+| root | AndroidDecryptHub main directory | Freeze contract, retain baseline and four roles | Integration, migration matrix, risk adjudication, build/deploy, independent acceptance, and unified closeout |
+| Runtime lead | <isolated-worktree>/adh-runtime-closeout-20261128 | Review all dispatcher side effects and resource lifecycles; provide minimal executable design for owner/data channel | Agent controller/old-channel fence, idempotent execution, capture and sender separation, bulk/consumers |
+| Device lead | <isolated-worktree>/adh-device-closeout-20261128 | Review authenticated principal, DeviceOperations/Binder/RPC, Manager boundary | Local/USB/LAN same authorization control and bulk, SDK, Manager migration, and Android acceptance |
+| Host lead | <isolated-worktree>/adh-host-closeout-20261128 | Map all calls of session/agentCmd/storage/panel and CLI | Single gateway, persistent receive/recovery, product feature migration, removing fallbacks, and panel experience |
+| New independent acceptor | Final candidate, read-only acceptance space | Give only product entry points and acceptance tasks, not inherited development conversation | Cold experience, counterexamples, issue grading, post-fix re-verification |
 
-各开发工作树从1f450bf创建且开工status为空；提交前后均需记录status，源码范围不交叉。三方协议必须root冻结后实现。已有第一阶段三个干净树和两个旧脏树暂不删除；统一收尾逐一对账。
+Each development worktree is created from 1f450bf with status empty at start; status must be recorded before and after commits, and source scopes must not overlap. Three-party protocol must be frozen by root before implementation. The existing three clean trees and two old dirty trees from Phase 1 are not deleted for now; unified closeout reconciles them one by one.
 
-## M2契约草案（进入真实设计，不是安全放行）
+## M2 contract draft (enter real design, not a safety clearance)
 
-controller绑定完整Runtime target、服务认证principal、单调epoch、随机LEASE及期限。所有非M1安全读的命令先保守视为controller-only；不能由客户端声明read来降权。旧TCP的隐式owner必须同样受fence约束，report／断连清理不得停掉别的owner sender。
+The controller binds full Runtime target, service-authenticated principal, monotonic epoch, random LEASE, and deadline. All commands other than M1 safe reads are conservatively treated as controller-only at first; clients cannot downgrade by declaring read. The implicit owner of old TCP must also be subject to the fence; report/disconnect cleanup must not stop another owner's sender.
 
-执行结果需绑定operationId＋intent fingerprint；同ID同意图可查历史结果，不得二次派发；不同意图冲突。未确认effect进入unknown，控制权expiry／断开不能使新owner假装无旧效果。恢复／接管需要观察版本和明确授权，旧token永久失效。精确Hook／trace资源列表与现有pointer ownership一起决定可安全撤销的内容。
+Execution results must bind operationId + intent fingerprint; same ID with same intent can query historical result and must not be dispatched twice; different intent conflicts. Unconfirmed effects enter unknown; control expiry/disconnect cannot let a new owner pretend there are no old effects. Recovery/takeover requires observed version and explicit authorization, and old tokens are permanently invalidated. The exact Hook/trace resource list together with existing pointer ownership determines what can be safely revoked.
 
-具体DTO／方法名在三位负责人审查后冻结到CONTROL.md；在此之前不广告写能力，也不发运行版。
+Concrete DTO/method names are frozen into CONTROL.md after review by the three leads; before that, write capabilities are not advertised and no runtime version is released.
 
-## 完成门禁
+## Completion gates
 
-- 本地与远程两个controller竞争、旧TCP绕过、租约到期／重启／断开、丢ACK、去重／冲突、unknown恢复、资源所有权丢失全部有真实生产代码反证。
-- 数据源／消费者／Host持久cursor的同一代际闭环；多消费者、乱序／重复／过载、断网／Host崩溃／清空、十万级历史恢复有实证。
-- 按功能迁移表逐项完成：设备／APP、加解密／系统／网络／文件、Hook设置、脱壳／dump、CLI/MCP、Manager；实际界面与真实输入验证，不能只有HTTP 200。
-- 运行新版本不丢已有数据，scope／APP／进程正确；需要未连接设备时明确skip并保留协议反例，不把合成端点当真机。
-- 独立验收无未关闭的新P1/P2；源码patch精确重建，独立副本回滚及重新施加目标均通过。最后交付当前代码、可运行产物／入口、验收结果、迁移表与责任记录。
+- Contention between local and remote controllers, old TCP bypass, lease expiry/restart/disconnect, lost ACK, deduplication/conflict, unknown recovery, and resource ownership loss all have counterevidence on real production code.
+- Closed loop on the same generation of data source/consumer/Host persistent cursor; multiple consumers, out-of-order/duplicate/overload, network loss/Host crash/clear, and 100k-scale history recovery have empirical evidence.
+- Complete item by item per the feature migration table: device/APP, crypto/system/network/file, Hook settings, unpacking/dump, CLI/MCP, Manager; verify actual UI and real input, not only HTTP 200.
+- Running the new version does not lose existing data, with correct scope/APP/process; when an unconnected device is needed, explicitly skip and retain protocol counterexamples; do not treat synthetic endpoints as physical devices.
+- Independent acceptance has no unclosed new P1/P2; source patch rebuilds exactly, independent copy rollback and re-application of targets both pass. Finally deliver current code, runnable artifacts/entry points, acceptance results, migration table, and responsibility records.

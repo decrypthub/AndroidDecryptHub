@@ -1,6 +1,6 @@
 # Building ADH from source
 
-The source repository does not commit generated binaries or captured target data. The [v0.3.12 prerelease](https://github.com/decrypthub/AndroidDecryptHub/releases/tag/v0.3.12) has a flashable bundle built from this source.
+The source repository does not commit generated binaries or captured target data. Prebuilt bundles are distributed on the [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases) page.
 
 ## Prerequisites
 
@@ -47,7 +47,7 @@ The published update manifest must not point at a missing release. Build and tes
 
 ## Host daemon
 
-浏览器工作台已移除，Host 不再有 panel 构建前提；只需在 `daemon/` 安装依赖。已有实例通过私有 `daemon/.env.local` 指向原 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`，不要因切换启动目录而换成空数据库。
+The browser workbench has been removed, so there is no panel build prerequisite; just install dependencies in `daemon/`. Existing instances point at their original `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` through private `daemon/.env.local`; do not switch to an empty database just because the startup directory changed.
 
 ```bash
 cd daemon
@@ -64,7 +64,7 @@ cd daemon
 node --test test/*.test.ts
 ```
 
-Host tests, panel tests and Android JVM tests run without touching targets. The release also runs the current build-contract/operability gates; do not revive retired transport scripts from historical docs. Physical acceptance requires the dedicated rooted arm64 test phone and the owned Sandbox, not a daily-use phone.
+Host tests and Android JVM tests run without touching targets. The release also runs the current build-contract/operability gates; do not revive retired transport scripts from historical docs. Physical acceptance requires the dedicated rooted arm64 test phone and the owned Sandbox, not a daily-use phone.
 
 ## Cross-platform prebuilt Host (Windows / macOS / Linux)
 

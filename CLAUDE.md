@@ -8,39 +8,39 @@ Guidance for Claude working in this repo. Keep this file short. Only rules that 
 
 ## Source of truth (read before changing scope)
 
-- **`docs/INDEX.md` — 唯一接手 / 查实现 / 改代码入口**。先选专题，再按 `docs/implementation/index.json` 定位文件、字面符号和定向测试；不要先全仓扫描或全文加载历史进度。
-- `docs/architecture.md` + 各层 `MAP.md` — 当前分层和源码职责；`docs/implementation/` — 连接、状态/操作、采集/UI 的跨层调用链。
-- `docs/REQUIREMENTS.md` — what we build；需求 / 未实现项不是实现证明。纯 LAN 首次接入不得要求 USB/ADB；实现、发布与验收边界见连接专题，不把候选实现冒充已发版。
-- `docs/implementation/DEVELOPMENT.md` — **文档先行 / 修改后闭环的强制流程**。实现、接口、状态、符号或测试入口变化，在同一提交更新原专题 / MAP / 索引；无语义变化说明原因。
-- `docs/PROGRESS.md` — 仅阅读最新相关条目的结果和未完步骤，不把旧 TODO 自动恢复成任务。
-- `docs/FEATURE_STATUS.md` + 对应 Release 说明 — 发布范围与验证边界，发版 / 对外承诺前先核对。
-- `docs/DEVELOPMENT_PLAN.md` — 路线 / 历史规划；`docs/HANDOVER.md`、P0–P5、`docs/archive/` — 历史设计与经验，不是默认入口，现场参数用前核对。
-- `docs/CASE_STUDIES.md` — 脱敏实战经验；`docs/REFERENCE_IOS.md` — 参考来源，不是当前 Android 实现。
+- **`docs/INDEX.md` — the single entry point for handoff, finding implementations, and changing code.** Pick the topic first, then use `docs/implementation/index.json` to locate files, literal symbols, and targeted tests; do not scan the whole repo first or load historical progress in full.
+- `docs/architecture.md` + each layer's `MAP.md` — current layering and source ownership; `docs/implementation/` — cross-layer call chains for connections, state/operations, and capture/UI.
+- `docs/REQUIREMENTS.md` — what we build; requirements / unimplemented items are not proof of implementation. First-contact pure LAN must not require USB/ADB; see the connections topic for implementation, release, and acceptance boundaries, and do not present candidate implementations as already released.
+- `docs/implementation/DEVELOPMENT.md` — the **mandatory docs-first / close-the-loop workflow**. When implementation, interfaces, state, symbols, or test entry points change, update the original topic / MAP / index in the same commit; if there is no semantic change, state why.
+- `docs/PROGRESS.md` — read only the latest relevant entries for results and remaining steps; do not automatically turn old TODOs back into tasks.
+- `docs/FEATURE_STATUS.md` + the matching Release notes — release scope and verification boundaries; check before releasing or making external commitments.
+- `docs/DEVELOPMENT_PLAN.md` — roadmap / historical planning; `docs/HANDOVER.md`, P0–P5, `docs/archive/` — historical design and lessons, not default entry points; verify field parameters before use.
+- `docs/CASE_STUDIES.md` — sanitized field experience; `docs/REFERENCE_IOS.md` — reference material, not the current Android implementation.
 
-文档用于缩小定位范围，当前源码与执行证据负责核真。冲突在同一改动修正，只有一份维护中的事实，不另建平行计划。
-提交前运行 `node tools/check_docs_index.mjs`、`node --test tools/test_docs_index.mjs`；索引通过不替代命中路径的功能验收。
+Docs narrow down where to look; current source and execution evidence decide what is true. Fix conflicts in the same change; keep a single maintained source of truth rather than building parallel plans.
+Before committing run `node tools/check_docs_index.mjs` and `node --test tools/test_docs_index.mjs`; passing the index does not replace functional acceptance of the affected path.
 
 ## Naming
 
-| 名称 | 含义 |
-|------|------|
-| **ADH** | 本产品（Android DecryptHub） |
-| **Host ADH Daemon** / `adhd` | 本机守护进程（`daemon/`，HTTP/WS/MCP/分析）；对外统一此称 |
-| **Device Daemon** | 手机侧作用域服务（`device/:daemon`，AIDL）；**不是** Host 分析进程 |
-| **ADH Manager** | 手机侧 Compose UI（`device/:manager`）；注入作用域与目标进程启停 |
-| **ADH Sandbox** / `com.adh.sandbox` | 模拟注入与确定性验收宿主；不是产品目标包 |
-| **IDH** | iOS 参考项目（IOSDecryptHub），仅作对照 |
-| `libadh_agent.so` | 本产品 agent `.so`（唯一交付名，随 Zygisk 模块与沙盒打包） |
-- 新代码/新文案使用 `ADH` / `Host ADH Daemon` / `adhd` / `adh_*`。不保留 IDH 名称兼容层：不再产出或接受 `libidh_agent.so`，不导出 `idh_agent_start`，不读取 `IDH_*` 环境变量，不兼容 `idhd-data/` 或 `libidhdetect.so`；IDH 仅指 iOS 参考项目。`com.idh.probe` / `IDH_PROBE_OK` 是 hash 绑定的固定 probe dex 例外。
+| Name | Meaning |
+|------|---------|
+| **ADH** | This product (Android DecryptHub) |
+| **Host ADH Daemon** / `adhd` | Local daemon (`daemon/`, HTTP/WS/MCP/analysis); use this name consistently externally |
+| **Device Daemon** | Phone-side scope service (`device/:daemon`, AIDL); **not** the Host analysis process |
+| **ADH Manager** | Phone-side Compose UI (`device/:manager`); injection scope and target app start/stop |
+| **ADH Sandbox** / `com.adh.sandbox` | Simulated-injection and deterministic acceptance host; not a product target package |
+| **IDH** | iOS reference project (IOSDecryptHub), for comparison only |
+| `libadh_agent.so` | This product's agent `.so` (the only shipped name; packaged with the Zygisk module and the sandbox) |
+- New code and copy use `ADH` / `Host ADH Daemon` / `adhd` / `adh_*`. Do not keep an IDH name compatibility layer: no longer produce or accept `libidh_agent.so`, do not export `idh_agent_start`, do not read `IDH_*` environment variables, and do not support `idhd-data/` or `libidhdetect.so`; IDH refers only to the iOS reference project. `com.idh.probe` / `IDH_PROBE_OK` is a hash-bound fixed probe-dex exception.
 
 ## Versioning (SemVer)
 
-打 bundle / 刷机 / 发 Release 时升版本（模块 `version`、Manager `versionName`、`update.json` 一致）：
+Bump the version when building a bundle / flashing / cutting a Release (module `version`, Manager `versionName`, `update.json` must match):
 
-- **小补丁** → `+0.0.1`
-- **特性** → `+0.1.0`
-- **大更新或重构** → `+1.0.0`
-- `versionCode` 每次正式发版 **+1**（单调递增）。
+- **Small patch** → `+0.0.1`
+- **Feature** → `+0.1.0`
+- **Major update or refactor** → `+1.0.0`
+- `versionCode` increases by **+1** on every formal release (monotonically increasing).
 
 ## Architecture red line (do not cross)
 
@@ -63,38 +63,38 @@ Loop: **Explore → Plan → Implement → Verify**, then iterate on the result.
 4. Update the affected implementation topic / MAP / machine index and `docs/PROGRESS.md` in the same implementation commit.
 5. ADH uses the main working directory and direct main commits (2026-11-27 user decision); do not create a worktree / PR for routine work. Preserve other uncommitted changes.
 
-## 2026-11-30 最小范围与交付纪律（用户纠正后固定）
+## 2026-11-30 minimal-scope and delivery discipline (fixed after user correction)
 
-- **锁定范围**：先明确本次用户结果、不改的边界和可观察验收；小修改用一句话，不另开长计划。未经明确要求不增加配对、授权平台、兼容层或额外架构。
-- 索引只读命中条目；从最新相关进度接续，复用已完成的结果与脚本，不全文重读历史、不反复重新规划。
-- 先确认用户实际入口、部署版本与原状态；优先只读复现。隔离测试后回到同一路径验收，不能只测空数据或到最后才发现旧暂停位阻挡。保留原数据/暂停/unknown。
-- 验证强度随影响范围，按开发专题的同一张表选择；只为发版、广泛协议/核心执行改动或明确要求跑全量。回滚证据围绕本次差异，复用已有基线，不机械重做无关历史归档。
-- 只修阻断本次结果的问题；其他架构建议记录到现有审查/进度，不夹带实施。验收达成就提交并结束，不把收尾不断扩成新工程。
-- 完成状态分清代码、本机运行、测试机、正式 Release；只报告本次已观察结果与实际阻塞，不说“整个项目彻底收尾”。正常前台入口未尝试前，不因后台启动失败直接要求用户代跑；明确的策略限制仍不得绕过。
+- **Lock the scope**: first make the user's result for this change, the boundaries of what not to change, and the observable acceptance explicit; a small change gets one sentence, not another long plan. Do not add pairing, authorization platforms, compatibility layers, or extra architecture without an explicit request.
+- The index carries only hit entries; continue from the latest relevant progress, reuse completed results and scripts, and do not re-read all history in full or repeatedly re-plan.
+- First confirm the user's actual entry point, deployed version, and original state; prefer read-only reproduction. After isolated testing, verify through the same path — do not test only empty data or discover an old pause state at the end. Preserve original data, pause states, and unknown results.
+- Match verification strength to the impact, choosing per the table in the development topic; run full verification only for a release, broad protocol/core-execution changes, or an explicit request. Rollback evidence focuses on this diff and reuses existing baselines; do not mechanically redo unrelated historical archives.
+- Fix only issues that block this result; record other architecture suggestions in the existing review/progress, do not smuggle them in. Commit and stop when acceptance is met; do not let wrap-up grow into a new project.
+- For completion status distinguish code, local run, test device, and formal Release; report only observed results and actual blockers, and do not claim "the whole project is completely wrapped up". Before trying the normal foreground entry point, do not ask the user to run things just because a background start failed; explicit policy limits still must not be bypassed.
 
 ## Scope priority (current)
 
-Build **`libadh_agent.so` functionality** and self-test via 模拟注入 (sandbox `dlopen`). **Module W**: Zygisk (`injector/zygisk`) + device multi-module (`device/` Compose Manager + root Device Daemon). Module X (Android UI automation) is retired and removed: do not restore the Manager AccessibilityService, notification reader, phone_* MCP tools, or device input/power/volume/clipboard bridge. When an AI agent needs to interact with the attached phone, use `adb` directly. Keep the Device surface limited to injection scope, module status, target app process control, and the approved lightweight Agent capability proxy (no UI automation, heavy analysis, log DB, or MCP). **Frida Gadget is retired from the product surface** (2026-10-20): do not restore the Web/MCP Gadget panel or treat `load_frida_gadget.sh` as an official inject path. Do not block feature verification on real injection — CI stays on 模拟注入.
+Build **`libadh_agent.so` functionality** and self-test via simulated injection (sandbox `dlopen`). **Module W**: Zygisk (`injector/zygisk`) + device multi-module (`device/` Compose Manager + root Device Daemon). Module X (Android UI automation) is retired and removed: do not restore the Manager AccessibilityService, notification reader, phone_* MCP tools, or device input/power/volume/clipboard bridge. When an AI agent needs to interact with the attached phone, use `adb` directly. Keep the Device surface limited to injection scope, module status, target app process control, and the approved lightweight Agent capability proxy (no UI automation, heavy analysis, log DB, or MCP). **Frida Gadget is retired from the product surface** (2026-10-20): do not restore the Web/MCP Gadget panel or treat `load_frida_gadget.sh` as an official inject path. Do not block feature verification on real injection — CI stays on simulated injection.
 
 ## Verification (give yourself a real signal)
 
-- Primary loop uses **`sandbox-test-app` with 模拟注入** (the app `dlopen`s the agent itself) — no root needed, deterministic, CI-friendly. Iterate here first.
+- Primary loop uses **`sandbox-test-app` with simulated injection** (the app `dlopen`s the agent itself) — no root needed, deterministic, CI-friendly. Iterate here first.
 - Real-target integration uses the attached device (see below) via Zygisk / gadget injection.
 - Every module must have a deterministic **input → expected-output** check (sandbox activity + acceptance script). Prefer running the check and reading its output over eyeballing.
 
-### 测试选择：别全跑（省时间，也是省别人的 token）
+### Test selection: don't run everything (saves time and other people's tokens)
 
-`tools/verify_all.sh` 有 **139 个脚本（43 host + 96 device）**（2026-11-29 实测注册表），其中 9 个会重装 APK / 重启 App，device 每条都要冷启一次沙盒。全量是**发版/刷机前**的动作。
+`tools/verify_all.sh` has **139 scripts (43 host + 96 device)** (registry measured 2026-11-29); 9 of them reinstall an APK / restart an app, and each device entry cold-starts the sandbox once. A full run is a **pre-release / pre-flash** action.
 
-- **改什么跑什么**：`node tools/verify_pick.mjs`（按 `git status` 的改动反查候选，默认只打印、默认只列 host）。`--device` 才列真机脚本，`--run` 才执行。
-- 纯文档 / 规则 / 记忆：只运行文档索引检查及其负例；不跑 Host 全量、不碰设备。若改动可执行工具或业务代码，再按实际影响追加定向类型/单测；详见 `docs/implementation/DEVELOPMENT.md` 验证范围表。
-- device 只跑命中的那几条；**全量 `verify_all.sh` 只在发版、刷机、或用户明确要求时跑一次**。
-- **已知抖动**（`v72` / `v22_capture` / `v08_xref` / `v01`，picker 会标 ⚠）：同一条最多复跑一次，仍红就记"未定因"，不要耗在它身上。
-- **验收脚本本身也是代码**，断言可能是上一轮 AI 的判断。失败时先读断言在测什么，再判断是产品坏了还是断言过时——两者都要修，但别默认"产品坏了"然后全量重跑。
+- **Run what you changed**: `node tools/verify_pick.mjs` (maps `git status` changes to candidate scripts; prints only by default and lists only host by default). Only `--device` lists device scripts; only `--run` executes them.
+- Pure docs / rules / memory: run only the docs index check and its negative tests; do not run the full Host suite or touch devices. If executable tools or business code changed, add targeted type/unit tests per actual impact; see the verification-scope table in `docs/implementation/DEVELOPMENT.md`.
+- For devices run only the matching entries; **run full `verify_all.sh` only before a release, before flashing, or when the user explicitly asks**.
+- **Known flakes** (`v72` / `v22_capture` / `v08_xref` / `v01`; the picker marks them ⚠): rerun the same entry at most once; if it is still red, record "cause undetermined" instead of spending more time on it.
+- **Acceptance scripts are code too**; assertions may encode a previous AI's judgment. On failure, first read what the assertion tests, then decide whether the product or the assertion is stale — both need fixing, but do not default to "the product is broken" and rerun everything.
 
-## 协议分析
+## Protocol analysis
 
-拆目标协议时，能用捕获对上的公式必须对过再写出来。把同一次请求的摘要明文或密文明文和这条请求的头、body 配在一起，写出对上几条、没对上几条。捕获里没有的跳（例如登录）单独写明没看到。只列头字段不算算法。采集环 `complete:false` 或 `dropped>0` 时，结论只覆盖还留在窗口里的请求。密钥、token、明文不进仓库。
+When reversing a target protocol, a formula that matches captures must be checked before it is written down. Pair the digest plaintext or ciphertext/plaintext of the same request with that request's headers and body, and state how many matched and how many did not. Gaps not present in the captures (for example login) are listed separately as not observed. Listing only header fields does not count as an algorithm. When the capture ring reports `complete:false` or `dropped>0`, conclusions cover only the requests still in the window. Keys, tokens, and plaintext never go into the repository.
 
 ## Commands
 
@@ -124,7 +124,7 @@ node src/cli.ts --help             # internal Host helper (npm run adh): doctor 
 # --- Zygisk + Device surface (module W)
 bash tools/build_zygisk.sh         # -> injector/zygisk/dist/adh-zygisk.zip
 bash tools/build_bundle.sh         # -> injector/zygisk/dist/adh-bundle-vX.Y.Z.zip
-bash tools/flash_device.sh --reboot # 推到当前手机并刷入（KernelSU/Magisk）；后续代码更新重复这一条
+bash tools/flash_device.sh --reboot # push and flash onto the current phone (KernelSU/Magisk); repeat after code updates
 cd device && ./gradlew :core:test :daemon:assembleDebug :manager:assembleDebug
 
 # --- run + verify (this is the real pass/fail signal)
@@ -158,8 +158,8 @@ Each layer has a `MAP.md` — read it before editing that layer:
   root method / serial) in `docs/HANDOVER.md` §1.3 — the ART structure resolver is validated on **SDK 35
   (primary) / 36 (secondary)**, so a different API level means "extend the resolver" is your first task,
   not "the tool is broken".
-- 本机设备事实按工作区规则和现场探测核对，不再按旧 HANDOVER 的“无 root”快照操作。专用测试机为 `aa165071`，日常机 `a22fecdd` 禁止刷机、安装或启停应用。未明确串号 / 目标归属时不跑设备操作。
-- 先读 `docs/INDEX.md`；`docs/HANDOVER.md` 仅按需查历史坑。Host-only / 文档任务不重启共享 Host、手机或目标，不默认全量验收。
+- Verify local device facts against workspace rules and live probing; do not follow the old HANDOVER "no root" snapshot. The dedicated test device is `aa165071`; do not flash, install, or start/stop apps on the daily driver `a22fecdd`. Without an explicit serial or clear target ownership, do not run device operations.
+- Read `docs/INDEX.md` first; consult `docs/HANDOVER.md` only when needed for historical pitfalls. Host-only / docs tasks do not restart the shared Host, phone, or target, and do not run full acceptance by default.
 - Unchanged and still true: primary agent ABI is `arm64-v8a` **only** (ratified product boundary, 2026-10-01); keep **per-API-level ART resolvers**; this
   ColorOS ROM ships a **heavily stripped `libart.so`**; the verified native inline-hook backend is Dobby
   (`tools/fetch_dobby.sh`), with LSPlant v6.4 an optional Java-hook backend linked in only when
@@ -177,11 +177,11 @@ The existing Device Daemon now shares device control between authenticated Binde
 
 Phone LAN debugging is off by default. Once explicitly enabled, computers connect by numeric IP and port, without pairing codes, computer approvals, client-key enrollment or USB/ADB. Delete superseded enrollment implementations and fixtures; no old protocol compatibility or fallback. TLS encrypts traffic but first contact is not independently authenticated: any network-reachable client can debug the phone; show this risk on enable. Disabling closes the listener and all existing LAN streams. Keep target/boot/daemon identity checks, scoped write coordination, Device CAS/receipt reservation, Agent controller fencing and unknown-no-replay. USB/Manager/Agent local process authentication stays intact. Source: docs/implementation/CONNECTIONS.md.
 
-## 2026-11-28 用户授权：调用方无关能力底座
+## 2026-11-28 user authorization: caller-agnostic capability foundation
 
-当前工作按 docs/capability-platform/PLAN.md 与 CONTRACT.md 执行。未来手机UI/AI与电脑Host/CLI可调用同一能力，当前不开发这些新产品。MCP仅电脑侧，不进入Agent/Device服务；Device可增加轻量Agent能力代理，不承担重分析/日志数据库。旧“Device surface仅scope/module/process”是此前阶段范围，不能据此否定本次用户明确批准的Agent能力服务扩展。
+Current work follows docs/capability-platform/PLAN.md and CONTRACT.md. Future phone UI/AI and desktop Host/CLI can call the same capabilities; those new products are not being developed now. MCP stays desktop-side and does not enter Agent/Device services; Device may add a lightweight Agent capability proxy and does not take on heavy analysis or a log database. The old "Device surface is only scope/module/process" was the previous phase's scope and does not negate this user-approved extension of Agent capability services.
 
-M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Runtime、controller 与独立事件 consumer/bulk 使用当前契约；不保留旧 Agent/面板协议、TCP/POP 或版本降级。三方 C/Kotlin/TS 契约变更仍由主 Agent 协调，并保留生产代码负对照和无 PC Host 调用证据。
+M1's read-only/experimental switch was a historical phase, not current compatibility policy. Current Runtime, controller, and independent event consumer/bulk use the current contract; do not keep the old Agent/panel protocol, TCP/POP, or version downgrade. Three-way C/Kotlin/TS contract changes are still coordinated by the main Agent, with production-code negative controls and no-PC-Host call evidence preserved.
 
 ## Current-only architecture (2026-11-28 user decision)
 
@@ -190,11 +190,11 @@ M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Run
 - USB bootstrap/install/forward adapters remain current transport responsibilities. Missing or rejected capabilities fail closed; unknown effects are not replayed. Historical evidence and rollback baselines are data, not permission to retain an executable compatibility path.
 - Do not describe the whole repository as fully cleaned until remaining Device/Manager API history and helper scripts have been individually audited. This removal slice does not authorize deleting captures, databases or user configuration.
 
-## 2026-11-29 源码与运行态收敛入口
+## 2026-11-29 source and runtime convergence entry
 
-- 正常源码启动使用 `daemon/` 的 `npm start`，测试使用 `npm test`；首次只需在 `daemon/` 执行 `npm ci`。浏览器工作台已移除，不再有 panel 构建前提。
-- 本机原数据根通过私有 `daemon/.env.local` 的 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` 选择，正常启动与 Host watch 共用；外部显式环境变量优先。不在该文件示例或 Git 中加入 operator 凭据。切换运行源码不迁移、清空或改写历史归属。
+- Normal source startup uses `daemon/`'s `npm start`; tests use `npm test`; only `npm ci` in `daemon/` is needed the first time. The browser workbench is removed and there is no panel build prerequisite.
+- The local data root is selected via private `daemon/.env.local` `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`, shared by normal startup and Host watch; explicit external environment variables take precedence. Do not add operator credentials to that example file or to Git. Switching source runtime does not migrate, clear, or rewrite historical ownership.
 
-## 本仓记忆（开工先读）
+## Repo memory (read before starting)
 
-在本工作区（聚合工作区根目录）开发时，开工前先读仓根 `MEMORY.md`（本机指针，指向工作区记忆仓库 `memory/repos/android/MEMORY.md`）；本仓可复用结论写回该账本，不写进本文件。记忆读写规则见工作区 `.cursor/rules/agent-learning.mdc`。
+When developing in this workspace (the aggregate workspace root), first read the workspace-root `MEMORY.md` (a local pointer to the workspace memory repository `memory/repos/android/MEMORY.md`); reusable conclusions for this repo are written back to that ledger, not into this file. See workspace `.cursor/rules/agent-learning.mdc` for memory read/write rules.

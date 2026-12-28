@@ -1,129 +1,129 @@
-# 复杂原生计算链的取证流程
+# Forensic workflow for complex native computation chains
 
-本流程使用现有 MCP 工具；范围与下一步仍以 REQUIREMENTS / DEVELOPMENT_PLAN / PROGRESS 为准。
-工具帮助分析者形成可验证证据，不把猜测、一次中间原语命中或一个样本的参数升级成通用结论。
+This workflow uses the existing MCP tools; scope and next steps remain governed by REQUIREMENTS / DEVELOPMENT_PLAN / PROGRESS.
+The tools help the analyst build verifiable evidence; they do not elevate guesses, a single intermediate primitive hit, or one sample's parameters into general conclusions.
 
-## 0. 远程 Agent 的入口
+## 0. Entry for a remote Agent
 
-不需要先拿到这份仓库文档。MCP initialize 已携带全局入门说明，`analysis_guide` 也出现在工具列表中：
+You do not need the repository docs first. MCP initialize carries the global onboarding text, and `analysis_guide` also appears in the tool list:
 
 ```json
 {"topic":"start"}
 ```
 
-随后按需要查询 `writer`（从已知缓冲找真实写者）、`crypto`（明确配对与原语核验）、
-`trace`（有界主动调用追踪）或 `stuck`（超时、冻结、无事件与槽位耗尽）。
-返回内容包含前置条件、工具调用顺序、变量来源、结果检查与失败分支。读取指南本身不操作设备。
-其中 `$session` / `$tid` / `$buffer` 等是模板变量，必须用现场结果替换成正确类型后才调用；
-不能把 eligibleForRootWatch 当作该线程正在写这个缓冲的证明。
-crypto 中的公开 abc→MD5 只演示参数格式，不能冒充目标证据。
+Then query `writer` (find the real writer of a known buffer), `crypto` (explicit pairing and primitive verification),
+`trace` (bounded active-call tracing), or `stuck` (timeout, freeze, no events, and slot exhaustion) as needed.
+The response contains prerequisites, tool call order, variable sources, result checks, and failure branches. Reading the guide itself does not operate the device.
+`$session` / `$tid` / `$buffer` etc. are template variables and must be replaced with live results of the right type before calling;
+`eligibleForRootWatch` must not be treated as proof that the thread is writing this buffer.
+The public abc→MD5 example in crypto only demonstrates the argument format and cannot pass as target evidence.
 
-2026-10-24 已通过本机安装的 `adh mcp --endpoint ...` 实测：初始化说明透传，86 工具可见，
-五条指南均可查询。已有客户端需要重新连接以刷新初始化说明与工具列表。
-这验证了接入与文档可达性，没有把它写成新 Agent 的未知样本盲测通过。
+Measured on 2026-10-24 with `adh mcp --endpoint ...` installed locally: the initialize text passed through, 86 tools were visible at that time,
+and all five guides could be queried. Existing clients need to reconnect to refresh the initialize text and tool list.
+This verified access and document reachability; it was not recorded as a blind unknown-sample pass by a new Agent.
 
-## 1. 锁定身份，先区分没运行与没观察到
+## 1. Lock identity; first distinguish not running from not observed
 
-缺少历史上下文时先调用同一入口的状态评估：
-
-```json
-{"action":"assess","topic":"stuck","session":"<实际 sessionId>","hookId":7}
-```
-
-hookId 是可选的，必须替换为当前会话真实编号。没有 session 时返回选目标建议，不替选进程。
-topic 仍为 start/writer/crypto/trace/stuck；writer 可额外提供已观察到的 buffer 和 tid。
-返回 stage/summary、facts/missingEvidence/doNotConclude，以及一条 next 调用的目的、效果、期望和时机。
-checkpoint 可交给另一个 Agent 重跑，但只携带标识参数，不是完整案件历史，不含原始字节/密钥。
-
-评估读取当前会话最近至多 64 条 Host 保留记录，必要时做一次 3 秒预算的 native_hook status。
-它不布防、触发、重放、重启、drain 或上传 helper；下一条建议可能具有明确标示的效果，尚未执行。
-它区分零命中、过滤、抽样/额度抑制、在途回调、提交未保留，以及超时和明确拒绝回复。
-已知丢失与过期健康快照保持显式。whole-capture 的 output/key 缺原始长度时，核验仍会 unavailable：
-须独立建立长度依据，不能拿收到的前缀长度升级完整性。提供的地址/TID 也只是候选，不自动证明真实写者。
-
-用 `process_list` 选定一个明确 session，读取 `capabilities`。不要在多进程目标里默认选最后一个进程。
-`runtime_diagnostics` 可在 agent 无回应时从 root procfs 核对身份、代际、冻结事实与现存线程：
+When historical context is missing, first call the state assessment of the same entry:
 
 ```json
-{"session":"<明确会话>","serial":"<专用测试设备>","limit":32}
+{"action":"assess","topic":"stuck","session":"<actual sessionId>","hookId":7}
 ```
 
-`frozen`、`traced`、`process-exited`、`identity-mismatch` 与 `unknown` 含义不同。
-旧 agent 没有 hello starttime 时，`sessionGenerationVerified:false` 不能被隐去。
-诊断不给目标解冻、不启动应用，也不覆盖未来线程。
+`hookId` is optional and must be replaced with a real current-session ID. Without a session it returns target-selection advice and never picks the process.
+`topic` remains start/writer/crypto/trace/stuck; `writer` can additionally provide an observed `buffer` and `tid`.
+It returns `stage`/`summary`, `facts`/`missingEvidence`/`doNotConclude`, and the purpose, effect, expectation, and timing of one next call.
+`checkpoint` can be handed to another Agent to rerun, but carries only identifying parameters — it is not the full case history and contains no raw bytes/keys.
 
-## 2. 受控调用与边界观察
+The assessment reads at most the latest 64 Host-retained records of the current session and, when needed, performs one native_hook status with a 3-second budget.
+It does not arm, trigger, replay, restart, drain, or upload a helper; the next suggestion may have a clearly marked effect and has not been executed.
+It distinguishes zero hits, filtering, sampling/quota suppression, in-flight callbacks, commit-not-retained, as well as timeout and explicit rejection replies.
+Known loss and stale health snapshots stay explicit. When whole-capture output/key lacks the original length, verification still returns unavailable:
+the length basis must be established independently; do not promote the received prefix length to completeness. Provided addresses/TIDs are only candidates and do not automatically prove the real writer.
 
-先用反汇编确认入口；不能把函数中间的 BL 当成完整入口。用 `java_call` 或 `native_call`
-建立可重复触发；一次只改变一个输入维度，保留未经重新排版的请求/JSON 原始字节。
-
-通过 `native_hook` / `native_look` 观察输入、输出与调用链。`mem` 在命中时复制入口内容，
-`memAfter` 复制原函数返回后的窗口。按 session/TID/hookId/seq 匹配两者，不靠“时间很近”。
-`memory_read` 的字节在 `b64`；不能因没有 `hex` 把成功读取报成失败。
-
-对于高频入口先限制范围：`tid` / `returnAddress` / `filter` 筛选调用，
-`sampleEvery` / `throttleMs` / `maxEvents` 限制事件。后面三者不关闭已选调用的改写。
-非默认 `tid/returnAddress/sampleEvery/maxEvents` 先验证 agent status 的 `observationControlsVersion>=1`；
-旧 agent 或查不到能力时拒绝安装，不能把参数静默丢弃后继续。
-核对 `hits/filtered/selected/sampledOut/throttled/limited/emitted`；`emitted` 是提交捕获环，
-另看环与 Host 保留窗口的丢失计数。`native_look` 没有事件时仍会报告观察计数和读取错误。
-
-卸载要看原位置是否恢复，以及资源是否退休保留；不要用“等了一段时间”证明任意线程都离开了跳板。
-GOT/sites/vtable 和 hard-inline 退休后的物理槽、旧上下文不再用于其它目标；sites/vtable 页永久保留。
-soft-inline 只允许同目标、相同 stub 形态重新启用，不能承诺任意暂停线程在两次观察间的绝对代际切分。
-固定 16 槽是进程级预算，耗尽要新进程，不自动重启目标。`retiredPages/Bytes` 只计 sites/vtable 自管页，
-不包括 Dobby 共享池或 QBDI。任意栈参数 ABI/异常展开不能从 FP8 测试推断已经全部覆盖。
-
-## 3. 从输出地址追到实际写者
-
-有明确缓冲地址与已有 TID 时，可使用 `root_watch prepare/start/status/read/stop`。
-事件来自内核保存的 PC/GPR/调用链/线程栈；它没有函数重放，也没有异步 heap 的原子快照。
-命中后才读 heap 可能已读到释放后复用的对象，不能把它当成命中时的证据。
-
-核对完整性和停止原因。`event-limit`、丢失、节流、主动停止与采集损坏都限制结论范围。
-工具只覆盖指定现存线程，r/rw/x 与其它 ROM 必须分别验收，不能由参考设备 w 的通过推断。
-
-## 4. 核验每个阶段，分开中间结果与最终字段
-
-`crypto_evidence` 接收明确配对的 input/output/key/params：可以传带来源和完整长度的精确字节，
-也可用 `{captureId,field:"mem",reg:"x0",offset:0}` 选择特定窗口。
-已知 `inl` / `requested` 不可被较短的 `expectedBytes` 覆盖。截断、缺失、错身份为 unavailable，
-不是算法不匹配。相同线程本身不构成配对依据。
-
-算法候选可省略，让核验器检查支持的候选；自定义 add/xor 参数需从证据给出，工具不猜密钥。
-给观察标明 `intermediate` / `final`；例如 MD5 与某个中间缓冲相同，不能据此说最终签名就是 MD5。
-输出到下一阶段输入、密钥或掩码的整块精确相等会形成内容链接；它证明相等，不证明执行因果。
-参数按真实字节 fingerprint 分组，不依赖分析者给的标签。
-
-`save/read/list/drop` 负责私有台账。默认分页只返回来源和摘要；只有 `includePayload:true`
-才展开原始材料。`analysisComplete` 与 `captureCollectionComplete` 分开，后者未知时是 null。
-
-## 5. 需要更多指令时再扩大记录
-
-`trace_session prepare` 加载明确的 QBDI 库；`record` 会主动调用函数，需要 `confirm:true`。
-记录在 Host `DATA_DIR/traces`，随后用 `query` / `stats` / `slice` 获取有界结果：
+Use `process_list` to select an explicit session and read `capabilities`. Do not default to the last process in a multi-process target.
+When the agent is unresponsive, `runtime_diagnostics` can verify identity, generation, freeze facts, and existing threads from root procfs:
 
 ```json
-{"action":"record","session":"<明确会话>","symLib":"<模块>","symbol":"<入口>","args":["1","2"],"confirm":true,"capacity":65536}
+{"session":"<explicit session>","serial":"<dedicated test device>","limit":32}
 ```
 
-它使用虚拟栈和整数参数，记录 instrumented-module 内的指令；不是目标原始调用的完整执行录制。
-最大执行工作预算 1000000 条，保留最多 65536 条，Host 每页 128 条、排空预算 30 秒。
-指令处的时间预算不能硬中断未插桩的外部阻塞调用。
-必须分别看 `stopReason`、`retvalValid`、`complete`、`transportComplete`、截断计数与 `released`。
+`frozen`, `traced`, `process-exited`, `identity-mismatch`, and `unknown` have different meanings.
+When an old agent has no hello starttime, `sessionGenerationVerified:false` must not be hidden.
+The read-only `inspect`, `oop_maps`, and `oop_read` actions do not thaw or start the target and do not cover future threads; thawing is a separate explicit write action (`runtime_diagnostics action:"thaw"`).
 
-`slice` 是保守寄存器依赖：支持的算术可追，遇到内存来源、外部调用或未支持指令则报告 barrier，
-不伪造内存别名或完整污点链。in-hook `traceInsns` 仍为带副作用、上下文不全的 replay，
-会执行一次重放再执行原函数；某个重放窗口没有写入，不能排除真实整条路径。
+## 2. Controlled calls and boundary observation
 
-## 6. 用未参与推导的输入验算
+First confirm the entry with disassembly; do not treat a BL in the middle of a function as a complete entry. Use `java_call` or `native_call`
+to establish a repeatable trigger; change only one input dimension at a time and keep the raw request/JSON bytes without reformatting.
 
-独立复现器不得查询捕获输出或再次调用目标。参数来源、输入的原始编码、逐条匹配数和缺记录数要分开。
-改变请求、独立参数、进程、设备或库版本，是不同的验证维度。
+Observe inputs, outputs, and call chains through `native_hook` / `native_look`. `mem` copies entry content at the hit,
+and `memAfter` copies the window after the original function returns. Match the two by session/TID/hookId/seq, not by "close in time".
+`memory_read` bytes are in `b64`; do not report a successful read as failure just because there is no `hex`.
 
-参考验收 v124 每次生成新 seed：4 种组合链、6 组参数 profile、分块二进制输入和打乱记录。
-54 条阶段匹配、2 条不匹配、6 条不可验证记录证明证据核验和组织能力；
-它已给定参数与配对来源，不证明从未知混淆二进制端到端盲解。
-完整内存污点、未知 VM 自动解码与参数初始化盲定位仍是独立能力，不能由这组通过替代。
+For high-frequency entries bound the scope first: `tid` / `returnAddress` / `filter` select calls,
+`sampleEvery` / `throttleMs` / `maxEvents` limit events. The last three do not disable rewrites of selected calls.
+Non-default `tid/returnAddress/sampleEvery/maxEvents` first require verifying the agent status `observationControlsVersion>=1`;
+an old agent or missing capability refuses installation instead of silently dropping the parameter and continuing.
+Check `hits/filtered/selected/sampledOut/throttled/limited/emitted`; `emitted` means submitted to the capture ring —
+also inspect loss counters in the ring and Host retention window. `native_look` still reports observation counters and read errors when there are no events.
 
-真实材料只进 gitignored DATA_DIR/captures/dumps，不提交目标密钥、token 或明文。
+Unhooking must verify whether the original location was restored and whether the resource was retired/retained; do not use "waited a while" to prove that every thread has left the trampoline.
+After GOT/sites/vtable and hard-inline retire, physical slots and old contexts are not reused for other targets; sites/vtable pages stay permanently.
+Soft-inline only allows re-enabling the same target with the same stub shape and cannot promise an absolute generation separation for an arbitrary paused thread between two observations.
+The fixed 16 slots are a process-level budget; exhaustion requires a new process, and the target is never restarted automatically. `retiredPages/Bytes` only counts sites/vtable self-owned pages,
+not the Dobby shared pool or QBDI. Arbitrary stack-argument ABI or exception unwinding cannot be inferred as fully covered from the FP8 tests.
+
+## 3. Trace from the output address to the actual writer
+
+With an explicit buffer address and an existing TID, use `root_watch prepare/start/status/read/stop`.
+Events come from kernel-saved PC/GPR/call-chain/thread stack; there is no function replay and no atomic snapshot of asynchronous heap.
+Reading the heap after a hit may already see a freed-and-reused object; do not treat it as evidence at the hit time.
+
+Check completeness and stop reasons. `event-limit`, loss, throttling, explicit stop, and collection corruption all limit the conclusion scope.
+The tool only covers specified existing threads; r/rw/x and other ROMs must be verified separately and cannot be inferred from w passing on the reference device.
+
+## 4. Verify each stage; separate intermediate results from final fields
+
+`crypto_evidence` accepts explicitly paired input/output/key/params: you can pass exact bytes with source and complete length,
+or use `{captureId,field:"mem",reg:"x0",offset:0}` to select a specific window.
+Known `inl` / `requested` cannot be covered by a shorter `expectedBytes`. Truncation, missing data, or wrong identity are unavailable,
+not an algorithm mismatch. Same thread alone is not a pairing basis.
+
+Algorithm candidates may be omitted to let the verifier check supported candidates; custom add/xor parameters must come from evidence; the tool does not guess keys.
+Label observations as `intermediate` / `final`; for example, MD5 matching some intermediate buffer does not mean the final signature is MD5.
+Exact whole-block equality between an output, a next-stage input, or a key/mask forms a content link; it proves equality, not execution causality.
+Parameters are grouped by their real byte fingerprint, not by analyst-supplied labels.
+
+`save/read/list/drop` manage the private ledger. Default paging returns only provenance and digests; only `includePayload:true`
+expands raw material. `analysisComplete` and `captureCollectionComplete` are separate, and the latter is null when unknown.
+
+## 5. Expand the recording only when more instructions are needed
+
+`trace_session prepare` loads an explicitly named QBDI library; `record` actively invokes a function and requires `confirm:true`.
+Recordings live under Host `DATA_DIR/traces`, and are then queried with `query` / `stats` / `slice` for bounded results:
+
+```json
+{"action":"record","session":"<explicit session>","symLib":"<module>","symbol":"<entry>","args":["1","2"],"confirm":true,"capacity":65536}
+```
+
+It uses a virtual stack and integer arguments and records instructions inside the instrumented module; it is not a full execution recording of the target's original call.
+The maximum execution work budget is 5,000,000 instructions, retaining at most 65,536, with the Host paging 128 per page and a 30-second drain budget.
+The time budget at instruction boundaries cannot forcibly interrupt an uninstrumented blocking external call.
+You must inspect `stopReason`, `retvalValid`, `complete`, `transportComplete`, truncation counters, and `released` separately.
+
+`slice` is conservative register dependency: supported arithmetic can be followed, but memory sources, external calls, or unsupported instructions report a barrier,
+without fabricating memory aliasing or a full taint chain. In-hook `traceInsns` remains a replay with side effects and incomplete context;
+it executes one replay and then the original function; one replay window having no write cannot rule out the real full path.
+
+## 6. Check the answer with inputs that did not participate in the derivation
+
+An independent reproducer must not query captured output or call the target again. Parameter source, the original encoding of inputs, per-item match counts, and missing-record counts are kept separate.
+Changing the request, independent parameters, process, device, or library version are different verification dimensions.
+
+Reference acceptance v124 generates a fresh seed every time: 4 combination chains, 6 parameter profiles, chunked binary input, and shuffled records.
+The 54 stage matches, 2 mismatches, and 6 unverifiable records prove evidence verification and organization capability;
+it already had given parameters and pairing sources and does not prove end-to-end blind solving of an unknown obfuscated binary.
+Full memory tainting, automatic decoding of unknown VMs, and blind localization of parameter initialization remain separate capabilities and cannot be replaced by this passing set.
+
+Real material goes only into gitignored DATA_DIR/captures/dumps; never commit target keys, tokens, or plaintext.

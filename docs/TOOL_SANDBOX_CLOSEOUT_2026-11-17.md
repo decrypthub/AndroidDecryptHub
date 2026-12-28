@@ -1,52 +1,52 @@
-# 工具沙盒收尾（2026-11-17）
+# Tool Sandbox Closeout (2026-11-17)
 
-按用户最新范围，仅完善 ADH；不分析第三方 App，不继续 dhw。代码在独立
-`release/adh-ai-first-1.0.0` worktree 中验证，手机只使用授权的 `aa165071`
-及自有 `com.adh.sandbox` / 短生命周期原生夹具。Host 使用独立数据、捕获目录和
-18088/18761；没有运行默认指向第三方 App 的验收脚本。
+Per the user's latest scope, only improve ADH; do not analyze third-party Apps, do not continue dhw. Code is verified in the independent
+`release/adh-ai-first-1.0.0` worktree; the phone uses only the authorized `aa165071`
+and own `com.adh.sandbox` / short-lived native fixture. Host uses independent data, capture directories, and
+18088/18761; did not run acceptance scripts defaulting to third-party Apps.
 
-## 修复与实测
+## Fixes and measurement
 
-| 路径 | 改动与实际结果 |
+| Path | Change and actual result |
 | --- | --- |
-| `agent/src/trace/qbdi_trace.c` | 原 Hook 内回放直接使用命中 SP，guest 局部栈写入破坏真实 Hook 返回帧，沙盒实测 SIGBUS；现始终使用 256 KiB 私有栈，已知 SP 上方复制最多 128 KiB−64 字节，按范围重定位 FP，未对齐 SP/越过快照的 FP 在执行前拒绝。输出明确 `stack.mode/copied/truncated`、`execution:replay` 与 `contextComplete:false` |
-| 同上，写监视 | 栈监视范围映射到私有栈，事件地址换算为逻辑源地址，`addressSpace:replay-stack` 明确属于回放；堆监视仍为 `target`。跨快照边界拒绝，不把回放写入说成真实栈写入 |
-| 原生生产 tracer 夹具 | 4/4：真实源栈保护字未改、私有栈写监视地址/值正确、未对齐 SP 拒绝、FP 越界拒绝；临时二进制/QBDI 目录清理确认。`verify_v133_qbdi_stack.sh` 可复跑，日常机在设置前拒绝 |
-| v117/v118/v119 | 真实 Agent RPC 全部 PASS：sites 与 inline trampoline 追踪、关闭后无 trace、调用仍 30；负偏移与绝对窗口精确字节；堆写监视精确地址/指令/值、绝对监视、移除后无旧 watch。修复负例助手错误地抛弃预期拒绝，并显式 drain，不依赖 P5 已取消的 hello 自动布防 |
-| v51 | QBDI 参数真机 PASS：非法整数拒绝，`adh_add_target(20,22)` 返回 84，有实际指令；无参夹具返回 30 |
-| v22 | 显式 `capture_start`，19/19 安装；20,000 次 AES 压测 PASS。最终采样 `seq=20007, emitted=899, backlog=0, dropped=19108`，三者严格相等；`agentResidual/agentLost/daemonLost=0`。Java 另报 `jdropped=19333`，如实 `complete:false`，不宣称无丢包。结束 stop/drain 确认 |
-| `operation_registry.ts` | 旧 `/api/data/clear` 与 maintenance 同属全局 Host 设置维护；继续走版本与控制权门禁，不再误按目标会话路由；有对应资源断言 |
-| v19/v99 | 隔离 Host 配置修改/落盘/导入/拒绝/按自有字段恢复通过；重启后的无来源旧产物与带 sidecar 来源产物均通过，来源不匹配/丢失/悬空路径均 0。拒绝无归属 Host，不清除旧 unknown 历史 |
-| 人类面板 / v35 | 当前应用摘要补回离线会话开关、隐藏数量与 PID/会话列表。v35 PASS；ego-browser 注入页面本地合成的在线/离线会话，实测默认隐藏、勾选显示、取消后隐藏，并查看截图确认布局；没有向 Host 写入合成会话 |
-| 测试隔离 | 全套失败曾暴露 PID 复用导致旧测试设备账本被再次加载；launcher 增加每轮 UUID，保留每进程独立目录，路径解析仍纯函数。LAN 用例按明确 deviceId 选授权，禁止依赖列表第一项 |
+| `agent/src/trace/qbdi_trace.c` | Original in-Hook replay directly used the hit SP; guest local stack writes corrupted the real Hook return frame, sandbox measured SIGBUS; now always uses a 256 KiB private stack, copies at most 128 KiB−64 bytes above the known SP, relocates FP by range, unaligned SP/FP crossing the snapshot rejected before execution. Output explicitly includes `stack.mode/copied/truncated`, `execution:replay` and `contextComplete:false` |
+| Same, write watch | Stack watch range mapped to private stack, event address translated to logical source address, `addressSpace:replay-stack` explicitly belongs to replay; heap watch remains `target`. Cross-snapshot boundary rejected, replay writes not described as real stack writes |
+| Native production tracer fixture | 4/4: real source stack guard word unchanged, private stack write watch address/value correct, unaligned SP rejected, FP out of bounds rejected; temp binary/QBDI directory cleanup confirmed. `verify_v133_qbdi_stack.sh` rerunnable, daily phone rejects before setup |
+| v117/v118/v119 | Real Agent RPC all PASS: sites and inline trampoline tracing, no trace after disable, call still 30; negative offset and absolute window exact bytes; heap write watch exact address/instruction/value, absolute watch, no old watch after removal. Fixed negative-case helper wrongly discarding expected rejection, and explicit drain, not relying on P5's canceled hello auto-arm |
+| v51 | QBDI argument on-device PASS: illegal integer rejected, `adh_add_target(20,22)` returns 84, actual instructions present; no-arg fixture returns 30 |
+| v22 | Explicit `capture_start`, 19/19 installed; 20,000 AES stress test PASS. Final sample `seq=20007, emitted=899, backlog=0, dropped=19108`, all three strictly equal; `agentResidual/agentLost/daemonLost=0`. Java separately reports `jdropped=19333`, honestly `complete:false`, not claiming no loss. End stop/drain confirmed |
+| `operation_registry.ts` | Old `/api/data/clear` and maintenance both belong to global Host settings maintenance; continues through version and control gates, no longer misrouted as target session; has corresponding resource assertion |
+| v19/v99 | Isolated Host config modify/persist/import/reject/restore by own field passed; after restart old artifacts without provenance and with sidecar provenance both pass, provenance mismatch/loss/dangling path all 0. Rejects Host without attribution, does not clear old unknown history |
+| Human panel / v35 | Current-app summary adds back offline session toggle, hidden count and PID/session list. v35 PASS; ego-browser injects page-locally synthesized online/offline sessions, measured default hidden, checked shown, unchecked hidden, and viewed screenshot to confirm layout; did not write synthetic sessions to Host |
+| Test isolation | Full-suite failure once exposed PID reuse causing old test device ledger to be loaded again; launcher adds per-round UUID, keeps per-process independent directory, path resolution remains a pure function. LAN cases select authorization by explicit deviceId, forbidden to depend on first list item |
 
-最新沙盒 Agent SHA256：
-`5fec733594fded8f3583f3180be52fc43a7f0bcbc573feef5346a276231a6b55`。
-最新 `npm run typecheck` 通过，指定配套 CLI 源码后 `npm test` **574/574，0 fail，0 skip**。
-之前失败日志保留，未以删除旧账本或清空 unknown 获得绿灯。
+Latest sandbox Agent SHA256:
+`5fec733594fded8f3583f3180be52fc43a7f0bcbc573feef5346a276231a6b55`.
+Latest `npm run typecheck` passed; after specifying companion CLI source, `npm test` **574/574, 0 fail, 0 skip**.
+Earlier failure logs retained; green was not obtained by deleting old ledgers or clearing unknown.
 
-## 复跑入口与边界
+## Rerun entry points and boundaries
 
-原生独立路径不需要 Host、APK、作用域或 reverse：先 `bash tools/build_qbdi_stack_fixture.sh`，
-再显式设置测试序列号运行 `bash tools/verify_v133_qbdi_stack.sh`。Node 校验器要求新输出目录，
-只清理 UUID 命名的自有两个文件及空目录。
+The native independent path needs no Host, APK, scope, or reverse: first `bash tools/build_qbdi_stack_fixture.sh`,
+then explicitly set the test serial and run `bash tools/verify_v133_qbdi_stack.sh`. Node validator requires a new output directory,
+cleans only own UUID-named two files and empty directory.
 
-旧 stdin 验收在隔离 Host 上需要 `tools/lib/verify_fetch.mjs` 的版本观察适配；它只为新意图
-读取版本，不放宽产品鉴权、不重试冲突或 unknown。Host 单测通过 `daemon/test/run.mjs`
-运行，配套 CLI 用 `ADH_CLI_SOURCE` 指向 0.2.0 源码。
+Old stdin acceptance on isolated Host requires the version observation adapter in `tools/lib/verify_fetch.mjs`; it reads version only for new intents,
+does not relax product authentication, does not retry conflict or unknown. Host unit tests run through `daemon/test/run.mjs`,
+companion CLI uses `ADH_CLI_SOURCE` pointing to 0.2.0 source.
 
-私有原始证据位于工作区 `.tmp/adh-gate-focused-20261117-01/`；包含首轮 tombstone、
-修复后门禁日志、Host 全套失败/成功日志及合成会话截图，不提交二进制/捕获/运行账本。
+Private raw evidence is in workspace `.tmp/adh-gate-focused-20261117-01/`; includes first-round tombstone,
+post-fix gate logs, Host full-suite failure/success logs and synthetic session screenshots; binaries/captures/runtime ledgers not committed.
 
-私有栈不是完整进程快照：其他寄存器/栈内指针仍可能指向真实堆或调用者内存，FPR/标志上下文
-仍不完整；Hook 内追踪仍会回放一次后执行真实调用，副作用函数不能因此被视为安全双执行。
-这轮没有验证任意函数、所有栈指针别名/深递归、其他 ROM/Root，亦未重跑最新 Agent 的正式
-companion/post-specialize 全链。历史 Zygisk 15/15 只归属于其原构建。
+The private stack is not a complete process snapshot: other registers/in-stack pointers may still point to the real heap or caller memory, FPR/flags context
+is still incomplete; in-Hook tracing still replays once then executes the real call, so side-effecting functions cannot therefore be considered safe double execution.
+This round did not verify arbitrary functions, all stack-pointer aliasing/deep recursion, other ROMs/Roots,
+nor rerun the latest Agent's formal companion/post-specialize full chain. Historical Zygisk 15/15 belongs only to its original build.
 
-本轮定向收尾通过，不等于发布门禁全绿。完整旧门禁、v72 原未定因问题、最新构建正式 Zygisk
-复核、1.0.0 正式打包/发布/默认升级仍单独跟踪；源码版本不能当作已发布版本。
+This round's targeted closeout passing does not equal release gate all green. Full old gates, v72's originally undetermined-cause issue,
+latest build formal Zygisk recheck, 1.0.0 formal packaging/release/default upgrade are still tracked separately; source version cannot be treated as released version.
 
-收工只停止本 worktree 归属的隔离 Host/TLS 夹具与 Sandbox，移除本轮 18088/18761/8762
-reverse；原 8088/8761 reverse 保留。实测清理后默认与隔离端口均无监听、Sandbox 已停，
-原 scope/endpoint/Agent/Zygisk/daemon.apk/module.prop 六文件 SHA 与原基线相同。
-测试 APK 和私有证据保留，未清空历史捕获或 unknown。
+At wrap-up only stopped the isolated Host/TLS fixture and Sandbox belonging to this worktree, removed this round's 18088/18761/8762
+reverse; original 8088/8761 reverse retained. After actual cleanup, default and isolated ports have no listeners, Sandbox stopped,
+original scope/endpoint/Agent/Zygisk/daemon.apk/module.prop six-file SHA identical to original baseline.
+Test APK and private evidence retained; did not clear historical captures or unknown.

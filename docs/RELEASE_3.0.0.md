@@ -1,30 +1,30 @@
-# ADH v3.0.0 — Agent-First 运行时取证与逆向分析平台
+# ADH v3.0.0 — Agent-First runtime forensics and reverse-engineering platform
 
-> 发布日期：2026-12-16｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.0.0**（`versionCode 38`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.3.0**
+> Release date: 2026-12-16 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.0.0** (`versionCode 38`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.3.0**
 
-## 核心定位升级
+## Core positioning upgrade
 
-**ADH v3.0.0 全面确立 Agent-First 定位**：移除浏览器工作台（`panel/` 与面板隐式写捷径），将全部运行时取证、Hook、采集、内存/DEX/ELF 逆向分析与硬件追踪能力（95 项 MCP 工具 + 机器 API）直接交付给 AI Agent，通过 `adh` CLI（stdio MCP 网关）驱动。
+**ADH v3.0.0 fully establishes its Agent-First positioning**: removes the browser workbench (`panel/` and panel implicit write shortcuts) and delivers all runtime forensics, Hook, capture, memory/DEX/ELF reverse-engineering analysis, and hardware tracing capabilities (95 MCP tools + machine API) directly to AI Agents, driven through the `adh` CLI (stdio MCP gateway).
 
-## 本版主要变化
+## Main changes in this release
 
-1. **移除浏览器工作台（Breaking）**：
-   - 删除 `panel/` 前端、静态页及 `panel_intent` 隐式写捷径；`/`、`/index.html`、`/{package}` 返回 JSON 404。
-   - 保留 `/mcp`、`/{package}/mcp`、`/api/*`、`/ws` 机器事件流以及全部采集、脱壳、索引、反汇编、证据核验后端。
-2. **Waves 1–4 跨层安全与稳定性加固**：
-   - **Agent**：强化本地控制围栏与显式恢复、内存安全读、GOT 唯一槽位预备与发布账本、Java 安装互斥锁与 JCA 生命周期采集链、独立安全回执与完整结果分离。
-   - **Device Daemon / Manager**：分离 1 MiB 实时完整回执与 32 KiB 持久摘要（保留目标代际与 CAS 元数据）、有界命令输出与会话工作池、证书导入输入校验、精确状态反馈。
-   - **Host Daemon**：保留直接/嵌套 Agent 业务错误原文而不放宽目标/unknown 围栏、改进事件流与历史管理。
-3. **更新推送闭环修复与补齐**：
-   - **手机模块 `action.sh` 升级兜底修复**：对比已装 `com.adh.manager` 的 `versionCode` 与模块 `module.prop`，当自动安装失败或非 bootmode 刷入时，点击模块 Action 会校验 `manager.apk.sha256` 并执行覆盖升级（不再因已装旧版而跳过）。
-   - **手机 Manager 更新检查优化**：首页更新检查增加 5 分钟内存缓存（手动刷新绕过缓存）；点击“有更新”优先打开人类可读的 GitHub Release 页面。
-   - **Host 与 CLI 非阻塞更新提示**：Host 启动后异步检查 `update.json`（`ADH_NO_UPDATE_CHECK=1` 可关闭，CI/测试自动禁用），有新版本时在启动日志和 `/health` 报告升级链接；配套 `adh` CLI `0.3.0` 在 `adh connect` 与 `adh mcp`（仅输出至 `stderr`，不污染 `stdout` JSON-RPC）提示可用更新。
-4. **配套 `adh` CLI 0.3.0**：
-   - 支持反向代理路径前缀探测（如 `/adh/mcp` 探测 `/adh/health`，失败不静默回退根 `/health`）。
-   - stdio 网关支持最多 8 路普通请求并发与独立 2 路 `notifications/cancelled` 取消通道，避免长工具阻塞取消通知。
+1. **Remove the browser workbench (Breaking)**:
+   - Deleted the `panel/` frontend, static pages, and the `panel_intent` implicit write shortcut; `/`, `/index.html`, and `/{package}` return JSON 404.
+   - Retained `/mcp`, `/{package}/mcp`, `/api/*`, the `/ws` machine event stream, and all capture, unpacking, indexing, disassembly, and evidence-verification backends.
+2. **Waves 1–4 cross-layer security and stability hardening**:
+   - **Agent**: hardened local control fencing and explicit recovery, safe memory reads, GOT unique-slot reservation and publication ledger, Java install mutex and JCA lifecycle capture chain, separation of independent safety receipts from full results.
+   - **Device Daemon / Manager**: separated 1 MiB real-time full receipts from 32 KiB persistent digests (retaining target generation and CAS metadata), bounded command output and session worker pool, certificate import input validation, precise state feedback.
+   - **Host Daemon**: preserved the original text of direct/nested Agent business errors without relaxing target/unknown fences; improved event streaming and history management.
+3. **Update-push loop fixes and completion**:
+   - **Phone module `action.sh` upgrade fallback fix**: compares the installed `com.adh.manager` `versionCode` with the module `module.prop`; when automatic installation fails or a non-bootmode flash occurs, tapping the module Action verifies `manager.apk.sha256` and performs an overwrite upgrade (no longer skipped because an old version is installed).
+   - **Phone Manager update check optimization**: home-screen update checks add a 5-minute in-memory cache (manual refresh bypasses the cache); tapping "update available" prioritizes opening the human-readable GitHub Release page.
+   - **Host and CLI non-blocking update prompts**: after startup the Host asynchronously checks `update.json` (`ADH_NO_UPDATE_CHECK=1` disables it; automatically disabled in CI/tests) and reports the upgrade link in startup logs and `/health` when a new version exists; the matching `adh` CLI `0.3.0` prompts for available updates in `adh connect` and `adh mcp` (output only to `stderr`, never polluting `stdout` JSON-RPC).
+4. **Matching `adh` CLI 0.3.0**:
+   - Supports reverse-proxy path-prefix probing (for example `/adh/mcp` probes `/adh/health`; on failure it does not silently fall back to root `/health`).
+   - The stdio gateway supports up to 8 concurrent ordinary requests plus a separate 2-way `notifications/cancelled` cancellation channel, preventing long tools from blocking cancellation notifications.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端（Root 管理器 OTA 或本地刷入）**：在 KernelSU / SukiSU / Magisk 中安装 `adh-bundle-v3.0.0.zip` 并重启。`/data/adb/adh/scope.json` 会保留。Manager 沿用既有签名证书以支持就地升级。
-- **电脑端（需同步更新）**：Root 管理器只更新手机端，**不会更新电脑 Host 与 CLI**。请从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/tag/v3.0.0) 下载配套 `adh-host-v3.0.0-windows-x64.zip`（升级时保持原 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`），并执行 `pip install -U android-decrypt-hub` 升级 CLI 到 `0.3.0`。
-- **安全边界**：开启手机局域网调试后，任何能访问该端口的客户端均可调试，仅在可信网络使用；关闭开关立即断开所有 LAN 流。
+- **Phone (root manager OTA or local flash)**: install `adh-bundle-v3.0.0.zip` in KernelSU / SukiSU / Magisk and reboot. `/data/adb/adh/scope.json` is preserved. Manager keeps the existing signing certificate to support in-place upgrades.
+- **Desktop (must be updated in sync)**: the root manager updates only the phone side and **does not update the desktop Host or CLI**. Download the matching `adh-host-v3.0.0-windows-x64.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/tag/v3.0.0) (keep the original `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` when upgrading), and run `pip install -U android-decrypt-hub` to upgrade the CLI to `0.3.0`.
+- **Security boundary**: once phone LAN debugging is enabled, any client that can reach the port can debug; use it only on trusted networks. Turning the switch off immediately disconnects all LAN streams.

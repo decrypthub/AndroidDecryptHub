@@ -1,32 +1,32 @@
-# ADH v3.4.1 — `root_watch` 2.1（全核 per-CPU 瞬时捕获 + SIGSTOP 原子挂点）、多槽 GOT/硬卸载重装与控制面闭环修复
+# ADH v3.4.1 — `root_watch` 2.1 (all-core per-CPU instant capture + SIGSTOP atomic attachment), multi-slot GOT/hard-uninstall reinstall, and control-plane closeout fixes
 
-> 发布日期：2026-12-25｜手机模块 / Manager / Device Daemon / Agent / Host 统一版本：**3.4.1**（`versionCode 52`，Binder24，`adh.device/1` `lan-open`）｜配套 CLI：`android-decrypt-hub` **0.7.1**
+> Release date: 2026-12-25 | Phone module / Manager / Device Daemon / Agent / Host unified version: **3.4.1** (`versionCode 52`, Binder24, `adh.device/1` `lan-open`) | Matching CLI: `android-decrypt-hub` **0.7.1**
 
-## 本版新增能力与修复
+## New capabilities and fixes in this release
 
-### 一、`root_watch` 2.1 — 彻底解决短命工作线程竞态与主线程噪声
+### I. `root_watch` 2.1 — completely solving short-lived worker-thread races and main-thread noise
 
-1. **系统级全核硬件断点（`perCpu: true`）**：自动读取 `/sys/devices/system/cpu/possible` 对全部 CPU 核心打开 `perf_event_open(pid=-1, cpu)`，并按 `sample_pid == target_pid` 精准过滤。每次请求临时创建、存活仅数毫秒的新工作线程在执行首条目标指令的瞬间即可被捕获，彻底消除 `/proc/<pid>/task` 周期扫描延迟。
-2. **主线程噪声过滤（`excludeMainThread: true`）**：在 `stopOnHit`、两阶段 `dynamicWatch` 与配额扣减前直接跳过主线程命中（`sample_tid == pid`），并在汇总中如实汇报 `mainThreadFiltered` 与 `otherPidFiltered`。
-3. **命中瞬时冻结与安全恢复（`stopOnHit: true`）**：Stage-1 命中时向目标进程发送 `SIGSTOP`、短时确认 `TASK_STOPPED`，在目标冻结状态下完成 `mem=` 快照（标注 `source: "process-memory-sigstop-paused"` 与 `snapshotConsistent: true`）以及 Stage-2 观察点挂接，随后在输出 I/O 前立即 `SIGCONT` 恢复；注册信号处理与 `atexit` 兜底确保异常退出也不会遗留冻结进程。
-4. **两阶段动态观察点支持指针解引用（`dynamicWatch: { reg, offset?, deref?: true, postOffset?, width?, mode? }`）**：Stage-1 命中 VMP 入口后可直接从 VM 上下文结构体解引用 `*(reg + offset) + postOffset` 并为该命中线程挂上 Stage-2 数据写观察点。
-5. **内置真机验证模式 `--self-test-percpu`**：已在 Android 15（API 35，8 核 ARM64 真机）上完成实机内核验证（8/8 CPU 全开、过滤主线程、零轮询捕获新线程、`SIGSTOP` 冻结读取与 Stage-2 捕获目标写入、`SIGCONT` 正常退出）。
+1. **System-wide all-core hardware breakpoints (`perCpu: true`)**: automatically reads `/sys/devices/system/cpu/possible` and opens `perf_event_open(pid=-1, cpu)` on all CPU cores, with precise filtering by `sample_pid == target_pid`. A new worker thread that is created per request and lives only a few milliseconds is captured the instant it executes its first target instruction, completely eliminating `/proc/<pid>/task` periodic-scan latency.
+2. **Main-thread noise filtering (`excludeMainThread: true`)**: skips main-thread hits (`sample_tid == pid`) directly before `stopOnHit`, two-stage `dynamicWatch`, and quota deduction, and truthfully reports `mainThreadFiltered` and `otherPidFiltered` in the summary.
+3. **Instant freeze on hit and safe recovery (`stopOnHit: true`)**: on a Stage-1 hit, sends `SIGSTOP` to the target process, briefly confirms `TASK_STOPPED`, completes the `mem=` snapshot (annotated `source: "process-memory-sigstop-paused"` and `snapshotConsistent: true`) and Stage-2 watchpoint attachment while the target is frozen, then immediately resumes with `SIGCONT` before output I/O; registered signal handlers and an `atexit` safeguard ensure no frozen process is left behind even on abnormal exit.
+4. **Two-stage dynamic watchpoint supports pointer dereference (`dynamicWatch: { reg, offset?, deref?: true, postOffset?, width?, mode? }`)**: after a Stage-1 hit at the VMP entry, it can directly dereference `*(reg + offset) + postOffset` from the VM context struct and attach a Stage-2 data-write watchpoint to the hitting thread.
+5. **Built-in physical-device verification mode `--self-test-percpu`**: real-device kernel verification completed on Android 15 (API 35, 8-core ARM64 physical device) (8/8 CPUs enabled, main-thread filtering, poll-free capture of new threads, `SIGSTOP` freeze read and Stage-2 capture of target writes, normal exit with `SIGCONT`).
 
-### 二、`native_hook` 与 `capture_detail` 实战痛点修复
+### II. Field pain-point fixes for `native_hook` and `capture_detail`
 
-6. **`mode=got` 多槽位 + `R_AARCH64_ABS64` / APS2 全覆盖**：`adh_got_symbol_slots` 统一扫描 `DT_JMPREL`、`DT_RELA` 与 `DT_ANDROID_RELA`（APS2），覆盖 `JUMP_SLOT`、`GLOB_DAT` 及零加数 `ABS64` 全部导入槽位（最多 8 槽并同步卸载还原），解决混淆库同一导入存在多槽导致 GOT Hook 漏抓的问题。
-7. **`mode=inline` `hard: true` 硬卸载后允许同目标安全重装**：硬卸载后目标字节还原且既有 Dobby 跳板保持完整；以相同 `memAfter` 形态重新安装同一目标地址时，先校验现网字节仍等于已还原的原始序言（所有权保护），随后直接回写已保存的补丁字节并复原槽位，不再消耗新槽或要求重启 App。
-8. **`native_hook` 新增 `excludeMainThread: true`**：在命中记录前通过原始 `SYS_getpid` 过滤主线程命中，配合 `mode=inline` + `traceInsns` 零竞态捕获短命工作线程调用。
-9. **`capture_detail` / `live_captures` 自动符号化与统一内存窗口投影**：`capture_detail` 对 `NATIVE_HOOK` 自动解析寄存器并在会话在线时将 `addr`、`x30`（`lr`）与 `bt[]` 映射为 `module+0xoffset`；对 `NATIVE_HOOK_MEM`（及 `live_captures(includeText=true)`）自动输出带可读 `text` 的统一 `windows[]` 结构。
+6. **`mode=got` multi-slot + full `R_AARCH64_ABS64` / APS2 coverage**: `adh_got_symbol_slots` uniformly scans `DT_JMPREL`, `DT_RELA`, and `DT_ANDROID_RELA` (APS2), covering all import slots for `JUMP_SLOT`, `GLOB_DAT`, and zero-addend `ABS64` (up to 8 slots, with synchronized unhook restore), solving missed GOT Hook captures when obfuscated libraries have multiple slots for the same import.
+7. **`mode=inline` `hard: true` allows safe reinstall on the same target after hard uninstall**: after hard uninstall the target bytes are restored and the existing Dobby trampoline remains intact; when reinstalling the same target address with the same `memAfter` shape, it first verifies the live bytes still equal the restored original prologue (ownership protection), then directly writes back the saved patch bytes and restores the slot, without consuming a new slot or requiring an app restart.
+8. **`native_hook` adds `excludeMainThread: true`**: filters main-thread hits via raw `SYS_getpid` before recording the hit, working with `mode=inline` + `traceInsns` to capture short-lived worker-thread calls without races.
+9. **`capture_detail` / `live_captures` automatic symbolization and unified memory-window projection**: `capture_detail` automatically resolves registers for `NATIVE_HOOK` and, when the session is online, maps `addr`, `x30` (`lr`), and `bt[]` to `module+0xoffset`; for `NATIVE_HOOK_MEM` (and `live_captures(includeText=true)`) it automatically outputs a unified `windows[]` structure with readable `text`.
 
-### 三、控制面流转、观测与 CLI 体验修复
+### III. Control-plane flow, observation, and CLI experience fixes
 
-10. **Operator → AI 控制权释放同步清理租约缓存**：`operations(action="release")` 与 `resolve` 一并调用 `clearResolvedRuntimeController`，避免切换后下一次 AI 写入撞上旧 epoch 的 `STALE_CONTROL` 抖动。
-11. **`stateRevision` 直接可见**：`devices(action="list")` 顶层直接输出每个设备的 `lastStateRevision`；Device 侧抛出 `STALE_DEVICE_STATE` 时在错误信息中直接附带 `current stateRevision=<N>`。
-12. **`analyze_app` 与 `java_call` 清晰报错与建议**：`analyze_app` 支持 `launch: false` 严格复用并给出明确 `TARGET_OFFLINE` / `LAUNCH_FAILED` / `AGENT_CONNECT_TIMEOUT` 提示；同步 `java_call` 超时时明确建议切换 `detach: true` + `java_call_result` 及恢复步骤。
-13. **CLI `0.7.1` 新增 `adh host restart-target --package <pkg> [--claim]`**：一条命令完成冷重启、等待注入上线与可选租约接管，取代手工拼接 `force-stop` / `monkey` / `recover` 脚本。
+10. **Operator → AI control release synchronously clears the lease cache**: `operations(action="release")` and `resolve` both call `clearResolvedRuntimeController`, preventing the next AI write after a handover from hitting `STALE_CONTROL` jitter from an old epoch.
+11. **`stateRevision` directly visible**: `devices(action="list")` outputs each device's `lastStateRevision` directly at the top level; when the Device side throws `STALE_DEVICE_STATE`, the error message directly includes `current stateRevision=<N>`.
+12. **Clear errors and suggestions for `analyze_app` and `java_call`**: `analyze_app` supports `launch: false` for strict reuse and gives explicit `TARGET_OFFLINE` / `LAUNCH_FAILED` / `AGENT_CONNECT_TIMEOUT` hints; when synchronous `java_call` times out, it explicitly recommends switching to `detach: true` + `java_call_result` with recovery steps.
+13. **CLI `0.7.1` adds `adh host restart-target --package <pkg> [--claim]`**: completes cold restart, waiting for injection to come online, and optional lease takeover in one command, replacing hand-assembled `force-stop` / `monkey` / `recover` scripts.
 
-## 升级说明
+## Upgrade notes
 
-- **手机端**：在 KernelSU / SukiSU / Magisk 中在线 OTA 更新，或刷入 `adh-bundle-v3.4.1.zip` 并重启。
-- **电脑端**：下载配套 `adh-host-v3.4.1-{windows-x64,darwin-arm64,linux-x64}.zip`（内置 `adh 0.7.1`），或运行 `pip install -U android-decrypt-hub`。
+- **Phone**: update online via OTA in KernelSU / SukiSU / Magisk, or flash `adh-bundle-v3.4.1.zip` and reboot.
+- **Desktop**: download the matching `adh-host-v3.4.1-{windows-x64,darwin-arm64,linux-x64}.zip` (built-in `adh 0.7.1`), or run `pip install -U android-decrypt-hub`.

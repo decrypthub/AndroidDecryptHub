@@ -1,62 +1,62 @@
-# 参考项目：ios-decrypt-helper
+# Reference project: ios-decrypt-helper
 
-> 本地克隆路径：`.ref/ios-decrypt-helper`  
-> 上游仓库：https://github.com/taisuii/ios-decrypt-helper
+> Local clone path: `.ref/ios-decrypt-helper`
+> Upstream repository: https://github.com/taisuii/ios-decrypt-helper
 
-## 是什么
+## What it is
 
-IOSDecryptHub (**IDH**, iOS DecryptHub) — 基于 fishhook 注入目标 iOS App 的**行为监控平台**。本仓库产品名为 **ADH**（Android DecryptHub），勿与 IDH 混用。
+IOSDecryptHub (**IDH**, iOS DecryptHub) — a **behavior monitoring platform** injected into a target iOS app via fishhook. This repository's product name is **ADH** (Android DecryptHub); do not confuse it with IDH.
 
-- 注入物：`decrypt_helper.dylib`
-- 内置 HTTP 服务（默认 `:8088`）+ 嵌入式 Web 面板
-- 可选：进程内悬浮窗、MCP Server（Streamable HTTP）
+- Inject payload: `decrypt_helper.dylib`
+- Built-in HTTP server (default `:8088`) + embedded Web panel
+- Optional: in-process floating window, MCP Server (Streamable HTTP)
 
-## 能力清单（Android 项目需继承并扩展）
+## Capability list (the Android project must inherit and extend)
 
-| 模块 | 文件/目录 | 能力 |
+| Module | File/Directory | Capability |
 |------|-----------|------|
-| 加解密 hook | `src/hooks/crypto/` | digest / hmac / symmetric / asymmetric / evp |
-| 文件 hook | `src/hooks/behavior/hook_file.m` | open / write / unlink / rename |
-| 系统 hook | `src/hooks/behavior/hook_system.m` | dlopen / dlsym + dlsym 重定向 |
-| 网络 hook | `src/hooks/behavior/hook_network.m` | NSURLSession 配对 + SSL_read/write |
-| 改机 hook | `src/hooks/behavior/hook_spoof_objc.m` | UIDevice 等（仅本进程） |
-| 脱壳 | `src/core/macho_dump.m` `dump_manager.m` | FairPlay Mach-O dump |
-| 反汇编 | Capstone（内嵌） | 按 bytes / 地址 / 函数反汇编 |
-| HTTP | `src/server/http_server.m` | REST API + 内嵌前端 |
+| Crypto hook | `src/hooks/crypto/` | digest / hmac / symmetric / asymmetric / evp |
+| File hook | `src/hooks/behavior/hook_file.m` | open / write / unlink / rename |
+| System hook | `src/hooks/behavior/hook_system.m` | dlopen / dlsym + dlsym redirection |
+| Network hook | `src/hooks/behavior/hook_network.m` | NSURLSession pairing + SSL_read/write |
+| Spoofing hook | `src/hooks/behavior/hook_spoof_objc.m` | UIDevice etc. (this process only) |
+| Unpacking | `src/core/macho_dump.m` `dump_manager.m` | FairPlay Mach-O dump |
+| Disassembly | Capstone (embedded) | Disassemble by bytes / address / function |
+| HTTP | `src/server/http_server.m` | REST API + embedded frontend |
 | MCP | `src/server/mcp_server.m` | 30+ tools |
-| 日志 | `src/core/log_store.m` | 环形缓冲 + 异步落盘 + 分类计数 |
-| 健康 | `src/core/dh_health.c` | fail-loud 自检 |
-| 噪点过滤 | `src/core/dh_noise.m` | 系统路径降噪 |
-| UI | `src/ui/` + `web/index.html` | 悬浮窗 + 全屏日志 |
-| 测试 | `sim_uitest/` `tests/` | 交互式宿主 + MCP 测试脚本 |
+| Logging | `src/core/log_store.m` | ring buffer + asynchronous flush to disk + per-category counts |
+| Health | `src/core/dh_health.c` | fail-loud self-check |
+| Noise filtering | `src/core/dh_noise.m` | system path noise reduction |
+| UI | `src/ui/` + `web/index.html` | floating window + fullscreen logs |
+| Testing | `sim_uitest/` `tests/` | interactive host + MCP test scripts |
 
-## iOS 局限 → Android 扩展映射
+## iOS limitations → Android extension mapping
 
-| iOS 有 | Android 额外要做 |
+| iOS has | Android additionally needs |
 |--------|------------------|
-| CommonCrypto / EVP hook | + Java Cipher/MessageDigest/Mac 观测 |
+| CommonCrypto / EVP hook | + Java Cipher/MessageDigest/Mac observation |
 | fishhook import hook | + inline hook + PLT/GOT + syscall + QBDI |
-| Mach-O dump | + dex dump + InMemoryDex + oat/vdex + ELF so 重组 |
-| 无 | Dex 索引 / smali / xref / 按需反编译 |
-| 无 | ClassLoader 追踪 |
-| 无 | Java 方法级 trace |
-| 无 | 三层架构（Agent / adhd / Web） |
-| HTTP 在 dylib 内 | HTTP/MCP/DB 移到 adhd 守护进程 |
+| Mach-O dump | + dex dump + InMemoryDex + oat/vdex + ELF so reconstruction |
+| None | Dex index / smali / xref / on-demand decompilation |
+| None | ClassLoader tracking |
+| None | Java method-level trace |
+| None | Three-tier architecture (Agent / adhd / Web) |
+| HTTP inside dylib | Move HTTP/MCP/DB to the adhd daemon |
 
-## 关键工程实践（建议移植）
+## Key engineering practices (recommended to port)
 
-1. **fail-loud 健康监控** — hook 失败、服务异常必须可见
-2. **事件分类 + O(1) 计数** — 悬浮窗/Web 统计不遍历
-3. **异步日志落盘** — 不阻塞被 hook 调用方
-4. **dlsym 重定向** — 捕获函数指针间接调用
-5. **网络↔加密关联** — `correlate_request` 时间窗分析
-6. **噪点过滤 + 噪声板** — 系统噪音可查看可反馈
-7. **MCP 与 HTTP 同源数据** — 避免两套逻辑
-8. **交互式测试宿主** — 每个 hook 有确定触发按钮
-9. **审查日志** — 便于 Issue 反馈（不含敏感明文）
+1. **fail-loud health monitoring** — hook failures and service anomalies must be visible
+2. **Event classification + O(1) counting** — floating window/Web stats do not iterate
+3. **Asynchronous log flushing** — do not block hooked callers
+4. **dlsym redirection** — catch indirect calls through function pointers
+5. **Network↔crypto correlation** — `correlate_request` time-window analysis
+6. **Noise filtering + noise board** — system noise can be viewed and reported
+7. **MCP and HTTP share the same data source** — avoid two implementations
+8. **Interactive test host** — each hook has a deterministic trigger button
+9. **Audit logs** — easy for Issue feedback (no sensitive plaintext)
 
-## 不要照搬的部分
+## What not to copy
 
-- **不要把 HTTP/MCP/DB 放在 Agent so 里** — Android 版用 adhd 守护进程
-- **不要假设 only import slot hook** — Android 需多 backend
-- **不要只做 Mach-O** — Android 主线是 DEX + ELF
+- **Do not put HTTP/MCP/DB inside the Agent so** — the Android version uses the adhd daemon
+- **Do not assume only import slot hook** — Android needs multiple backends
+- **Do not only do Mach-O** — Android's main line is DEX + ELF

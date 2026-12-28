@@ -1,54 +1,52 @@
-# 全模块捕获扫描修复与隔离实测（2026-11-17）
+# All-Module Capture Scan Fix and Isolated Measurement (2026-11-17)
 
-后续已解决[发布准备收尾](RELEASE_PREPARATION_CLOSEOUT_2026-11-17.md)中全模块扫描的超时。
-仍不是正式Release验收通过；默认模块未升级，新Agent未重跑正式Zygisk15项。
+Follow-up resolved the all-module scan timeout in [Release Preparation Closeout](RELEASE_PREPARATION_CLOSEOUT_2026-11-17.md).
+Still not a formal Release acceptance pass; default module not upgraded, new Agent has not rerun the 15 formal Zygisk items.
 
-## 原因与改动
+## Cause and changes
 
-修复前在独立Host18088/18761和沙盒进程14203再次得到COMMAND_TIMEOUT。
-运行中debuggerd快照的Agent Build ID为`c806ca95ae137244f3823d3fa734cd592f40005c`，
-命令线程栈经配套debug产物符号化为`sscanf → module_base_of:170 → adh_got_replace:268
-→ adh_cmd_capture_start:980 → command_loop:843`。逐文件映射重新读取整张maps，再按各符号重复，
-导致ART大量映射下的重复扫描。没有用提高命令超时作为修复。
+Before the fix, COMMAND_TIMEOUT occurred again on isolated Host 18088/18761 and sandbox process 14203.
+The in-flight debuggerd snapshot's Agent Build ID is `c806ca95ae137244f3823d3fa734cd592f40005c`;
+the command thread stack, symbolized with the companion debug artifacts, is `sscanf → module_base_of:170 → adh_got_replace:268
+→ adh_cmd_capture_start:980 → command_loop:843`. Per-file mapping re-read the entire maps table, then repeated per symbol,
+causing repeated scans under ART's many mappings. Increasing the command timeout was not used as the fix.
 
-- 使用当前映射地址的linker身份取得image base，不按basename反复扫描maps。按image base区分
-  同一APK路径中的不同image；非linker映射仍拒绝，不恢复任意数据扫描。
-- RELRO映射可能始于PT_LOAD前的填充区，`dladdr(start)`无结果时，仅复用同一路径已验证的base；
-  读写仍限于该image的真实重定位槽，不能据此扫描任意数据。
-- 按名称替换的空模块名恢复“全部模块”语义；严格的`adh_got_unique_slot`仍要求明确模块，
-  不扩大其匹配范围。
-- 值匹配加入DT_ANDROID_RELA/APS2的GLOB_DAT/JUMP_SLOT槽枚举；SLEB/组大小/表截断/容量超限
-  拒绝，不用值碰撞回退。每image最多262144个槽，packed迭代上限为该数的16倍。
-- v26不再依赖hello自动布防，而是显式发出capture_start。v20同时明确crypto和file调用模块，
-  保留部分安装明细和真实文件读写断言。
+- Uses the linker identity of the current mapped address to obtain the image base, not repeatedly scanning maps by basename. Distinguishes different images in the same APK path by image base; non-linker mappings still rejected, does not restore arbitrary data scanning.
+- RELRO mappings may start in a padding region before PT_LOAD; when `dladdr(start)` has no result, only reuse the already verified base of the same path;
+  reads and writes remain limited to that image's real relocation slots and cannot be used to scan arbitrary data.
+- Empty module name for replacement by name restores "all modules" semantics; strict `adh_got_unique_slot` still requires an explicit module and does not widen its match range.
+- Value matching adds DT_ANDROID_RELA/APS2 GLOB_DAT/JUMP_SLOT slot enumeration; SLEB/group size/table truncation/capacity overflow
+  rejected, no fallback to value collision. At most 262144 slots per image, packed iteration limit is 16 times that.
+- v26 no longer depends on hello auto-arm, but explicitly issues capture_start. v20 explicitly names crypto and file call modules at the same time,
+  retaining partial installation detail and real file read/write assertions.
 
-## 实测范围
+## Measurement scope
 
-设备为获准的aa165071，PGP110/API35/arm64-v8a。仅更新com.adh.sandbox测试APK，
-未重启手机、未启停得物、未修改默认模块/Manager。以下为沙盒JNI自加载路径。
+Device is the authorized aa165071, PGP110/API35/arm64-v8a. Only updated the com.adh.sandbox test APK;
+did not restart phone, did not start/stop Dewu, did not modify default module/Manager. Below is the sandbox JNI self-load path.
 
-Agent Build ID：`f6e82e54a5067ac18adb4069fff0d2ae7f79ddde`。
-SHA256：`5c1871a0d50a524d723ce0e578824291d9b9413d8f3171bb9fa35cff3c879a0b`。
-源文件固化于本报告所在提交；正式发布前仍须从该提交重建完整bundle。
+Agent Build ID: `f6e82e54a5067ac18adb4069fff0d2ae7f79ddde`.
+SHA256: `5c1871a0d50a524d723ce0e578824291d9b9413d8f3171bb9fa35cff3c879a0b`.
+Source files are frozen at the commit containing this report; before formal release the full bundle must still be rebuilt from that commit.
 
-| 验收 | 实际结果 |
+| Acceptance | Actual result |
 | --- | --- |
-| 原生生产GOT夹具 | 11/11，自己的UUID执行目录清理通过；原八项所有权/RELRO、非ELF文件尾页、全模块getpid安装/调用/值恢复、实际APS2 GLOB_DAT值安装/恢复 |
-| v01新Agent装载 | 40/40 maps采样匹配，进程19265 |
-| v04 crypto全模块 | 19/19，测试明文命中；首次修复后完整脚本约3127ms；此脚本接受Java报告通道，不能单独证明原生EVP命中 |
-| v26签名/AEAD | 显式libjavacrypto.so；evp=1、aead.seal=1；签名2、AEAD3，两个预期标记命中；AEAD允许产品Java去重后的记录，不外推为每种原生算法独立命中 |
-| v07 TLS | 19/19；真实SSL_write请求标记与SSL_read响应标记都命中 |
-| v20文件 | 22/26，open/readChk/writeChk已安装；实际文件路径、写入和读回标记都命中。openat/read/write/syscall不导入仍保持0、partial，不改成完全安装 |
-| Host | 567/567，0 skip，类型检查通过 |
-| 默认环境保护 | scope、endpoint、Agent、Zygisk、daemon.apk、module.prop六个SHA仍等于原基线；只启动自己的隔离Host/TLS进程 |
+| Native production GOT fixture | 11/11, own UUID execution directory cleanup passed; original eight ownership/RELRO items, non-ELF file tail page, all-module getpid install/call/value restore, actual APS2 GLOB_DAT value install/restore |
+| v01 new Agent load | 40/40 maps samples match, process 19265 |
+| v04 crypto all modules | 19/19, test plaintext hit; first fixed full script about 3127ms; this script accepts the Java report channel, cannot alone prove native EVP hit |
+| v26 signature/AEAD | explicit libjavacrypto.so; evp=1, aead.seal=1; signature 2, AEAD 3, two expected markers hit; AEAD allows product Java deduplicated records, not extrapolated as independent hit per native algorithm |
+| v07 TLS | 19/19; real SSL_write request marker and SSL_read response marker both hit |
+| v20 file | 22/26, open/readChk/writeChk installed; actual file path, write and read-back markers all hit. openat/read/write/syscall not imported remain 0, partial, not changed to full installation |
+| Host | 567/567, 0 skip, typecheck passed |
+| Default environment protection | Six SHAs scope, endpoint, Agent, Zygisk, daemon.apk, module.prop still equal original baseline; only started own isolated Host/TLS processes |
 
-私有证据在聚合工作区`.tmp/adh-capture-timeout-20261117-01/`：`capture-before.txt`、
-`during-capture.txt`、`crypto-final.txt`、`native-crypto-final.txt`、`tls-final.txt`、
-`file-explicit.txt`、`host-tests.txt`以及原生夹具最终报告`got-packed-01/report.json`和
-`native-final-c676141076/report.json`，两者均11/11、`cleanupVerified:true`。
-中间失败报告保留，不作为通过证据。
+Private evidence is in the aggregate workspace `.tmp/adh-capture-timeout-20261117-01/`: `capture-before.txt`,
+`during-capture.txt`, `crypto-final.txt`, `native-crypto-final.txt`, `tls-final.txt`,
+`file-explicit.txt`, `host-tests.txt`, and native fixture final reports `got-packed-01/report.json` and
+`native-final-c676141076/report.json`, both 11/11, `cleanupVerified:true`.
+Intermediate failure reports retained, not used as pass evidence.
 
-原生夹具的前几次失败分别暴露了RELRO遗漏，或在发现APS2缺口时尚未完成值恢复。
-早期capture超时的操作保持unknown，未自动resolve或重放。补充多项冷启动验收的组合命令曾被
-自动审批以`blocked by policy`拒绝，未执行；改为在已确认运行的同一测试进程中逐项执行
-明确的capture意图。真实Zygisk路径、其他ROM和所有权丢失后的卸载RPC仍按剩余清单未验证。
+The native fixture's first few failures exposed a RELRO omission respectively, or value restoration not yet complete when the APS2 gap was found.
+Operations from the early capture timeout remain unknown, not auto-resolved or replayed. A combined command supplementing
+several cold-start acceptances was rejected by automatic approval as `blocked by policy` and not executed; changed to executing
+explicit capture intents item by item in the same confirmed-running test process. The real Zygisk path, other ROMs, and unload RPC after ownership loss remain unverified per the remaining list.

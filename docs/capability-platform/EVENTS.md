@@ -1,33 +1,33 @@
-# M1E：独立事件观察切片（开发契约）
+# M1E: independent event observation slice (development contract)
 
-目标：给本地SDK与电脑CLI一条真正不依赖旧Host sender的事件读取能力；它不安装Hook、不开放写、不转发capture_drain。此切片不是M2 controller lease，也不是M3完整bulk/持久传输迁移。Agent帧必须是严格UTF-8 JSON；非法UTF-8不得经替换解码当成功。
+Goal: give the local SDK and desktop CLI a true event-read capability that does not depend on the old Host sender; it installs no Hook, opens no writes, and does not forward capture_drain. This slice is not the M2 controller lease, nor the M3 full bulk/persistent transport migration. Agent frames must be strict UTF-8 JSON; invalid UTF-8 must not be decoded via replacement and treated as success.
 
-## 源与内存
+## Sources and memory
 
-- 仅ADH_AGENT_LOCAL_RUNTIME=ON启用；OFF不增加mirror存储／producer操作。
-- 从真实capture_keyed入口（旧ring加锁／入队之前）以及report_java_capture构建好JCapRec后、旧trylock之前tee。旧ring满、POP、cap_reset、capture_stop、Host重拨不清镜像。
-- 独立固定16槽，每槽保存现有CapRec或JCapRec的有界原记录。复用既有JSON payload serializer，不另写算法分析／去重；继承既有数据截断标志／长度，不声称捕获所有原始字节。
-- producer trylock，不等待／JSON编码／动态分配；busy计显式丢弃。新事件覆盖最老槽，累计overwritten。每次观察都分配单调64bit seq，所有wire seq均十进制字符串。给已留存事件分配seq须在锁内，避免消费者推进后又迟到插入旧seq。
-- snapshot在独立锁内有界复制（最多16槽）后离锁编码；不取Host全局command锁，不POP旧ring。传输和响应总量仍受768KiB限制。
+- Enabled only with ADH_AGENT_LOCAL_RUNTIME=ON; OFF adds no mirror storage/producer operations.
+- Tee from the real capture_keyed entry (before the old ring lock/enqueue) and, after report_java_capture builds JCapRec, before the old trylock. Old ring full, POP, cap_reset, capture_stop, and Host redial do not clear the mirror.
+- Independent fixed 16 slots, each holding a bounded original record of the existing CapRec or JCapRec. Reuse the existing JSON payload serializer; do not write separate algorithm analysis/deduplication; inherit existing data truncation flags/lengths and do not claim to capture all raw bytes.
+- producer trylock, no waiting/JSON encoding/dynamic allocation; busy counts as explicit drop. New events overwrite the oldest slot, accumulating overwritten. Every observation allocates a monotonic 64-bit seq, and all wire seq are decimal strings. Assigning seq to retained events must be inside the lock, to avoid inserting an old seq late after a consumer has advanced.
+- snapshot makes a bounded copy (at most 16 slots) under a separate lock, then encodes outside the lock; it does not take the Host global command lock and does not POP the old ring. Transport and total response remain limited to 768KiB.
 
-## Agent扩展
+## Agent extension
 
-hello的readOps仍是M1五项，另加events描述：protocol=adh.events/1，mode=stateless-cursor，capacity=16，maxPage=8，op=events_read。没有events描述就明确不支持，不将旧Agent想象成具备此能力。
+hello readOps is still the M1 five operations, plus an events description: protocol=adh.events/1, mode=stateless-cursor, capacity=16, maxPage=8, op=events_read. Without the events description, explicitly unsupported; do not imagine an old Agent has this capability.
 
-本地额外op events_read，仍用相同帧、target／root／peer／实例校验；args只允许afterSeq（必需0..uint64十进制字符串）、limit（必需整数1..8），不接受负数、溢出或future cursor。不改变旧PC命令manifest。
+Local extra op events_read, still using the same frame and target/root/peer/instance verification; args only allow afterSeq (required 0..uint64 decimal string), limit (required integer 1..8), and do not accept negative numbers, overflow, or future cursor. Old PC command manifest is unchanged.
 
-cmdResult：op=events_read、ok、schema=adh.events/1、afterSeq、nextSeq、headSeq、oldestSeq（无记录=0）、records=[{seq,kind:native|java,payload:既有record对象}]、gaps=[{fromSeq,toSeq,reason:not-retained}]、more、dropped={busy,overwritten}。计数也是十进制字符串。
+cmdResult: op=events_read, ok, schema=adh.events/1, afterSeq, nextSeq, headSeq, oldestSeq (0 when no records), records=[{seq,kind:native|java,payload:existing record object}], gaps=[{fromSeq,toSeq,reason:not-retained}], more, dropped={busy,overwritten}. Counts are also decimal strings.
 
-headSeq为snapshot时已经作出保留／丢弃决定的最高序号。more时nextSeq取本页最后一条记录seq；无more时取headSeq。gaps只覆盖(afterSeq,nextSeq]内确实未留存的序号，不凭累计drop推测逐条原因。snapshot期间新增不改变当前页。两个消费者用相同cursor可重复读未被覆盖的相同事件，不存在共享消费／释放状态；checkpoint归调用者。
+headSeq is the highest sequence number for which a retain/drop decision has been made at snapshot time. With more, nextSeq takes the last record seq on this page; without more, it takes headSeq. gaps only cover sequence numbers genuinely not retained within (afterSeq,nextSeq], and do not infer per-item reasons from cumulative drop. New additions during snapshot do not change the current page. Two consumers using the same cursor can repeatedly read the same uncovered events; there is no shared consume/release state, and checkpoint belongs to the caller.
 
-coverage明确仅native/TLS/file/system/push_text与Java-rich两个实际capture源；不是所有Agent frame／JNI trace流，不安装Hook。空页只代表镜像当前无已留存观察，不能推断目标未运行或任何Hook已开启。
+coverage explicitly covers only the two actual capture sources native/TLS/file/system/push_text and Java-rich; it is not all Agent frame/JNI trace streams and installs no Hook. An empty page only means the mirror currently has no retained observations; it cannot be inferred that the target is not running or that any Hook is enabled.
 
 ## Device/Host
 
-新增READ agent.events.read，params严格={target:M1完整target,afterSeq,limit}；复用AgentCapabilities相同scope／包归属／进程前后／peer／实例证明。只转发上述事件op与严格标量参数；agent.request.read仍不允许events_read冒充通用读。只有协商到events扩展才可使用。
+New READ agent.events.read, params strictly={target: full M1 target, afterSeq, limit}; reuses the same AgentCapabilities scope/package ownership/before-after process/peer/instance proof. Only forwards the above event op and strict scalar parameters; agent.request.read still does not allow events_read to masquerade as a generic read. Usable only when the events extension is negotiated.
 
-Host同既有devices(action=call)→Devices.call→DeviceRpcClient；只校验信封／完整target／cursor范围，不复制事件buffer或分析。CLI不新增编排。响应有界，不把这16槽说成可靠历史归档。
+Host uses the same existing devices(action=call)→Devices.call→DeviceRpcClient; it only validates envelope/full target/cursor range and does not copy the event buffer or analysis. CLI adds no orchestration. Responses are bounded; these 16 slots are not described as a reliable historical archive.
 
-## 完成信号
+## Completion signal
 
-生产C代码的两个source实际发出事件；两个独立cursor不互相偷取；旧ring满／drain／reset与mirror隔离；覆盖／busy／future／uint64边界／page重复／JSON与帧预算实证。Kotlin/TS/CLI同链拒绝错误target与无扩展。真手机无电脑Host先观察自有fixture生成的事件，再电脑CLI读取同一seq／payload；旧8088/scope/reverse不变。未迁移的完整Hook写、trace、bulk、持久恢复留M2/M3，不抢称全架构已完成。
+Both actual production C sources emit events; two independent cursors do not steal from each other; old ring full/drain/reset is isolated from the mirror; coverage/busy/future/uint64 boundary/page duplicate/JSON and frame budget have empirical evidence. Kotlin/TS/CLI on the same chain reject wrong target and missing extension. A physical phone without desktop Host first observes events generated by its own fixture, then the desktop CLI reads the same seq/payload; old 8088/scope/reverse unchanged. Unmigrated full Hook writes, trace, bulk, and persistent recovery remain in M2/M3; do not preemptively claim the whole architecture is complete.
