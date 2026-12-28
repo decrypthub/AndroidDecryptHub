@@ -141,3 +141,16 @@ test('dense 100-million-pair windows count without materializing the cross produ
  const rows=Array.from({length:10000},(_,i)=>rec('EVP_DigestUpdate',1,i,'p')).concat(Array.from({length:10000},(_,i)=>rec('SSL_write',1,i,'r')));
  const r=correlateFlow(rows,{windowNs:20000,maxPairs:3});assert.equal(r.totalPairs,100000000);assert.equal(r.correlations.length,3);
 });
+
+test('maxPairs is clamped to a bounded maximum and non-integers are rejected', () => {
+  const crypto = Array.from({ length: 100 }, (_, i) => rec('EVP_DigestUpdate', 1, i, 'p'));
+  const net = Array.from({ length: 100 }, (_, i) => rec('SSL_write', 1, i, 'r'));
+  const started = Date.now();
+  const r = correlateFlow([...crypto, ...net], { maxPairs: 1_000_000_000 });
+  assert.equal(r.totalPairs, 10000);
+  assert.equal(r.correlations.length, 1000);   // MAX_FLOW_PAIRS, not one billion
+  assert.ok(Date.now() - started < 2000, 'a huge maxPairs request must not materialize unbounded output');
+  for (const bad of [1.5, NaN, Infinity, -Infinity, '3' as any]) {
+    assert.throws(() => correlateFlow([...crypto, ...net], { maxPairs: bad as any }), /maxPairs must be an integer/);
+  }
+});

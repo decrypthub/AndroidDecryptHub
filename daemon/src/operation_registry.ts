@@ -2,7 +2,7 @@ import {deviceOperationPackage} from './operation_scope.ts';
 import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
 import {sessions} from "./session_store.ts";
-import {selectAgentSession} from './agent_scope.ts';
+import {selectAgentSession,assertToolScope} from './agent_scope.ts';
 export type Mode = 'read' | 'analysis' | 'write';
 export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean; readonlyProbe?:boolean }
 const readTools = new Set([
@@ -31,6 +31,7 @@ function bindTarget(args:Record<string,any>){
   if(!args.session){const target=selectAgentSession([...sessions.values()],{package:args.package});if(target)args.session=target.sessionId;}
 }
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
+  assertToolScope(name, args);
   if (name === 'batch_ops') {
     const steps = Array.isArray(args.steps) ? args.steps : [];
     let mode: Mode = steps.length > 0 ? 'read' : 'write';
@@ -126,6 +127,12 @@ export function describeHttp(path: string, method: string, args: Record<string, 
     return describeTool('settings', { ...args, action: method === 'POST' ? 'patch' : 'get' });
   }
   if (path === '/api/scope') return describeTool(method === 'POST' ? 'scope_set' : 'scope_list', args);
+  // Runtime-effect GET/POST routes are classified through the same tool rule as MCP so a device-runtime
+  // session gets a guarded write (with an operation context) instead of a read that fails inside mutate().
+  if (path === '/api/native/got_enum') return describeTool('got_enum', args);
+  if (path === '/api/art/dexfiles') return describeTool('art_dexfiles', args);
+  if (path === '/api/memory/scan_magic') return describeTool('memory_scan_magic', args);
+  if (path === '/api/file/probe') return describeTool('file_probe', args);
   if (path === '/api/settings/import') return describeTool('settings', { ...args, action: 'patch' });
   if (path === '/api/maintenance') return describeTool('settings', { ...args, action: 'maintenance' });
   // Destructive cleanup is a guarded Host write regardless of dryRun/body shape.

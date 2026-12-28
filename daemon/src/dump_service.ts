@@ -53,34 +53,61 @@ export function modulesFromMaps(regions: MapsRegion[]): ModuleInfo[] {
 }
 
 
+const MAX_SO_PHDRS = 256;
+const MAX_SO_PHDR_BYTES = 1024 * 1024;
+const MAX_SO_PHDR_OFFSET = 64n * 1024n * 1024n;
+const MAX_SO_IMAGE_BYTES = 512 * 1024 * 1024;
+const MAX_SO_IMAGE_BYTES_BIG = 512n * 1024n * 1024n;
+
+export interface ReconstructSoDeps {
+  readMem?: typeof readMem;
+  readMemEx?: typeof readMemEx;
+}
+
 // Reconstruct a loaded .so from memory into a valid ELF (SoFixer-lite):
 // file offsets are laid out == virtual addresses, section headers dropped,
 // program headers preserved so PT_DYNAMIC (dynsym/dynstr) resolves for analysis.
-export async function reconstructSo(sid: string, baseHex: string): Promise<Buffer> {
+export async function reconstructSo(sid: string, baseHex: string, deps: ReconstructSoDeps = {}): Promise<Buffer> {
+  const read = deps.readMem ?? readMem;
+  const readEx = deps.readMemEx ?? readMemEx;
   const base = BigInt('0x' + baseHex);
-  const ehdr = await readMem(sid, base, 64);
+  const ehdr = await read(sid, base, 64);
   if (ehdr.length < 64 || ehdr.readUInt32LE(0) !== 0x464c457f) throw new Error('no ELF header at base');
   if (ehdr[4] !== 2) throw new Error('only ELF64 supported in v0.2');
   const phoff = ehdr.readBigUInt64LE(32);
   const phentsize = ehdr.readUInt16LE(54);
   const phnum = ehdr.readUInt16LE(56);
   if (phnum === 0 || phentsize < 56) throw new Error('bad program headers');
-  const phBuf = await readMem(sid, base + phoff, phnum * phentsize);
+  if (phnum > MAX_SO_PHDRS) throw new Error(`bad program headers (phnum ${phnum} exceeds ${MAX_SO_PHDRS})`);
+  const phTableBytes = phnum * phentsize;
+  if (!Number.isSafeInteger(phTableBytes) || phTableBytes > MAX_SO_PHDR_BYTES)
+    throw new Error(`bad program headers (table ${phTableBytes} bytes exceeds ${MAX_SO_PHDR_BYTES})`);
+  if (phoff < 64n || phoff > MAX_SO_PHDR_OFFSET)
+    throw new Error(`bad program headers (e_phoff 0x${phoff.toString(16)} out of range)`);
+  const phRead = await readEx(sid, base + phoff, phTableBytes, MAX_SO_PHDR_BYTES);
+  if (!phRead.complete || phRead.buf.length < phTableBytes) {
+    throw new Error(`bad program headers (program header table truncated: ${phRead.read}/${phTableBytes} bytes`
+      + (phRead.error ? `, ${phRead.error}` : '') + ')');
+  }
+  const phBuf = phRead.buf;
 
   // pass 1: image size = max(p_vaddr + p_memsz) over PT_LOAD
   let imgSize = 0n;
   const loads: { vaddr: bigint; filesz: bigint; memsz: bigint }[] = [];
   for (let i = 0; i < phnum; i++) {
     const p = phBuf.subarray(i * phentsize);
+    if (p.length < 56) throw new Error('bad program headers (truncated entry)');
     if (p.readUInt32LE(0) !== 1) continue;              // PT_LOAD
     const vaddr = p.readBigUInt64LE(16);
     const filesz = p.readBigUInt64LE(32);
     const memsz = p.readBigUInt64LE(40);
     if (filesz > memsz) throw new Error(`PT_LOAD at +0x${vaddr.toString(16)} filesz exceeds memsz`);
+    if (filesz > MAX_SO_IMAGE_BYTES_BIG)
+      throw new Error(`PT_LOAD at +0x${vaddr.toString(16)} filesz exceeds image cap`);
     loads.push({ vaddr, filesz, memsz });
     if (vaddr + memsz > imgSize) imgSize = vaddr + memsz;
   }
-  if (imgSize === 0n || imgSize > 512n * 1024n * 1024n) throw new Error('implausible image size');
+  if (imgSize === 0n || imgSize > MAX_SO_IMAGE_BYTES_BIG) throw new Error('implausible image size');
   const image = Buffer.alloc(Number(imgSize));
 
   // pass 2: copy each PT_LOAD's file bytes to file offset == vaddr. p_memsz past p_filesz is BSS
@@ -89,12 +116,20 @@ export async function reconstructSo(sid: string, baseHex: string): Promise<Buffe
   // of the file bytes themselves is still an error — those zeros would look like real code.
   for (const { vaddr, filesz } of loads) {
     if (filesz === 0n) continue;
-    const seg = await readMemEx(sid, base + vaddr, Number(filesz));
+    const fileszNum = Number(filesz);
+    if (!Number.isSafeInteger(fileszNum) || fileszNum < 0 || fileszNum > MAX_SO_IMAGE_BYTES)
+      throw new Error(`PT_LOAD at +0x${vaddr.toString(16)} filesz out of range`);
+    const dest = Number(vaddr);
+    if (!Number.isSafeInteger(dest) || dest < 0 || dest + fileszNum > image.length)
+      throw new Error(`PT_LOAD at +0x${vaddr.toString(16)} exceeds reconstructed image`);
+    const seg = await readEx(sid, base + vaddr, fileszNum, MAX_SO_IMAGE_BYTES);
     if (!seg.complete) {
       throw new Error(`PT_LOAD file bytes at +0x${vaddr.toString(16)} short read: ${seg.read}/${seg.requested} bytes`
         + (seg.error ? ` (${seg.error})` : ''));
     }
-    seg.buf.copy(image, Number(vaddr));
+    if (seg.buf.length !== fileszNum)
+      throw new Error(`PT_LOAD file bytes at +0x${vaddr.toString(16)} short read: ${seg.buf.length}/${fileszNum} bytes`);
+    seg.buf.copy(image, dest);
   }
   // rewrite ehdr in image: drop section headers
   ehdr.copy(image, 0, 0, 64);

@@ -140,6 +140,7 @@ export class Devices {
   private async register(connection:DeviceConnection,expectedDeviceId?:string){
     // Keep closed handles for explicit, verified forward cleanup; never silently reconnect.
     try{
+      if(!uuid(connection.peer.deviceId))deviceFail('DEVICE_REQUIRED','authenticated device identity is not a valid UUID');
       if(expectedDeviceId&&connection.peer.deviceId!==expectedDeviceId)deviceFail('DEVICE_MISMATCH','USB endpoint is another device; no target operations were attempted');
       const id=connection.peer.deviceId,previous=this.records[id];
       if(previous&&previous.identityFingerprint!==connection.peer.identityFingerprint)deviceFail('IDENTITY_COLLISION','saved device id has a different installation key; refusing silent replacement');

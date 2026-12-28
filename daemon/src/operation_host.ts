@@ -1,4 +1,4 @@
-import {assertSessionScope,withDeviceScope,verifyAgentBinding,deviceRequestScope} from './agent_scope.ts';
+import {assertSessionScope,withDeviceScope,independentDeviceScope,verifyAgentBinding,deviceRequestScope} from './agent_scope.ts';
 import { join } from 'node:path';
 import {DATA_DIR} from "./host_environment.ts";
 import {sessions} from "./session_store.ts";
@@ -14,7 +14,9 @@ export function scopedCallback(spec:OperationSpec,fn:()=>Promise<any>):()=>Promi
   const inherited=deviceRequestScope();
   const binding=target?.deviceBinding;
   const scope=binding?{...inherited,...(binding.serial?{serial:binding.serial}:{}),...(binding.kind==='device-runtime'?{deviceId:binding.deviceId,connectionId:binding.connectionId}:{}),package:target.package,session:target.sessionId}:{...inherited};
-  return ()=>withDeviceScope(scope,async()=>{if(target&&spec.mode==='write')await verifyAgentBinding(target);return fn();});
+  // The operation may be dispatched later by a pump/microtask created inside ANOTHER request's
+  // AsyncLocalStorage context; exit the caller's scope before entering this operation's captured one.
+  return ()=>independentDeviceScope(scope,async()=>{if(target&&spec.mode==='write')await verifyAgentBinding(target);return fn();});
 }
 
 export const operationsRoot=join(DATA_DIR,'operations');
@@ -51,7 +53,12 @@ export function resolveSpec(spec: OperationSpec, args: any) {
   if(spec.name==='capture_controls'&&spec.mode==='write'&&spec.name&&args.action!=='save'&&!spec.session)throw new OperationError('TARGET_REQUIRED','Hook control requires one explicit online session');
   if(spec.name==='hook_plans'&&spec.mode==='write'&&!spec.global&&!spec.deviceId&&!spec.session)throw new OperationError('TARGET_REQUIRED','hook plan apply/undo needs an explicit session or device');
   if(spec.mode==='write' && !spec.global && !spec.session && !spec.deviceId) {
-    const online=[...sessions.values()].filter(s=>s.online);
+    const scope=deviceRequestScope();
+    const online=[...sessions.values()].filter(s=>s.online
+      &&(!scope?.package||s.package===scope.package)
+      &&(!scope?.serial||s.deviceBinding?.serial===scope.serial)
+      &&(!scope?.deviceId||(s.deviceBinding?.kind==='device-runtime'&&s.deviceBinding.deviceId===scope.deviceId))
+      &&(!scope?.connectionId||(s.deviceBinding?.kind==='device-runtime'&&s.deviceBinding.connectionId===scope.connectionId)));
     if(online.length!==1)throw new OperationError('TARGET_REQUIRED','choose an explicit session; targets are ambiguous or offline');
     spec={...spec,session:online[0].sessionId};
     args.session=spec.session;

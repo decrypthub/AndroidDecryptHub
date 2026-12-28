@@ -699,6 +699,11 @@ export function readClassDataItem(buf: Buffer, off: number): ClassDataItem | nul
   [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
   [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
   if (p > buf.length) return null;
+  // Each count is attacker-declared: a value that cannot fit the remaining bytes is malformed
+  // (2 ulebs per field, 3 per method), so reject it before allocating or looping.
+  const remaining = buf.length - p;
+  if (sf > remaining || inf > remaining || sf + inf > Math.floor(remaining / 2)) return null;
+  if (dm > remaining || vm > remaining || dm + vm > Math.floor(remaining / 3)) return null;
   const pairs = (n: number): [number, number][] => {
     const a: [number, number][] = [];
     for (let k = 0; k < n; k++) { let x, y; [x, p] = readUleb128(buf, p); [y, p] = readUleb128(buf, p); if (p > buf.length) throw new Error('eof'); a.push([x, y]); }
@@ -767,7 +772,10 @@ export function verifyDexLayout(buf: Buffer): LayoutCheck {
   }
   const classDefsSize = u32(96), classDefsOff = u32(100);
   let sawClassData = false, sawCode = false;
-  for (let i = 0; i < classDefsSize; i++) {
+  const classDefsFit = classDefsSize === 0
+    || (classDefsOff <= buf.length && classDefsSize <= Math.floor((buf.length - classDefsOff) / 32));
+  if (!classDefsFit) push('class_defs table is out of bounds');
+  for (let i = 0; classDefsFit && i < classDefsSize; i++) {
     const co = u32(classDefsOff + i * 32 + 24);
     if (!co) continue;
     sawClassData = true;
@@ -833,7 +841,7 @@ export function rebuildStandardDex(base: Buffer, captures: { midx: number; codeI
   }
   if (base.length < 112) throw new Error('not a dex (too short)');
   const u32 = (o: number) => base.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(base);
   const chunks: Buffer[] = [base]; let len = base.length;
   const pad = (align: number) => { const r = len % align; if (r) { const q = Buffer.alloc(align - r); chunks.push(q); len += q.length; } };
 

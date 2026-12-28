@@ -168,8 +168,23 @@ interface FrameInfo {
   symbolExact: boolean; symbolOffset: string | null;
 }
 
-export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
+function adjustReturnAddress(v: bigint): bigint {
+  return v > 4n ? v - 4n : v;
+}
+
+export interface BacktraceDeps {
+  sendCmd?: typeof sendCmd;
+  readMem?: typeof readMem;
+  reconstructSo?: typeof reconstructSo;
+  captures?: typeof captures;
+}
+
+export async function nativeBacktrace(opts: BacktraceOptions, deps: BacktraceDeps = {}): Promise<any> {
   const maxFrames = Math.max(1, Math.min(32, Math.trunc(Number(opts.maxFrames ?? 12))));
+  const send = deps.sendCmd ?? sendCmd;
+  const read = deps.readMem ?? readMem;
+  const reconstruct = deps.reconstructSo ?? reconstructSo;
+  const rows = deps.captures ?? captures;
   let pcs: bigint[] | null = null;      // at-hit chain from the event (preferred)
   let fp = toBigInt(opts.fp);
   let lr = toBigInt(opts.lr);
@@ -179,17 +194,24 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
 
   if (fp == null && lr == null) {
     if (opts.hookId == null) throw new Error('need hookId (uses the newest event of that hook) or explicit fp/lr');
+    const requestedHookId = Number(opts.hookId);
+    if (typeof opts.hookId === 'boolean' || !Number.isSafeInteger(requestedHookId) || requestedHookId <= 0)
+      throw new Error(`hookId must be a positive safe integer (got ${JSON.stringify(opts.hookId)})`);
     // Newest NATIVE_HOOK capture for this hook: the event text is stored hex-encoded.
     let hit: any = null;
-    for (let i = captures.length - 1; i >= 0 && !hit; i--) {
-      const c: any = captures[i];
+    for (let i = rows.length - 1; i >= 0 && !hit; i--) {
+      const c: any = rows[i];
       if (c.sessionId !== opts.session || c.func !== 'NATIVE_HOOK') continue;
       let text = '';
       try { text = Buffer.from(String(c.hex ?? ''), 'hex').toString('utf8'); } catch { text = ''; }
-      if (!text || !text.includes(`"hookId":${Number(opts.hookId)}`)) continue;
-      try { hit = JSON.parse(text); } catch { hit = null; }
+      if (!text || !text.includes('"hookId"')) continue;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && parsed.hookId !== null && parsed.hookId !== undefined
+            && Number(parsed.hookId) === requestedHookId) hit = parsed;
+      } catch { hit = null; }
     }
-    if (!hit) throw new Error(`no NATIVE_HOOK event for hookId=${opts.hookId} in this session (trigger the hook first)`);
+    if (!hit) throw new Error(`no NATIVE_HOOK event for hookId=${requestedHookId} in this session (trigger the hook first)`);
     if (Array.isArray(hit.bt) && hit.bt.length) {
       // Captured by the agent AT THE HIT (x30 + the x29 chain). Reading the stack later would read
       // memory the process has long since reused, so this is the only trustworthy chain.
@@ -198,22 +220,22 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
       const parsed = hit.bt
         .map((v: any) => toBigInt(v))
         .filter((v: bigint | null): v is bigint => v != null && v !== 0n)
-        .map((v) => (v > 4n ? v - 4n : v));
+        .map(adjustReturnAddress);
       if (!parsed.length) throw new Error('the event carried an empty caller chain (agent backtrace capture failed)');
       pcs = parsed.slice(0, maxFrames);
       atHitCount = Number(hit.btCount ?? parsed.length);
       atHitTruncated = hit.btTruncated === true || /true/i.test(String(hit.btTruncated ?? ''));
-      source = `hook-hit(at-hit, hookId=${Number(opts.hookId)})`;
+      source = `hook-hit(at-hit, hookId=${requestedHookId})`;
     } else if (hit.x29 !== undefined && hit.x30 !== undefined) {
       fp = toBigInt(hit.x29);
       lr = toBigInt(hit.x30);
-      source = `hook-hit(live-walk, hookId=${Number(opts.hookId)})`;
+      source = `hook-hit(live-walk, hookId=${requestedHookId})`;
     } else {
       throw new Error('the event has no caller chain: install the hook with backtrace:true (or redeploy an agent that captures x29/x30)');
     }
   }
 
-  const maps = await sendCmd(opts.session, 'maps');
+  const maps = await send(opts.session, 'maps');
   if (!maps?.ok) throw new Error(maps?.error ?? 'maps command failed');
   const regions = (maps.regions ?? []) as any[];
   const modules = modulesFromMaps(regions);
@@ -248,7 +270,7 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
     const key = `${opts.session}:${mod.base}`;
     if (!symbolCache.has(key)) {
       try {
-        const buf = await reconstructSo(opts.session, String(mod.base));
+        const buf = await reconstruct(opts.session, String(mod.base));
         symbolCache.set(key, parseDynSymbols(buf));
       } catch { symbolCache.set(key, []); }
     }
@@ -287,7 +309,7 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
   } else {
     if (lr == null || lr === 0n) throw new Error('no return address (x30) captured for this hit');
     // Live walk (explicit fp/lr): best effort - the stack may already have been reused.
-    frames.push(await describe(lr, 0));
+    frames.push(await describe(adjustReturnAddress(lr), 0));
     stopReason = fp == null || fp === 0n ? 'no-frame-pointer' : null;
     let cur = fp;
     const visited = new Set<string>();
@@ -297,14 +319,14 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
       visited.add(key);
       const region = inRegion(cur);
       if (!region || !String(region.perms ?? '').includes('w')) { stopReason = 'frame-pointer-outside-stack'; break; }
-      const mem = await readMem(opts.session, cur, 16);
+      const mem = await read(opts.session, cur, 16);
       if (mem.length < 16) { stopReason = 'stack-unreadable'; break; }
       const nextFp = mem.readBigUInt64LE(0);
       const ret = mem.readBigUInt64LE(8);
       if (ret === 0n) { stopReason = 'zero-return-address'; break; }
       // The stored return address points AFTER the bl: step back one instruction so the symbol lookup
       // lands inside the calling function instead of the next one.
-      frames.push(await describe(ret - 4n > 0n ? ret - 4n : ret, frames.length));
+      frames.push(await describe(adjustReturnAddress(ret), frames.length));
       if (nextFp <= cur) { stopReason = 'frame-pointer-not-ascending'; break; }
       cur = nextFp;
       if (frames.length >= maxFrames) truncated = true;

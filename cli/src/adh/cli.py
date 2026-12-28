@@ -937,10 +937,22 @@ def _cmd_analyze_binary(args: argparse.Namespace) -> int:
 def _cmd_analyze_trace(args: argparse.Namespace) -> int:
     try:
         from .trace_analysis import analyze_vmp_rows, diff_trace_rows, load_trace_file, slice_trace_rows
-        rows = load_trace_file(args.path)
+        from .vmp_core.emu_workbench import I64_MAX, parse_int_arg, require_int_arg
         if args.mode == "vmp":
+            rows = load_trace_file(args.path)
             res = {"ok": True, "mode": "vmp", "path": str(args.path), **analyze_vmp_rows(rows)}
         elif args.mode == "slice":
+            mem_size = require_int_arg(args.mem_size, "mem_size", minimum=1, maximum=64)
+            before_seq = (
+                None
+                if args.before_seq is None
+                else require_int_arg(args.before_seq, "before_seq", minimum=0, maximum=I64_MAX)
+            )
+            max_scan = require_int_arg(args.max_scan, "max_scan", minimum=1, maximum=131072)
+            mem_addr = args.mem_addr
+            if mem_addr is not None:
+                parse_int_arg(mem_addr, "mem_addr", minimum=0, maximum=(1 << 64) - 1)
+            rows = load_trace_file(args.path)
             res = {
                 "ok": True,
                 "mode": "slice",
@@ -948,10 +960,10 @@ def _cmd_analyze_trace(args: argparse.Namespace) -> int:
                 **slice_trace_rows(
                     rows,
                     register=args.register,
-                    mem_addr=args.mem_addr,
-                    mem_size=args.mem_size,
-                    before_seq=args.before_seq,
-                    max_scan=args.max_scan,
+                    mem_addr=mem_addr,
+                    mem_size=mem_size,
+                    before_seq=before_seq,
+                    max_scan=max_scan,
                     include_address_deps=bool(args.include_address_deps),
                     track_simd=bool(args.track_simd),
                 ),
@@ -959,6 +971,7 @@ def _cmd_analyze_trace(args: argparse.Namespace) -> int:
         else:
             if not args.other_path:
                 raise ValueError("mode='diff' requires --other <path>")
+            rows = load_trace_file(args.path)
             rows_b = load_trace_file(args.other_path)
             res = {"ok": True, "mode": "diff", "path": str(args.path), "otherPath": str(args.other_path), **diff_trace_rows(rows, rows_b)}
         print(json.dumps(res, ensure_ascii=False, indent=2 if args.json else None))
@@ -971,15 +984,23 @@ def _cmd_analyze_trace(args: argparse.Namespace) -> int:
 def _cmd_emu_run(args: argparse.Namespace) -> int:
     try:
         from pathlib import Path
-        from .emu_workbench import Arm64EmuWorkbench
+        from .emu_workbench import Arm64EmuWorkbench, MAX_EMU_INSNS, parse_int_arg, require_int_arg
         parsed_args = json.loads(args.args)
         if not isinstance(parsed_args, list):
             raise ValueError("--args must be a JSON array of integers")
-        emu = Arm64EmuWorkbench(args.path, tracer_pid=args.tracer_pid)
+        if len(parsed_args) > 32:
+            raise ValueError("--args supports at most 32 integers")
+        coerce_args = [
+            parse_int_arg(x, f"--args[{i}]", minimum=-(1 << 63), maximum=(1 << 64) - 1)
+            for i, x in enumerate(parsed_args)
+        ]
+        max_insns = require_int_arg(args.max_insns, "max_insns", minimum=1, maximum=MAX_EMU_INSNS)
+        tracer_pid = require_int_arg(args.tracer_pid, "tracer_pid", minimum=0, maximum=0x7FFFFFFF)
+        emu = Arm64EmuWorkbench(args.path, tracer_pid=tracer_pid)
         res = emu.run_call(
             args.target,
-            [int(x, 0) if isinstance(x, str) else int(x) for x in parsed_args],
-            max_insns=args.max_insns,
+            coerce_args,
+            max_insns=max_insns,
             record_trace=bool(args.trace_out),
             record_mem=bool(args.record_mem),
         )

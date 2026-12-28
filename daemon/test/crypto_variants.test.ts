@@ -151,3 +151,23 @@ test('every report states where a static scan is blind', () => {
   assert.ok(r.limits.some((l) => /single 32-bit constant/.test(l)));
   assert.ok(r.limits.some((l) => /rewrites the ANCHOR/.test(l)));
 });
+
+test('findAlphabets stays fast on a multi-megabyte blob with many unique ASCII bytes', () => {
+  const pattern = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+', 'latin1'); // 63 unique
+  const big = Buffer.alloc(5 * 1024 * 1024);
+  for (let i = 0; i < big.length; i++) big[i] = pattern[i % pattern.length];
+  const started = Date.now();
+  const r = scanCryptoVariants(big);
+  const elapsed = Date.now() - started;
+  assert.deepEqual(r.alphabets, []);
+  assert.ok(elapsed < 1500, `5 MB alphabet scan took ${elapsed}ms`);
+});
+
+test('findAlphabets sliding window still finds an alphabet after a long prefix and at EOF', () => {
+  const prefix = Buffer.alloc(200_000, 0);
+  const atEnd = Buffer.concat([prefix, Buffer.from(B64_URL, 'latin1')]);
+  const r = scanCryptoVariants(atEnd);
+  assert.equal(r.alphabets.length, 1);
+  assert.equal(r.alphabets[0].offset, '0x' + (prefix.length).toString(16));
+  assert.equal(r.alphabets[0].kind, 'url');
+});

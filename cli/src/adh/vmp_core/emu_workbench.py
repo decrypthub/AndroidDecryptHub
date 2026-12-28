@@ -49,9 +49,245 @@ except ImportError:  # pragma: no cover - optional in bare component runtime
     _XREGS = []
 
 from .binary_vmp import LoadedImage, load_binary, lookup_arm64_syscall_name, strip_arm64_pac
-from .emu_bundle import EmuBundle
+from .emu_bundle import EmuBundle, resolve_bundle_path
 
 _PAGE = 0x1000
+
+# Shared server-side parameter bounds (mirrored by the MCP inputSchema maxima).
+MAX_EMU_INSNS = 50_000_000
+MAX_DISPATCH_INSNS = 20_000_000
+MAX_DIFF_INSNS = 10_000_000
+MAX_TRACE_ROWS = 1_000_000
+MAX_SKIP_INSNS = 50_000_000
+MAX_ARG_BYTES = 1_048_576
+MAX_CSTR_BYTES = 65_536
+MAX_OUTBUF_BYTES = 65_536
+MAX_OUT_SIZE = 1024
+MAX_EMU_ARGS = 8
+MAX_HOOKS = 8
+MAX_HOOK_HITS = 128
+MAX_HOOK_DEREFS = 6
+MAX_DEREF_BYTES = 4096
+MAX_HOOK_OFFSET = 1_048_576
+MAX_SNAPSHOT_STACK_BYTES = 262_144
+MIN_SNAPSHOT_STACK_BYTES = 4096
+MAX_POINTER_WINDOW_BYTES = 65_536
+MIN_POINTER_WINDOW_BYTES = 4096
+MAX_EXTRA_RANGES = 32
+MAX_EXTRA_RANGE_BYTES = 1_048_576
+MAX_JNI_CALLBACKS = 64
+U64_MAX = (1 << 64) - 1
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+
+
+class VmpArgumentError(ValueError):
+    """Invalid caller-supplied VMP tool/emulator parameter (INVALID_ARGUMENT)."""
+
+    code = "INVALID_ARGUMENT"
+
+
+def invalid_argument(message: str) -> Any:
+    raise VmpArgumentError(f"INVALID_ARGUMENT: {message}")
+
+
+def require_int_arg(
+    value: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        invalid_argument(f"{name} must be an integer (got {type(value).__name__})")
+    if minimum is not None and value < minimum:
+        invalid_argument(f"{name} must be >= {minimum} (got {value})")
+    if maximum is not None and value > maximum:
+        invalid_argument(f"{name} must be <= {maximum} (got {value})")
+    return value
+
+
+def parse_int_arg(
+    value: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool):
+        invalid_argument(f"{name} must be an integer or hex string, not bool")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            invalid_argument(f"{name} must not be empty")
+        try:
+            parsed = int(text, 0)
+        except ValueError:
+            invalid_argument(f"{name} must be an integer or 0x-prefixed hex string")
+    else:
+        invalid_argument(f"{name} must be an integer or hex string (got {type(value).__name__})")
+    if minimum is not None and parsed < minimum:
+        invalid_argument(f"{name} must be >= {minimum} (got {parsed})")
+    if maximum is not None and parsed > maximum:
+        invalid_argument(f"{name} must be <= {maximum} (got {parsed})")
+    return parsed
+
+
+def require_bool_arg(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        invalid_argument(f"{name} must be a boolean")
+    return value
+
+
+def require_str_arg(
+    value: Any,
+    name: str,
+    *,
+    allow_empty: bool = False,
+    max_len: int = 4096,
+) -> str:
+    if not isinstance(value, str):
+        invalid_argument(f"{name} must be a string")
+    if not allow_empty and not value.strip():
+        invalid_argument(f"{name} must not be empty")
+    if len(value) > max_len:
+        invalid_argument(f"{name} exceeds maximum length {max_len}")
+    return value
+
+
+def decode_hex_arg(value: Any, name: str, *, max_bytes: int) -> bytes:
+    if not isinstance(value, str):
+        invalid_argument(f"{name} must be a hex string")
+    if len(value) > max_bytes * 3 + 256:
+        invalid_argument(f"{name} exceeds maximum decoded size of {max_bytes} bytes")
+    compact = "".join(value.split())
+    if len(compact) > max_bytes * 2:
+        invalid_argument(f"{name} exceeds maximum decoded size of {max_bytes} bytes")
+    if len(compact) % 2:
+        invalid_argument(f"{name} must contain an even number of hex digits")
+    try:
+        return bytes.fromhex(compact)
+    except ValueError:
+        invalid_argument(f"{name} is not valid hex")
+
+
+def validate_symbol_ref(value: Any, name: str) -> str | int:
+    if isinstance(value, bool):
+        invalid_argument(f"{name} must be a symbol name or integer address, not bool")
+    if isinstance(value, int):
+        if value < I64_MIN or value > U64_MAX:
+            invalid_argument(f"{name} integer address out of 64-bit range")
+        return value
+    if isinstance(value, str):
+        if not value.strip():
+            invalid_argument(f"{name} must not be empty")
+        if len(value) > 1024:
+            invalid_argument(f"{name} exceeds maximum length 1024")
+        return value
+    invalid_argument(f"{name} must be a symbol name or integer address")
+
+
+def validate_emu_arg_specs(raw_args: Any) -> list[Any]:
+    if raw_args is None:
+        return []
+    if not isinstance(raw_args, list):
+        invalid_argument("args must be an array")
+    if len(raw_args) > MAX_EMU_ARGS:
+        invalid_argument(f"args supports at most {MAX_EMU_ARGS} entries")
+    for idx, item in enumerate(raw_args):
+        if isinstance(item, bool):
+            invalid_argument(f"args[{idx}] must not be bool")
+        if isinstance(item, int):
+            if item < I64_MIN or item > U64_MAX:
+                invalid_argument(f"args[{idx}] integer out of 64-bit range")
+        elif isinstance(item, str):
+            parse_int_arg(item, f"args[{idx}]", minimum=I64_MIN, maximum=U64_MAX)
+        elif isinstance(item, dict):
+            kind_raw = item.get("type")
+            if not isinstance(kind_raw, str):
+                invalid_argument(f"args[{idx}].type must be a string")
+            kind = kind_raw.lower()
+            if kind == "bytes":
+                hex_val = item.get("hex")
+                if hex_val is None:
+                    hex_val = ""
+                decode_hex_arg(hex_val, f"args[{idx}].hex", max_bytes=MAX_ARG_BYTES)
+            elif kind == "cstr":
+                val = item.get("value", "")
+                if val is None:
+                    val = ""
+                if not isinstance(val, str):
+                    invalid_argument(f"args[{idx}].value must be a string")
+                if len(val.encode("utf-8")) > MAX_CSTR_BYTES:
+                    invalid_argument(f"args[{idx}].value exceeds {MAX_CSTR_BYTES} bytes")
+            elif kind == "outbuf":
+                size = item.get("size", 32)
+                require_int_arg(size, f"args[{idx}].size", minimum=1, maximum=MAX_OUTBUF_BYTES)
+            elif kind == "jni_env":
+                pass
+            elif kind == "int":
+                parse_int_arg(item.get("value", 0), f"args[{idx}].value", minimum=I64_MIN, maximum=U64_MAX)
+            else:
+                invalid_argument(f"unsupported args[{idx}] type: {kind!r}")
+        else:
+            invalid_argument(f"unsupported args[{idx}] value type: {type(item).__name__}")
+    return raw_args
+
+
+def validate_hook_pcs(raw_hooks: Any) -> list[dict[str, Any]] | None:
+    if raw_hooks is None:
+        return None
+    if not isinstance(raw_hooks, list):
+        invalid_argument("hook_pcs must be an array")
+    if len(raw_hooks) > MAX_HOOKS:
+        invalid_argument(f"hook_pcs supports at most {MAX_HOOKS} entries")
+    out: list[dict[str, Any]] = []
+    for idx, spec in enumerate(raw_hooks):
+        if not isinstance(spec, dict):
+            invalid_argument(f"hook_pcs[{idx}] must be an object")
+        if "pc" not in spec or spec.get("pc") is None:
+            invalid_argument(f"hook_pcs[{idx}].pc is required")
+        validate_symbol_ref(spec.get("pc"), f"hook_pcs[{idx}].pc")
+        if spec.get("label") is not None:
+            require_str_arg(spec.get("label"), f"hook_pcs[{idx}].label", allow_empty=True, max_len=1024)
+        if "max_hits" in spec and spec.get("max_hits") is not None:
+            require_int_arg(spec.get("max_hits"), f"hook_pcs[{idx}].max_hits", minimum=1, maximum=MAX_HOOK_HITS)
+        regs = spec.get("regs")
+        if regs is not None:
+            if not isinstance(regs, list) or len(regs) > 64:
+                invalid_argument(f"hook_pcs[{idx}].regs must be an array of at most 64 register names")
+            for ridx, rname in enumerate(regs):
+                require_str_arg(rname, f"hook_pcs[{idx}].regs[{ridx}]", max_len=16)
+        deref = spec.get("deref")
+        if deref is not None:
+            if not isinstance(deref, list):
+                invalid_argument(f"hook_pcs[{idx}].deref must be an array")
+            if len(deref) > MAX_HOOK_DEREFS:
+                invalid_argument(f"hook_pcs[{idx}].deref supports at most {MAX_HOOK_DEREFS} entries")
+            for didx, d in enumerate(deref):
+                if not isinstance(d, dict):
+                    invalid_argument(f"hook_pcs[{idx}].deref[{didx}] must be an object")
+                require_str_arg(d.get("reg"), f"hook_pcs[{idx}].deref[{didx}].reg", max_len=16)
+                if "size" in d and d.get("size") is not None:
+                    require_int_arg(
+                        d.get("size"), f"hook_pcs[{idx}].deref[{didx}].size", minimum=1, maximum=MAX_DEREF_BYTES
+                    )
+                if "offset" in d and d.get("offset") is not None:
+                    require_int_arg(
+                        d.get("offset"),
+                        f"hook_pcs[{idx}].deref[{didx}].offset",
+                        minimum=-MAX_HOOK_OFFSET,
+                        maximum=MAX_HOOK_OFFSET,
+                    )
+        out.append(spec)
+    return out
+
+
+def _validate_reg_value(value: Any, name: str) -> int:
+    parsed = parse_int_arg(value, name, minimum=0, maximum=U64_MAX)
+    return parsed
 _IMG_BASE = 0x0000_0001_0000_0000
 _STACK_BASE = 0x0000_0007_0000_0000
 _STACK_SIZE = 0x0020_0000  # 2 MiB
@@ -199,6 +435,10 @@ class Arm64EmuWorkbench:
                 "ARM64 VMP emulation requires 'unicorn' and 'capstone' "
                 "(install with: pip install capstone unicorn pyelftools)"
             )
+        image_base = require_int_arg(image_base, "image_base", minimum=0, maximum=U64_MAX)
+        tracer_pid = require_int_arg(tracer_pid, "tracer_pid", minimum=0, maximum=0x7FFFFFFF)
+        fixed_time_sec = require_int_arg(fixed_time_sec, "fixed_time_sec", minimum=I64_MIN, maximum=I64_MAX)
+        max_lazy_pages = require_int_arg(max_lazy_pages, "max_lazy_pages", minimum=0, maximum=4096)
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
         self.image_base = image_base
@@ -208,7 +448,7 @@ class Arm64EmuWorkbench:
         self.image_slide = 0
         self.bundle: EmuBundle | None = None
         self._page_fetcher = page_fetcher
-        self._max_lazy_pages = max(0, int(max_lazy_pages))
+        self._max_lazy_pages = max_lazy_pages
         self.lazy_pages_fetched: list[dict[str, Any]] = []
         self._lazy_failed_pages: set[int] = set()
 
@@ -408,22 +648,27 @@ class Arm64EmuWorkbench:
     def load_snapshot_bundle(self, bundle_dir: str | Path) -> dict[str, Any]:
         """Load a standardized `emu_bundle/` captured from a live device (including cached lazy pages)."""
         root = Path(bundle_dir).expanduser().resolve()
-        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        manifest_path = resolve_bundle_path(root, "manifest.json", what="manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("emu_bundle manifest.json must be a JSON object")
         bundle: EmuBundle | None = None
-        if manifest.get("schemaVersion"):
+        if "schemaVersion" in manifest:
             bundle = EmuBundle.load(root)
             self.bundle = bundle
-            if bundle.image_path and Path(bundle.image_path).is_file() and self.img is None:
+            image_path = bundle.resolve_image_path()
+            if image_path is not None and self.img is None:
                 self.image_base = bundle.image_base
-                self.load_image(bundle.image_path)
+                self.load_image(image_path)
             for seg in bundle.segments:
                 base = _align_down(seg.va)
                 end = _align_up(seg.va + max(seg.size, 1))
+                blob = bundle.read_segment_bytes(seg)
                 try:
                     self.uc.mem_map(base, end - base, UC_PROT_ALL)
                 except Exception:
                     pass
-                self.uc.mem_write(seg.va, bundle.read_segment_bytes(seg))
+                self.uc.mem_write(seg.va, blob)
             for page_va, blob in bundle.list_lazy_pages():
                 try:
                     self.uc.mem_map(page_va, _PAGE, UC_PROT_ALL)
@@ -432,17 +677,43 @@ class Arm64EmuWorkbench:
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
             regs = bundle.regs
         else:
-            for seg in manifest.get("segments", []):
-                va_raw = seg.get("va") if "va" in seg else seg["base"]
-                va = int(va_raw, 0) if isinstance(va_raw, str) else int(va_raw)
-                size = _align_up(int(seg["size"]))
+            legacy_image = manifest.get("imagePath")
+            if legacy_image is not None:
+                resolve_bundle_path(root, legacy_image, what="imagePath")
+            raw_segments = manifest.get("segments", [])
+            if not isinstance(raw_segments, list):
+                raise ValueError("emu_bundle manifest segments must be an array")
+            for idx, seg in enumerate(raw_segments):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"emu_bundle segment[{idx}] must be an object")
+                va_raw = seg.get("va") if "va" in seg else seg.get("base")
+                if va_raw is None:
+                    raise ValueError(f"emu_bundle segment[{idx}] missing va")
+                va = parse_int_arg(va_raw, f"segment[{idx}].va", minimum=0, maximum=U64_MAX)
+                size_raw = seg.get("size")
+                if size_raw is None:
+                    raise ValueError(f"emu_bundle segment[{idx}] missing size")
+                declared_size = parse_int_arg(size_raw, f"segment[{idx}].size", minimum=0, maximum=U64_MAX)
+                seg_path = resolve_bundle_path(root, seg.get("file"), what=f"segment[{idx}].file")
+                blob = seg_path.read_bytes()
+                if declared_size > 0 and len(blob) != declared_size:
+                    raise ValueError(
+                        f"emu_bundle segment[{idx}] size mismatch: declared {declared_size}, actual {len(blob)}"
+                    )
+                size = _align_up(max(declared_size, len(blob), 1))
                 try:
                     self.uc.mem_map(_align_down(va), size, UC_PROT_ALL)
                 except Exception:
                     pass
-                self.uc.mem_write(va, (root / seg["file"]).read_bytes())
-            regs_raw = json.loads((root / "regs.json").read_text(encoding="utf-8")) if (root / "regs.json").is_file() else {}
-            regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in regs_raw.items()}
+                self.uc.mem_write(va, blob)
+            regs_path = resolve_bundle_path(root, "regs.json", what="regs.json")
+            regs_raw = json.loads(regs_path.read_text(encoding="utf-8")) if regs_path.is_file() else {}
+            if not isinstance(regs_raw, dict):
+                raise ValueError("emu_bundle regs.json must be a JSON object")
+            regs: dict[str, int] = {}
+            for rk, rv in regs_raw.items():
+                if isinstance(rk, str) and len(rk) <= 32:
+                    regs[rk.lower()] = parse_int_arg(rv, f"regs.{rk}", minimum=0, maximum=U64_MAX)
 
         for i in range(31):
             k = f"x{i}"
@@ -1117,6 +1388,18 @@ class Arm64EmuWorkbench:
         count_insns: bool = False,
         hook_pcs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        max_insns = require_int_arg(max_insns, "max_insns", minimum=1, maximum=MAX_EMU_INSNS)
+        max_trace_rows = require_int_arg(max_trace_rows, "max_trace_rows", minimum=1, maximum=MAX_TRACE_ROWS)
+        skip_insns = require_int_arg(skip_insns, "skip_insns", minimum=0, maximum=MAX_SKIP_INSNS)
+        if len(args) > 32:
+            invalid_argument("run_call supports at most 32 arguments")
+        coerced_args: list[int] = []
+        for i, argv in enumerate(args):
+            coerced_args.append(parse_int_arg(argv, f"args[{i}]", minimum=I64_MIN, maximum=U64_MAX))
+        args = coerced_args
+        validated_hooks = validate_hook_pcs(hook_pcs)
+        if validated_hooks is not None:
+            hook_pcs = validated_hooks
         addr = self.resolve_symbol(target)
         sp = _STACK_BASE + _STACK_SIZE - 0x4000
         self.uc.reg_write(A.UC_ARM64_REG_SP, sp)
@@ -1343,8 +1626,16 @@ class Arm64EmuWorkbench:
         """Observe dynamic VMP dispatch hits at `dispatch_pc` and optionally snapshot CPU state at the
         first hit to actively probe `0..probe_range-1` opcodes -> handler targets (DroidGuard sim_dispatch).
         """
+        max_insns = require_int_arg(max_insns, "max_insns", minimum=1, maximum=MAX_EMU_INSNS)
+        max_events = require_int_arg(max_events, "max_events", minimum=1, maximum=65_536)
+        probe_range = require_int_arg(probe_range, "probe_range", minimum=1, maximum=256)
+        probe_steps = require_int_arg(probe_steps, "probe_steps", minimum=1, maximum=1000)
+        dispatch_pc_val = parse_int_arg(dispatch_pc, "dispatch_pc", minimum=0, maximum=U64_MAX)
+        if len(args) > 32:
+            invalid_argument("trace_dispatch supports at most 32 arguments")
+        args = [parse_int_arg(a, f"args[{i}]", minimum=I64_MIN, maximum=U64_MAX) for i, a in enumerate(args)]
         entry_addr = self.resolve_symbol(target)
-        disp_va = int(dispatch_pc, 0) if isinstance(dispatch_pc, str) else int(dispatch_pc)
+        disp_va = int(dispatch_pc_val)
         if disp_va < _IMG_BASE and self.image_slide:
             disp_va += self.image_slide
 
@@ -1485,6 +1776,9 @@ class Arm64EmuWorkbench:
         image_base: int = _IMG_BASE,
     ) -> dict[str, Any]:
         """Run two isolated emulations on different inputs and locate the exact first PC & memory divergence."""
+        max_insns = require_int_arg(max_insns, "max_insns", minimum=1, maximum=MAX_DIFF_INSNS)
+        max_trace_rows = require_int_arg(max_trace_rows, "max_trace_rows", minimum=1, maximum=MAX_TRACE_ROWS)
+        image_base = require_int_arg(image_base, "image_base", minimum=0, maximum=U64_MAX)
         wb_a = cls(binary_path, image_base=image_base)
         args_a, read_a = setup_a(wb_a)
         res_a = wb_a.run_call(target, args_a, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=max_trace_rows)
@@ -1538,6 +1832,9 @@ class Arm64EmuWorkbench:
         image_base: int = _IMG_BASE,
     ) -> dict[str, Any]:
         """Differential byte-flip avalanche & live crypto-schedule probe over a black-box/white-box function."""
+        max_probe_bytes = require_int_arg(max_probe_bytes, "max_probe_bytes", minimum=1, maximum=64)
+        max_insns = require_int_arg(max_insns, "max_insns", minimum=1, maximum=MAX_EMU_INSNS)
+        image_base = require_int_arg(image_base, "image_base", minimum=0, maximum=U64_MAX)
         wb0 = cls(binary_path, image_base=image_base)
         args0, read0 = make_call(wb0, base_payload)
         res0 = wb0.run_call(target, args0, max_insns=max_insns, record_trace=True, record_mem=True, max_trace_rows=16384)

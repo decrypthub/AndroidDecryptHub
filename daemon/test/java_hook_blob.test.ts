@@ -248,3 +248,45 @@ test('mergeCaptureConfigPatch merges partial features/modules without dropping u
   assert.equal(merged.modules.crypto, 'libssl.so');
   assert.throws(() => mergeCaptureConfigPatch(base, { unknownKey: 1 }), /配置包含未知字段/);
 });
+
+test('artifact_read uses a ranged file read instead of loading a huge artifact into memory', async () => {
+  const { mkdtempSync, openSync, writeSync, closeSync, truncateSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'adh-ranged-read-'));
+  const path = join(dir, 'huge.bin');
+  const size = 2 ** 40; // 1 TiB sparse file: readFile would fail/OOM, a ranged read is tiny
+  const sha = 'a'.repeat(64);
+  const marker = Buffer.from('ADH-RANGED-SLICE');
+  const fd = openSync(path, 'w');
+  try {
+    truncateSync(path, size);
+    writeSync(fd, marker, 0, marker.length, 4096);
+  } finally {
+    closeSync(fd);
+  }
+  dumps.set(sha, {
+    sha256: sha, size, requestedSize: size, complete: true, source: 'test', addr: '',
+    tag: '', sessionId: '', package: '', capturedAt: Date.now(), path, kind: 'bin',
+  });
+  try {
+    const slice = await readArtifactOrBlobSlice({ sha }, { offset: 4096, limit: marker.length, format: 'utf8' });
+    assert.equal(slice.size, size);
+    assert.equal(slice.totalBytes, size);
+    assert.equal(slice.offset, 4096);
+    assert.equal(slice.length, marker.length);
+    assert.equal(slice.nextOffset, 4096 + marker.length);
+    assert.equal(slice.more, true);
+    assert.equal(slice.data, marker.toString('utf8'));
+
+    const pastEnd = await readArtifactOrBlobSlice({ sha }, { offset: size + 100, limit: 16, format: 'hex' });
+    assert.equal(pastEnd.offset, size);
+    assert.equal(pastEnd.length, 0);
+    assert.equal(pastEnd.data, '');
+    assert.equal(pastEnd.nextOffset, size);
+    assert.equal(pastEnd.more, false);
+  } finally {
+    dumps.delete(sha);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

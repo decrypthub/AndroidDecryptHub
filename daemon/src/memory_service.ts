@@ -6,7 +6,19 @@ import {sendCmd} from "./runtime_commands.ts";
 // partial dump as a complete artifact (and a zero-filled hole in a reassembled ELF look real).
 export interface MemRead { buf: Buffer; requested: number; read: number; complete: boolean; error?: string; }
 
-export async function readMemEx(sid: string, addr: bigint, size: number): Promise<MemRead> {
+export async function readMemEx(sid: string, addr: bigint, size: number, maxSize?: number): Promise<MemRead> {
+  if (!Number.isSafeInteger(size) || size < 0) {
+    return { buf: Buffer.alloc(0), requested: size, read: 0, complete: false, error: `invalid read size: ${size}` };
+  }
+  if (maxSize !== undefined && (!Number.isFinite(maxSize) || maxSize < 0)) {
+    return { buf: Buffer.alloc(0), requested: size, read: 0, complete: false, error: `invalid read size cap: ${maxSize}` };
+  }
+  if (maxSize !== undefined && size > maxSize) {
+    return {
+      buf: Buffer.alloc(0), requested: size, read: 0, complete: false,
+      error: `read size ${size} exceeds max ${maxSize}`,
+    };
+  }
   const CHUNK = 64*1024;
   const parts: Buffer[] = [];
   let a = addr, remaining = size;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { parseDynSymbols, symbolize } from '../src/backtrace.ts';
+import { nativeBacktrace, parseDynSymbols, symbolize } from '../src/backtrace.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SANDBOX_SO = join(here, '..', '..', 'sandbox-native', 'build', 'libadhdetect.so');
@@ -49,4 +49,33 @@ test('parseDynSymbols tolerates a truncated header', () => {
   buf.writeUInt16LE(56, 54);
   buf.writeUInt16LE(4, 56);
   assert.deepEqual(parseDynSymbols(buf), []);
+});
+test('nativeBacktrace validates hookId and does not prefix-match hookId 1 against hookId 12', async () => {
+  const event12 = JSON.stringify({ hookId: 12, bt: ['0x1408'], btCount: 1, x29: '0x0', x30: '0x0' });
+  const rows = [{ sessionId: 's1', func: 'NATIVE_HOOK', hex: Buffer.from(event12, 'utf8').toString('hex') }] as any;
+  const regions = [{ start: '1000', end: '2000', perms: 'r-xp', path: '' }];
+  const send = async () => ({ ok: true, regions });
+  for (const hookId of [0, -1, 1.5, true as any, 'abc' as any, Infinity]) {
+    await assert.rejects(() => nativeBacktrace({ session: 's1', hookId }, { sendCmd: send, captures: rows }), /positive safe integer/);
+  }
+  await assert.rejects(
+    () => nativeBacktrace({ session: 's1', hookId: 1 }, { sendCmd: send, captures: rows }),
+    /no NATIVE_HOOK event for hookId=1/,
+  );
+  const hit12 = await nativeBacktrace({ session: 's1', hookId: 12 }, { sendCmd: send, captures: rows });
+  assert.equal(hit12.source, 'hook-hit(at-hit, hookId=12)');
+  assert.equal(hit12.frames[0].pc, '0x1404');
+});
+
+test('nativeBacktrace steps the first live frame (x30) back by 4 like the at-hit chain', async () => {
+  const regions = [{ start: '1000', end: '2000', perms: 'r-xp', path: '' }];
+  const send = async () => ({ ok: true, regions });
+  const result = await nativeBacktrace(
+    { session: 's1', lr: '0x1408', maxFrames: 1 },
+    { sendCmd: send, captures: [] },
+  );
+  assert.equal(result.source, 'explicit-fp-lr');
+  assert.equal(result.lr, '0x1408');
+  assert.equal(result.frames[0].pc, '0x1404');
+  assert.equal(result.stopReason, 'no-frame-pointer');
 });

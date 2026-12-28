@@ -220,7 +220,9 @@ function ensureDexIndexInner(buf: Buffer) {
     analysis.reflections.forEach(x => insertReflection.run(sha, x.callerIdx, x.api, x.targetClass, x.targetDescriptor));
     db.exec('COMMIT');
   } catch (error) {
-    db.exec('ROLLBACK');
+    // Preserve the original failure: only roll back an active transaction and never let a
+    // rollback error (e.g. "cannot rollback - no transaction is active") mask it.
+    try { if (db.isTransaction) db.exec('ROLLBACK'); } catch { /* original error wins */ }
     throw error;
   }
   const rebuildReason = !existing ? 'new' : existing.size !== buf.length ? 'size-mismatch' : 'parser-version-mismatch';

@@ -3,11 +3,13 @@ import {DATA_DIR} from "./host_environment.ts";
 import {Devices} from './devices.ts';
 import {getOperations} from './operation_host.ts';
 import {deviceFail} from './device_protocol.ts';
+import {assertToolScope} from './agent_scope.ts';
 
 let devices:Devices|undefined;
 export function getDevices(){return devices??=new Devices(join(DATA_DIR,'devices.json'),undefined,id=>getOperations().invalidateResource('device:'+id));}
 export function setDevicesForTests(value:Devices){if(process.env.ADH_SKIP_ARTIFACT_LOAD!=='1')throw Error('test device adapter is unavailable outside isolated tests');devices=value;}
 export async function deviceAction(a:any){
+  assertToolScope('devices',a);
   const service=getDevices();
   switch(a.action||'list'){
     case 'list':return {ok:true,...service.list()};

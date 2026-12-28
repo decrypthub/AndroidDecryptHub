@@ -6,7 +6,10 @@ const RESERVED = new Set([
 ]);
 
 export function packageFromPath(pathname: string): string | null {
-  const seg = decodeURIComponent((pathname.replace(/^\//, '').split('/')[0] || ''));
+  let seg: string;
+  try { seg = decodeURIComponent((pathname.replace(/^\//, '').split('/')[0] || '')); }
+  catch { return null; }
+  if (seg.length > 255 || /[\x00-\x1f\x7f\\]/.test(seg)) return null;
   if (!seg || RESERVED.has(seg) || !seg.includes('.')) return null;
   if (!/^[A-Za-z][\w]*(\.[\w]+)+$/.test(seg)) return null;
   return seg;

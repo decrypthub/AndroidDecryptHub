@@ -22,6 +22,7 @@ export class AdbWireError extends Error {
 // smart-socket 请求帧：4 位十六进制长度 + 载荷
 function reqFrame(s: string): Buffer {
   const payload = Buffer.from(s, 'utf8');
+  if (payload.length > 0xffff) throw new AdbWireError('adb request exceeds the 65535-byte smart-socket frame limit');
   return Buffer.concat([Buffer.from(payload.length.toString(16).padStart(4, '0'), 'ascii'), payload]);
 }
 
@@ -481,7 +482,9 @@ export async function adbExec(args: string[], opts: { timeout?: number; maxBuffe
   // （连不上时也是 OKAY + "failed to connect..."，不能只看状态字）。
   if (cmd === 'connect' || cmd === 'disconnect') {
     const target = String(rest[1] ?? '').trim();
-    if (!NET_TARGET_RE.test(target)) throw new AdbWireError(`adb_wire: 无效的网络设备地址 ${JSON.stringify(target)}`);
+    if (target.length > 300 || !NET_TARGET_RE.test(target)) throw new AdbWireError(`adb_wire: 无效的网络设备地址 ${JSON.stringify(target)}`);
+    const host = target.slice(0, target.lastIndexOf(':'));
+    if (host.length > 253 || host.split('.').some((label) => label.length > 63)) throw new AdbWireError('adb_wire: 网络设备地址超出长度限制');
     const port = Number(target.slice(target.lastIndexOf(':') + 1));
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new AdbWireError(`adb_wire: 端口超出范围 ${target}`);
     const message = (await adbHostData(`host:${cmd}:${target}`, timeout)).trim();

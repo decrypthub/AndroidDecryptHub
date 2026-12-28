@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readCodeItem, codeItemEnd, rebuildStandardDex } from '../src/dex.ts';
+import { readCodeItem, codeItemEnd, rebuildStandardDex, stripMethodCode, verifyDexLayout, readClassDataItem } from '../src/dex.ts';
 
 // Build a synthetic code_item: 16B header + insns + optional 4-byte padding + tries[] +
 // encoded_catch_handler_list. Mirrors the shapes a real dex produces (tries>0 => the item
@@ -80,4 +80,40 @@ test('the size-only walk agrees with the hex walk and never reads past the buffe
   cut[cut.length - 1] = 0x80;                       // continuation bit with nothing after it
   assert.equal(codeItemEnd(cut, 0), null);
   assert.equal(readCodeItem(cut, 0), null);
+});
+
+
+test('remaining dex bounds checks reject malformed class_defs tables with clean errors', () => {
+  const malformed = Buffer.alloc(112);
+  malformed.write('dex\n035\0', 0, 'latin1');
+  malformed.writeUInt32LE(0xffffffff, 96);   // class_defs_size
+  malformed.writeUInt32LE(120, 100);         // class_defs_off past the buffer
+
+  assert.throws(() => rebuildStandardDex(malformed, []), /class_defs table out of bounds/);
+  assert.throws(() => stripMethodCode(malformed, 0), /class_defs table out of bounds/);
+
+  // verifyDexLayout reports the malformed table as a layout error instead of throwing RangeError.
+  const withMap = Buffer.alloc(116);
+  withMap.write('dex\n035\0', 0, 'latin1');
+  withMap.writeUInt32LE(112, 52);            // map_off (n = 0 entries)
+  withMap.writeUInt32LE(0xffffffff, 96);
+  withMap.writeUInt32LE(120, 100);
+  const layout = verifyDexLayout(withMap);
+  assert.equal(layout.ok, false);
+  assert.ok(layout.errors.some((e) => /class_defs table is out of bounds/.test(e)), JSON.stringify(layout.errors));
+});
+
+test('readClassDataItem rejects impossible attacker-declared counts before looping', () => {
+  const buf = Buffer.alloc(64);
+  // sf = 0xffffffff (5-byte uleb), inf/dm/vm = 0
+  buf[0] = 0xff; buf[1] = 0xff; buf[2] = 0xff; buf[3] = 0xff; buf[4] = 0x0f;
+  buf[5] = 0; buf[6] = 0; buf[7] = 0;
+  const started = Date.now();
+  assert.equal(readClassDataItem(buf, 0), null);
+  assert.ok(Date.now() - started < 500);
+  // A valid zero-count class_data item still parses.
+  const valid = Buffer.alloc(4);
+  assert.deepEqual(readClassDataItem(valid, 0), {
+    sf: 0, inf: 0, dm: 0, vm: 0, staticFields: [], instanceFields: [], direct: [], virt: [], end: 4,
+  });
 });

@@ -122,35 +122,63 @@ function bufEq(buf: Buffer, off: number, pat: Buffer): boolean {
   return off + pat.length <= buf.length && buf.compare(pat, 0, pat.length, off, off + pat.length) === 0;
 }
 
+export const CRYPTO_ALPHABET_SCAN_CAP = 64 * 1024 * 1024;
+const VOCAB = (() => {
+  const t = new Uint8Array(256);
+  for (let b = 0; b < 256; b++) {
+    t[b] = ((b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39)
+      || b === 0x2b || b === 0x2f || b === 0x2d || b === 0x5f) ? 1 : 0;
+  }
+  return t;
+})();
+
 /** 64-byte windows that look like a base64 alphabet: 64 DISTINCT bytes, nearly all drawn from the
  *  base64 vocabulary, and standing alone (a NUL or a non-vocabulary byte on either side). A run of
  *  unrelated text cannot satisfy that; a substituted alphabet can. */
 function findAlphabets(buf: Buffer): AlphabetFinding[] {
-  const vocab = (b: number) =>
-    (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) || b === 0x2b || b === 0x2f || b === 0x2d || b === 0x5f;
   const out: AlphabetFinding[] = [];
-  for (let i = 0; i + 64 <= buf.length; i++) {
-    if (out.length >= 8) break;
-    if (vocab(buf[i]) === false) continue;
-    const seen = new Set<number>();
-    let inVocab = 0;
-    for (let j = 0; j < 64; j++) {
-      const b = buf[i + j];
-      seen.add(b);
-      if (vocab(b)) inVocab++;
+  const scanEnd = Math.min(buf.length, CRYPTO_ALPHABET_SCAN_CAP);
+  if (scanEnd < 64) return out;
+  // Sliding 64-byte window with per-byte counts: O(n) and one allocation instead of a Set per byte.
+  const counts = new Uint16Array(256);
+  let distinct = 0, inVocab = 0;
+  const add = (b: number) => {
+    if (counts[b] === 0) distinct++;
+    counts[b]++;
+    if (VOCAB[b]) inVocab++;
+  };
+  const remove = (b: number) => {
+    counts[b]--;
+    if (counts[b] === 0) distinct--;
+    if (VOCAB[b]) inVocab--;
+  };
+  for (let j = 0; j < 64; j++) add(buf[j]);
+  const resetAt = (start: number) => {
+    counts.fill(0);
+    distinct = 0;
+    inVocab = 0;
+    for (let j = 0; j < 64 && start + j < scanEnd; j++) add(buf[start + j]);
+  };
+  let i = 0;
+  while (i + 64 <= scanEnd && out.length < 8) {
+    if (VOCAB[buf[i]] && distinct === 64 && inVocab >= 60) {
+      const before = i > 0 ? buf[i - 1] : 0;
+      const after = i + 64 < buf.length ? buf[i + 64] : 0;
+      if ((before === 0 || !VOCAB[before]) && !VOCAB[after]) {
+        const kind = buf.compare(B64_STD, 0, 64, i, i + 64) === 0 ? 'standard'
+          : buf.compare(B64_URL, 0, 64, i, i + 64) === 0 ? 'url' : 'variant';
+        const std = kind === 'url' ? B64_URL : B64_STD;
+        let substitutions = 0;
+        for (let j = 0; j < 64; j++) if (buf[i + j] !== std[j]) substitutions++;
+        out.push({ offset: hex(i), kind, sample: buf.toString('latin1', i, i + 64), substitutions });
+        i += 64;                     // preserve the old skip past a matched alphabet
+        resetAt(i);
+        continue;
+      }
     }
-    if (seen.size !== 64 || inVocab < 60) continue;
-    const before = i > 0 ? buf[i - 1] : 0;
-    const after = i + 64 < buf.length ? buf[i + 64] : 0;
-    const isolated = before === 0 || !vocab(before);
-    if (!isolated || vocab(after)) continue;
-    const win = buf.subarray(i, i + 64);
-    const kind = win.equals(B64_STD) ? 'standard' : win.equals(B64_URL) ? 'url' : 'variant';
-    const std = kind === 'url' ? B64_URL : B64_STD;
-    let substitutions = 0;
-    for (let j = 0; j < 64; j++) if (win[j] !== std[j]) substitutions++;
-    out.push({ offset: hex(i), kind, sample: win.toString('latin1'), substitutions });
-    i += 63;
+    remove(buf[i]);
+    if (i + 64 < scanEnd) add(buf[i + 64]);
+    i++;
   }
   return out;
 }
@@ -272,6 +300,9 @@ export function scanCryptoVariants(buf: Buffer): VariantReport {
       'static scan only: a table this image builds at runtime (e.g. a base64 alphabet computed as `i ^ (len % 64)`, or a 256-entry CRC table generated from a polynomial) has no data form in the file — absence here is not absence in the process',
       'a single 32-bit constant proves nothing: 0xd76aa478 is MD5 K[0] and was also used as a CRC polynomial by the reference sample, so only multi-word tables are treated as anchors',
       'a mutation that rewrites the ANCHOR too (custom AES S-box, self-invented round function) is invisible to any constant scan — that needs instruction-level structure (adhd: trace_digest / QBDI) or a runtime capture',
+      ...(buf.length > CRYPTO_ALPHABET_SCAN_CAP
+        ? [`base64 alphabet scan examined only the first ${CRYPTO_ALPHABET_SCAN_CAP} of ${buf.length} bytes`]
+        : []),
     ]),
   };
 }

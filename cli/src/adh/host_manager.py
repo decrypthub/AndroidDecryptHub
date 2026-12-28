@@ -95,6 +95,14 @@ def _probe_host_root(root: Path, source: str) -> HostLayout | None:
 
 
 def find_host_layout(explicit_dir: str | None = None) -> HostLayout | None:
+    """Locate trust-anchored Host files: explicit flag, env, portable install, or saved prefs.
+
+    Deliberately does NOT probe the current working directory (or sibling repo folders).
+    `adh host start` / `adh mcp --auto-start` must never execute an arbitrary
+    `daemon/src/index.ts` (or an untrusted bundled `bin/node`) merely because the CLI was
+    launched from that directory. Users who want a working tree must pass `--host-dir` or
+    set `ADH_HOST_DIR` once (which is then persisted to `host.json` by a successful start).
+    """
     candidates: list[tuple[Path, str]] = []
     if explicit_dir:
         candidates.append((Path(explicit_dir), "flag"))
@@ -106,11 +114,6 @@ def find_host_layout(explicit_dir: str | None = None) -> HostLayout | None:
     exe_dir = Path(sys.executable).resolve().parent
     candidates.append((exe_dir, "portable-sibling"))
     candidates.append((exe_dir.parent, "portable-parent"))
-
-    cwd = Path.cwd()
-    candidates.append((cwd, "cwd"))
-    candidates.append((cwd / "AndroidDecryptHub", "cwd-subdir"))
-    candidates.append((cwd.parent / "AndroidDecryptHub", "sibling-repo"))
 
     # Reuse previously saved hostDir/daemonDir from ~/.config/adh/host.json (and active host-state.json)
     # so `adh host start` works from any working directory after an initial `--host-dir`.
@@ -199,8 +202,204 @@ def _clear_state() -> None:
         pass
 
 
+def _is_valid_pid(pid: Any) -> bool:
+    """PID must be a positive int; JSON booleans are not PIDs."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _read_boot_id() -> str | None:
+    """Return a stable identifier for the current OS boot (used to reject PID reuse)."""
+    if os.name == "nt":
+        # Creation FILETIME (per-process) is already unique across reboots; no boot id needed.
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            return value or None
+        except OSError:
+            return None
+    try:
+        r = subprocess.run(
+            ["sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        value = (r.stdout or "").strip()
+        return value or None
+    except Exception:
+        return None
+
+
+def _process_identity(pid: int) -> dict[str, Any]:
+    """Capture a best-effort, post-exec process identity for a verified PID.
+
+    Linux: boot id + /proc/<pid>/stat starttime ticks + exe + cmdline.
+    Windows: process creation FILETIME + executable path (QueryFullProcessImageNameW;
+    no slow WMI/PowerShell command-line lookup). Limits: Windows does not compare the
+    command line, but creation time + image path still detect PID reuse across boots.
+    Other POSIX: no /proc, so only an empty/weak identity is available and stop_host
+    fails closed rather than killing an unverified PID.
+    """
+    if not _is_valid_pid(pid):
+        return {}
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetProcessTimes.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_ulonglong),
+                ctypes.POINTER(ctypes.c_ulonglong),
+                ctypes.POINTER(ctypes.c_ulonglong),
+                ctypes.POINTER(ctypes.c_ulonglong),
+            ]
+            kernel32.GetProcessTimes.restype = ctypes.c_int
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_ulong),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return {}
+            try:
+                creation = ctypes.c_ulonglong(0)
+                exit_time = ctypes.c_ulonglong(0)
+                kernel_time = ctypes.c_ulonglong(0)
+                user_time = ctypes.c_ulonglong(0)
+                if not kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                ):
+                    return {}
+                ident: dict[str, Any] = {"creationTime": int(creation.value)}
+                buf = ctypes.create_unicode_buffer(32768)
+                size = ctypes.c_ulong(len(buf))
+                try:
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        if buf.value:
+                            ident["exe"] = buf.value
+                except Exception:
+                    pass
+                return ident
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return {}
+
+    ident = {}
+    boot = _read_boot_id()
+    if boot:
+        ident["bootId"] = boot
+    try:
+        txt = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+        rparen = txt.rfind(")")
+        if rparen != -1:
+            fields = txt[rparen + 1:].split()
+            # Field 22 (starttime ticks) is index 19 after the comm field.
+            if len(fields) > 19 and fields[19].isdigit():
+                ident["startTicks"] = int(fields[19])
+    except OSError:
+        pass
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+        if exe:
+            ident["exe"] = exe
+    except OSError:
+        pass
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        if raw:
+            argv = [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+            if argv:
+                ident["cmdline"] = argv
+    except OSError:
+        pass
+    return ident
+
+
+_IDENTITY_KEYS = ("bootId", "startTicks", "creationTime", "exe", "cmdline")
+_IDENTITY_ALIASES = {
+    "boot_id": "bootId",
+    "start_ticks": "startTicks",
+    "creation_time": "creationTime",
+    "exePath": "exe",
+    "exe_path": "exe",
+    "commandLine": "cmdline",
+    "command_line": "cmdline",
+}
+
+
+def _state_identity(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract stored process identity from nested `identity` and/or top-level state keys."""
+    if not isinstance(state, dict):
+        return {}
+    out: dict[str, Any] = {}
+    nested = state.get("identity")
+    if isinstance(nested, dict):
+        for key, value in nested.items():
+            canonical = _IDENTITY_ALIASES.get(key, key)
+            if canonical in _IDENTITY_KEYS:
+                out[canonical] = value
+    for key, value in state.items():
+        canonical = _IDENTITY_ALIASES.get(key, key)
+        if canonical in _IDENTITY_KEYS and canonical not in out:
+            out[canonical] = value
+    return out
+
+
+def _normalize_identity_value(key: str, value: Any) -> Any:
+    if key == "exe" and isinstance(value, str):
+        return os.path.normcase(os.path.normpath(value))
+    if key == "cmdline":
+        if isinstance(value, list):
+            return [str(part) for part in value]
+        if isinstance(value, str):
+            return [value]
+    return value
+
+
+def _verify_pid_identity(pid: Any, expected: dict[str, Any]) -> tuple[bool, str]:
+    """Return (verified, reason). Fails closed on missing/partial identity or mismatch."""
+    if not _is_valid_pid(pid):
+        return False, f"invalid pid {pid!r}"
+    if not isinstance(expected, dict) or not expected:
+        return False, "process identity missing from state"
+    expected = {
+        key: _normalize_identity_value(key, expected[key])
+        for key in _IDENTITY_KEYS
+        if expected.get(key) not in (None, "", [])
+    }
+    if not expected:
+        return False, "process identity has no usable fields"
+    # Require a real reuse-resistant anchor, not only e.g. a boot id or exe path.
+    if not any(expected.get(k) not in (None, "", []) for k in ("startTicks", "creationTime", "cmdline", "exe")):
+        return False, "process identity lacks start time/cmdline/exe"
+    current_raw = _process_identity(int(pid))
+    if not current_raw:
+        return False, "could not read current process identity"
+    for key, expected_value in expected.items():
+        if key not in current_raw:
+            return False, f"current process has no {key} to verify"
+        current_value = _normalize_identity_value(key, current_raw[key])
+        if current_value != expected_value:
+            return False, f"process identity mismatch on {key}"
+    return True, ""
+
+
 def _pid_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if not _is_valid_pid(pid):
         return False
     if os.name == "nt":
         try:
@@ -277,7 +476,9 @@ def host_status(port: int = DEFAULT_PORT, *, timeout: float = 2.0) -> dict[str, 
     online = probed.properties.get("status") == "online"
     state_matches_port = bool(state and (state.get("port") is None or state.get("port") == effective_port))
     managed_pid = state.get("pid") if state_matches_port else None
-    managed_alive = _pid_alive(managed_pid) if managed_pid else False
+    managed_alive = False
+    if _is_valid_pid(managed_pid) and _pid_alive(managed_pid):
+        managed_alive, _why = _verify_pid_identity(managed_pid, _state_identity(state))
     return {
         "online": online,
         "endpoint": endpoint.base_url,
@@ -361,6 +562,7 @@ def start_host(
         popen_kwargs["stderr"] = subprocess.STDOUT
         proc = subprocess.Popen(cmd, **popen_kwargs)
 
+    identity = _process_identity(proc.pid)
     state_payload = {
         "pid": proc.pid,
         "port": port,
@@ -370,6 +572,8 @@ def start_host(
         "dataDir": str(resolved_data),
         "logFile": str(log_file),
         "startedAt": datetime.now(timezone.utc).isoformat(),
+        "identity": identity,
+        **identity,
     }
     _write_state(state_payload)
 
@@ -502,8 +706,19 @@ def _find_listening_pid(port: int) -> int | None:
     return None
 
 
-def _terminate_pid(pid: int) -> str | None:
-    """Terminate a process by PID. Returns error string on OS failure, or None."""
+def _terminate_pid(pid: int, *, expected_identity: dict[str, Any] | None = None) -> str | None:
+    """Terminate a verified process by PID. Returns error string on failure, or None.
+
+    When `expected_identity` is provided it is checked before the first signal and
+    re-checked before any escalation (SIGKILL / TerminateProcess) so a recycled PID is
+    never signalled.
+    """
+    if not _is_valid_pid(pid):
+        return f"refusing to terminate invalid pid {pid!r}"
+    if expected_identity is not None:
+        ok, why = _verify_pid_identity(pid, expected_identity)
+        if not ok:
+            return f"refusing to terminate pid {pid}: {why}"
     try:
         if os.name == "nt":
             r = subprocess.run(
@@ -516,6 +731,10 @@ def _terminate_pid(pid: int) -> str | None:
                 check=False,
             )
             if r.returncode != 0 and _pid_alive(pid):
+                if expected_identity is not None:
+                    ok, why = _verify_pid_identity(pid, expected_identity)
+                    if not ok:
+                        return f"refusing TerminateProcess for pid {pid}: {why}"
                 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 PROCESS_TERMINATE = 0x0001
                 handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
@@ -538,6 +757,10 @@ def _terminate_pid(pid: int) -> str | None:
                     break
                 time.sleep(0.2)
             if _pid_alive(pid):
+                if expected_identity is not None:
+                    ok, why = _verify_pid_identity(pid, expected_identity)
+                    if not ok:
+                        return f"refusing SIGKILL for pid {pid}: {why}"
                 os.kill(pid, signal.SIGKILL)
                 for _ in range(15):
                     if not _pid_alive(pid):
@@ -553,12 +776,31 @@ def _terminate_pid(pid: int) -> str | None:
 def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any]:
     state = _read_state()
     state_matches_port = bool(state and (state.get("port") is None or state.get("port") == port))
-    if state_matches_port and isinstance(state.get("pid"), int):
-        pid = int(state["pid"])
+    if state_matches_port and state is not None and "pid" in state and state.get("pid") is not None:
+        pid = state.get("pid")
+        if not _is_valid_pid(pid):
+            return {
+                "ok": False,
+                "stopped": False,
+                "managed": False,
+                "port": state.get("port"),
+                "error": f"invalid managed Host PID in {host_state_path()}: {pid!r}; refusing to signal",
+            }
         if _pid_alive(pid):
-            err = _terminate_pid(pid)
+            identity = _state_identity(state)
+            ok, why = _verify_pid_identity(pid, identity)
+            if not ok:
+                return {
+                    "ok": False,
+                    "stopped": False,
+                    "managed": False,
+                    "pid": pid,
+                    "port": state.get("port"),
+                    "error": f"refusing to stop pid {pid}: {why}",
+                }
+            err = _terminate_pid(pid, expected_identity=identity)
             if err:
-                return {"ok": False, "pid": pid, "error": err}
+                return {"ok": False, "stopped": False, "pid": pid, "port": state.get("port"), "error": err}
             _clear_state()
             return {"ok": True, "stopped": True, "pid": pid, "port": state.get("port")}
         _clear_state()
@@ -589,7 +831,8 @@ def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any
                 "endpoint": endpoint.base_url,
                 "error": f"Verified ADH Daemon on :{port}, but could not resolve its listening PID to stop it",
             }
-        err = _terminate_pid(detected_pid)
+        detected_identity = _process_identity(detected_pid)
+        err = _terminate_pid(detected_pid, expected_identity=detected_identity if detected_identity else None)
         if err:
             return {"ok": False, "stopped": False, "unmanaged": True, "pid": detected_pid, "port": port, "error": err}
         still_online = True

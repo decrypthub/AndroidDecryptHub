@@ -90,6 +90,9 @@ export function findReferences(
   const page = targetVa & ~0xfff;
   for (const seg of segments) {
     if (!seg.executable) continue;
+    if (!Number.isSafeInteger(seg.fileOffset) || !Number.isSafeInteger(seg.fileSize)
+        || seg.fileOffset < 0 || seg.fileSize < 0
+        || seg.fileOffset + seg.fileSize > Number.MAX_SAFE_INTEGER) continue;
     const end = seg.fileOffset + seg.fileSize;
     for (let off = seg.fileOffset; off + 8 <= end; off += 4) {
       const word = readU32(off);
@@ -135,21 +138,42 @@ export function findReferences(
 
 /** Parse ELF64 little-endian program headers into the segment list the scanners need. */
 export function elfSegments(buf: Uint8Array): ElfSegment[] {
+  if (buf.byteLength < 4) throw new Error('not an ELF file (truncated header)');
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   if (dv.getUint32(0, false) !== 0x7f454c46) throw new Error('not an ELF file');
+  if (buf.byteLength < 64) throw new Error('not an ELF file (truncated ELF64 header)');
   if (buf[4] !== 2 || buf[5] !== 1) throw new Error('only ELF64 little-endian is supported');
-  const phoff = Number(dv.getBigUint64(0x20, true));
+  const phoffBig = dv.getBigUint64(0x20, true);
   const phentsize = dv.getUint16(0x36, true);
   const phnum = dv.getUint16(0x38, true);
+  if (phnum === 0) return [];
+  if (phentsize < 56) throw new Error(`invalid ELF program header size ${phentsize} (need >= 56)`);
+  const tableBytes = BigInt(phnum) * BigInt(phentsize);
+  const fileLength = BigInt(buf.byteLength);
+  if (phoffBig > fileLength || phoffBig + tableBytes > fileLength)
+    throw new Error(`ELF program header table out of bounds (phoff=${phoffBig}, size=${tableBytes}, file=${fileLength})`);
+  const phoff = Number(phoffBig);
   const segs: ElfSegment[] = [];
   for (let i = 0; i < phnum; i++) {
     const off = phoff + i * phentsize;
-    if (dv.getUint32(off, true) !== 1) continue;          // PT_LOAD
+    const type = dv.getUint32(off, true);
+    if (type !== 1) continue;          // PT_LOAD
     const flags = dv.getUint32(off + 4, true);
+    const fileOffsetBig = dv.getBigUint64(off + 8, true);
+    const vaddrBig = dv.getBigUint64(off + 16, true);
+    const fileSizeBig = dv.getBigUint64(off + 32, true);
+    if (fileOffsetBig > fileLength || fileSizeBig > fileLength - fileOffsetBig)
+      throw new Error(`ELF segment out of bounds (offset=${fileOffsetBig}, filesz=${fileSizeBig}, file=${fileLength})`);
+    if (vaddrBig > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error(`ELF segment vaddr out of range (0x${vaddrBig.toString(16)})`);
+    const fileOffset = Number(fileOffsetBig);
+    const fileSize = Number(fileSizeBig);
+    if (!Number.isSafeInteger(fileOffset) || !Number.isSafeInteger(fileSize))
+      throw new Error('ELF segment offset/size exceeds safe integer range');
     segs.push({
-      fileOffset: Number(dv.getBigUint64(off + 8, true)),
-      vaddr: Number(dv.getBigUint64(off + 16, true)),
-      fileSize: Number(dv.getBigUint64(off + 32, true)),
+      fileOffset,
+      vaddr: Number(vaddrBig),
+      fileSize,
       executable: (flags & 1) !== 0,
     });
   }

@@ -44,6 +44,7 @@ import { normalizeThrottleMs, parseMemWindows, nativeTracePayload, ensureNativeO
 import { nativeLookArm, nativeLookRead, nativeLookStop } from './native_look.ts';
 import { dropOracle, listOracles, oracleDiff, oracleRecord, oracleReplay, oracleStability } from './oracle.ts';
 import { errorPayload, classifyError, errorHint } from './error_codes.ts';
+import { withDeviceScope, assertSessionScope, AgentScopeError } from './agent_scope.ts';
 import { buildQuickTriage } from './quick_triage.ts';
 import { queryMaps, summarizeMaps } from './maps_query.ts';
 import { prepareRootWatch, startRootWatch, rootWatchStatus, readRootWatch, stopRootWatch } from './root_watch.ts';
@@ -62,6 +63,15 @@ import { jniFieldDigest } from './jni_field_digest.ts';
 import { flowCorrelate, asciiOf, b64Of } from './flow.ts';
 import { listRecipes, runRecipe } from './recipes.ts';
 import { analyzePackage } from './app_analyze.ts';
+
+function failureErrorPayload(e: unknown): Record<string, unknown> {
+  const classified = errorPayload(e);
+  const operation = operationFailure(e);
+  const explicit = typeof (e as any)?.code === 'string' && (e as any).code && (e as any).code !== 'OPERATION_FAILED' ? (e as any).code : undefined;
+  const merged: Record<string, unknown> = { ...operation, ...classified, ...(explicit ? { code: explicit } : {}) };
+  if (classified.error) merged.error = classified.error;
+  return merged;
+}
 import { mergeScope, readScopeFile, writeScopePackages } from './scope_list.ts';
 import { syscallTraceStart, syscallTraceDigest, syscallTraceStop } from './syscall_trace.ts';
 import { backendMatrix, classifySession } from './backends.ts';
@@ -207,11 +217,16 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
   } },
   { name: 'runtime_diagnostics', description: 'Mode-0 root-daemon process observation, Agentless procfs memory/maps access, and explicit cgroup.freeze recovery — independent of Agent injection or control. action:"inspect" (default, read-only): verifies PID/UID/cmdline/starttime and classifies process-exited/identity-mismatch/frozen/traced/running/unknown with wchan/TracerPid/cgroup facts and paged thread candidates. action:"thaw" (write): explicitly writes 0/THAWED to the authorized target cgroup freezer to recover background-frozen Android 12-15 apps without restarting. action:"oop_maps" (read-only): reads /proc/<pid>/maps out-of-process with filter/offset/limit without contacting libadh_agent.so. action:"oop_read" (read-only): reads up to 64 KiB from /proc/<pid>/mem at exact hex addr out-of-process without contacting libadh_agent.so (returns base64 + hex).', inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['inspect', 'thaw', 'oop_maps', 'oop_read'] }, session:S, serial:S, afterTid:N, offset:N, limit:N, filter:S, addr:S, size:N, timeoutMs:N }, required:['session'] }, handler: async a => {
     const target = sessions.get(String(a.session)); if (!target) throw new Error('unknown session');
+    assertSessionScope(target);
+    const boundSerial = target.deviceBinding?.serial;
+    if (typeof a.serial === 'string' && a.serial && boundSerial && a.serial !== boundSerial)
+      throw new AgentScopeError('TARGET_SCOPE_CONFLICT', 'serial does not match the session device binding');
+    const opts = a.serial === undefined && boundSerial ? { ...a, serial: boundSerial } : a;
     const act = a.action ?? 'inspect';
-    if (act === 'thaw') return thawRuntime(target, a);
-    if (act === 'oop_maps') return readOopMaps(target, a);
-    if (act === 'oop_read') return readOopMemory(target, a);
-    return diagnoseRuntime(target, a);
+    if (act === 'thaw') return thawRuntime(target, opts);
+    if (act === 'oop_maps') return readOopMaps(target, opts);
+    if (act === 'oop_read') return readOopMemory(target, opts);
+    return diagnoseRuntime(target, opts);
   } },
   { name: 'trace_session', description: 'Use analysis_guide(topic=trace) for prerequisites and ordered call templates. Persist a bounded QBDI trace on the Host and run VMP-grade offline analysis without dumping thousands of instructions into context. prepare loads an explicitly named QBDI library; record actively invokes one native function (confirm:true), collects up to 65536 instructions (32768 with recordRegs:true) in bounded agent memory and drains pages to ADH_DATA_DIR/traces, then releases target memory. Needs a current agent advertising qbdi_read. VMP recording options: budget<=5000000, timeMs<=30000, skipInsns<=5000000, recordMem:true (captures up to 2 memory R/W accesses {op,addr,size,val} per instruction via QBDI POSTINST), recordRegs:true (captures x0..x30+sp), onlyAtPcs (up to 16 checkpoint PCs such as a VMP dispatcher br x8), pcRanges (up to 8 ranges). Query by sequence/pc/address range/mnemonic; stats summarizes all stored instructions and observed block entries; slice performs memory-aware backward taint slicing from register OR memAddr+memSize across str->ldr hops when recordMem:true was captured (falling back to conservative register-only slicing on legacy traces); diff compares two persisted traces (id vs otherId) reporting first PC divergence, first register/memory data divergence and divergent memory writes; vmp detects indirect-branch VMP dispatchers, folds handler execution sequences, identifies read-only lookup-table candidates (S-box/T-table/white-box AES), VM register-file hotspots and high-crypto-density windows.', inputSchema: { type:'object', properties:{ action:{type:'string',enum:['prepare','record','query','stats','slice','diff','vmp','list','drop']}, session:S, id:S, otherId:S, path:S, confirm:{type:'boolean'}, addr:S,symLib:S,symbol:S,args:{type:'array'},budget:N,timeMs:N,capacity:N,recordMem:{type:'boolean'},recordRegs:{type:'boolean'},skipInsns:N,onlyAtPcs:{type:'array',items:S},pcRanges:{type:'array'},afterSeq:N,limit:N,pc:S,minPc:S,maxPc:S,mnemonic:S,register:S,memAddr:S,memSize:N,includeAddressDeps:{type:'boolean'},beforeSeq:N,maxScan:N },required:['action'] }, handler:async a=>{
     if(a.action==='list') return listTraces(DATA_DIR);
@@ -571,7 +586,7 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
         }
       } catch (err: any) {
         failed++;
-        const payload = { ...errorPayload(err), ...operationFailure(err) };
+        const payload = failureErrorPayload(err);
         results.push({ index: i, tool: toolName, ok: false, error: payload.error ?? String(err?.message ?? err), code: payload.code ?? 'OPERATION_FAILED' });
         if (stopOnError) { stoppedEarly = i < steps.length - 1; break; }
       }
@@ -772,7 +787,7 @@ MCP_TOOLS.find(t=>t.name==='operations')!.description+=' Task get returns revisi
 const requestOperations = new Map<string,string>();
 export const MCP_MAP = new Map(MCP_TOOLS.map(t => [t.name, t]));
 
-export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { package?: string; principal?: Principal }) {
+export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { package?: string; principal?: Principal; _pinScope?: boolean }) {
   let msg: any;
   try { msg = JSON.parse(reqBody); } catch { res.writeHead(400).end('bad json'); return; }
   const pin = opts?.package;
@@ -792,6 +807,9 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
   if (msg.method === 'ping') return reply({});
   if (msg.method === 'tools/list') return reply({ tools: MCP_TOOLS.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) });
   if (msg.method === 'tools/call') {
+    if (pin && !opts?._pinScope) {
+      return withDeviceScope({ package: pin }, () => handleMcp(reqBody, res, { ...opts, _pinScope: true }));
+    }
     const name = msg.params?.name;
     const t = MCP_MAP.get(name);
     if (!t) {
@@ -830,6 +848,10 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
       if (sid) args.session = sid;
     }
     try {
+      if (pin && typeof args.session === 'string' && args.session) {
+        const pinnedTarget = sessions.get(args.session);
+        if (!pinnedTarget || pinnedTarget.package !== pin) throw new AgentScopeError('TARGET_SCOPE_CONFLICT', 'session does not belong to the pinned package');
+      }
       const rawArgs={...args};delete rawArgs._operation;
       const spec=describeTool(name,rawArgs);
       let out:any;
@@ -858,7 +880,7 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
       return reply({ content: [{ type: 'text', text: JSON.stringify(coded, null, 2) }],
         ...((coded as any)?.ok === false ? { isError: true } : {}) });
     } catch (e) {
-      const merged: Record<string, unknown> = { ...errorPayload(e), ...operationFailure(e) };
+      const merged: Record<string, unknown> = failureErrorPayload(e);
       const hint = errorHint(String(merged.code ?? ''), String(merged.error ?? ''));
       if (hint) merged.hint = hint;
       return reply({ content: [{ type: 'text', text: JSON.stringify(merged) }], isError: true });

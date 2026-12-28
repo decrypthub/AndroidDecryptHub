@@ -20,6 +20,11 @@ import {type Capture} from "./host_types.ts";
 /** A crypto record and a net record correlate when they ran on the same thread within this window. */
 export const WINDOW_NS = 200_000_000;
 
+/** Default reply cap when maxPairs is omitted or <= 0. */
+export const DEFAULT_FLOW_PAIRS = 200;
+/** Hard upper bound on materialized pairs so a caller cannot request billions of rows. */
+export const MAX_FLOW_PAIRS = 1000;
+
 /** The caveat every reply carries. One string, so the MCP tool and any future caller cannot drift. */
 export const FLOW_CAVEAT =
   'thread + time-window correlation (not content-hash): a pair means the two calls ran on the same ' +
@@ -92,9 +97,18 @@ const isNetRecord = (r: FlowRecord): boolean =>
  * `considered` counts what the join actually saw, so "0 correlations" can be told apart from
  * "0 candidates" - the same fail-loud rule the capture store follows.
  */
+export function resolveFlowMaxPairs(value: number | undefined): number {
+  if (value === undefined || value === null) return DEFAULT_FLOW_PAIRS;
+  if (typeof value !== 'number' || !Number.isInteger(value))
+    throw new Error(`maxPairs must be an integer (got ${String(value)})`);
+  if (value <= 0) return DEFAULT_FLOW_PAIRS;
+  return Math.min(value, MAX_FLOW_PAIRS);
+}
+
 export function correlateFlow(records: FlowRecord[], opts: { windowNs?: number; maxPairs?: number } = {}): FlowResult {
   const windowNs = opts.windowNs ?? WINDOW_NS;
-  const maxPairs = opts.maxPairs && opts.maxPairs > 0 ? opts.maxPairs : 200;  const crypto = records.filter(isCryptoRecord);
+  const maxPairs = resolveFlowMaxPairs(opts.maxPairs);
+  const crypto = records.filter(isCryptoRecord);
   const net = records.filter(isNetRecord);
   const correlations: FlowCorrelation[] = [];
   let skipped = 0;

@@ -95,3 +95,51 @@ test('a page that is loaded but consumed later is still reported, as adrp-only',
 test('elfSegments rejects a non-ELF buffer instead of reading garbage', () => {
   assert.throws(() => elfSegments(new Uint8Array([1, 2, 3, 4])), /not an ELF/);
 });
+
+function elf64Header(opts: { phoff?: bigint; phentsize?: number; phnum?: number } = {}) {
+  const header = Buffer.alloc(64);
+  header.writeUInt32BE(0x7f454c46, 0); // big-endian magic bytes 7f 45 4c 46 at offset 0
+  header[4] = 2; // ELF64
+  header[5] = 1; // little-endian
+  header.writeBigUInt64LE(opts.phoff ?? 64n, 0x20);
+  header.writeUInt16LE(opts.phentsize ?? 56, 0x36);
+  header.writeUInt16LE(opts.phnum ?? 1, 0x38);
+  return header;
+}
+
+test('elfSegments rejects truncated ELF headers with clean errors instead of RangeError', () => {
+  assert.throws(() => elfSegments(new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 0])), /not an ELF/);
+  assert.throws(() => elfSegments(elf64Header().subarray(0, 63)), /truncated ELF64 header/);
+  assert.throws(() => elfSegments(elf64Header({ phentsize: 32 })), /program header size/);
+  const badTable = Buffer.concat([elf64Header({ phoff: 64n, phentsize: 56, phnum: 4 }), Buffer.alloc(56)]);
+  assert.throws(() => elfSegments(badTable), /program header table out of bounds/);
+});
+
+test('elfSegments rejects a PT_LOAD with huge p_filesz / out-of-bounds p_offset', () => {
+  const huge = Buffer.alloc(64 + 56);
+  elf64Header().copy(huge, 0);
+  huge.writeUInt32LE(1, 64);                 // p_type = PT_LOAD
+  huge.writeBigUInt64LE(0n, 64 + 8);         // p_offset
+  huge.writeBigUInt64LE(0x7fffffffffffffffn, 64 + 32); // p_filesz
+  assert.throws(() => elfSegments(huge), /segment out of bounds/);
+
+  const badOffset = Buffer.alloc(64 + 56);
+  elf64Header().copy(badOffset, 0);
+  badOffset.writeUInt32LE(1, 64);
+  badOffset.writeBigUInt64LE(1n << 40n, 64 + 8); // p_offset far past EOF
+  badOffset.writeBigUInt64LE(4n, 64 + 32);
+  assert.throws(() => elfSegments(badOffset), /segment out of bounds/);
+});
+
+test('elfSegments still parses a valid bounded PT_LOAD', () => {
+  const elf = Buffer.alloc(64 + 56 + 64);
+  elf64Header().copy(elf, 0);
+  const ph = 64;
+  elf.writeUInt32LE(1, ph);                  // PT_LOAD
+  elf.writeUInt32LE(5, ph + 4);              // R+X
+  elf.writeBigUInt64LE(0x40n, ph + 8);       // p_offset
+  elf.writeBigUInt64LE(0x1000n, ph + 16);    // p_vaddr
+  elf.writeBigUInt64LE(64n, ph + 32);        // p_filesz
+  const segs = elfSegments(elf);
+  assert.deepEqual(segs, [{ fileOffset: 0x40, vaddr: 0x1000, fileSize: 64, executable: true }]);
+});

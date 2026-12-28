@@ -58,6 +58,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       const pkg = url.searchParams.get('package') || '';
       const serial = url.searchParams.get('serial') || undefined;
       const iconVersion = (url.searchParams.get('v') || '').slice(0, 80);
+      if (!isValidPackage(pkg)) return send(400, { ok: false, error: '无效的应用包名' });
       if (serial && !/^[A-Za-z0-9_-]+$/.test(serial)) return send(400, { ok: false, error: '无效的设备序列号' });
       try {
         const deviceId=url.searchParams.get('deviceId')||undefined,connectionId=url.searchParams.get('connectionId')||undefined;

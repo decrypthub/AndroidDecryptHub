@@ -49,6 +49,32 @@ export function httpDeviceScope(headers:Record<string,unknown>):DeviceRequestSco
 /** Host-created sockets/timers take their own verified target, not the browser that happened
  * to create the listener. This is not exposed as a client-supplied authorization bypass. */
 export function independentDeviceScope<T>(scope:DeviceRequestScope,fn:()=>T):T{return scopeStorage.exit(()=>withDeviceScope(scope,fn));}
+// Tool-level scope check shared by describeTool and direct Device dispatch. A request pinned via
+// x-adh-device-id / x-adh-connection-id / x-adh-package / x-adh-device-serial may not name another
+// device, connection, package or session — including packages nested in devices.call params.
+export function assertToolScope(name: string, args: Record<string, any> | undefined | null): void {
+  const scope = deviceRequestScope();
+  if (!scope || !args || typeof args !== 'object') return;
+  const text = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 ? value : undefined;
+  const conflict = (what: string): never => { throw new AgentScopeError('TARGET_SCOPE_CONFLICT', `请求的 ${what} 与已固定目标不一致`); };
+  const deviceId = text(args.deviceId), connectionId = text(args.connectionId), serial = text(args.serial);
+  const pkg = text(args.package), session = text(args.session);
+  if (scope.deviceId && deviceId && deviceId !== scope.deviceId) conflict('deviceId');
+  if (scope.connectionId && connectionId && connectionId !== scope.connectionId) conflict('connectionId');
+  if (scope.serial && serial && serial !== scope.serial) conflict('serial');
+  if (scope.session && session && session !== scope.session) conflict('session');
+  if (scope.package) {
+    for (const value of [pkg, text(args.target?.package), text(args.params?.package), text(args.params?.target?.package)]) {
+      if (value && value !== scope.package) conflict('package');
+    }
+  }
+  if (name === 'devices' && scope.deviceId) {
+    const action = String(args.action ?? 'list');
+    if (['connect', 'disconnect', 'reconcile', 'call', 'info', 'capabilities'].includes(action) && deviceId !== scope.deviceId)
+      conflict('deviceId');
+  }
+}
+
 export interface ScopedSession {
   sessionId:string;package:string;process:string;pid:number;uid:number;starttimeTicks?:string;
   online:boolean;connectedAt:number;deviceBinding?:Readonly<AgentDeviceBinding>;

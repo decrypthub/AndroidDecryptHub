@@ -1,6 +1,6 @@
 // Reassembly, persistence, and bounded reading for large byte[] payloads captured by java_hook.
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { persistArtifact } from './artifact_service.ts';
 import { dumps } from './artifact_store.ts';
 import { log } from './host_environment.ts';
@@ -310,6 +310,7 @@ export async function readArtifactOrBlobSlice(
   const limit = Math.max(1, Math.min(MAX_SLICE_LIMIT, rawLimit));
 
   let buf: Buffer | null = null;
+  let fileSlice: { start: number; end: number; size: number; data: Buffer } | null = null;
   let blobId = ref.blobId;
   let sha256 = ref.sha;
   let totalBytes = 0;
@@ -353,23 +354,51 @@ export async function readArtifactOrBlobSlice(
       err.code = 'NOT_FOUND';
       throw err;
     }
-    buf = await readFile(meta.path);
-    totalBytes = meta.requestedSize ?? buf.length;
-    complete = meta.complete ?? buf.length === totalBytes;
-    truncated = buf.length < totalBytes;
-    artifactPath = meta.path;
-    if (!blobId && meta.source === 'java-hook-blob' && meta.tag) blobId = meta.tag;
+    // Read only the requested byte range from disk: artifacts can be hundreds of MB and a slice
+    // request must not load the whole file into memory.
+    const handle = await open(meta.path, 'r');
+    try {
+      const st = await handle.stat();
+      const fileSize = st.size;
+      totalBytes = meta.requestedSize ?? fileSize;
+      complete = meta.complete ?? fileSize === totalBytes;
+      truncated = fileSize < totalBytes;
+      artifactPath = meta.path;
+      if (!blobId && meta.source === 'java-hook-blob' && meta.tag) blobId = meta.tag;
+      const start = Math.min(offset, fileSize);
+      const end = Math.min(fileSize, start + limit);
+      const want = end - start;
+      const data = Buffer.alloc(want);
+      let got = 0;
+      while (got < want) {
+        const { bytesRead } = await handle.read(data, got, want - got, start + got);
+        if (bytesRead <= 0) break;
+        got += bytesRead;
+      }
+      fileSlice = { start, end: start + got, size: fileSize, data: got === want ? data : data.subarray(0, got) };
+    } finally {
+      await handle.close();
+    }
   }
 
-  if (!buf) {
+  if (!buf && !fileSlice) {
     const err: any = new Error(`blob or artifact not found: ${ref.blobId ?? ref.sha ?? '(empty)'}`);
     err.code = 'NOT_FOUND';
     throw err;
   }
 
-  const start = Math.min(offset, buf.length);
-  const end = Math.min(buf.length, start + limit);
-  const slice = buf.subarray(start, end);
+  let start: number, end: number, slice: Buffer, size: number;
+  if (fileSlice) {
+    start = fileSlice.start;
+    end = fileSlice.end;
+    slice = fileSlice.data;
+    size = fileSlice.size;
+  } else {
+    start = Math.min(offset, buf!.length);
+    end = Math.min(buf!.length, start + limit);
+    slice = buf!.subarray(start, end);
+    size = buf!.length;
+  }
   const data =
     format === 'base64' ? slice.toString('base64')
       : format === 'utf8' ? slice.toString('utf8')
@@ -379,8 +408,8 @@ export async function readArtifactOrBlobSlice(
     ok: true,
     ...(blobId ? { blobId } : {}),
     ...(sha256 ? { sha256 } : {}),
-    size: buf.length,
-    totalBytes: totalBytes || buf.length,
+    size,
+    totalBytes: totalBytes || size,
     complete,
     truncated,
     offset: start,
@@ -388,7 +417,7 @@ export async function readArtifactOrBlobSlice(
     nextOffset: end,
     // Still incomplete upstream assembly also counts as "more data may follow" so callers polling
     // an out-of-order blob do not stop paging just because the contiguous prefix is exhausted.
-    more: end < buf.length || (missingChunks !== undefined && missingChunks.length > 0),
+    more: end < size || (missingChunks !== undefined && missingChunks.length > 0),
     format,
     data,
     ...(artifactPath ? { artifactPath } : {}),

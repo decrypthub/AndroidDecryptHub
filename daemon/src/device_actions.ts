@@ -9,7 +9,9 @@ import { parseAdbDevices } from './transport/adb_device.ts';
 export const NET_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*:\d{1,5}$/;
 
 export function isNetTarget(value: string): boolean {
-  if (!NET_TARGET_RE.test(value)) return false;
+  if (typeof value !== 'string' || value.length > 300 || !NET_TARGET_RE.test(value)) return false;
+  const host = value.slice(0, value.lastIndexOf(':'));
+  if (host.length > 253 || host.split('.').some((label) => label.length > 63)) return false;
   const port = Number(value.slice(value.lastIndexOf(':') + 1));
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }

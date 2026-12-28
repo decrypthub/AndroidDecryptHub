@@ -18,7 +18,38 @@ from typing import Any, Callable
 
 from .binary_vmp import analyze_binary_vmp, inspect_binary_vmp
 from .emu_bundle import snapshot_bundle_via_reader
-from .emu_workbench import Arm64EmuWorkbench
+from .emu_workbench import (
+    Arm64EmuWorkbench,
+    MAX_ARG_BYTES,
+    MAX_CSTR_BYTES,
+    MAX_DIFF_INSNS,
+    MAX_DISPATCH_INSNS,
+    MAX_EMU_ARGS,
+    MAX_EMU_INSNS,
+    MAX_EXTRA_RANGE_BYTES,
+    MAX_EXTRA_RANGES,
+    MAX_JNI_CALLBACKS,
+    MAX_OUT_SIZE,
+    MAX_OUTBUF_BYTES,
+    MAX_POINTER_WINDOW_BYTES,
+    MAX_SKIP_INSNS,
+    MAX_SNAPSHOT_STACK_BYTES,
+    MAX_TRACE_ROWS,
+    MIN_POINTER_WINDOW_BYTES,
+    MIN_SNAPSHOT_STACK_BYTES,
+    U64_MAX,
+    I64_MIN,
+    I64_MAX,
+    decode_hex_arg,
+    invalid_argument,
+    parse_int_arg,
+    require_bool_arg,
+    require_int_arg,
+    require_str_arg,
+    validate_emu_arg_specs,
+    validate_hook_pcs,
+    validate_symbol_ref,
+)
 from .oracle_verifier import (
     generate_test_vectors,
     load_python_candidate,
@@ -66,11 +97,11 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["path"],
                 "properties": {
                     "path": {"type": "string", "description": "Local path to ELF (.so) or Mach-O binary on PC"},
-                    "use_cache": {"type": "boolean", "description": "Persist/reuse <binary>.dhidx.sqlite cache (default true)"},
+                    "use_cache": {"type": "boolean", "description": "Persist/reuse <binary>.dhidx.sqlite cache beside the binary (default false; opt-in filesystem write)"},
                     "cluster_interpreter": {"type": ["string", "integer"], "description": "Optional interpreter symbol or hex VA to cluster all bl callsites"},
                 },
             },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "vmp_disasm",
@@ -134,7 +165,7 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     "processGeneration": {"type": "string", "description": "Optional IDH processGeneration"},
                 },
             },
-            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
         },
         {
             "name": "vmp_emu_run",
@@ -157,7 +188,8 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                         "maxItems": 8,
                         "description": (
                             "Up to 8 call arguments. Each item may be an integer/hex int OR a typed object: "
-                            "{type:'bytes', hex:'...'} | {type:'cstr', value:'...'} | {type:'outbuf', size:32} | {type:'jni_env'}"
+                            "{type:'bytes', hex:'...'} (max 1 MiB decoded) | {type:'cstr', value:'...'} (max 64 KiB) | "
+                            "{type:'outbuf', size:32} (size 1..65536) | {type:'jni_env'}"
                         ),
                     },
                     "tracer_pid": {"type": "integer", "minimum": 0, "description": "Simulated /proc/self/status TracerPid (default 0)"},
@@ -212,7 +244,7 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     },
                 },
             },
-            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
         {
             "name": "vmp_emu_dispatch",
@@ -336,7 +368,7 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     "use_live_oracle": {"type": "boolean", "description": "Also compare against connected live device oracle if configured"},
                 },
             },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
         },
     ]
 
@@ -345,23 +377,32 @@ def _materialize_args(
     wb: Arm64EmuWorkbench,
     raw_args: list[Any] | None,
 ) -> tuple[list[int], list[tuple[int, int, int]]]:
-    """Convert typed MCP argument specs into emulator GPR values and track outbufs `(arg_idx, ptr, size)`."""
+    """Convert validated typed MCP argument specs into GPR values and track outbufs `(arg_idx, ptr, size)`."""
+    validate_emu_arg_specs(raw_args)
     vals: list[int] = []
     outbufs: list[tuple[int, int, int]] = []
     for idx, item in enumerate(raw_args or []):
+        if isinstance(item, bool):
+            invalid_argument(f"args[{idx}] must not be bool")
         if isinstance(item, int):
             vals.append(item)
         elif isinstance(item, str):
-            vals.append(int(item, 0))
+            vals.append(parse_int_arg(item, f"args[{idx}]", minimum=I64_MIN, maximum=U64_MAX))
         elif isinstance(item, dict):
             kind = str(item.get("type") or "").lower()
             if kind == "bytes":
-                raw = bytes.fromhex(str(item.get("hex") or ""))
+                hex_val = item.get("hex")
+                if hex_val is None:
+                    hex_val = ""
+                raw = decode_hex_arg(hex_val, f"args[{idx}].hex", max_bytes=MAX_ARG_BYTES)
                 vals.append(wb.alloc_bytes(raw))
             elif kind == "cstr":
-                vals.append(wb.alloc_cstr(str(item.get("value") or "")))
+                val = item.get("value", "")
+                if val is None:
+                    val = ""
+                vals.append(wb.alloc_cstr(str(val)))
             elif kind == "outbuf":
-                sz = max(1, min(int(item.get("size", 32)), 1048576))
+                sz = require_int_arg(item.get("size", 32), f"args[{idx}].size", minimum=1, maximum=MAX_OUTBUF_BYTES)
                 ptr = wb.alloc_bytes(b"\x00" * sz)
                 vals.append(ptr)
                 outbufs.append((idx, ptr, sz))
@@ -369,11 +410,11 @@ def _materialize_args(
                 vals.append(wb.setup_jni_env())
             elif kind == "int":
                 v = item.get("value", 0)
-                vals.append(int(v, 0) if isinstance(v, str) else int(v))
+                vals.append(parse_int_arg(v, f"args[{idx}].value", minimum=I64_MIN, maximum=U64_MAX))
             else:
-                raise ValueError(f"unsupported arg[{idx}] type: {kind!r}")
+                invalid_argument(f"unsupported args[{idx}] type: {kind!r}")
         else:
-            raise ValueError(f"unsupported arg[{idx}] value: {item!r}")
+            invalid_argument(f"unsupported args[{idx}] value type: {type(item).__name__}")
     return vals, outbufs
 
 
@@ -385,10 +426,68 @@ def _standard_sign_call(
     device_id: str,
     out_size: int,
 ) -> tuple[list[int], Callable[[Arm64EmuWorkbench], bytes]]:
-    p_ptr = wb.alloc_bytes(payload)
+    if not isinstance(payload, (bytes, bytearray)):
+        invalid_argument("payload must be bytes")
+    payload_bytes = bytes(payload)
+    if len(payload_bytes) > MAX_ARG_BYTES:
+        invalid_argument(f"payload exceeds maximum size of {MAX_ARG_BYTES} bytes")
+    ts = require_int_arg(ts, "ts", minimum=I64_MIN, maximum=I64_MAX)
+    nonce = require_int_arg(nonce, "nonce", minimum=I64_MIN, maximum=U64_MAX)
+    if not isinstance(device_id, str):
+        invalid_argument("device_id must be a string")
+    if len(device_id.encode("utf-8")) > MAX_CSTR_BYTES:
+        invalid_argument(f"device_id exceeds {MAX_CSTR_BYTES} bytes")
+    out_size = require_int_arg(out_size, "out_size", minimum=1, maximum=MAX_OUTBUF_BYTES)
+    p_ptr = wb.alloc_bytes(payload_bytes)
     d_ptr = wb.alloc_cstr(device_id)
     o_ptr = wb.alloc_bytes(b"\x00" * out_size)
-    return [p_ptr, len(payload), ts, nonce, d_ptr, o_ptr], (lambda w: bytes(w.uc.mem_read(o_ptr, out_size)))
+    return [p_ptr, len(payload_bytes), ts, nonce, d_ptr, o_ptr], (
+        lambda w: bytes(w.uc.mem_read(o_ptr, out_size))
+    )
+
+
+def _validate_bool_optional(args: dict[str, Any], name: str, default: bool) -> bool:
+    value = args.get(name, default)
+    return require_bool_arg(value, name)
+
+
+def _validate_jni_callbacks(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        invalid_argument("jni_callbacks must be an object")
+    if len(raw) > MAX_JNI_CALLBACKS:
+        invalid_argument(f"jni_callbacks supports at most {MAX_JNI_CALLBACKS} entries")
+    out: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key or len(key) > 256:
+            invalid_argument("jni_callbacks keys must be non-empty strings up to 256 chars")
+        if isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, int):
+            require_int_arg(value, f"jni_callbacks.{key}", minimum=I64_MIN, maximum=U64_MAX)
+            out[key] = value
+        elif isinstance(value, str):
+            if len(value) > 4096:
+                invalid_argument(f"jni_callbacks.{key} exceeds 4096 chars")
+            out[key] = value
+        else:
+            invalid_argument(f"jni_callbacks.{key} must be a string or integer constant")
+    return out
+
+
+def _parse_patch(raw: Any) -> tuple[str | int, bytes] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        invalid_argument("patch_hex must be an object")
+    if raw.get("target") is None:
+        invalid_argument("patch_hex.target is required")
+    target = validate_symbol_ref(raw.get("target"), "patch_hex.target")
+    patch_hex = raw.get("hex")
+    if patch_hex is None:
+        invalid_argument("patch_hex.hex is required")
+    return target, decode_hex_arg(patch_hex, "patch_hex.hex", max_bytes=MAX_ARG_BYTES)
 
 
 def dispatch_vmp_tool(
@@ -398,52 +497,135 @@ def dispatch_vmp_tool(
     bridge: LiveBridge | None = None,
 ) -> dict[str, Any]:
     """Execute one `vmp_*` tool and return a structured JSON-serializable dict."""
-    args = dict(arguments or {})
+    if arguments is None:
+        args: dict[str, Any] = {}
+    elif isinstance(arguments, dict):
+        args = dict(arguments)
+    else:
+        invalid_argument("tool arguments must be an object")
 
     if name == "vmp_analyze_binary":
+        path = require_str_arg(args.get("path"), "path")
+        use_cache = _validate_bool_optional(args, "use_cache", False)
+        cluster = args.get("cluster_interpreter")
+        if cluster is not None:
+            if isinstance(cluster, bool):
+                invalid_argument("cluster_interpreter must be a symbol name or integer address, not bool")
+            if isinstance(cluster, int):
+                if cluster < I64_MIN or cluster > U64_MAX:
+                    invalid_argument("cluster_interpreter integer address out of 64-bit range")
+            elif isinstance(cluster, str):
+                require_str_arg(cluster, "cluster_interpreter", max_len=256)
+            else:
+                invalid_argument("cluster_interpreter must be a symbol name or integer address")
         return {
             "ok": True,
             **analyze_binary_vmp(
-                args["path"],
-                use_cache=bool(args.get("use_cache", True)),
-                cluster_interpreter=args.get("cluster_interpreter"),
+                path,
+                use_cache=use_cache,
+                cluster_interpreter=cluster,
             ),
         }
 
     if name == "vmp_disasm":
+        path = require_str_arg(args.get("path"), "path")
+        mode_raw = args.get("mode", "disasm")
+        mode = require_str_arg(mode_raw, "mode", max_len=32)
+        if mode not in ("disasm", "bytes", "symbols", "strings"):
+            invalid_argument("mode must be one of 'disasm', 'bytes', 'symbols', 'strings'")
+        target = args.get("target")
+        if target is not None:
+            validate_symbol_ref(target, "target")
+        count = require_int_arg(args.get("count", 80), "count", minimum=1, maximum=400)
+        size = require_int_arg(args.get("size", 256), "size", minimum=1, maximum=4096)
+        limit = require_int_arg(args.get("limit", 200), "limit", minimum=1, maximum=500)
+        filter_text = args.get("filter")
+        if filter_text is not None:
+            filter_text = require_str_arg(filter_text, "filter", allow_empty=True, max_len=256)
         return {
             "ok": True,
             **inspect_binary_vmp(
-                args["path"],
-                mode=str(args.get("mode") or "disasm"),
-                target=args.get("target"),
-                count=int(args.get("count", 80)),
-                size=int(args.get("size", 256)),
-                filter_text=args.get("filter"),
-                limit=int(args.get("limit", 200)),
+                path,
+                mode=mode,
+                target=target,
+                count=count,
+                size=size,
+                filter_text=filter_text,
+                limit=limit,
             ),
         }
 
     if name == "vmp_snapshot_for_emu":
+        output_dir = require_str_arg(args.get("output_dir"), "output_dir")
+        raw_regs = args.get("regs")
+        if not isinstance(raw_regs, dict):
+            invalid_argument("regs must be an object mapping registers to ints/hex strings")
+        if len(raw_regs) > 64:
+            invalid_argument("regs supports at most 64 registers")
+        norm_regs: dict[str, int] = {}
+        for k, v in raw_regs.items():
+            if not isinstance(k, str) or not k or len(k) > 32:
+                invalid_argument("regs keys must be non-empty strings up to 32 chars")
+            norm_regs[k.lower()] = parse_int_arg(v, f"regs.{k}", minimum=0, maximum=U64_MAX)
+        image_path = args.get("image_path")
+        if image_path is not None:
+            image_path = require_str_arg(image_path, "image_path")
+        img_base = parse_int_arg(
+            args.get("image_base", 0x1_0000_0000), "image_base", minimum=0, maximum=U64_MAX
+        )
+        stack_bytes = require_int_arg(
+            args.get("stack_bytes", 32768),
+            "stack_bytes",
+            minimum=MIN_SNAPSHOT_STACK_BYTES,
+            maximum=MAX_SNAPSHOT_STACK_BYTES,
+        )
+        pointer_window_bytes = require_int_arg(
+            args.get("pointer_window_bytes", 4096),
+            "pointer_window_bytes",
+            minimum=MIN_POINTER_WINDOW_BYTES,
+            maximum=MAX_POINTER_WINDOW_BYTES,
+        )
+        raw_extras = args.get("extra_ranges") or []
+        if not isinstance(raw_extras, list):
+            invalid_argument("extra_ranges must be an array")
+        if len(raw_extras) > MAX_EXTRA_RANGES:
+            invalid_argument(f"extra_ranges supports at most {MAX_EXTRA_RANGES} entries")
+        extras: list[tuple[int, int, str]] = []
+        for idx, item in enumerate(raw_extras):
+            if not isinstance(item, dict):
+                invalid_argument(f"extra_ranges[{idx}] must be an object")
+            if item.get("va") is None:
+                invalid_argument(f"extra_ranges[{idx}].va is required")
+            va = parse_int_arg(item.get("va"), f"extra_ranges[{idx}].va", minimum=0, maximum=U64_MAX)
+            if item.get("size") is None:
+                invalid_argument(f"extra_ranges[{idx}].size is required")
+            size = require_int_arg(
+                item.get("size"),
+                f"extra_ranges[{idx}].size",
+                minimum=1,
+                maximum=MAX_EXTRA_RANGE_BYTES,
+            )
+            label = item.get("label")
+            if label is None:
+                label = "extra"
+            else:
+                label = require_str_arg(label, f"extra_ranges[{idx}].label", allow_empty=True, max_len=256)
+            extras.append((va, size, label or "extra"))
+        for field_name in ("session", "bundleId", "processGeneration"):
+            field_val = args.get(field_name)
+            if field_val is not None:
+                require_str_arg(field_val, field_name, allow_empty=True, max_len=256)
         if bridge is None or bridge.read_mem is None:
             raise RuntimeError("vmp_snapshot_for_emu requires an online ADH or IDH live device bridge")
-        raw_regs = args.get("regs") or {}
-        norm_regs = {str(k).lower(): (int(v, 0) if isinstance(v, str) else int(v)) for k, v in raw_regs.items()}
-        img_base_raw = args.get("image_base", 0x1_0000_0000)
-        img_base = int(img_base_raw, 0) if isinstance(img_base_raw, str) else int(img_base_raw)
-        extras: list[tuple[int, int, str]] = []
-        for item in args.get("extra_ranges") or []:
-            va = int(item["va"], 0) if isinstance(item["va"], str) else int(item["va"])
-            extras.append((va, int(item["size"]), str(item.get("label") or "extra")))
         res = snapshot_bundle_via_reader(
-            args["output_dir"],
+            output_dir,
             platform=bridge.platform,
             regs=norm_regs,
             read_mem=bridge.read_mem,
-            image_path=args.get("image_path"),
+            image_path=image_path,
             image_base=img_base,
-            stack_bytes=int(args.get("stack_bytes", 32768)),
-            pointer_window_bytes=int(args.get("pointer_window_bytes", 4096)),
+            stack_bytes=stack_bytes,
+            pointer_window_bytes=pointer_window_bytes,
             extra_ranges=extras,
             meta={"source": f"{bridge.platform}-mcp-snapshot"},
         )
@@ -452,38 +634,67 @@ def dispatch_vmp_tool(
     if name == "vmp_emu_run":
         binary = args.get("binary")
         bundle = args.get("bundle")
+        if binary is not None:
+            binary = require_str_arg(binary, "binary")
+        if bundle is not None:
+            bundle = require_str_arg(bundle, "bundle")
         if not binary and not bundle:
-            raise ValueError("vmp_emu_run requires at least one of `binary` or `bundle`")
-        use_lazy = bool(args.get("lazy_live_fetch", False))
+            invalid_argument("vmp_emu_run requires at least one of `binary` or `bundle`")
+        if args.get("symbol") is None:
+            invalid_argument("symbol is required")
+        symbol = validate_symbol_ref(args.get("symbol"), "symbol")
+        tracer_pid = require_int_arg(args.get("tracer_pid", 0), "tracer_pid", minimum=0, maximum=0x7FFFFFFF)
+        fixed_time_sec = require_int_arg(
+            args.get("fixed_time_sec", 1798300000), "fixed_time_sec", minimum=I64_MIN, maximum=I64_MAX
+        )
+        max_insns = require_int_arg(
+            args.get("max_insns", 25_000_000), "max_insns", minimum=1, maximum=MAX_EMU_INSNS
+        )
+        record_trace = _validate_bool_optional(args, "record_trace", False)
+        record_mem = _validate_bool_optional(args, "record_mem", False)
+        max_trace_rows = require_int_arg(
+            args.get("max_trace_rows", 262144), "max_trace_rows", minimum=1, maximum=MAX_TRACE_ROWS
+        )
+        skip_insns = require_int_arg(
+            args.get("skip_insns", 0), "skip_insns", minimum=0, maximum=MAX_SKIP_INSNS
+        )
+        trace_out = args.get("trace_out")
+        if trace_out is not None:
+            trace_out = require_str_arg(trace_out, "trace_out")
+        use_lazy = _validate_bool_optional(args, "lazy_live_fetch", False)
+        jni_callbacks = _validate_jni_callbacks(args.get("jni_callbacks"))
+        patch = _parse_patch(args.get("patch_hex"))
+        hook_pcs = validate_hook_pcs(args.get("hook_pcs"))
+        raw_call_args = validate_emu_arg_specs(args.get("args"))
+
         fetcher = bridge.read_mem if (use_lazy and bridge is not None) else None
         wb = Arm64EmuWorkbench(
             binary,
-            tracer_pid=int(args.get("tracer_pid", 0)),
-            fixed_time_sec=int(args.get("fixed_time_sec", 1798300000)),
+            tracer_pid=tracer_pid,
+            fixed_time_sec=fixed_time_sec,
             page_fetcher=fetcher,
         )
         if bundle:
             wb.load_snapshot_bundle(bundle)
-        if args.get("jni_callbacks"):
-            wb.setup_jni_env(args["jni_callbacks"])
-        patch = args.get("patch_hex")
-        if isinstance(patch, dict) and patch.get("target") is not None and patch.get("hex"):
-            wb.patch_bytes(patch["target"], bytes.fromhex(str(patch["hex"])))
-        call_vals, outbufs = _materialize_args(wb, args.get("args"))
+        if jni_callbacks:
+            wb.setup_jni_env(jni_callbacks)
+        if patch is not None:
+            wb.patch_bytes(patch[0], patch[1])
+        call_vals, outbufs = _materialize_args(wb, raw_call_args)
         res = wb.run_call(
-            args["symbol"],
+            symbol,
             call_vals,
-            max_insns=int(args.get("max_insns", 25_000_000)),
-            record_trace=bool(args.get("record_trace", False)),
-            record_mem=bool(args.get("record_mem", False)),
-            max_trace_rows=int(args.get("max_trace_rows", 262144)),
-            skip_insns=int(args.get("skip_insns", 0)),
+            max_insns=max_insns,
+            record_trace=record_trace,
+            record_mem=record_mem,
+            max_trace_rows=max_trace_rows,
+            skip_insns=skip_insns,
             count_insns=True,
-            hook_pcs=args.get("hook_pcs"),
+            hook_pcs=hook_pcs,
         )
         trace_rows = res.pop("traceRows", [])
-        if args.get("trace_out") and trace_rows:
-            out_p = Path(args["trace_out"]).resolve()
+        if trace_out and trace_rows:
+            out_p = Path(trace_out).resolve()
             out_p.parent.mkdir(parents=True, exist_ok=True)
             with out_p.open("w", encoding="utf-8") as fh:
                 for row in trace_rows:
@@ -502,31 +713,65 @@ def dispatch_vmp_tool(
         return {"ok": True, **res}
 
     if name == "vmp_emu_dispatch":
-        wb = Arm64EmuWorkbench(args["binary"])
-        if args.get("bundle"):
-            wb.load_snapshot_bundle(args["bundle"])
-        call_vals, _ = _materialize_args(wb, args.get("args"))
+        binary = require_str_arg(args.get("binary"), "binary")
+        bundle = args.get("bundle")
+        if bundle is not None:
+            bundle = require_str_arg(bundle, "bundle")
+        if args.get("symbol") is None:
+            invalid_argument("symbol is required")
+        symbol = validate_symbol_ref(args.get("symbol"), "symbol")
+        if args.get("dispatch_pc") is None:
+            invalid_argument("dispatch_pc is required")
+        dispatch_pc = parse_int_arg(args.get("dispatch_pc"), "dispatch_pc", minimum=0, maximum=U64_MAX)
+        for field_name in ("target_reg", "opcode_reg"):
+            field_val = args.get(field_name)
+            if field_val is not None:
+                require_str_arg(field_val, field_name, max_len=16)
+        probe_opcodes = _validate_bool_optional(args, "probe_opcodes", False)
+        probe_range = require_int_arg(args.get("probe_range", 256), "probe_range", minimum=1, maximum=256)
+        max_insns = require_int_arg(
+            args.get("max_insns", MAX_DISPATCH_INSNS), "max_insns", minimum=1, maximum=MAX_DISPATCH_INSNS
+        )
+        raw_call_args = validate_emu_arg_specs(args.get("args"))
+
+        wb = Arm64EmuWorkbench(binary)
+        if bundle:
+            wb.load_snapshot_bundle(bundle)
+        call_vals, _ = _materialize_args(wb, raw_call_args)
         res = wb.trace_dispatch(
-            args["symbol"],
+            symbol,
             call_vals,
-            dispatch_pc=args["dispatch_pc"],
+            dispatch_pc=dispatch_pc,
             target_reg=args.get("target_reg"),
             opcode_reg=args.get("opcode_reg"),
-            probe_opcodes=bool(args.get("probe_opcodes", False)),
-            probe_range=int(args.get("probe_range", 256)),
-            max_insns=int(args.get("max_insns", 25_000_000)),
+            probe_opcodes=probe_opcodes,
+            probe_range=probe_range,
+            max_insns=max_insns,
         )
         return {"ok": True, **res}
 
     if name == "vmp_emu_diff":
+        binary = require_str_arg(args.get("binary"), "binary")
+        if args.get("symbol") is None:
+            invalid_argument("symbol is required")
+        symbol = validate_symbol_ref(args.get("symbol"), "symbol")
+        if "args_a" not in args or "args_b" not in args:
+            invalid_argument("args_a and args_b are required arrays")
+        raw_args_a = validate_emu_arg_specs(args.get("args_a"))
+        raw_args_b = validate_emu_arg_specs(args.get("args_b"))
         out_idx_opt = args.get("out_arg_index")
+        if out_idx_opt is not None:
+            out_idx_opt = require_int_arg(out_idx_opt, "out_arg_index", minimum=0, maximum=7)
+        max_insns = require_int_arg(
+            args.get("max_insns", 2_000_000), "max_insns", minimum=1, maximum=MAX_DIFF_INSNS
+        )
 
         def _make_setup(raw_spec: list[Any]):
             def _setup(wb: Arm64EmuWorkbench):
                 vals, outbufs = _materialize_args(wb, raw_spec)
                 chosen = None
                 if out_idx_opt is not None:
-                    chosen = next((b for b in outbufs if b[0] == int(out_idx_opt)), None)
+                    chosen = next((b for b in outbufs if b[0] == out_idx_opt), None)
                 elif outbufs:
                     chosen = outbufs[-1]
                 if chosen is not None:
@@ -536,53 +781,94 @@ def dispatch_vmp_tool(
             return _setup
 
         res = Arm64EmuWorkbench.diff_calls(
-            args["binary"],
-            args["symbol"],
-            _make_setup(args["args_a"]),
-            _make_setup(args["args_b"]),
-            max_insns=int(args.get("max_insns", 2_000_000)),
+            binary,
+            symbol,
+            _make_setup(raw_args_a),
+            _make_setup(raw_args_b),
+            max_insns=max_insns,
         )
         return {"ok": True, **res}
 
     if name == "vmp_analyze_trace":
-        mode = str(args.get("mode") or "vmp")
-        rows = load_trace_file(args["path"])
+        path = require_str_arg(args.get("path"), "path")
+        mode_raw = args.get("mode", "vmp")
+        mode = require_str_arg(mode_raw, "mode", max_len=32)
+        if mode not in ("vmp", "slice", "diff"):
+            invalid_argument("mode must be one of 'vmp', 'slice', 'diff'")
         if mode == "vmp":
-            out = analyze_vmp_rows(rows, max_preview=int(args.get("max_preview", 64)))
+            max_preview = require_int_arg(args.get("max_preview", 64), "max_preview", minimum=8, maximum=256)
+            rows = load_trace_file(path)
+            out = analyze_vmp_rows(rows, max_preview=max_preview)
         elif mode == "slice":
+            register = args.get("register")
+            if register is not None:
+                register = require_str_arg(register, "register", max_len=32)
+            mem_addr = args.get("mem_addr")
+            if mem_addr is not None:
+                if isinstance(mem_addr, (int, str)) and not isinstance(mem_addr, bool):
+                    parse_int_arg(mem_addr, "mem_addr", minimum=0, maximum=U64_MAX)
+                else:
+                    invalid_argument("mem_addr must be an integer or hex string")
+            mem_size = require_int_arg(args.get("mem_size", 8), "mem_size", minimum=1, maximum=64)
+            before_seq = args.get("before_seq")
+            if before_seq is not None:
+                before_seq = require_int_arg(before_seq, "before_seq", minimum=0, maximum=I64_MAX)
+            max_scan = require_int_arg(args.get("max_scan", 16384), "max_scan", minimum=1, maximum=131072)
+            include_address_deps = _validate_bool_optional(args, "include_address_deps", False)
+            track_simd = _validate_bool_optional(args, "track_simd", False)
+            rows = load_trace_file(path)
             out = slice_trace_rows(
                 rows,
-                register=args.get("register"),
-                mem_addr=args.get("mem_addr"),
-                mem_size=int(args.get("mem_size", 8)),
-                before_seq=args.get("before_seq"),
-                max_scan=int(args.get("max_scan", 16384)),
-                include_address_deps=bool(args.get("include_address_deps", False)),
-                track_simd=bool(args.get("track_simd", False)),
+                register=register,
+                mem_addr=mem_addr,
+                mem_size=mem_size,
+                before_seq=before_seq,
+                max_scan=max_scan,
+                include_address_deps=include_address_deps,
+                track_simd=track_simd,
             )
-        elif mode == "diff":
-            if not args.get("other_path"):
-                raise ValueError("mode='diff' requires other_path")
-            other_rows = load_trace_file(args["other_path"])
-            out = diff_trace_rows(rows, other_rows)
         else:
-            raise ValueError(f"unknown trace analysis mode: {mode!r}")
+            other_path = args.get("other_path")
+            if other_path is None:
+                invalid_argument("mode='diff' requires other_path")
+            other_path = require_str_arg(other_path, "other_path")
+            rows = load_trace_file(path)
+            other_rows = load_trace_file(other_path)
+            out = diff_trace_rows(rows, other_rows)
         return {"ok": True, "mode": mode, **out}
 
     if name == "vmp_probe_crypto":
-        payload = bytes.fromhex(str(args["payload_hex"]))
-        ts = int(args.get("ts", 1798300000))
-        nonce = int(args.get("nonce", 0x11223344))
-        dev = str(args.get("device_id") or "probe_dev")
-        out_sz = int(args.get("out_size", 32))
+        binary = require_str_arg(args.get("binary"), "binary")
+        if args.get("symbol") is None:
+            invalid_argument("symbol is required")
+        symbol = validate_symbol_ref(args.get("symbol"), "symbol")
+        if args.get("payload_hex") is None:
+            invalid_argument("payload_hex is required")
+        payload = decode_hex_arg(args.get("payload_hex"), "payload_hex", max_bytes=MAX_ARG_BYTES)
+        ts = require_int_arg(args.get("ts", 1798300000), "ts", minimum=I64_MIN, maximum=I64_MAX)
+        nonce = require_int_arg(args.get("nonce", 0x11223344), "nonce", minimum=I64_MIN, maximum=U64_MAX)
+        dev_raw = args.get("device_id")
+        if dev_raw is None:
+            dev = "probe_dev"
+        else:
+            if not isinstance(dev_raw, str):
+                invalid_argument("device_id must be a string")
+            if len(dev_raw.encode("utf-8")) > MAX_CSTR_BYTES:
+                invalid_argument(f"device_id exceeds {MAX_CSTR_BYTES} bytes")
+            dev = dev_raw or "probe_dev"
+        out_sz = require_int_arg(args.get("out_size", 32), "out_size", minimum=1, maximum=MAX_OUT_SIZE)
+        max_probe_bytes = require_int_arg(
+            args.get("max_probe_bytes", 16), "max_probe_bytes", minimum=1, maximum=64
+        )
+        probe_extra_args = _validate_bool_optional(args, "probe_extra_args", True)
         res = Arm64EmuWorkbench.probe_crypto_oracle(
-            args["binary"],
-            args["symbol"],
+            binary,
+            symbol,
             payload,
             lambda wb, p: _standard_sign_call(wb, p, ts, nonce, dev, out_sz),
-            max_probe_bytes=int(args.get("max_probe_bytes", 16)),
+            max_probe_bytes=max_probe_bytes,
         )
-        if bool(args.get("probe_extra_args", True)):
+        if probe_extra_args:
             base_out = bytes.fromhex(res["baseOutputHex"])
             extra: dict[str, Any] = {}
             mut_dev = (("X" if not dev.startswith("X") else "Y") + dev[1:]) if dev else "X"
@@ -593,9 +879,9 @@ def dispatch_vmp_tool(
                 ("tracer_pid_4242", ts, nonce, dev, 4242),
             ]
             for label, c_ts, c_nonce, c_dev, c_tpid in cases:
-                wb_e = Arm64EmuWorkbench(args["binary"], tracer_pid=c_tpid)
+                wb_e = Arm64EmuWorkbench(binary, tracer_pid=c_tpid)
                 c_args, c_read = _standard_sign_call(wb_e, payload, c_ts, c_nonce, c_dev, out_sz)
-                wb_e.run_call(args["symbol"], c_args, max_insns=3_000_000)
+                wb_e.run_call(symbol, c_args, max_insns=3_000_000)
                 c_out = c_read(wb_e)
                 diff_pos = [j for j in range(min(len(base_out), len(c_out))) if base_out[j] != c_out[j]]
                 bit_flips = sum((base_out[j] ^ c_out[j]).bit_count() for j in diff_pos)
@@ -609,12 +895,17 @@ def dispatch_vmp_tool(
         return {"ok": True, **res}
 
     if name == "vmp_verify_oracle":
-        binary = args["binary"]
-        symbol = args["symbol"]
-        out_sz = int(args.get("out_size", 32))
-        count = int(args.get("count", 100))
-        seed = int(args.get("seed", 20261227))
-        candidate = load_python_candidate(args["candidate_script"], args["candidate_func"])
+        binary = require_str_arg(args.get("binary"), "binary")
+        if args.get("symbol") is None:
+            invalid_argument("symbol is required")
+        symbol = validate_symbol_ref(args.get("symbol"), "symbol")
+        candidate_script = require_str_arg(args.get("candidate_script"), "candidate_script")
+        candidate_func = require_str_arg(args.get("candidate_func"), "candidate_func", max_len=256)
+        out_sz = require_int_arg(args.get("out_size", 32), "out_size", minimum=1, maximum=MAX_OUT_SIZE)
+        count = require_int_arg(args.get("count", 100), "count", minimum=1, maximum=500)
+        seed = require_int_arg(args.get("seed", 20261227), "seed", minimum=I64_MIN, maximum=I64_MAX)
+        use_live_oracle = _validate_bool_optional(args, "use_live_oracle", False)
+        candidate = load_python_candidate(candidate_script, candidate_func)
         vectors = generate_test_vectors(count, seed=seed)
 
         # Reusable Unicorn instance across vectors for high speed
@@ -630,7 +921,7 @@ def dispatch_vmp_tool(
             wb.free(call_args[5])
             return out
 
-        sec_oracle = bridge.live_oracle if (args.get("use_live_oracle") and bridge is not None) else None
+        sec_oracle = bridge.live_oracle if (use_live_oracle and bridge is not None) else None
         res = verify_oracle_parity(
             candidate,
             _emu_oracle,
@@ -640,4 +931,4 @@ def dispatch_vmp_tool(
         )
         return res
 
-    raise ValueError(f"unknown vmp tool: {name!r}")
+    invalid_argument(f"unknown vmp tool: {name!r}")

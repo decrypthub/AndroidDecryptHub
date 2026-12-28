@@ -78,7 +78,7 @@ export function verifyHello(reply:any,bootstrap:Bootstrap,id:string,nonce:string
     const key=createPublicKey({key:der,type:'spki',format:'der'});if(key.asymmetricKeyType!=='rsa')throw Error();
     const payload=Buffer.from(reply.payload,'base64');if(!verify('sha256',payload,key,Buffer.from(reply.signature,'base64')))throw Error();
     const peer=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(payload));
-    if(peer.protocol!==DEVICE_PROTOCOL||peer.requestId!==id||peer.clientNonce!==nonce||peer.deviceId!==bootstrap.deviceId||peer.identityFingerprint!==bootstrap.identityFingerprint||!uuid(peer.bootId)||!uuid(peer.daemonInstanceId))throw Error();
+    if(peer.protocol!==DEVICE_PROTOCOL||peer.requestId!==id||peer.clientNonce!==nonce||!uuid(peer.deviceId)||peer.deviceId!==bootstrap.deviceId||peer.identityFingerprint!==bootstrap.identityFingerprint||!uuid(peer.bootId)||!uuid(peer.daemonInstanceId))throw Error();
     if(!peer.capabilities?.methods||typeof peer.capabilities.methods!=='object')throw Error();
     for(const [method,mode]of Object.entries(peer.capabilities.methods))if(deviceMethodMode(method)!==mode)throw Error();
     return peer;
