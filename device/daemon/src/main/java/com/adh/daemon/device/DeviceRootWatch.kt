@@ -111,6 +111,23 @@ internal class DeviceRootWatch(
     private fun scratchReady(): Scratch = refreshScratch().also { state ->
         state.error?.let { throw DeviceFault(it, "collector scratch is blocked; inspect its bounded status, no unknown paths are deleted") }
     }
+    private fun runFiles(id: String, jsonl: File, stop: File): List<File> =
+        listOf(jsonl, stop, File(directory, "$id.bin"), File(directory, "$id.bin.schema.json"))
+    private fun deleteRunFiles(files: List<File>) {
+        for (file in files) {
+            if (!java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) continue
+            deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+        }
+    }
+    private fun removeSidecars(id: String) {
+        for (name in listOf("$id.bin", "$id.bin.schema.json")) {
+            val file = File(directory, name)
+            try {
+                if (!java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) continue
+                deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+            } catch (_: Exception) { /* unsafe entries stay visible to scratch scanning, never silently ignored */ }
+        }
+    }
     private fun reserveOutput(id: String): File = synchronized(scratchLock) {
         val state = scratchReady()
         val reserved = runs.values.filter { it.running || !it.outputClosed }.sumOf { maxOf(0L, MAX_SCRATCH_BYTES - it.file.length()) }
@@ -191,16 +208,35 @@ internal class DeviceRootWatch(
         if (scratch.previous > 0 && scratch.graceUntil >= nowMillis()) throw DeviceFault("EXTERNAL_RESOURCES_UNKNOWN", "previous-generation collector lifetime is not yet past its grace period; no PID cleanup is inferred")
     }
 
+    private fun selfTest(label: String, args: List<String>, timeout: Long): JSONObject {
+        val output = try {
+            command(args, timeout)
+        } catch (error: DeviceFault) {
+            throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector $label failed: ${error.code}", false)
+        }
+        val result = try {
+            JSONObject(output.lineSequence().filter { it.isNotBlank() }.last())
+        } catch (_: Exception) {
+            throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector $label did not return bounded JSON")
+        }
+        if (!result.optBoolean("selfTest") || !result.optBoolean("complete") || result.optInt("samples") < 1) {
+            throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector $label self-test failed")
+        }
+        return result
+    }
+
     private fun prepare(): JSONObject {
         scratchReady()
         checkHelper()
         val version = command(listOf("--version"), 2000).trim()
         if (version != VERSION) throw DeviceFault("HELPER_VERSION_MISMATCH", "collector protocol differs")
-        val output = command(listOf("--self-test"), 10000)
-        val result = try { JSONObject(output.lineSequence().filter { it.isNotBlank() }.last()) } catch (_: Exception) { throw DeviceFault("HELPER_INVALID_REPLY", "collector self-test did not return bounded JSON") }
-        if (!result.optBoolean("selfTest") || !result.optBoolean("complete") || result.optInt("samples") < 2) throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector self-test failed")
+        val result = selfTest("perf/breakpoint self-test", listOf("--self-test"), 8000)
+        if (result.optInt("samples") < 2) throw DeviceFault("HELPER_SELFTEST_FAILED", "kernel collector perf/breakpoint self-test failed")
+        val uprobe = selfTest("uprobe self-test", listOf("--self-test-uprobe"), 8000)
+        val ebpfV2 = selfTest("ebpf-v2 self-test", listOf("--self-test-ebpf-v2"), 8000)
         checkHelper()
-        return JSONObject().put("ok", true).put("version", VERSION).put("sha256", expectedSha256).put("selfTest", result).put("scratch", scratchInfo())
+        return JSONObject().put("ok", true).put("version", VERSION).put("sha256", expectedSha256)
+            .put("selfTest", result).put("selfTestUprobe", uprobe).put("selfTestEbpfV2", ebpfV2).put("scratch", scratchInfo())
     }
 
     private fun start(params: JSONObject, principal: DevicePrincipal): JSONObject = synchronized(runs) {
@@ -211,13 +247,17 @@ internal class DeviceRootWatch(
         if (runs.size >= MAX_RETAINED_RUNS) {
             val old = runs.values.firstOrNull { !it.running && it.outputClosed } ?: throw DeviceFault("RESOURCE_LIMIT", "collector scratch full")
             synchronized(scratchLock) {
-                for (file in listOf(old.file, old.stop)) if (java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+                deleteRunFiles(runFiles(old.id, old.file, old.stop))
                 runs.remove(old.id); currentGeneration.remove(old.id)
             }
         }
         val id = UUID.randomUUID().toString(); val output = reserveOutput(id); val stop = File(directory, "$id.stop")
         val spec = params.getJSONObject("spec")
-        val args = mutableListOf(helper.absolutePath, target.getInt("pid").toString(), spec.getInt("tid").toString(), spec.getString("addr"),
+        val backend = spec.optString("backend", "perf")
+        val tidValue = if (spec.has("tid") && !spec.isNull("tid")) spec.getInt("tid")
+            else if (backend == "ebpf_uprobe" || spec.optBoolean("allThreads", false) || spec.optBoolean("perCpu", false)) 0
+            else throw DeviceFault("INVALID_ARGUMENT", "tid required")
+        val args = mutableListOf(helper.absolutePath, target.getInt("pid").toString(), tidValue.toString(), spec.getString("addr"),
             spec.getInt("width").toString(), spec.getString("mode"), spec.getInt("durationMs").toString(), spec.getInt("maxEvents").toString(), spec.getInt("stackBytes").toString(), stop.absolutePath)
         for (i in 0 until spec.optJSONArray("breakpoints").let { it?.length() ?: 0 }) args.add(spec.getJSONArray("breakpoints").getString(i))
         for (i in 0 until spec.optJSONArray("mem").let { it?.length() ?: 0 }) args.add("mem=" + spec.getJSONArray("mem").getString(i))
@@ -226,17 +266,12 @@ internal class DeviceRootWatch(
         if (dyn.isNotEmpty()) args.add(dyn)
         val regFilter = spec.optString("regFilter", "")
         if (regFilter.isNotEmpty()) args.add(regFilter)
-        val backend = spec.optString("backend", "perf")
         if (backend == "ebpf_uprobe") args.add("backend=ebpf_uprobe")
         val gate = spec.optString("gate", "")
         if (gate.isNotEmpty()) args.add(gate)
         val postFilter = spec.optString("postFilter", "")
         if (postFilter.isNotEmpty()) args.add("post_filter=$postFilter")
         if (spec.optBoolean("fallbackPerf", false)) args.add("fallback_perf=1")
-        if (spec.optString("outputFormat", "json") == "bin") {
-            val binFile = File(directory, "$id.bin")
-            args.add("bin_out=" + binFile.absolutePath)
-        }
         if (spec.optBoolean("perCpu", false)) args.add("scope=per-cpu")
         if (spec.optBoolean("excludeMainThread", false)) args.add("exclude_main=1")
         if (spec.optBoolean("newThreadsOnly", false)) args.add("new_threads_only=1")
@@ -244,13 +279,13 @@ internal class DeviceRootWatch(
         // Recheck immediately before fixed executable dispatch.
         val process = try { verify(target); requireOwner(principal, params); checkHelper(); launch(args) } catch (error: Exception) {
             synchronized(scratchLock) {
-                if (java.nio.file.Files.exists(output.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(output, java.nio.file.Files.readAttributes(output.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+                runCatching { deleteRunFiles(runFiles(id, output, stop)) }
                 currentGeneration.remove(id)
             }
             if (error is DeviceFault) throw error
             throw DeviceFault("HELPER_START_FAILED", "fixed collector could not be started")
         }
-        val run = Run(id, principal.id, principal.sessionId, owner, JSONObject(target.toString()), spec.getInt("tid"), output, stop, process)
+        val run = Run(id, principal.id, principal.sessionId, owner, JSONObject(target.toString()), tidValue, output, stop, process)
         runs[id] = run
         Thread({ consume(run) }, "adh-root-watch-$id").apply { isDaemon = true; start() }
         Thread({
@@ -274,10 +309,12 @@ internal class DeviceRootWatch(
             throw DeviceFault("HELPER_START_UNKNOWN", "collector may be running; inspect run $id, no replay", true)
         }
         try { verify(target) } catch (e: Exception) { stop.createNewFile(); throw DeviceFault("TARGET_CHANGED", "target changed during collector startup; exact run stop requested", true) }
-        val scopeLabel = if (backend == "ebpf_uprobe") {
-            if (spec.getInt("tid") > 0) "uprobe-one-thread" else "uprobe-process"
+        val reportedScope = run.readyRecord?.optString("scope")?.takeIf { it.isNotEmpty() }
+        val reportedBackend = run.readyRecord?.optString("backend")?.takeIf { it.isNotEmpty() }
+        val scopeLabel = reportedScope ?: if (backend == "ebpf_uprobe") {
+            if (tidValue > 0) "uprobe-one-thread" else "uprobe-process"
         } else if (spec.optBoolean("perCpu", false)) "per-cpu" else if (spec.optBoolean("allThreads", false)) "process-all-threads" else "one-existing-thread"
-        status(run).put("ok", true).put("scope", scopeLabel).put("controllerOwner", owner)
+        status(run).put("ok", true).put("scope", scopeLabel).put("backend", reportedBackend ?: backend).put("controllerOwner", owner)
     }
 
     private fun consume(run: Run) {
@@ -316,7 +353,11 @@ internal class DeviceRootWatch(
         } catch (e: Exception) {
             run.error = if (e is DeviceFault) e.code else "collector raw stream failed"
             try { run.stop.createNewFile() } catch (_: Exception) { }
-        } finally { run.running = run.process.isAlive; run.outputClosed = true; run.ready.countDown() }
+        } finally {
+            // Legacy binary sidecars are never retained with a finished/failed run.
+            synchronized(scratchLock) { removeSidecars(run.id) }
+            run.running = run.process.isAlive; run.outputClosed = true; run.ready.countDown()
+        }
     }
 
     private fun owned(params: JSONObject, principal: DevicePrincipal): Run {
@@ -331,7 +372,9 @@ internal class DeviceRootWatch(
         .put("samples", synchronized(run) { run.index.size }).put("target", JSONObject(run.target.toString()))
         .put("complete", !run.running && run.error == null && run.exitCode == 0 && run.summary?.optBoolean("complete") == true)
         .put("summary", run.summary ?: JSONObject.NULL).put("error", run.error ?: JSONObject.NULL).put("exitCode", run.exitCode ?: JSONObject.NULL)
-        .put("ready", run.readyRecord ?: JSONObject.NULL).put("controllerOwner", run.owner).put("retention", "bounded-transfer-scratch").put("scratch", scratchInfo())
+        .put("ready", run.readyRecord ?: JSONObject.NULL).put("scope", run.readyRecord?.optString("scope")?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+        .put("backend", run.readyRecord?.optString("backend")?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+        .put("controllerOwner", run.owner).put("retention", "bounded-transfer-scratch").put("scratch", scratchInfo())
     private fun read(run: Run, params: JSONObject): JSONObject {
         val after = integer(params, "afterSeq", 0, 0, 8192); val limit = integer(params, "limit", 8, 1, 32)
         val entries = synchronized(run) { run.index.filter { it.seq > after }.take(limit) }; val events = JSONArray(); var bytes = 0
@@ -352,12 +395,43 @@ internal class DeviceRootWatch(
         if (!enabled || !helper.isFile || !helper.canExecute() || java.nio.file.Files.isSymbolicLink(helper.toPath()) || sha(helper) != expectedSha256) throw DeviceFault("HELPER_IDENTITY_MISMATCH", "fixed installed collector does not match this Device build")
     }
     private fun command(args: List<String>, timeout: Long): String {
-        checkHelper(); val process = launch(listOf(helper.absolutePath) + args)
-        val output = ByteArrayOutputStream(); val done = CountDownLatch(1); var failure: Exception? = null
-        Thread({ try { process.inputStream.use { input -> val data = ByteArray(4096); while (true) { val n = input.read(data); if (n < 0) break; if (output.size() + n > 65536) throw DeviceFault("BYTE_LIMIT", "helper response exceeds budget"); output.write(data, 0, n) } } } catch (e: Exception) { failure = e } finally { done.countDown() } }, "adh-root-watch-probe").apply { isDaemon = true; start() }
-        if (!process.waitFor(timeout, TimeUnit.MILLISECONDS) || !done.await(1000, TimeUnit.MILLISECONDS)) throw DeviceFault("HELPER_PROBE_UNKNOWN", "fixed helper did not finish; not replayed", true)
-        failure?.let { throw it }; if (process.exitValue() != 0) throw DeviceFault("HELPER_PROBE_FAILED", "fixed helper rejected probe")
-        return output.toString("UTF-8")
+        checkHelper()
+        val process = launch(listOf(helper.absolutePath) + args)
+        val output = ByteArrayOutputStream()
+        val done = CountDownLatch(1)
+        val failure = arrayOfNulls<Exception>(1)
+        val reader = Thread({
+            try {
+                process.inputStream.use { input ->
+                    val data = ByteArray(4096)
+                    while (true) {
+                        val n = input.read(data)
+                        if (n < 0) break
+                        if (output.size() + n > 65536) throw DeviceFault("BYTE_LIMIT", "helper response exceeds budget")
+                        output.write(data, 0, n)
+                    }
+                }
+            } catch (e: Exception) { failure[0] = e } finally { done.countDown() }
+        }, "adh-root-watch-probe").apply { isDaemon = true; start() }
+        var completed = false
+        try {
+            if (!process.waitFor(timeout, TimeUnit.MILLISECONDS)) throw DeviceFault("HELPER_PROBE_UNKNOWN", "fixed helper did not finish; not replayed", true)
+            if (!done.await(1000, TimeUnit.MILLISECONDS)) throw DeviceFault("HELPER_PROBE_UNKNOWN", "fixed helper output did not finish; not replayed", true)
+            failure[0]?.let { throw it }
+            if (process.exitValue() != 0) throw DeviceFault("HELPER_PROBE_FAILED", "fixed helper rejected probe")
+            completed = true
+            return output.toString("UTF-8")
+        } finally {
+            if (!completed || process.isAlive) {
+                try { process.destroyForcibly() } catch (_: Exception) { }
+                try { process.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: Exception) { }
+            }
+            try { process.inputStream.close() } catch (_: Exception) { }
+            try { process.errorStream.close() } catch (_: Exception) { }
+            try { process.outputStream.close() } catch (_: Exception) { }
+            reader.interrupt()
+            try { reader.join(1000) } catch (_: Exception) { }
+        }
     }
     companion object {
         const val VERSION = "ADH_ROOT_WATCH_V1"
@@ -406,7 +480,9 @@ internal class DeviceRootWatch(
             } else false
             if (isEbpfUprobe && (allThreads || perCpu || stopOnHit)) throw DeviceFault("INVALID_ARGUMENT", "allThreads/perCpu/stopOnHit cannot be combined with ebpf_uprobe")
             if (allThreads && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be combined with allThreads")
-            val tid = integer(spec, "tid", -1, if (isEbpfUprobe || allThreads || perCpu) 0 else 1, Int.MAX_VALUE)
+            val tid = if (isEbpfUprobe) integer(spec, "tid", 0, 0, Int.MAX_VALUE)
+                else if (allThreads || perCpu) integer(spec, "tid", 0, 0, Int.MAX_VALUE)
+                else integer(spec, "tid", -1, 1, Int.MAX_VALUE)
             if ((allThreads || perCpu) && tid != 0) throw DeviceFault("INVALID_ARGUMENT", "allThreads/perCpu requires tid=0")
             if (newThreadsOnly && (tid != 0 || (!isEbpfUprobe && !allThreads && !perCpu))) throw DeviceFault("INVALID_ARGUMENT", "newThreadsOnly requires process-wide scope with tid=0")
             val mode = spec.optString("mode")
@@ -419,7 +495,7 @@ internal class DeviceRootWatch(
             if (isProfile && perCpu) throw DeviceFault("INVALID_ARGUMENT", "perCpu cannot be used in profile mode")
             if (isProfile && stopOnHit) throw DeviceFault("INVALID_ARGUMENT", "stopOnHit cannot be used in profile mode")
             integer(spec, "durationMs", -1, 1, 30000)
-            integer(spec, "maxEvents", -1, 1, if (isProfile || isEbpfUprobe) 8192 else 2048)
+            val maxEvents = integer(spec, "maxEvents", -1, 1, if (isProfile || isEbpfUprobe) 8192 else 2048)
             val stack = integer(spec, "stackBytes", -1, 0, 16384)
             if (stack % 8 != 0) throw DeviceFault("INVALID_ARGUMENT", "stackBytes must be multiple of 8")
             val addr = spec.optString("addr")
@@ -437,27 +513,48 @@ internal class DeviceRootWatch(
             if (isProfile && bps.length() > 0) throw DeviceFault("INVALID_ARGUMENT", "breakpoints cannot be used in profile mode")
             val maxExtraBps = if (isEbpfUprobe) 15 else 3
             if (bps.length() > maxExtraBps || mem.length() > 6) throw DeviceFault("INVALID_ARGUMENT", "collector slots exceed budget")
-            val bpRegex = if (isEbpfUprobe) Regex("bp=0x[0-9a-fA-F]{1,16}:4:(x|ret)") else Regex("bp=0x[0-9a-fA-F]{1,16}:[1248]:(r|w|rw|x)")
-            for (i in 0 until bps.length()) if (!bpRegex.matches(bps.optString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
+            val bpRegex = if (isEbpfUprobe) Regex("bp=0x([0-9a-fA-F]{1,16}):(4):(x|ret)")
+                else Regex("bp=0x([0-9a-fA-F]{1,16}):([1248]):(r|w|rw|x)")
+            for (i in 0 until bps.length()) {
+                val match = bpRegex.matchEntire(bps.optString(i)) ?: throw DeviceFault("INVALID_ARGUMENT", "invalid fixed breakpoint argument")
+                val width = match.groupValues[2].toInt()
+                val modeText = match.groupValues[3]
+                if ((modeText == "x" && width != 4)) throw DeviceFault("INVALID_ARGUMENT", "execution breakpoints require width 4")
+                val address = java.math.BigInteger(match.groupValues[1], 16)
+                if (address.signum() == 0 || address.mod(java.math.BigInteger.valueOf(width.toLong())).signum() != 0) {
+                    throw DeviceFault("INVALID_ARGUMENT", "fixed breakpoint address is not aligned")
+                }
+            }
             val dyn = spec.optString("dynamicWatch", "")
             if (dyn.isNotEmpty()) {
-                val dynMatch = Regex("dyn=(@?)(x([0-9]|[12][0-9]|30)|sp|lr)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@[+-]?(0x[0-9a-fA-F]+|[0-9]+))?:[1248]:(r|w|rw)").matchEntire(dyn)
-                if (isEbpfUprobe || mode != "x" || dynMatch == null || (dynMatch.groupValues[1].isEmpty() && dynMatch.groupValues[6].isNotEmpty())) {
+                val dynMatch = Regex("dyn=(@?)(x(?:[0-9]|[12][0-9]|30)|sp|lr)([+-](?:0x[0-9a-fA-F]+|0|[1-9][0-9]*))?(@[+-]?(?:0x[0-9a-fA-F]+|0|[1-9][0-9]*))?:[1248]:(r|w|rw)").matchEntire(dyn)
+                if (isEbpfUprobe || mode != "x" || dynMatch == null || (dynMatch.groupValues[1].isEmpty() && dynMatch.groupValues[4].isNotEmpty())) {
                     throw DeviceFault("INVALID_ARGUMENT", "invalid dynamicWatch specification (requires perf backend with mode=x)")
                 }
             }
             val regFilter = spec.optString("regFilter", "")
             if (regFilter.isNotEmpty()) {
-                val exactOk = Regex("filter=(x([0-9]|[12][0-9]|30)|sp|lr|pc)=0x[0-9a-fA-F]{1,16}(,0x[0-9a-fA-F]{1,16}){0,15}").matches(regFilter)
-                val rangeOk = Regex("filter=(x([0-9]|[12][0-9]|30)|sp|lr|pc)=0x[0-9a-fA-F]{1,16}\\.\\.(0x[0-9a-fA-F]{1,16})").matches(regFilter)
-                if (regFilter.length > 320 || (!exactOk && !rangeOk)) {
+                val exactOk = Regex("filter=(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)=0x[0-9a-fA-F]{1,16}(,0x[0-9a-fA-F]{1,16}){0,15}").matches(regFilter)
+                val rangeMatch = Regex("filter=(?:x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)=0x([0-9a-fA-F]{1,16})\\.\\.0x([0-9a-fA-F]{1,16})").matchEntire(regFilter)
+                if (regFilter.length > 320 || (!exactOk && rangeMatch == null)) {
                     throw DeviceFault("INVALID_ARGUMENT", "invalid regFilter specification")
+                }
+                if (rangeMatch != null) {
+                    val lo = java.math.BigInteger(rangeMatch.groupValues[1], 16)
+                    val hi = java.math.BigInteger(rangeMatch.groupValues[2], 16)
+                    if (lo > hi) throw DeviceFault("INVALID_ARGUMENT", "regFilter range requires min <= max")
                 }
             }
             val gate = spec.optString("gate", "")
             if (gate.isNotEmpty()) {
-                if (!isEbpfUprobe || !Regex("gate=0x[0-9a-fA-F]{1,16}:[1-9][0-9]{0,4}").matches(gate)) {
+                val gateMatch = Regex("gate=0x([0-9a-fA-F]{1,16}):([1-9][0-9]{0,4})").matchEntire(gate)
+                if (!isEbpfUprobe || gateMatch == null) {
                     throw DeviceFault("INVALID_ARGUMENT", "invalid gate specification (requires ebpf_uprobe and gate=0xADDR:TTL_MS)")
+                }
+                val arm = java.math.BigInteger(gateMatch.groupValues[1], 16)
+                val ttl = gateMatch.groupValues[2].toIntOrNull()
+                if (arm.signum() == 0 || arm.mod(java.math.BigInteger.valueOf(4)).signum() != 0 || ttl == null || ttl !in 1..10000) {
+                    throw DeviceFault("INVALID_ARGUMENT", "gate requires a nonzero 4-byte aligned armAddr and ttlMs 1..10000")
                 }
             }
             val postFilter = spec.optString("postFilter", "")
@@ -466,27 +563,65 @@ internal class DeviceRootWatch(
                     throw DeviceFault("INVALID_ARGUMENT", "invalid postFilter specification (requires ebpf_uprobe)")
                 }
             }
-            if (spec.has("fallbackPerf")) {
+            val fallbackPerf = if (spec.has("fallbackPerf")) {
                 val fb = spec.get("fallbackPerf")
                 if (fb !is Boolean || (fb && !isEbpfUprobe)) throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf must be boolean and requires ebpf_uprobe")
-            }
-            val outputFormat = spec.optString("outputFormat", "json")
-            if (outputFormat !in setOf("json", "bin") || (outputFormat == "bin" && !isEbpfUprobe)) {
-                throw DeviceFault("INVALID_ARGUMENT", "outputFormat must be json or bin (bin requires ebpf_uprobe)")
+                fb as Boolean
+            } else false
+            if (spec.has("outputFormat")) {
+                val outputFormat = spec.get("outputFormat")
+                if (outputFormat !is String || outputFormat != "json") {
+                    if (outputFormat == "bin") throw DeviceFault("INVALID_ARGUMENT", "outputFormat=\"bin\" is rejected: the binary sidecar has no bounded authenticated transfer; outputFormat must be json")
+                    throw DeviceFault("INVALID_ARGUMENT", "outputFormat must be json")
+                }
             }
             @Suppress("UNUSED_VARIABLE") val ignoredExcludeMain = excludeMainThread
             val maxWinBytes = if (isEbpfUprobe) 32768L else 1024L
             val maxTotalBytes = if (isEbpfUprobe) 65536L else 4096L
+            val memRegex = Regex("^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0[xX][0-9a-fA-F]+|0|[1-9][0-9]*))?((?:@[+-]?(?:0[xX][0-9a-fA-F]+|0|[1-9][0-9]*))*)(?::([1-9][0-9]*|0[xX][1-9a-fA-F][0-9a-fA-F]{0,4}))?$")
+            val memSizes = mutableListOf<Long>()
             var totalMemBytes = 0L
-            for (i in 0 until mem.length()) if (mem.opt(i) !is String || mem.getString(i).length !in 1..60 || !Regex("@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-fA-F]+|[0-9]+))?(@[+-]?(0x[0-9a-fA-F]+|[0-9]+))*(:([1-9][0-9]*|0x[1-9a-fA-F][0-9a-fA-F]{0,4}))?").matches(mem.getString(i))) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
             for (i in 0 until mem.length()) {
-                val size = if (mem.getString(i).contains(':')) {
-                    val length = mem.getString(i).substringAfterLast(':')
-                    try { if (length.startsWith("0x")) length.substring(2).toLong(16) else length.toLong() } catch (_: Exception) { 0L }
-                } else 16L
+                val text = mem.opt(i)
+                if (text !is String || text.length !in 1..60) throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
+                val match = memRegex.matchEntire(text) ?: throw DeviceFault("INVALID_ARGUMENT", "invalid bounded memory argument")
+                val depth = match.groupValues[1].length
+                val hops = if (match.groupValues[4].isEmpty()) 0 else match.groupValues[4].split('@').size - 1
+                if (hops > depth) throw DeviceFault("INVALID_ARGUMENT", "memory hop count exceeds leading dereference depth")
+                val size = if (match.groupValues[5].isEmpty()) 16L else {
+                    val length = match.groupValues[5]
+                    try { if (length.startsWith("0x", ignoreCase = true)) length.substring(2).toLong(16) else length.toLong() } catch (_: Exception) { 0L }
+                }
                 if (size !in 1..maxWinBytes) throw DeviceFault("INVALID_ARGUMENT", "memory window exceeds $maxWinBytes bytes")
                 totalMemBytes += size
                 if (totalMemBytes > maxTotalBytes) throw DeviceFault("INVALID_ARGUMENT", "total memory windows exceed $maxTotalBytes bytes")
+                memSizes.add(size)
+            }
+            if (postFilter.isNotEmpty()) {
+                val need = when (postFilter) {
+                    "aes128_sched" -> 176L
+                    "aes256_sched" -> 240L
+                    "aes_sched" -> 176L
+                    "zlib_magic" -> 2L
+                    "min_entropy" -> 64L
+                    "ascii_prefix" -> 8L
+                    else -> 0L
+                }
+                if (need > 0 && memSizes.none { it >= need }) {
+                    throw DeviceFault("INVALID_ARGUMENT", "postFilter=\"$postFilter\" requires at least one mem window of >= $need bytes")
+                }
+            }
+            if (fallbackPerf) {
+                if (postFilter.isNotEmpty()) throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf cannot be combined with postFilter")
+                if (gate.isNotEmpty()) throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf cannot be combined with gate")
+                if (tid != 0) throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf requires tid=0")
+                if (mode == "ret" || (0 until bps.length()).any { bps.optString(it).endsWith(":ret") }) {
+                    throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf requires entry/x breakpoints")
+                }
+                if (maxEvents > 2048) throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf requires maxEvents <= 2048")
+                if (memSizes.any { it > 1024L } || totalMemBytes > 4096L) {
+                    throw DeviceFault("INVALID_ARGUMENT", "fallbackPerf requires each mem window <= 1024 bytes and total <= 4096 bytes")
+                }
             }
         }
     }

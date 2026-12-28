@@ -211,12 +211,13 @@ void adh_cmd_module_watch(int fd, const char *id, const char *action) {
         snprintf(error, sizeof(error), "module_watch requires action: start | stop | status");
         ok = 0;
     }
-    char errj[256]; json_escape(error, errj, sizeof(errj));
-    char out[512];
+    char errj[512], actionj[128]; json_escape(error, errj, sizeof(errj));
+    json_escape(action ? action : "", actionj, sizeof(actionj));
+    char out[1024];
     snprintf(out, sizeof(out),
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"module_watch\",\"ok\":%s,\"action\":\"%s\","
              "\"watching\":%s,\"installed\":%s,\"error\":\"%s\"}\n",
-             idj, ok ? "true" : "false", action,
+             idj, ok ? "true" : "false", actionj,
              adh_module_watch_on() ? "true" : "false",
              adh_dlopen_watch_installed() ? "true" : "false", errj);
     send_line(fd, out);

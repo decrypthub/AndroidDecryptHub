@@ -34,10 +34,14 @@ object AdhDeviceDaemon {
     fun main(args: Array<String>) {
         // app_process invokes main([Ljava/lang/String;)V, so the parameter stays even though the
         // daemon takes no arguments.
-        Thread.setDefaultUncaughtExceptionHandler { _, error ->
-            Log.e(TAG, "fatal daemon error", error)
-            runCatching { File(com.adh.core.AdhPaths.DAEMON_READY_MARKER).delete() }
-            Process.killProcess(Process.myPid())
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            Log.e(TAG, "fatal daemon error on ${thread.name}", error)
+            // Connection workers handle their own Throwable; never let a transport-scoped
+            // failure delete the ready marker or kill the daemon process.
+            if (thread.name !in setOf("adh-device-session", "adh-device-tls")) {
+                runCatching { File(com.adh.core.AdhPaths.DAEMON_READY_MARKER).delete() }
+                Process.killProcess(Process.myPid())
+            }
         }
         check(Process.myUid() == Process.ROOT_UID) { "ADH Device Daemon must run as root" }
         check(BuildConfig.MANAGER_CERT_SHA256.isNotBlank()) { "manager certificate digest is missing" }

@@ -24,7 +24,7 @@ export async function prepareDeviceRootWatch(serial?:string){
  const base=await requireDeviceConnection(serial);
  return withDeviceScope({deviceId:base.peer.deviceId,connectionId:base.id,...(base.serial?{serial:base.serial}:{})},async()=>{
   const state=await callDeviceCapability('device.state',{},base.serial);
-  return {...observed(await callDeviceCapability('rootWatch.prepare',{},base.serial,{expectedRevision:state.stateRevision,budgetMs:15000})),deviceId:base.peer.deviceId,via:'device'};
+  return {...observed(await callDeviceCapability('rootWatch.prepare',{},base.serial,{expectedRevision:state.stateRevision,budgetMs:45000})),deviceId:base.peer.deviceId,via:'device'};
  });
 }
 export async function startDeviceRootWatch(target:RootWatchTarget,args:Record<string,any>,dataDir:string){
@@ -39,7 +39,7 @@ export async function startDeviceRootWatch(target:RootWatchTarget,args:Record<st
  atomicWriteJson(file+'.provenance.json',{schemaVersion:1,id:run.id,target:run.target,deviceId:run.base.peer.deviceId,bootId:run.base.peer.bootId,source:'rootWatch',createdAt:Date.now(),complete:false});
  const tick=()=>ordinary(run,()=>sync(run)).catch(error=>{run.archiveError=String(error?.message||error);if(run.timer)clearInterval(run.timer);});
  run.timer=setInterval(()=>{void tick();},100);run.timer.unref();void tick();
- return {...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector',...spec};
+ return {...spec,...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector'};
 }
 async function sync(run:DeviceRun):Promise<void>{
  if(run.pending)return run.pending;

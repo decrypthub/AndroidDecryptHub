@@ -42,10 +42,26 @@
 static constexpr const char *kScopePath = ADH_STATE_DIR "/scope.json"; // == com.adh.core.AdhPaths.SCOPE_PATH
 static constexpr const char *kLoaderMarker = ADH_STATE_DIR "/zygisk_loaded"; // == com.adh.core.AdhPaths.LOADER_MARKER
 
+// Package/process names cross newline-delimited root companion commands (scope/early/log).
+// Android normally forbids control characters in manifest process names, but validate strictly
+// here as defense in depth: only [A-Za-z0-9_.:] (and downstream pkg checks reject ':') is allowed.
+static bool valid_process_token(const char *name, size_t max_len) {
+    if (!name || !name[0]) return false;
+    size_t n = 0;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(name); *p; p++, n++) {
+        if (n >= max_len) return false;
+        unsigned char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == ':') continue;
+        return false;
+    }
+    return n > 0;
+}
+
 static bool read_exact_early(int fd,void* data,size_t n){auto* p=static_cast<unsigned char*>(data);while(n){ssize_t got=read(fd,p,n);if(got<=0)return false;p+=got;n-=size_t(got);}return true;}
 static std::vector<unsigned char> read_early_packet(int fd){unsigned char size[4];if(!read_exact_early(fd,size,4))return{};size_t n=(size_t(size[0])<<24)|(size_t(size[1])<<16)|(size_t(size[2])<<8)|size[3];if(!n||n>ADH_EARLY_MAX)return{};std::vector<unsigned char> data(n);return read_exact_early(fd,data.data(),n)?data:std::vector<unsigned char>{};}
 static std::vector<unsigned char> root_early_plan(const char* package,int uid){
-    if(!package||uid<=0)return{};int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);if(fd<0)return{};
+    if(!package||uid<=0||!valid_process_token(package,255))return{};int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);if(fd<0)return{};
     timeval timeout{0,250000};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
     sockaddr_un address{};address.sun_family=AF_UNIX;const char* name=ADH_EARLY_BROKER;memcpy(address.sun_path+1,name,strlen(name));
     if(connect(fd,reinterpret_cast<sockaddr*>(&address),socklen_t(offsetof(sockaddr_un,sun_path)+1+strlen(name)))!=0){close(fd);return{};}
@@ -225,6 +241,9 @@ static void companion_failed(void) {
 }
 
 static bool companion_log_line(const char *line) {
+    if (!line || !line[0]) return false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(line); *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return false;   // never inject a control/newline into the root line protocol
     if (companion_socket() < 0) return false;
     char req[600];
     int len = snprintf(req, sizeof(req), "log %s\n", line);
@@ -277,6 +296,10 @@ static void note(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
+    for (size_t i = 0; line[i]; i++) {
+        unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c < 0x20 || c == 0x7f) line[i] = ' ';
+    }
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", line);
     // The module INSTANCE runs with the app's uid, where /data/adb (0700) is unreadable and
     // unwritable, so its decisions would otherwise be invisible. Try the direct file first (this is
@@ -793,12 +816,20 @@ public:
         const char *pkg = env->GetStringUTFChars(args->nice_name, nullptr);
         if (!pkg) return;
         std::string package(pkg);
+        env->ReleaseStringUTFChars(args->nice_name, pkg);
+        if (!valid_process_token(package.c_str(), 255)) {
+            note("skip invalid package/process name (illegal or control characters)");
+            return;
+        }
+        const std::string pkg_name = package_of(package);
+        if (!valid_process_token(pkg_name.c_str(), 255)) {
+            note("skip invalid package name (illegal or control characters)");
+            return;
+        }
         package_name = package;
         snprintf(g_debug_pkg, sizeof(g_debug_pkg), "%s", package.c_str());
-        env->ReleaseStringUTFChars(args->nice_name, pkg);
 
         // Hard exclude on BOTH keys: a manager secondary process is still the manager.
-        const std::string pkg_name = package_of(package);
         if (is_hard_exclude(package.c_str()) || is_hard_exclude(pkg_name.c_str())) {
             note("skip hard-exclude pkg=%s", package.c_str());
             return;
@@ -1025,6 +1056,19 @@ static void companion_serve(int client) {
             (void)send_all(client, "err\n", 4);
             continue;
         }
+        // Reject embedded NUL/control characters (including newline injection attempts) before
+        // interpreting any companion verb. The instance already validates names; this is the
+        // root-side fail-closed boundary.
+        bool bad_bytes = false;
+        for (ssize_t i = 0; i < n; i++) {
+            unsigned char c = static_cast<unsigned char>(req[i]);
+            if (c < 0x20 || c == 0x7f) { bad_bytes = true; break; }
+        }
+        if (bad_bytes) {
+            note("companion refused request with control characters");
+            (void)send_all(client, "err\n", 4);
+            continue;
+        }
         if (strcmp(req, "mark") == 0) {
             mark_loader_active();
             (void)send_all(client, "ok\n", 3);
@@ -1040,6 +1084,11 @@ static void companion_serve(int client) {
         if (strncmp(req, "scope ", 6) == 0) {
             mark_loader_active();
             const char *pkg = req + 6;
+            if (!valid_process_token(pkg, 255)) {
+                note("companion refused invalid scope name");
+                (void)send_all(client, "err\n", 4);
+                continue;
+            }
             char reply[4] = "0\n";
             if (package_in_scope(pkg)) reply[0] = '1';
             note("companion scope query pkg=%s -> %c", pkg, reply[0]);
@@ -1047,14 +1096,21 @@ static void companion_serve(int client) {
             continue;
         }
         if(strncmp(req,"early ",6)==0){char pkg[256]{};int uid=0;char extra=0;std::vector<unsigned char> data;
-            if(sscanf(req+6,"%255s %d %c",pkg,&uid,&extra)==2)data=root_early_plan(pkg,uid);
-            size_t n=data.size();note("early companion pkg=%s uid=%d bytes=%zu",pkg,uid,n);unsigned char header[4]={static_cast<unsigned char>(n>>24),static_cast<unsigned char>(n>>16),static_cast<unsigned char>(n>>8),static_cast<unsigned char>(n)};
+            int fields = sscanf(req+6,"%255s %d %c",pkg,&uid,&extra);
+            if (fields == 2 && valid_process_token(pkg, 255) && uid > 0) data=root_early_plan(pkg,uid);
+            else note("companion refused invalid early request");
+            size_t n=data.size();note("early companion pkg=%s uid=%d bytes=%zu",fields==2&&valid_process_token(pkg,255)?pkg:"<invalid>",uid,n);unsigned char header[4]={static_cast<unsigned char>(n>>24),static_cast<unsigned char>(n>>16),static_cast<unsigned char>(n>>8),static_cast<unsigned char>(n)};
             if(send_all(client,reinterpret_cast<char*>(header),4)&&n)send_all(client,reinterpret_cast<char*>(data.data()),n);continue;
         }
         if (strncmp(req, "policy ", 7) == 0) {
             // Per-package hook policy. "default" (not a flag line) means this package carries none,
             // so the instance hands over nothing and the agent keeps every family on.
             const char *pkg = req + 7;
+            if (!valid_process_token(pkg, 255)) {
+                note("companion refused invalid policy name");
+                (void)send_all(client, "err\n", 4);
+                continue;
+            }
             char flags[64];
             if (policy_flags_for(pkg, flags, sizeof(flags))) {
                 note("companion policy query pkg=%s -> %s", pkg, flags);

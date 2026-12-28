@@ -69,6 +69,61 @@ class DaemonScopeRepositoryTest {
         }
     }
 
+    @Test fun deadBinderProtocolProbeDegradesToUnavailableWithoutThrowing() {
+        val base = FakeClient()
+        val dead = object : DaemonClient by base {
+            override val protocolVersion: Int get() = throw android.os.DeadObjectException()
+        }
+        val repository = DaemonScopeRepository { dead }
+        assertFalse(repository.moduleStatus().daemonAvailable ?: true)
+        assertFalse(repository.isModulePresent())
+        assertTrue(repository.listApplications().isEmpty())
+        assertNull(repository.applicationIcon("com.example.target"))
+        assertFalse(repository.supportsPackageControl())
+        assertEquals(PackageControl.RESULT_FAILED, repository.controlPackage("com.example.target", true))
+        assertFalse(repository.supportsCaCerts())
+        assertTrue(repository.listCaCerts().isEmpty())
+        assertEquals(-1, repository.putCaCert(byteArrayOf(1)))
+        assertFalse(repository.deleteCaCert("01234567.0"))
+        assertFalse(repository.rebootDevice())
+        assertTrue(repository.configureLan(true, "0.0.0.0", 8762, 1).isFailure)
+        assertNull(repository.connectionState())
+        assertNull(repository.hookPlanState("com.example.target"))
+        assertTrue(repository.revokeHookPlan("com.example.target", "fixture", 1, 1).isFailure)
+        assertTrue(runCatching { repository.load() }.isFailure)
+        assertTrue(repository.savePackages(setOf("com.example.target")).isFailure)
+        assertEquals(0, base.calls)
+    }
+
+    @Test fun deadBinderCallsReturnEmptyRepositoryValuesInsteadOfEscaping() {
+        val base = FakeClient()
+        val dead = object : DaemonClient by base {
+            override val connectionStateJson: String get() = throw android.os.DeadObjectException()
+            override val listApplicationsJson: String get() = throw android.os.DeadObjectException()
+            override val scopeSnapshotJson: String get() = throw android.os.DeadObjectException()
+            override val modulePresent: Boolean get() = throw android.os.DeadObjectException()
+            override fun hookPlanState(packageName: String): String = throw android.os.DeadObjectException()
+            override fun revokeHookPlan(packageName: String, deploymentId: String, cacheRevision: Long, stateRevision: Long): String =
+                throw android.os.DeadObjectException()
+            override fun listCaCertsJson(): String = throw android.os.DeadObjectException()
+            override fun putCaCert(encoded: ByteArray): Int = throw android.os.DeadObjectException()
+            override fun deleteCaCert(fileName: String): Boolean = throw android.os.DeadObjectException()
+            override fun rebootDevice(): Boolean = throw android.os.DeadObjectException()
+        }
+        val repository = DaemonScopeRepository { dead }
+        assertNull(repository.connectionState())
+        assertNull(repository.hookPlanState("com.example.target"))
+        assertTrue(repository.listApplications().isEmpty())
+        assertFalse(repository.isModulePresent())
+        assertEquals(false, repository.moduleStatus().daemonAvailable)
+        assertTrue(repository.listCaCerts().isEmpty())
+        assertEquals(-1, repository.putCaCert(byteArrayOf(1)))
+        assertFalse(repository.deleteCaCert("01234567.0"))
+        assertFalse(repository.rebootDevice())
+        assertTrue(repository.revokeHookPlan("com.example.target", "fixture", 1, 1).isFailure)
+        assertTrue(runCatching { repository.load() }.isFailure)
+    }
+
     @Test fun currentClientReadsScopeCatalogIconsAndModuleState() {
         val client = FakeClient()
         val repository = DaemonScopeRepository { client }

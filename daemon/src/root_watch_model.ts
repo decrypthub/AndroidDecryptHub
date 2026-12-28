@@ -159,29 +159,55 @@ export function normalizeRootWatch(a: Record<string, any>) {
   if (a.fallbackPerf !== undefined && typeof a.fallbackPerf !== 'boolean') throw new Error('fallbackPerf must be a boolean');
   if (fallbackPerf && !isEbpfUprobe) throw new Error('fallbackPerf is only supported with backend="ebpf_uprobe"');
   const outputFormat = a.outputFormat ?? 'json';
-  if (outputFormat !== 'json' && outputFormat !== 'bin') throw new Error('outputFormat must be json or bin');
-  if (outputFormat === 'bin' && !isEbpfUprobe) throw new Error('outputFormat="bin" is only supported with backend="ebpf_uprobe"');
+  if (outputFormat === 'bin') throw new Error('invalid outputFormat "bin": the binary sidecar has no bounded authenticated transfer; outputFormat must be "json"');
+  if (outputFormat !== 'json') throw new Error('outputFormat must be "json"');
 
   // Memory windows are read by the collector at the moment of the hit; ebpf_uprobe V2 supports
   // 1KB-chunked reads up to 32 KiB per window / 64 KiB total and signed per-hop offsets (@-0x28).
+  // Offsets/lengths are base-16 only with an explicit 0x prefix; otherwise decimal without leading
+  // zeros (matches the C parser, which must never interpret 010 as octal).
   const rawMem = a.mem === undefined ? [] : typeof a.mem === 'string' ? [a.mem] : a.mem;
   if (!Array.isArray(rawMem) || rawMem.length > 6) throw new Error('mem must be a string or an array of at most 6 specs');
-  const MEM_SPEC = /^@{0,3}(x([0-9]|[12][0-9]|30)|sp|lr|pc)([+-](0x[0-9a-f]+|\d+))?(@[+-]?(0x[0-9a-f]+|\d+))*(:([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,4}))?$/i;
+  const MEM_SPEC = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|0|[1-9][0-9]*))?((?:@[+-]?(?:0x[0-9a-f]+|0|[1-9][0-9]*))*)(?::([1-9][0-9]*|0x[1-9a-f][0-9a-f]{0,4}))?$/i;
   const maxWin = isEbpfUprobe ? 32768 : 1024;
   const maxTotal = isEbpfUprobe ? 65536 : 4096;
   let totalMemBytes = 0;
+  const memSizes: number[] = [];
   const mem = rawMem.map((spec: unknown, index: number) => {
-    if (typeof spec !== 'string' || spec.length === 0 || spec.length > 60 || !MEM_SPEC.test(spec))
-      throw new Error(`mem[${index}] must look like [@[@]]REG[+/-OFFSET][@+/-HOP][:LEN] with REG=x0..x30, sp, lr or pc`);
+    const match = typeof spec === 'string' && spec.length > 0 && spec.length <= 60 ? MEM_SPEC.exec(spec) : null;
+    if (!match)
+      throw new Error(`mem[${index}] must look like [@[@]]REG[+/-OFFSET][@+/-HOP][:LEN] with REG=x0..x30, sp, lr or pc (decimal without leading zeros or 0x hex)`);
+    const depth = match[1].length;
+    const hopCount = match[4] ? match[4].split('@').length - 1 : 0;
+    if (hopCount > depth) throw new Error(`mem[${index}] hop count must not exceed the number of leading @ dereferences`);
     let size = 16;
-    if (spec.includes(':')) {
-      size = Number(spec.slice(spec.lastIndexOf(':') + 1));
+    if (match[5] !== undefined) {
+      size = /^0x/i.test(match[5]) ? parseInt(match[5].slice(2), 16) : Number(match[5]);
       if (!Number.isInteger(size) || size < 1 || size > maxWin) throw new Error(`mem[${index}] length must be 1..${maxWin}`);
     }
     totalMemBytes += size;
     if (totalMemBytes > maxTotal) throw new Error(`total bytes across all mem windows must not exceed ${maxTotal}`);
-    return spec.toLowerCase();
+    memSizes.push(size);
+    return (spec as string).toLowerCase();
   });
+  if (postFilter !== undefined) {
+    const POST_FILTER_MIN_MEM: Record<string, number> = {
+      aes128_sched: 176, aes256_sched: 240, aes_sched: 176,
+      zlib_magic: 2, min_entropy:64, ascii_prefix: 8,
+    };
+    const need = POST_FILTER_MIN_MEM[postFilter];
+    if (!memSizes.some(size => size >= need))
+      throw new Error(`postFilter="${postFilter}" requires at least one mem window of >= ${need} bytes`);
+  }
+  if (fallbackPerf) {
+    if (postFilter !== undefined) throw new Error('fallbackPerf:true cannot be combined with postFilter; the perf fallback cannot honor collector-side filtering');
+    if (gate !== undefined) throw new Error('fallbackPerf:true cannot be combined with gate; the perf fallback cannot evaluate the eBPF TID gate');
+    if (tid > 0) throw new Error('fallbackPerf:true requires tid=0; the perf fallback is per-CPU process-wide and cannot filter one thread');
+    if (mode === 'ret' || breakpoints.some(bp => bp.endsWith(':ret'))) throw new Error('fallbackPerf:true requires entry/x breakpoints; the perf fallback cannot emulate return uretprobes');
+    if (maxEvents > 2048) throw new Error('fallbackPerf:true requires maxEvents <= 2048');
+    if (memSizes.some(size => size > 1024) || memSizes.reduce((sum, size) => sum + size, 0) > 4096)
+      throw new Error('fallbackPerf:true requires each mem window <= 1024 bytes and total <= 4096 bytes');
+  }
   return {
     tid, addr: addrHex, width, mode, durationMs, maxEvents, stackBytes, breakpoints, mem,
     ...(isEbpfUprobe ? { backend: 'ebpf_uprobe' } : {}),
@@ -196,7 +222,6 @@ export function normalizeRootWatch(a: Record<string, any>) {
     ...(gate ? { gate } : {}),
     ...(postFilter ? { postFilter } : {}),
     ...(fallbackPerf ? { fallbackPerf: true } : {}),
-    ...(outputFormat === 'bin' ? { outputFormat: 'bin' } : {}),
   };
 }
 
@@ -215,7 +240,7 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
   const delayed = alreadyConsistent
     ? { ...window }
     : { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
-  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@[+-]?(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
+  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|0|[1-9][0-9]*))?((?:@[+-]?(?:0x[0-9a-f]+|0|[1-9][0-9]*))*)(?::(0x[1-9a-f][0-9a-f]{0,4}|[1-9][0-9]*))?$/i.exec(window.spec ?? '');
   if (!match || !Array.isArray(regs) || typeof stack?.hex !== 'string') return delayed;
   const reg = match[2].toLowerCase();
   const index = reg === 'sp' ? 31 : reg === 'pc' ? 32 : reg === 'lr' ? 30 : Number(reg.slice(1));
@@ -243,7 +268,7 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
     if (!pointer || pointer.readBigUInt64LE() === 0n) return delayed;
     at = BigInt.asUintN(64, pointer.readBigUInt64LE() + (hops[i] ?? 0n));
   }
-  const size = match[5] ? Number(match[5]) : 16;
+  const size = match[5] ? (/^0x/i.test(match[5]) ? parseInt(match[5].slice(2), 16) : Number(match[5])) : 16;
   if (!Number.isSafeInteger(size) || size < 1 || size > 1024) return delayed;
   const captured = read(at, size);
   if (!captured) return delayed;

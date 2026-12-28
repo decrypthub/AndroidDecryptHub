@@ -862,7 +862,8 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
         }
         const size_t available = (size_t)(source_end - source_sp);
         const size_t copied = available < capacity ? available : capacity;
-        if (adh_mem_pread((void *)guest_sp, copied, source_sp) != (ssize_t)copied) {
+        // May run on a target thread for an in-hook trace: non-faulting route only.
+        if (adh_mem_read_safe((void *)guest_sp, copied, source_sp) != (ssize_t)copied) {
             snprintf(out->error, sizeof(out->error), "live stack snapshot was not completely readable");
             out->stop_reason = "did-not-run";
             return -1;

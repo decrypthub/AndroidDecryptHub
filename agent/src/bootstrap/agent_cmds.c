@@ -1057,13 +1057,22 @@ void adh_cmd_capture_snapshot(int fd,const char *id) {
 }
 
 int adh_command_dispatch(int fd, const char *line) {
+    // Mark this thread as a command handler: the signal-guarded memory fallback is allowed only
+    // here. Target-thread hook/TLS/file callbacks use the non-faulting readers directly.
+    adh_mem_mark_command_thread(1);
+    int rc;
     // Safe local file calls own their buffers; other handlers share the nonblocking guard.
     if (adh_fs_local_scope_active()) {
         char op[32] = ""; json_get_str(line,"op",op,sizeof(op));
-        if (!strcmp(op,"read_file") || !strcmp(op,"list_dir")) return dispatch_unlocked(fd,line);
+        if (!strcmp(op,"read_file") || !strcmp(op,"list_dir")) {
+            rc = dispatch_unlocked(fd,line);
+            adh_mem_mark_command_thread(0);
+            return rc;
+        }
     }
-    if (pthread_mutex_trylock(&g_command_lock) != 0) return ADH_COMMAND_BUSY;
-    int rc = dispatch_unlocked(fd,line);
+    if (pthread_mutex_trylock(&g_command_lock) != 0) { adh_mem_mark_command_thread(0); return ADH_COMMAND_BUSY; }
+    rc = dispatch_unlocked(fd,line);
     adh_commands_unlock();
+    adh_mem_mark_command_thread(0);
     return rc;
 }

@@ -8,15 +8,21 @@
 // so on such a target read / search / magic-scan / dump / art_dexfiles all died at once with no
 // way to tell why.
 //
-// The agent is already inside the address space, so it can simply read the bytes. A direct read
-// is not free of consequences though: touching an unmapped page takes the whole process down with
-// SIGSEGV (SIGBUS for a file-backed page past EOF). So the fallback is (a) clamped to a range
-// /proc/self/maps says is readable and (b) wrapped in a short signal guard that turns a fault
-// into a failed read.
+// The agent is already inside the address space, so it can read the bytes via non-faulting kernel
+// interfaces: process_vm_readv/process_vm_writev(self) first, then /proc/self/mem pread/pwrite when
+// those syscalls are refused. Target-thread paths (hook hits, TLS/file wrappers, in-hook traces)
+// MUST use adh_mem_read_safe/adh_mem_write_safe: they never install or swap process SIGSEGV/SIGBUS
+// handlers, so they cannot race ART's implicit null checks or a target's own crash handler; an
+// unreadable pointer simply fails the capture/read cleanly. The old signal-guarded direct copy is
+// retained only as a command-thread fallback (marked by adh_command_dispatch) for kernels/seccomp
+// where process_vm_* is unavailable; it refuses to run on target threads.
 //
 // Backend selection is deliberately conservative: when /proc/self/mem can be opened, that is what
-// every read uses, byte-for-byte as before. The direct path only runs when the fd is refused, so
-// targets that were fine continue to behave identically.
+// command-thread reads use, byte-for-byte as before. The direct path only runs when the fd is
+// refused, so targets that were fine continue to behave identically.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "agent_internal.h"
 
 #include <errno.h>
@@ -25,6 +31,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 static int g_mem_fd = -1;                 // cached /proc/self/mem, -1 = not usable
 static int g_mem_open_errno = 0;          // why the last open failed (reported by compat_probe)
@@ -148,6 +155,13 @@ static pthread_mutex_t g_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sigaction g_prev_segv, g_prev_bus;
 static __thread sigjmp_buf *t_guard;
 static __thread volatile sig_atomic_t t_guard_on;
+// The signal-guarded fallback is allowed ONLY while a command handler is running on this thread.
+// Target-thread hook/TLS/file paths use adh_mem_read_safe/adh_mem_write_safe instead.
+static __thread int t_command_thread;
+void adh_mem_mark_command_thread(int on) {
+    if (on) t_command_thread++;
+    else if (t_command_thread > 0) t_command_thread--;
+}
 
 static void adh_mem_fault_handler(int sig, siginfo_t *info, void *uc) {
     (void)info; (void)uc;                          // SA_SIGINFO signature; neither is needed here
@@ -164,6 +178,9 @@ static void adh_mem_fault_handler(int sig, siginfo_t *info, void *uc) {
 // Also used by mem.c writes: a SINGLE process-wide handler lock serializes both
 // directions, while only the faulting thread may jump back to its own guard.
 ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n, int executable) {
+    // Refuse to swap process SIGSEGV/SIGBUS dispositions from a target thread (hook/TLS/file
+    // callback) even if a future caller slips through. Command handlers mark themselves first.
+    if (t_command_thread <= 0) { errno = EFAULT; return -1; }
     struct sigaction act, prev_segv, prev_bus, prev_bus_check;
     memset(&act, 0, sizeof(act));
     act.sa_sigaction = adh_mem_fault_handler;
@@ -209,8 +226,60 @@ ssize_t adh_mem_copy_guarded(void *dst, const void *src, size_t n, int executabl
     return out;
 }
 
-// Generic read: /proc/self/mem when the target allows it, otherwise a bounds-checked direct read.
-// Semantics match pread(): bytes read, short on an unreadable tail, -1 when nothing is readable.
+// Target-thread-safe read. This is the route every TLS/file/hook-hit/TLS-callback path uses:
+// it never installs a process SIGSEGV/SIGBUS handler and never swaps the process dispositions, so
+// it cannot race ART's implicit null checks or the target's own crash handler. Both kernel routes
+// are non-faulting:
+//   1. process_vm_readv(self) -- no descriptor, returns EFAULT for an unmapped/gap range.
+//   2. /proc/self/mem pread when that syscall is refused (seccomp/older kernel) and the fd is usable.
+// On failure (unreadable/range crossing a gap/refused route) it returns -1 and the caller drops the
+// capture or reports unreadable; it NEVER falls back to faulting the target thread.
+ssize_t adh_mem_read_safe(void *dst, size_t n, unsigned long long addr) {
+    if (!dst || n == 0) return 0;
+    addr = adh_untag(addr);
+    if (addr < 0x1000) { errno = EFAULT; return -1; }
+    if (addr > ~0ull - (unsigned long long)n) { errno = EFAULT; return -1; }
+    struct iovec local = { dst, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0) return got;
+    if (got == 0) { errno = EFAULT; return -1; }
+    if (errno == EFAULT) return -1;
+    int saved = errno;
+    int fd = adh_mem_fd_acquire();
+    if (fd < 0) { errno = saved; return -1; }
+    got = pread(fd, dst, n, (off_t)addr);
+    int pread_errno = errno;
+    adh_mem_fd_put(fd);
+    errno = pread_errno;
+    return got > 0 ? got : -1;
+}
+
+// Non-faulting write for hit-time pointer writes: process_vm_writev(self) first, then /proc/self/mem
+// pwrite. Never installs a signal handler on the target thread and never calls mprotect.
+ssize_t adh_mem_write_safe(unsigned long long addr, const void *src, size_t n) {
+    if (!src || n == 0) return 0;
+    addr = adh_untag(addr);
+    if (addr < 0x1000 || addr > ~0ull - (unsigned long long)n) { errno = EFAULT; return -1; }
+    struct iovec local = { (void *)src, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_writev(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0 && (size_t)got == n) return got;
+    if (got > 0) return got;                       // partial write: caller treats as failure
+    if (errno == EFAULT) return -1;
+    int saved = errno;
+    int fd = adh_mem_fd_acquire();
+    if (fd < 0) { errno = saved; return -1; }
+    got = pwrite(fd, src, n, (off_t)addr);
+    int pwrite_errno = errno;
+    adh_mem_fd_put(fd);
+    errno = pwrite_errno;
+    return got;
+}
+
+// Generic read: /proc/self/mem when the target allows it, otherwise a bounds-checked non-faulting
+// direct read. Semantics match pread(): bytes read, short on an unreadable tail, -1 when nothing is
+// readable. Target-thread callers must use adh_mem_read_safe instead of this function.
 ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr) {
     if (!dst || n == 0) return 0;
     int fd = adh_mem_fd_acquire();
@@ -224,12 +293,15 @@ ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr) {
         errno = saved;
         return got;
     }
-    return adh_mem_read_direct(dst, n, addr);
+    return adh_mem_read_safe(dst, n, addr);
 }
 
-// The direct route on its own, with no fd preference. Used as adh_mem_pread's fallback and by the
+// The direct route on its own, with no fd preference. Used by command-thread call sites and by the
 // explicit `read ... via=direct` diagnostic, which lets a caller compare the two routes on a target
-// that answers /proc/self/mem with plausible garbage (some protectors hook it).
+// that answers /proc/self/mem with plausible garbage (some protectors hook it). process_vm_readv is
+// tried first (non-faulting); the signal-guarded memcpy remains ONLY as a command-thread fallback
+// for kernels/seccomp environments where process_vm_readv is unavailable. Target threads/hook hits
+// must use adh_mem_read_safe (no process signal-handler swapping).
 ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
     if (!dst || n == 0) return 0;
     addr = adh_untag(addr);
@@ -238,6 +310,11 @@ ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
     if (!adh_mem_region_end(addr, &end)) { errno = EFAULT; return -1; }
     if (end - addr < n) n = (size_t)(end - addr);
     if (n == 0) { errno = EFAULT; return -1; }
+    struct iovec local = { dst, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0) return got;
+    if (got < 0 && errno == EFAULT) return -1;
     return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n, 0);
 }
 

@@ -99,3 +99,61 @@ test('signed per-hop offsets are projected from the captured stack snapshot', ()
   assert.deepEqual(projected.mem[0], { spec: '@@x0@-8@+0:1', addr: '0x1020', hex: '61',
     source: 'kernel-stack-sample', snapshotConsistent: true });
 });
+
+test('root watch rejects the unbounded/unreadable bin sidecar and keeps JSON output', () => {
+  const base = { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x' };
+  assert.throws(() => normalizeRootWatch({ ...base, outputFormat: 'bin' }), /outputFormat.*bin.*JSON/i);
+  assert.throws(() => normalizeRootWatch({ ...base, outputFormat: 'other' }), /outputFormat/);
+  const spec = normalizeRootWatch({ ...base, outputFormat: 'json' });
+  assert.equal((spec as any).outputFormat, undefined);
+});
+
+test('root watch fallbackPerf validates only the combinations perf per-CPU fallback can honor', () => {
+  const base = { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x', fallbackPerf: true };
+  const ok = normalizeRootWatch({ ...base, maxEvents: 2048, mem: ['x0:1024'] });
+  assert.equal(ok.fallbackPerf, true);
+  for (const bad of [
+    { postFilter: 'aes128_sched', mem: ['x0:1024'] },
+    { gate: { armAddr: '0x70000800', ttlMs: 250 } },
+    { tid: 5 },
+    { maxEvents: 2049 },
+    { mem: ['x0:1025'] },
+    { mem: ['x0:1024', 'x1:1024', 'x2:1024', 'x3:1024', 'x4:1'] },
+    { mode: 'ret' },
+    { breakpoints: [{ addr: '0x70002000', mode: 'ret' }] },
+  ]) assert.throws(() => normalizeRootWatch({ ...base, ...bad }), /fallbackPerf|Invalid|invalid|must|requires/);
+});
+
+test('mem specs reject leading-zero decimal, trailing hops, and over-depth hops; explicit hex works', () => {
+  const base = { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x' };
+  const valid = normalizeRootWatch({ ...base, mem: ['@@x0@-8@+0:64', 'x1+0x40:16', 'x2+8:1', '@@x3@0x10:0x20'] });
+  assert.deepEqual(valid.mem, ['@@x0@-8@+0:64', 'x1+0x40:16', 'x2+8:1', '@@x3@0x10:0x20']);
+  for (const mem of [
+    'x0+010:8', 'x0@010:8', '@x0@010:8', 'x0:010', 'x0@0x10:8', 'x0@0x10',
+    '@x0@8@16:8', '@@x0@8@16@24:8', 'x0+0x10junk:8', 'x0:8:9', 'x0@:8',
+  ]) assert.throws(() => normalizeRootWatch({ ...base, mem: [mem] }), /mem\[0\]/);
+  // Leading-zero decimal offsets in projection also do not parse as octal.
+  const record = { regs: ['0x1000'], stack: { addr: '0x1000', got: 4, requested: 4, hex: '00000000' },
+    mem: [{ spec: 'x0+010:1', addr: '0x1000', hex: 'aa' }] };
+  assert.equal(projectRootSample(record, {}).mem[0].snapshotConsistent, false);
+});
+
+test('postFilter requires a sufficiently large mem window and gate enforces helper bounds', () => {
+  const base = { backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x' };
+  assert.throws(() => normalizeRootWatch({ ...base, postFilter: 'aes128_sched' }), /postFilter/);
+  assert.throws(() => normalizeRootWatch({ ...base, postFilter: 'aes128_sched', mem: ['x0:175'] }), /postFilter/);
+  assert.doesNotThrow(() => normalizeRootWatch({ ...base, postFilter: 'aes128_sched', mem: ['x0:176'] }));
+  assert.doesNotThrow(() => normalizeRootWatch({ ...base, postFilter: 'min_entropy', mem: ['x0:64'] }));
+  assert.throws(() => normalizeRootWatch({ ...base, gate: { armAddr: '0x70000800', ttlMs: 0 } }), /ttlMs/);
+  assert.throws(() => normalizeRootWatch({ ...base, gate: { armAddr: '0x70000800', ttlMs: 10001 } }), /ttlMs/);
+  assert.throws(() => normalizeRootWatch({ ...base, gate: { armAddr: '0x70000802', ttlMs: 50 } }), /aligned/);
+  assert.throws(() => normalizeRootWatch({ ...base, gate: { armAddr: '0x0', ttlMs: 50 } }), /zero/);
+  assert.throws(() => normalizeRootWatch({ ...base, regFilter: { reg: 'x0', min: '0x2000', max: '0x1000' } }), /min must be <=/);
+});
+
+test('process-wide scopes accept omitted tid and reject omitted tid for single-thread perf', () => {
+  assert.equal(normalizeRootWatch({ allThreads: true, addr: '0x1000', mode: 'w' }).tid, 0);
+  assert.equal(normalizeRootWatch({ perCpu: true, addr: '0x1000', mode: 'x' }).tid, 0);
+  assert.equal(normalizeRootWatch({ backend: 'ebpf_uprobe', addr: '0x70001000', mode: 'x' }).tid, 0);
+  assert.throws(() => normalizeRootWatch({ addr: '0x1000', mode: 'w' }), /tid/);
+});

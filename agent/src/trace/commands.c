@@ -24,9 +24,14 @@ static int parse_pc_list(const char *csv, unsigned long long *out, int cap, int 
         }
         char *end = NULL;
         errno = 0;
-        unsigned long long v = strtoull(p, &end, 16);
-        if (errno || end == p || !v || (*end && *end != ',' && *end != ' ')) {
+        if (*p == '-' || *p == '+') {
             snprintf(err, err_sz, "onlyAtPcs requires comma-separated nonzero hex addresses");
+            return 0;
+        }
+        unsigned long long v = strtoull(p, &end, 16);
+        if (errno == ERANGE || end == p || !v || (v & 3ull) != 0 ||
+            (*end && *end != ',' && *end != ' ')) {
+            snprintf(err, err_sz, "onlyAtPcs requires comma-separated nonzero 4-byte-aligned hex addresses");
             return 0;
         }
         out[(*count_out)++] = v;
@@ -48,16 +53,21 @@ static int parse_pc_ranges(const char *csv, adh_trace_filter_t *f, char *err, si
         }
         char *dash = NULL;
         errno = 0;
-        unsigned long long lo = strtoull(p, &dash, 16);
-        if (errno || dash == p || *dash != '-' || !lo) {
+        if (*p == '-' || *p == '+') {
             snprintf(err, err_sz, "pcRanges requires comma-separated 0xlo-0xhi hex ranges");
+            return 0;
+        }
+        unsigned long long lo = strtoull(p, &dash, 16);
+        if (errno == ERANGE || dash == p || *dash != '-' || !lo || (lo & 3ull) != 0) {
+            snprintf(err, err_sz, "pcRanges requires comma-separated 4-byte-aligned 0xlo-0xhi hex ranges");
             return 0;
         }
         char *end = NULL;
         errno = 0;
         unsigned long long hi = strtoull(dash + 1, &end, 16);
-        if (errno || end == dash + 1 || hi <= lo || (*end && *end != ',' && *end != ' ')) {
-            snprintf(err, err_sz, "pcRanges requires valid lo < hi hex ranges");
+        if (errno == ERANGE || end == dash + 1 || hi <= lo || (hi & 3ull) != 0 ||
+            (*end && *end != ',' && *end != ' ')) {
+            snprintf(err, err_sz, "pcRanges requires valid 4-byte-aligned lo < hi hex ranges");
             return 0;
         }
         f->pc_ranges[f->pc_range_count].lo = lo;
@@ -85,13 +95,26 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
     char target_label[96] = "";
     unsigned long long addr = 0;
     if (addr_hex && addr_hex[0]) {
+        const char *ap = addr_hex;
+        while (*ap == ' ' || *ap == '\t') ap++;
         char *end = NULL;
-        addr = strtoull(addr_hex, &end, 0);
-        if (!addr) {
-            char errline[192];
+        errno = 0;
+        addr = strtoull(ap, &end, 0);
+        if (!ap[0] || ap[0] == '-' || ap[0] == '+' || errno == ERANGE || end == ap || !addr ||
+            (addr & 3ull) != 0 || (*end && *end != ' ' && *end != '\t')) {
+            char errline[224];
             snprintf(errline, sizeof(errline),
                      "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",\"ok\":false,"
-                     "\"error\":\"addr did not parse (expected 0x…)\"}\n", idj);
+                     "\"error\":\"addr must be a nonzero 4-byte-aligned address without trailing text\"}\n", idj);
+            send_line(fd, errline);
+            return;
+        }
+        while (*end == ' ' || *end == '\t') end++;
+        if (*end) {
+            char errline[224];
+            snprintf(errline, sizeof(errline),
+                     "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",\"ok\":false,"
+                     "\"error\":\"addr must be a nonzero 4-byte-aligned address without trailing text\"}\n", idj);
             send_line(fd, errline);
             return;
         }

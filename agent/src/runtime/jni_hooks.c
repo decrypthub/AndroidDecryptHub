@@ -162,11 +162,11 @@ void adh_jni_hook_install_early(void) {
 
 static void send_jni_hook_result(int fd, const char *id, const char *action, int ok,
                                  const char *error) {
-    char idj[64], actionj[32], errorj[512];
+    char idj[128], actionj[128], errorj[1024];
     json_escape(id, idj, sizeof(idj));
     json_escape(action ? action : "", actionj, sizeof(actionj));
     json_escape(error ? error : "", errorj, sizeof(errorj));
-    char out[1024];
+    char out[2048];
     snprintf(out, sizeof(out),
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_hook\",\"ok\":%s,"
              "\"action\":\"%s\",\"installed\":%s,\"hits\":%llu,\"lastCount\":%d,"
@@ -269,7 +269,8 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
     if (strcmp(action, "list") == 0) {
         unsigned int total = __atomic_load_n(&g_jni_reg_seq, __ATOMIC_ACQUIRE);
         unsigned int count = total < ADH_JNI_REG_SLOTS ? total : ADH_JNI_REG_SLOTS;
-        size_t cap = (size_t)count * 720 + 512;
+        char idj[128]; json_escape(id, idj, sizeof(idj));
+        size_t cap = (size_t)count * 720 + 1024;
         char *out = (char *)malloc(cap);
         if (!out) { send_jni_hook_result(fd, id, action, 0, "out of memory"); return; }
         size_t len = 0;
@@ -277,7 +278,7 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
                         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_hook\",\"ok\":true,"
                         "\"action\":\"list\",\"installed\":%s,\"total\":%u,\"count\":%u,"
                         "\"registrations\":[",
-                        id, g_jni_hook_installed ? "true" : "false", total, count);
+                        idj, g_jni_hook_installed ? "true" : "false", total, count);
         int written = 0;
         for (unsigned int i = 0; i < count; i++) {
             /* Oldest first: seq numbers run (total-count+1)..total. */

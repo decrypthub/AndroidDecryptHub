@@ -13,7 +13,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
     constructor(call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject) : this(call, System::nanoTime)
     private data class Lease(val handle: String, val owner: String, val target: String, val id: String, val epoch: String, val token: String, val principal: DevicePrincipal, @Volatile var expiresAt: Long,
         var operationSeq: BigInteger = BigInteger.ZERO, var renewalSeq: BigInteger = BigInteger.ZERO, var renewal: Renewal? = null)
-    private data class Renewal(val id: String, val fingerprint: String, var result: JSONObject? = null)
+    private data class Renewal(val id: String, val fingerprint: String, var result: JSONObject? = null, var rejection: DeviceFault? = null)
     private val leases = java.util.concurrent.ConcurrentHashMap<String, Lease>()
     private fun expired() { leases.entries.removeAll { it.value.expiresAt <= now() } }
     private fun sameProcess(left: String, right: JSONObject): Boolean {
@@ -155,16 +155,31 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         val fingerprint = DeviceRpc.sha256(DeviceRpc.canonical(params).toByteArray(Charsets.UTF_8))
         value.renewal?.takeIf { it.id == operationId }?.let {
             if (it.fingerprint != fingerprint) throw DeviceFault("IDEMPOTENCY_CONFLICT", "renewal id identifies another intent")
+            it.rejection?.let { error -> throw DeviceFault(error.code, error.message, false) }
             return it.result?.let { result -> JSONObject(result.toString()) } ?: throw DeviceFault("UNKNOWN_EXECUTION", "renewal acknowledgement is unknown; not replayed", true)
         }
         if (params.getString("expectedRenewalVersion") != value.renewalSeq.toString()) throw DeviceFault("STALE_RENEWAL", "renewal CAS version differs; observe, do not replay")
-        value.renewalSeq = next(value.renewalSeq)
+        val previousSeq = value.renewalSeq
+        val nextSeq = next(previousSeq)
         val pending = Renewal(operationId, fingerprint); value.renewal = pending
-        val command = proof(value, principal).put("leaseMs", params.getInt("leaseMs")).put("operationId", operationId).put("operationSeq", value.renewalSeq.toString())
-        val raw = checked(call(target(params), "controller_renew", command, principal, true))
+        value.renewalSeq = nextSeq
+        val command = proof(value, principal).put("leaseMs", params.getInt("leaseMs")).put("operationId", operationId).put("operationSeq", nextSeq.toString())
+        val raw = try {
+            checked(call(target(params), "controller_renew", command, principal, true))
+        } catch (error: DeviceFault) {
+            if (!error.uncertain) {
+                // Definite Agent rejection: restore the CAS version so a fresh attempt can
+                // proceed, and record this operationId's definite outcome.
+                value.renewalSeq = previousSeq
+                pending.rejection = error
+            }
+            throw error
+        } catch (_: Exception) {
+            throw DeviceFault("UNKNOWN_EXECUTION", "renewal acknowledgement is unconfirmed; not replayed", true)
+        }
         val clean = safe(raw)
         value.expiresAt = now() + minOf(params.getLong("leaseMs"), raw.getJSONObject("controller").optLong("expiresInMs", params.getLong("leaseMs"))).coerceAtLeast(0) * 1_000_000L
-        clean.getJSONObject("controller").put("renewalVersion", value.renewalSeq.toString())
+        clean.getJSONObject("controller").put("renewalVersion", nextSeq.toString())
         return JSONObject().put("target", JSONObject(target(params).toString())).put("response", clean).put("ok", true).also { pending.result = JSONObject(it.toString()) }
         }
     }

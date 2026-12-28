@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 extern "C" int adh_agent_log_verbose(void);
+extern "C" void json_escape(const char *in, char *out, size_t n);
 #define TAG "hook.hww"
 #define LOGI(...) do { if (adh_agent_log_verbose()) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__); } while (0)
 
@@ -210,7 +211,9 @@ static int arm_one_locked(uint64_t addr, int len, const char *mode, const char *
     w->poll_revents = 0;
     w->addr = addr;
     w->len = len;
-    snprintf(w->mode, sizeof(w->mode), "%s", mode && mode[0] ? mode : "w");
+    // Normalize mode to the fixed w/rw/x vocabulary before it is echoed in JSON status/replies.
+    snprintf(w->mode, sizeof(w->mode), "%s",
+             mode && strcmp(mode, "rw") == 0 ? "rw" : mode && strcmp(mode, "x") == 0 ? "x" : "w");
 
     struct perf_event_attr attr;
     memset(&attr, 0, sizeof(attr));
@@ -309,9 +312,11 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
     // unreachable exactly when a caller was most likely to ask for it.
     const int read_only = strcmp(action, "status") == 0 || strcmp(action, "hit") == 0;
     if (read_only && pthread_mutex_trylock(&g_lock) != 0) {
+        char actionj[128];
+        json_escape(action ? action : "", actionj, sizeof(actionj));
         snprintf(out, outsz,
                  "{\"ok\":false,\"action\":\"%s\",\"error\":\"busy: an arm is in flight\","
-                 "\"hint\":\"retry in a moment; the hit itself is kept in the slot\"}", action);
+                 "\"hint\":\"retry in a moment; the hit itself is kept in the slot\"}", actionj);
         return -1;
     }
     if (!read_only) pthread_mutex_lock(&g_lock);
@@ -419,13 +424,15 @@ extern "C" int adh_hw_watch_cmd_tid(const char *action,const char *addr_hex,int 
     return adh_hw_watch_cmd(action,addr_hex,len,mode,slot,out,outsz);
 }
 
-// Arm from inside a hook's after-stub: the caller (native_hooks) passes the saved x0..x8.
-int adh_hw_watch_arm_for_hook(int hook_uid, const uint64_t *regs) {
+// Arm from inside a hook's after-stub: the caller (native_hooks) passes the return value and the
+// saved entry x1..x8. The after configuration is ONE-SHOT: it is consumed here under the lock so a
+// hot hook that returns repeatedly cannot leak watch slots/threads by arming on every return.
+int adh_hw_watch_arm_for_hook(int hook_uid, uint64_t retval, const uint64_t *regs) {
     if (!regs || hook_uid <= 0) return -1;
-    // Copy the config under the lock, then arm OUTSIDE it: this runs on the target thread inside a
-    // hook's after-stub, and holding g_lock across perf_event_open/mmap/pthread_create made a
-    // concurrent `hw_watch status` time out in the target (measured).
-    int reg = -1, off = 0, len = 0;uint64_t epoch=0;
+    // Copy+consume the config under the lock, then arm OUTSIDE it: this runs on the target thread
+    // inside a hook's after-stub, and holding g_lock across perf_event_open/mmap/pthread_create made
+    // a concurrent `hw_watch status` time out in the target (measured).
+    int reg = -1, off = 0, len = 0, found = 0;uint64_t epoch=0;
     pthread_mutex_lock(&g_lock);
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid != hook_uid) continue;
@@ -433,11 +440,22 @@ int adh_hw_watch_arm_for_hook(int hook_uid, const uint64_t *regs) {
         off = g_after[i].off;
         len = g_after[i].len;
         epoch=g_after[i].owner_epoch;
+        g_after[i].hook_uid = 0;
+        g_after[i].owner_epoch = 0;
+        found = 1;
         break;
     }
     pthread_mutex_unlock(&g_lock);
+    if (!found) return -1;
+    char resource[32];
+    snprintf(resource, sizeof(resource), "%d", hook_uid);
+    adh_controller_resource_done("hardware-after", resource, epoch, 1);
     if (reg < 0||!adh_controller_epoch_active(epoch)||!adh_controller_async_begin(epoch)) return -1;
-    uint64_t addr = regs[reg] + (uint64_t)off;
+    uint64_t base = 0;
+    if (reg == 0) base = retval;                       // x0 at return is the return value
+    else if (reg >= 1 && reg <= 8) base = regs[reg];   // other registers keep entry-saved semantics
+    else return -1;
+    uint64_t addr = base + (uint64_t)off;
     char res[320] = "";
     uint64_t previous=adh_controller_context_enter(epoch);int slot = arm_one(addr, len, "rw", "after:", res, sizeof(res));adh_controller_context_leave(previous);adh_controller_async_end(epoch);
     // Deliberately NOT pushed into the capture ring: that ring needs the daemon's drain loop, and
@@ -489,24 +507,25 @@ int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t 
         return -1;
     }
     pthread_mutex_lock(&g_lock);
-    size_t used = 0;
-    for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) if (g_after[i].hook_uid > 0) used++;
-    if (used >= ADH_HW_WATCH_MAX) {
-        pthread_mutex_unlock(&g_lock);
-        snprintf(out, outsz, "{\"ok\":false,\"error\":\"after-arms are full (max %d)\"}", ADH_HW_WATCH_MAX);
-        return -1;
-    }
-    // Replace an existing config for the same hook instead of stacking duplicates.
+    // Replace an existing config for the same hook before checking capacity: otherwise a full
+    // table could not even update one of its own entries.
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid == hook_uid) {
             if(g_after[i].owner_epoch!=epoch){pthread_mutex_unlock(&g_lock);snprintf(out,outsz,"{\"ok\":false,\"error\":\"AFTER_NOT_OWNED\"}");return -1;}
             g_after[i].reg = reg; g_after[i].off = off; g_after[i].len = len;
             pthread_mutex_unlock(&g_lock);
             adh_controller_resource("hardware-after",resource,epoch);
-            snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\",\"replaced\":true}",
+            snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\",\"replaced\":true,\"oneShot\":true}",
                      hook_uid, reg, off, len);
             return 0;
         }
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) if (g_after[i].hook_uid > 0) used++;
+    if (used >= ADH_HW_WATCH_MAX) {
+        pthread_mutex_unlock(&g_lock);
+        snprintf(out, outsz, "{\"ok\":false,\"error\":\"after-arms are full (max %d)\"}", ADH_HW_WATCH_MAX);
+        return -1;
     }
     for (size_t i = 0; i < ADH_HW_WATCH_MAX; i++) {
         if (g_after[i].hook_uid == 0) {
@@ -515,7 +534,7 @@ int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t 
             g_after[i].reg = reg; g_after[i].off = off; g_after[i].len = len;
             pthread_mutex_unlock(&g_lock);
             adh_controller_resource("hardware-after",resource,epoch);
-            snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\"}", hook_uid, reg, off, len);
+            snprintf(out, outsz, "{\"ok\":true,\"hookId\":%d,\"spec\":\"x%d+%d:%d\",\"oneShot\":true}", hook_uid, reg, off, len);
             return 0;
         }
     }

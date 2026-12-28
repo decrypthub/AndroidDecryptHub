@@ -248,7 +248,9 @@ static void events_native(const char *func, const unsigned char *in, int inl,
     r->niv=iv&&niv>0?(niv<CAP_IV?niv:CAP_IV):0;
     if (r->nkey) memcpy(r->key,key,(size_t)r->nkey);
     if (r->niv) memcpy(r->iv,iv,(size_t)r->niv);
-    ssize_t copied=adh_mem_read_direct(r->data,(size_t)r->n,(unsigned long long)(uintptr_t)in);
+    // Target-thread-safe copy: process_vm_readv/self-mem only, never a process signal-handler swap.
+    // An unreadable target buffer fails this capture event cleanly instead of faulting the target.
+    ssize_t copied=adh_mem_read_safe(r->data,(size_t)r->n,(unsigned long long)(uintptr_t)in);
     if (copied <= 0) { pthread_mutex_unlock(&g_events_lock); return; }
     r->n=(int)copied;
     if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
@@ -576,7 +578,8 @@ static int my_SSL_write(void *ssl, void *buf, int num) {
     int saved_errno = errno;
     if (capture_permit_valid(&permit) && ret > 0 && buf) {
         unsigned char bytes[CAP_BYTES];
-        ssize_t n=adh_mem_read_direct(bytes,(size_t)(ret<CAP_BYTES?ret:CAP_BYTES),(uintptr_t)buf);
+        // Non-faulting target-thread copy; unreadable input skips this TLS capture record cleanly.
+        ssize_t n=adh_mem_read_safe(bytes,(size_t)(ret<CAP_BYTES?ret:CAP_BYTES),(uintptr_t)buf);
         if (n>0 && !tls_control_only(bytes,(int)n)) capture_conn("SSL_write",bytes,(int)n,ssl,&permit);
     }
     errno=saved_errno;
@@ -589,7 +592,7 @@ static int my_SSL_read(void *ssl, void *buf, int num) {
     int saved_errno = errno;
     if (capture_permit_valid(&permit) && ret > 0 && buf) {
         unsigned char bytes[CAP_BYTES];
-        ssize_t n=adh_mem_read_direct(bytes,(size_t)(ret<CAP_BYTES?ret:CAP_BYTES),(uintptr_t)buf);
+        ssize_t n=adh_mem_read_safe(bytes,(size_t)(ret<CAP_BYTES?ret:CAP_BYTES),(uintptr_t)buf);
         if (n>0 && !tls_control_only(bytes,(int)n)) capture_conn("SSL_read",bytes,(int)n,ssl,&permit);
     }
     errno=saved_errno;
@@ -611,16 +614,34 @@ static rw_t g_orig_fwrite_sys = NULL;
 // arm64 ABI always passes a 3rd arg in a register even when the call site omits it
 // (open()/openat() only read it when O_CREAT/O_TMPFILE is set) — always read+forward it.
 static size_t capture_safe_path(char *out, size_t size, const char *path) {
-    size_t n=0;
+    size_t n = 0;
     if (!size) return 0;
-    // Byte reads stop at NUL and never cross into an unreadable next page.
-    while (path && n+1<size) {
-        char c;
-        if((uintptr_t)path>UINTPTR_MAX-n) break;
-        if (adh_mem_read_direct(&c,1,(uintptr_t)path+n)!=1 || !c) break;
-        out[n++]=c;
+    out[0] = 0;
+    if (!path) return 0;
+    // Read bounded chunks (page-clamped so a string ending at a mapping edge never asks one
+    // process_vm_readv/pread call to cross into an unreadable next page), stopping at NUL or the
+    // first unreadable byte. This runs on arbitrary target threads inside open/access/stat hooks
+    // and uses the non-faulting route only: no per-byte reads and no SIGSEGV/SIGBUS handler swap.
+    long pagesz = sysconf(_SC_PAGESIZE);
+    if (pagesz <= 0) pagesz = 4096;
+    unsigned long long base = (unsigned long long)(uintptr_t)path;
+    while (n + 1 < size) {
+        if (base > ~0ull - (unsigned long long)n) break;
+        unsigned long long cur = base + (unsigned long long)n;
+        size_t want = size - 1 - n;
+        size_t page_left = (size_t)((unsigned long long)pagesz - (cur % (unsigned long long)pagesz));
+        if (want > page_left) want = page_left;
+        if (want > 128) want = 128;
+        char chunk[129];
+        ssize_t got = adh_mem_read_safe(chunk, want, cur);
+        if (got <= 0) break;
+        for (ssize_t i = 0; i < got && n + 1 < size; i++) {
+            if (!chunk[i]) { out[n] = 0; return n; }
+            out[n++] = chunk[i];
+        }
+        if ((size_t)got < want) break;
     }
-    out[n]=0;
+    out[n] = 0;
     return n;
 }
 static void io_path(int fd, const char *fallback, char *out, size_t n) {

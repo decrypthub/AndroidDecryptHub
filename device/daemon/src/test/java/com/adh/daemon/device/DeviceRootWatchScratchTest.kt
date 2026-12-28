@@ -43,6 +43,10 @@ class DeviceRootWatchScratchTest {
                     "--version" -> "ADH_ROOT_WATCH_V1\n"
                     "--self-test" -> """{"selfTest":true,"complete":true,"samples":2}
 """
+                    "--self-test-uprobe" -> """{"selfTest":true,"complete":true,"samples":2}
+"""
+                    "--self-test-ebpf-v2" -> """{"selfTest":true,"complete":true,"samples":1}
+"""
                     else -> """{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":42,"collectorPid":99}
 {"done":true,"complete":true}
 """
@@ -145,6 +149,34 @@ class DeviceRootWatchScratchTest {
         assertTrue(service.execute("rootWatch.status", JSONObject().put("id", id), TEST_OPERATOR).getBoolean("running"))
         assertEquals(0, f.state(service).getInt("previousGenerationRuns"))
         f.processes.forEach { it.finish() }; f.settled(service, id)
+    }
+
+    @Test fun legacySidecarFilesAreBudgetedAndDeletedWithTheirRun() = Fixture().use { f ->
+        f.scratch.mkdirs()
+        val id = UUID.randomUUID().toString()
+        val files = listOf("$id.jsonl", "$id.stop", "$id.bin", "$id.bin.schema.json").map { name ->
+            File(f.scratch, name).apply { writeText("0123456789") }
+        }
+        for (file in files) Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(f.now))
+        val expectedBytes = files.sumOf { it.length() }
+        val counted = f.service()
+        assertEquals(expectedBytes, f.state(counted).getLong("budgetedBytes"))
+        assertEquals("SCRATCH_RECOVERY_PENDING", f.state(counted).getString("error"))
+        f.now += DeviceRootWatch.ORPHAN_GRACE_MS + 1
+        val swept = f.service()
+        assertTrue(files.none { it.exists() })
+        assertEquals(0L, f.state(swept).getLong("budgetedBytes"))
+        assertTrue(f.state(swept).isNull("error"))
+
+        val expiredId = UUID.randomUUID().toString()
+        val expired = listOf("$expiredId.jsonl", "$expiredId.bin", "$expiredId.bin.schema.json").map { name ->
+            File(f.scratch, name).apply { writeText("0123456789") }
+        }
+        for (file in expired) Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(f.now - DeviceRootWatch.ORPHAN_GRACE_MS - 1))
+        val cleaned = f.service()
+        assertTrue(expired.none { it.exists() })
+        assertEquals(0L, f.state(cleaned).getLong("budgetedBytes"))
+        assertTrue(f.state(cleaned).isNull("error"))
     }
 
     @Test fun symlinkEntriesAndDirectoryAreRejectedWithoutFollowingOrDeletingTargets() = Fixture().use { f ->

@@ -27,6 +27,8 @@ object AgentFrame {
         if (data.readUnsignedByte() != JSON) throw AgentFrameFault("unsupported Agent frame type")
         val bytes = ByteArray(length)
         data.readFully(bytes)
+        try { JsonDepth.check(bytes) }
+        catch (error: JsonDepthException) { throw AgentFrameFault("Agent frame payload exceeds JSON nesting depth limit", error) }
         val text = try {
             Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
                 .decode(ByteBuffer.wrap(bytes)).toString()

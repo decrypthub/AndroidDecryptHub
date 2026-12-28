@@ -3,6 +3,11 @@
 #include "java_enum_internal.h"
 #include "../bootstrap/runtime_control.h"
 
+#include <cerrno>
+#include <cfloat>
+#include <climits>
+#include <cmath>
+
 extern "C" int adh_raw_clock_gettime(clockid_t clk, struct timespec *ts);
 
 static long long jcall_wall_ms() {
@@ -114,16 +119,18 @@ static bool parse_json_args(const char *json, std::vector<CallArg> &args, std::s
     p++;
     for (;;) {
         skip_ws(p);
-        if (*p == ']') break;
+        if (*p == ']') { p++; break; }
         CallArg arg{};
         if (!parse_json_arg(p, arg, error)) return false;
         args.push_back(arg);
         skip_ws(p);
         if (*p == ',') { p++; continue; }
-        if (*p == ']') break;
+        if (*p == ']') { p++; break; }
         error = "expected ',' or ']' in args";
         return false;
     }
+    skip_ws(p);
+    if (*p) { error = "trailing characters after args JSON array"; return false; }
     return true;
 }
 
@@ -171,12 +178,32 @@ static bool parse_json_arg(const char *&p, CallArg &arg, std::string &error) {
         }
     }
     if (*p == '-' || (*p >= '0' && *p <= '9')) {
-        arg.kind = 3;
+        // Strict JSON number token (RFC 8259): complete syntax only; trailing bytes are rejected by
+        // the enclosing array parser, and malformed exponents/leading zeros fail here.
         const char *begin = p;
-        while (*p && *p != ',' && *p != ']') p++;
+        if (*p == '-') p++;
+        if (*p == '0') {
+            p++;
+            if (*p >= '0' && *p <= '9') { error = "invalid JSON number: leading zero"; return false; }
+        } else if (*p >= '1' && *p <= '9') {
+            while (*p >= '0' && *p <= '9') p++;
+        } else {
+            error = "invalid JSON number";
+            return false;
+        }
+        if (*p == '.') {
+            p++;
+            if (*p < '0' || *p > '9') { error = "invalid JSON number: expected fractional digits"; return false; }
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (*p < '0' || *p > '9') { error = "invalid JSON number: expected exponent digits"; return false; }
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        arg.kind = 3;
         arg.text.assign(begin, p - begin);
-        while (!arg.text.empty() && (arg.text.back() == ' ' || arg.text.back() == '\t' ||
-                                     arg.text.back() == '\r' || arg.text.back() == '\n')) arg.text.pop_back();
         return true;
     }
     error = "unsupported JSON argument value";
@@ -302,6 +329,47 @@ static jobject find_call_method(JNIEnv *env, jclass target_class, const std::str
     }
     signature = class_name + "." + method_name + "(" + params + ")";
     return found;
+}
+
+static bool parse_json_int_strict(const std::string &text, long long lo, long long hi,
+                                  long long &out, std::string &error) {
+    if (text.empty()) { error = "malformed integer argument"; return false; }
+    errno = 0;
+    char *end = nullptr;
+    long long v = strtoll(text.c_str(), &end, 10);
+    if (errno == ERANGE || end == text.c_str() || end != text.c_str() + text.size()) {
+        error = "integer argument out of range or malformed: " + text;
+        return false;
+    }
+    if (v < lo || v > hi) {
+        error = "integer argument out of range: " + text;
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+static bool parse_json_double_strict(const std::string &text, bool as_float,
+                                     double &out, float &out_f, std::string &error) {
+    if (text.empty()) { error = "malformed floating-point argument"; return false; }
+    errno = 0;
+    char *end = nullptr;
+    double v = strtod(text.c_str(), &end);
+    if (errno == ERANGE || end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(v)) {
+        error = "floating-point argument out of range or malformed: " + text;
+        return false;
+    }
+    if (as_float) {
+        if (v < -(double)FLT_MAX || v > (double)FLT_MAX) {
+            error = "float argument out of range: " + text;
+            return false;
+        }
+        float f = (float)v;
+        if (!std::isfinite(f)) { error = "float argument out of range: " + text; return false; }
+        out_f = f;
+    }
+    out = v;
+    return true;
 }
 
 static jobject make_java_arg_typed(JNIEnv *env, const std::string &type, const CallArg &arg,
@@ -433,45 +501,55 @@ static jobject make_java_arg_typed(JNIEnv *env, const std::string &type, const C
         error = "boolean argument does not match " + type;
         return nullptr;
     }
-    // number
-    char *end = nullptr;
+    // number: JSON number token was syntax-checked at parse time; conversions must consume the
+    // whole token, reject ERANGE/non-finite values and fit the declared Java primitive range.
+    long long iv = 0;
+    double dv = 0;
+    float fv = 0;
     if (type == "byte" || type == "java.lang.Byte") {
+        if (!parse_json_int_strict(arg.text, -128, 127, iv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Byte");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(B)Ljava/lang/Byte;");
-        return env->CallStaticObjectMethod(cls, value_of, (jbyte)strtol(arg.text.c_str(), &end, 10));
+        return env->CallStaticObjectMethod(cls, value_of, (jbyte)iv);
     }
     if (type == "short" || type == "java.lang.Short") {
+        if (!parse_json_int_strict(arg.text, -32768, 32767, iv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Short");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(S)Ljava/lang/Short;");
-        return env->CallStaticObjectMethod(cls, value_of, (jshort)strtol(arg.text.c_str(), &end, 10));
+        return env->CallStaticObjectMethod(cls, value_of, (jshort)iv);
     }
     if (type == "int" || type == "java.lang.Integer") {
+        if (!parse_json_int_strict(arg.text, INT_MIN, INT_MAX, iv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Integer");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(I)Ljava/lang/Integer;");
-        return env->CallStaticObjectMethod(cls, value_of, (jint)strtol(arg.text.c_str(), &end, 10));
+        return env->CallStaticObjectMethod(cls, value_of, (jint)iv);
     }
     if (type == "long" || type == "java.lang.Long" || type == "java.lang.Object" || type == "java.lang.Number") {
         if (type == "java.lang.Object" || type == "java.lang.Number") {
             if (arg.text.find('.') != std::string::npos || arg.text.find('e') != std::string::npos ||
                 arg.text.find('E') != std::string::npos) {
+                if (!parse_json_double_strict(arg.text, false, dv, fv, error)) return nullptr;
                 jclass cls = env->FindClass("java/lang/Double");
                 jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(D)Ljava/lang/Double;");
-                return env->CallStaticObjectMethod(cls, value_of, strtod(arg.text.c_str(), &end));
+                return env->CallStaticObjectMethod(cls, value_of, (jdouble)dv);
             }
         }
+        if (!parse_json_int_strict(arg.text, LLONG_MIN, LLONG_MAX, iv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Long");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(J)Ljava/lang/Long;");
-        return env->CallStaticObjectMethod(cls, value_of, (jlong)strtoll(arg.text.c_str(), &end, 10));
+        return env->CallStaticObjectMethod(cls, value_of, (jlong)iv);
     }
     if (type == "float" || type == "java.lang.Float") {
+        if (!parse_json_double_strict(arg.text, true, dv, fv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Float");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(F)Ljava/lang/Float;");
-        return env->CallStaticObjectMethod(cls, value_of, (jfloat)strtod(arg.text.c_str(), &end));
+        return env->CallStaticObjectMethod(cls, value_of, (jfloat)fv);
     }
     if (type == "double" || type == "java.lang.Double") {
+        if (!parse_json_double_strict(arg.text, false, dv, fv, error)) return nullptr;
         jclass cls = env->FindClass("java/lang/Double");
         jmethodID value_of = env->GetStaticMethodID(cls, "valueOf", "(D)Ljava/lang/Double;");
-        return env->CallStaticObjectMethod(cls, value_of, strtod(arg.text.c_str(), &end));
+        return env->CallStaticObjectMethod(cls, value_of, (jdouble)dv);
     }
     error = "number argument does not match " + type;
     return nullptr;

@@ -178,8 +178,10 @@ static bool dobby_unhooker(void *func) {
 // ---- one-time LSPlant init -------------------------------------------------------------
 static int g_init_ok = 0;
 static char g_init_error[256] = "";
-static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
-static JNIEnv *g_init_env = nullptr;
+// Serializes one-time LSPlant init. The JNIEnv is passed directly to do_init on the calling
+// thread; no other thread's JNIEnv is ever stored or used (JNIEnv is thread-local).
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_init_attempted = 0;
 
 static void set_init_error(const char *message) {
     if (!message) message = "unknown ART hook initialization failure";
@@ -187,8 +189,8 @@ static void set_init_error(const char *message) {
     g_init_error[sizeof(g_init_error) - 1] = 0;
 }
 
-static void do_init(void) {
-    if (!g_init_env) {
+static void do_init(JNIEnv *env) {
+    if (!env) {
         set_init_error("no JavaVM/JNIEnv available");
         return;
     }
@@ -211,7 +213,7 @@ static void do_init(void) {
     };
 
     try {
-        g_init_ok = lsplant::Init(g_init_env, info) ? 1 : 0;
+        g_init_ok = lsplant::Init(env, info) ? 1 : 0;
     } catch (...) {
         g_init_ok = 0;
         set_init_error("java hook backend init threw a C++ exception");
@@ -232,12 +234,19 @@ extern "C" int adh_javahook_available(void) {
 
 extern "C" int adh_javahook_init(JNIEnv *env) {
     if (!env) {
+        pthread_mutex_lock(&g_init_lock);
         set_init_error("no JavaVM/JNIEnv available");
+        pthread_mutex_unlock(&g_init_lock);
         return 0;
     }
-    g_init_env = env;
-    pthread_once(&g_init_once, do_init);
-    return g_init_ok;
+    pthread_mutex_lock(&g_init_lock);
+    if (!g_init_attempted) {
+        g_init_attempted = 1;
+        do_init(env);
+    }
+    int ok = g_init_ok;
+    pthread_mutex_unlock(&g_init_lock);
+    return ok;
 }
 
 extern "C" const char *adh_javahook_last_error(void) {
@@ -548,6 +557,40 @@ static std::string pending_exception_text(JNIEnv *env) {
     env->DeleteLocalRef(throwable);
     return result.empty() ? "unknown Java exception" : result;
 }
+// Verify the on-disk bridge DEX byte-for-byte against the embedded trusted copy before trusting it.
+// The app code cache is target-controlled: a pre-planted same-size read-only DEX must never be
+// loaded as AdhJavaHookBridge. O_NOFOLLOW + fstat on the open fd avoids symlink/TOCTOU surprises.
+static bool bridge_dex_matches_embedded(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    bool ok = false;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == (off_t)ADH_JAVA_HOOK_BRIDGE_DEX_SIZE && (st.st_mode & 0222) == 0) {
+        ok = true;
+        size_t off = 0;
+        unsigned char buf[1024];
+        while (off < ADH_JAVA_HOOK_BRIDGE_DEX_SIZE) {
+            size_t want = ADH_JAVA_HOOK_BRIDGE_DEX_SIZE - off;
+            if (want > sizeof(buf)) want = sizeof(buf);
+            ssize_t n = read(fd, buf, want);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || memcmp(buf, ADH_JAVA_HOOK_BRIDGE_DEX + off, (size_t)n) != 0) {
+                ok = false;
+                break;
+            }
+            off += (size_t)n;
+        }
+        if (ok) {
+            unsigned char extra = 0;
+            ssize_t n = read(fd, &extra, 1);
+            if (n != 0) ok = false;           // grew after fstat or unreadable tail
+        }
+    }
+    close(fd);
+    return ok;
+}
+
 static jclass load_bridge_class(JNIEnv *env, std::string &error) {
     if (g_bridge_class) return g_bridge_class;
 
@@ -586,9 +629,9 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         digest += hex[b >> 4]; digest += hex[b & 15];
     }
     std::string bridge_dex_path = code_cache_dir_path + "/adh_bridge_" + digest + ".dex";
-    struct stat existing{};
-    if (lstat(bridge_dex_path.c_str(), &existing) != 0 || !S_ISREG(existing.st_mode) ||
-        existing.st_size != (off_t)ADH_JAVA_HOOK_BRIDGE_DEX_SIZE || (existing.st_mode & 0222)) {
+    if (!bridge_dex_matches_embedded(bridge_dex_path.c_str())) {
+        // Missing, writable, symlink or content-mismatched cache entry: publish a fresh private
+        // read-only copy by atomic rename over the expected path.
         static unsigned long sequence = 0;
         std::string temporary = code_cache_dir_path + "/adh_bridge." + std::to_string((long)syscall(SYS_getpid)) +
             "." + std::to_string((long)syscall(SYS_gettid)) + "." +
@@ -608,6 +651,10 @@ static jclass load_bridge_class(JNIEnv *env, std::string &error) {
         if (!ok || rename(temporary.c_str(), bridge_dex_path.c_str()) != 0) {
             unlink(temporary.c_str());
             error = "failed to atomically publish read-only embedded bridge dex";
+            return nullptr;
+        }
+        if (!bridge_dex_matches_embedded(bridge_dex_path.c_str())) {
+            error = "published bridge dex failed embedded-content verification";
             return nullptr;
         }
     }

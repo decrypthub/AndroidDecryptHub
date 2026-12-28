@@ -81,6 +81,8 @@
 #define MAX_EVENTS_BP 2048
 #define MAX_EVENTS_PROFILE 8192
 #define MAX_EVENTS_UPROBE 8192
+#define MAX_BIN_OUT_BYTES (32ULL * 1024 * 1024)
+#define GATE_MAP_ENTRIES 4096
 
 static volatile sig_atomic_t stopping;
 static volatile sig_atomic_t g_stopped_pid;
@@ -104,10 +106,48 @@ static int fail(const char *stage) {
     printf("{\"ready\":false,\"stage\":\"%s\",\"errno\":%d,\"error\":\"%s\"}\n", stage, errno, strerror(errno));
     return 1;
 }
+// Numeric grammar is shared with the Host/Device validators: 0x/0X hex requires explicit
+// prefix and at least one hex digit; everything else is base-10 with no leading-zero form
+// (so "010" is rejected rather than silently parsed as octal). Never use base 0.
 static int number(const char *s, uint64_t *out) {
     if (!s || !*s || *s == '-' || *s == '+') return 0;
-    char *end; errno = 0; *out = strtoull(s, &end, 0);
-    return !errno && end != s && !*end;
+    int base = 10;
+    const char *digits = s;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; digits = s + 2; if (!*digits) return 0; }
+    if (base == 10 && digits[0] == '0' && digits[1]) return 0;
+    for (const char *p = digits; *p; p++) {
+        if (base == 16) {
+            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) return 0;
+        } else if (!(*p >= '0' && *p <= '9')) return 0;
+    }
+    char *end = NULL; errno = 0; uint64_t v = strtoull(digits, &end, base);
+    if (errno || !end || end == digits || *end) return 0;
+    *out = v;
+    return 1;
+}
+static int parse_signed_offset(const char *s, const char *end, int64_t *out) {
+    if (!s || !end || s >= end) return 0;
+    const char *p = s;
+    if (*p == '+' || *p == '-') p++;
+    if (p >= end) return 0;
+    int base = 10;
+    const char *digits = p;
+    if (end - p >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; digits = p + 2; if (digits >= end) return 0; }
+    else if (p[0] == '0' && end - p > 1) return 0; // reject leading-zero decimal offsets
+    for (const char *q = digits; q < end; q++) {
+        if (base == 16) {
+            if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F'))) return 0;
+        } else if (!(*q >= '0' && *q <= '9')) return 0;
+    }
+    size_t len = (size_t)(end - s);
+    char buf[40];
+    if (len >= sizeof(buf)) return 0;
+    memcpy(buf, s, len); buf[len] = 0;
+    char *stop = NULL; errno = 0;
+    long long v = strtoll(buf, &stop, base == 16 ? 0 : 10);
+    if (errno || !stop || stop != buf + len) return 0;
+    *out = (int64_t)v;
+    return 1;
 }
 static int is_uuid(const char *s) {
     if (!s || strlen(s) != 36) return 0;
@@ -179,6 +219,15 @@ struct gate_spec {
     uint64_t ttl_ms;
 };
 static struct gate_spec g_gate;
+// Gate HASH map value: timestamp plus the arming task_struct pointer. Comparing the current
+// task pointer on capture prevents a reused TID from inheriting an unexpired gate entry when
+// the original thread exits within ttl_ms. The map is bounded at GATE_MAP_ENTRIES; the
+// collector periodically prunes entries older than ttl_ms, and a failed arm update increments
+// ctrl[6] (gateOverflow, fail-closed and reported as incomplete).
+struct gate_map_value {
+    uint64_t armed_ns;
+    uint64_t task;
+};
 enum post_filter_kind {
     PF_NONE = 0,
     PF_AES128 = 1,
@@ -195,6 +244,7 @@ static int g_did_fallback_perf = 0;
 static const char *g_bin_out_path = NULL;
 static FILE *g_bin_out_fp = NULL;
 static uint64_t g_bin_out_offset = 0;
+static int g_bin_out_error = 0;
 
 static const char *post_filter_name(int pf) {
     switch (pf) {
@@ -222,47 +272,47 @@ static int reg_of(const char *s, size_t n) {
 static int parse_mem(const char *text) {
     if (mem_count >= MAX_MEM || !text || !*text) return 0;
     struct memspec m; memset(&m, 0, sizeof(m));
+    if (strlen(text) >= sizeof(m.text)) return 0;
     snprintf(m.text, sizeof(m.text), "%s", text);
     const char *p = text;
     while (*p == '@' && m.depth < 3) { m.depth++; p++; }
+    if (*p == '@') return 0; // more than 3 leading dereferences
     const char *colon = strchr(p, ':');
-    size_t head_len = colon ? (size_t)(colon - p) : strlen(p);
-    // Grammar with per-hop offsets: @@x12@8:64  ->  addr=x12; addr=*(addr+0); addr=*(addr+8)
-    // The first segment carries the register and its own offset (REG[+/-OFF]); every later
-    // '@'-separated segment is the offset added before that hop's dereference.
-    size_t seg_start = 0;
-    for (int hop = 0; hop <= m.depth; hop++) {
-        size_t seg_end = seg_start;
-        while (seg_end < head_len && p[seg_end] != '@') seg_end++;
-        size_t seg_len = seg_end - seg_start;
-        if (hop == 0) {
-            const char *sign = NULL;
-            for (size_t i = 0; i < seg_len; i++) if (p[i] == '+' || p[i] == '-') { sign = p + i; break; }
-            size_t reg_len = sign ? (size_t)(sign - p) : seg_len;
-            m.reg = reg_of(p + seg_start, reg_len);
-            if (m.reg < 0) return 0;
-            if (sign) {
-                char *end = NULL; errno = 0;
-                m.off[0] = strtoll(sign, &end, 0);
-                if (errno || !end || end != p + seg_end) return 0;
-            }
-        } else {
-            if (seg_len == 0) { m.off[hop] = 0; }
-            else {
-                char *end = NULL; errno = 0;
-                m.off[hop] = strtoll(p + seg_start, &end, 0);
-                if (errno || !end || end != p + seg_end) return 0;
-            }
-        }
-        seg_start = seg_end + 1;
+    const char *head_end = colon ? colon : p + strlen(p);
+    if (head_end <= p) return 0;
+    // Grammar: @{0,3}REG[+/-OFF](@[+-]HOP)*[:LEN], with at most `depth` hop segments after
+    // the register segment. The first segment is REG[+/-OFF]; every later '@'-separated
+    // segment is the offset added before that hop's dereference. Unconsumed trailing syntax
+    // (for example x0@0x10:8 with zero leading '@') is rejected, never silently ignored.
+    const char *seg = p;
+    const char *at = memchr(seg, '@', (size_t)(head_end - seg));
+    const char *seg_end = at ? at : head_end;
+    const char *sign = NULL;
+    for (const char *q = seg; q < seg_end; q++) if (*q == '+' || *q == '-') { sign = q; break; }
+    size_t reg_len = sign ? (size_t)(sign - seg) : (size_t)(seg_end - seg);
+    m.reg = reg_of(seg, reg_len);
+    if (m.reg < 0) return 0;
+    if (sign && !parse_signed_offset(sign, seg_end, &m.off[0])) return 0;
+    int hops = 0;
+    const char *q = at;
+    while (q && q < head_end) {
+        const char *hs = q + 1;
+        const char *next = memchr(hs, '@', (size_t)(head_end - hs));
+        const char *he = next ? next : head_end;
+        if (he == hs) return 0; // bare '@' hop
+        if (hops >= m.depth) return 0; // trailing/unconsumed hop syntax or hop count > leading '@'
+        if (!parse_signed_offset(hs, he, &m.off[hops + 1])) return 0;
+        hops++;
+        q = next;
     }
     m.len = 16;
     unsigned max_win = g_use_ebpf_uprobe ? MAX_MEM_BYTES_UPROBE : MAX_MEM_BYTES;
     unsigned max_tot = g_use_ebpf_uprobe ? MAX_MEM_TOTAL_UPROBE : MAX_MEM_TOTAL;
     if (colon) {
-        char *end = NULL; errno = 0;
-        unsigned long v = strtoul(colon + 1, &end, 0);
-        if (errno || !end || *end || v == 0 || v > max_win) return 0;
+        uint64_t v = 0;
+        const char *len = colon + 1;
+        if (len[0] == '0' && (len[1] == 'x' || len[1] == 'X') && len[2] == '0') return 0; // leading-zero hex like Host/Device
+        if (!number(len, &v) || v == 0 || v > max_win) return 0;
         m.len = (unsigned)v;
     }
     if (mem_total_bytes + m.len > max_tot) return 0;
@@ -370,16 +420,10 @@ static int parse_dyn(const char *text) {
     int reg = reg_of(p, reg_len);
     if (reg < 0 || reg > 31) return 0;
     int64_t off = 0, post_off = 0;
-    if (sign) {
-        char *end = NULL; errno = 0;
-        off = strtoll(sign, &end, 0);
-        if (errno || !end || end != seg1_end) return 0;
-    }
+    if (sign && !parse_signed_offset(sign, seg1_end, &off)) return 0;
     if (at_post) {
         if (at_post + 1 == c1) return 0;
-        char *end = NULL; errno = 0;
-        post_off = strtoll(at_post + 1, &end, 0);
-        if (errno || !end || end != c1) return 0;
+        if (!parse_signed_offset(at_post + 1, c1, &post_off)) return 0;
     }
     char wbuf[16];
     size_t wlen = (size_t)(c2 - (c1 + 1));
@@ -1158,6 +1202,38 @@ static int bpf_map_lookup(int fd, uint32_t key, void *dst) {
     la.value = (uint64_t)(uintptr_t)dst;
     return bpf_sys(BPF_MAP_LOOKUP_ELEM, &la);
 }
+static int bpf_map_delete(int fd, uint32_t key) {
+    union bpf_attr da;
+    memset(&da, 0, sizeof(da));
+    da.map_fd = (uint32_t)fd;
+    da.key = (uint64_t)(uintptr_t)&key;
+    return bpf_sys(BPF_MAP_DELETE_ELEM, &da);
+}
+static uint64_t mono_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+}
+static int prune_expired_gate_entries(int gate_fd, uint64_t ttl_ns) {
+    if (gate_fd < 0 || ttl_ns == 0) return 0;
+    uint32_t key = 0, next = 0;
+    int removed = 0;
+    for (int scanned = 0; scanned < GATE_MAP_ENTRIES; scanned++) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)gate_fd;
+        attr.key = (uint64_t)(uintptr_t)&key;
+        attr.next_key = (uint64_t)(uintptr_t)&next;
+        if (bpf_sys(BPF_MAP_GET_NEXT_KEY, &attr) != 0) break;
+        struct gate_map_value val;
+        memset(&val, 0, sizeof(val));
+        uint64_t now = mono_ns();
+        if (bpf_map_lookup(gate_fd, next, &val) == 0 && val.armed_ns && now > val.armed_ns && now - val.armed_ns > ttl_ns) {
+            if (bpf_map_delete(gate_fd, next) == 0) removed++;
+        }
+        key = next;
+    }
+    return removed;
+}
 static int resolve_uprobe_mapping(pid_t pid, uint64_t raw_vaddr, char *path_out, size_t path_sz, uint64_t *off_out) {
     uint64_t vaddr = raw_vaddr & UINT64_C(0x00ffffffffffffff);
     char maps_path[64];
@@ -1277,25 +1353,32 @@ static int bb_finalize(struct bpf_builder *b) {
     return 0;
 }
 
-static int build_and_load_gate_prog(int gate_fd, uint32_t target_pid) {
+static int build_and_load_gate_prog(int gate_fd, int ctrl_fd, uint32_t target_pid) {
     struct bpf_builder *b = (struct bpf_builder *)calloc(1, sizeof(*b));
     if (!b) { errno = ENOMEM; return -1; }
     bb_init(b);
     int lbl_exit = bb_label(b);
+    // key tid (low32) at fp-8; value {armed_ns, task} at fp-24..fp-9.
     bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_pid_tgid));
     bb_emit(b, bpf_in(BPF_STX | BPF_W | BPF_MEM, 10, 0, -8, 0));
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0));
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_RSH | BPF_K, 1, 0, 0, 32));
     bb_jmp(b, BPF_JMP | BPF_JNE | BPF_K, 1, 0, (int32_t)target_pid, lbl_exit);
     bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ktime_get_ns));
+    bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 10, 0, -24, 0));
+    bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_task));
     bb_emit(b, bpf_in(BPF_STX | BPF_DW | BPF_MEM, 10, 0, -16, 0));
     bb_ld_map(b, 1, gate_fd);
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -8));
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0));
-    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -16));
+    bb_emit(b, bpf_in(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -24));
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, BPF_ANY));
     bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_update_elem));
+    int lbl_updated = bb_label(b);
+    bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_updated);
+    bb_inc_ctrl(b, ctrl_fd, 6);
+    bb_bind(b, lbl_updated);
     bb_bind(b, lbl_exit);
     bb_emit(b, bpf_in(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
     bb_emit(b, bpf_in(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
@@ -1370,7 +1453,9 @@ static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
         bb_bind(b, lbl_new_tid);
     }
 
-    // Optional temporal TID gate: only pass if arm uprobe fired on this tid within gate_ttl_ns
+    // Optional temporal TID gate: only pass if the arm uprobe fired on this exact task
+    // (same tid AND same task_struct pointer, so a reused TID cannot inherit a stale entry)
+    // within gate_ttl_ns.
     if (gate_fd >= 0 && gate_ttl_ns > 0) {
         int lbl_gate_miss = bb_label(b);
         int lbl_gate_ok = bb_label(b);
@@ -1380,6 +1465,9 @@ static int build_and_load_uprobe_prog(int ctrl_fd, int ev_fd, int known_tids_fd,
         bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem));
         bb_jmp(b, BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, lbl_gate_miss);
         bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 8, 0, 0, 0)); // r8 = armed_ns
+        bb_emit(b, bpf_in(BPF_LDX | BPF_DW | BPF_MEM, 9, 0, 8, 0)); // r9 = arming task pointer
+        bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_task));
+        bb_jmp(b, BPF_JMP | BPF_JNE | BPF_X, 0, 9, 0, lbl_gate_miss);
         bb_emit(b, bpf_in(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ktime_get_ns));
         bb_emit(b, bpf_in(BPF_ALU64 | BPF_SUB | BPF_X, 0, 8, 0, 0)); // r0 = now - armed_ns
         bb_lddw(b, 2, gate_ttl_ns);
@@ -1674,10 +1762,20 @@ static int emit_uprobe_event(const unsigned char *raw, uint32_t ev_vsz, uint64_t
         fh.magic = 0x42484441u; // "ADHB"
         fh.payload_len = ev_vsz;
         fh.seq = seq_out;
-        bin_off = g_bin_out_offset;
-        if (fwrite(&fh, sizeof(fh), 1, g_bin_out_fp) == 1 && fwrite(raw, 1, ev_vsz, g_bin_out_fp) == ev_vsz) {
-            bin_bytes = (uint32_t)sizeof(fh) + ev_vsz;
-            g_bin_out_offset += bin_bytes;
+        uint64_t frame_bytes = (uint64_t)sizeof(fh) + (uint64_t)ev_vsz;
+        if (!g_bin_out_error && (g_bin_out_offset > MAX_BIN_OUT_BYTES || frame_bytes > MAX_BIN_OUT_BYTES - g_bin_out_offset)) {
+            g_bin_out_error = 1;
+            stopping = 1;
+        }
+        if (!g_bin_out_error) {
+            bin_off = g_bin_out_offset;
+            if (fwrite(&fh, sizeof(fh), 1, g_bin_out_fp) == 1 && fwrite(raw, 1, ev_vsz, g_bin_out_fp) == ev_vsz) {
+                bin_bytes = (uint32_t)frame_bytes;
+                g_bin_out_offset += bin_bytes;
+            } else {
+                g_bin_out_error = 1; // partial frame write is an error, never silently accepted
+                stopping = 1;
+            }
         }
     }
 
@@ -1773,7 +1871,15 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             if (g_fallback_perf && !self_test_mode && !g_gate.enabled && bp_cfg_count <= MAX_BP_SPECS_PERF) {
                 int any_ret = 0;
                 for (int k = 0; k < bp_cfg_count; k++) if (bp_cfgs[k].type == HW_BREAKPOINT_RET) any_ret = 1;
-                if (!any_ret) return -42; // caller seamlessly switches to perf per-CPU HW breakpoints
+                int fallback_ok = !any_ret && g_post_filter == PF_NONE && expected_tid == 0 &&
+                                  maximum <= MAX_EVENTS_BP && mem_total_bytes <= MAX_MEM_TOTAL;
+                for (int mi = 0; fallback_ok && mi < mem_count; mi++) if (mems[mi].len > MAX_MEM_BYTES) fallback_ok = 0;
+                if (!fallback_ok) {
+                    if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+                    errno = EINVAL;
+                    return fail("fallback-unsupported");
+                }
+                return -42; // caller seamlessly switches to perf per-CPU HW breakpoints
             }
             if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
             return fail("uprobe-not-file-backed");
@@ -1800,10 +1906,18 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     uint32_t ev_vsz = stack_data_off + (uint32_t)stack_bytes;
     ev_vsz = (ev_vsz + 7u) & ~7u;
 
-    // Choose power-of-2 ring_slots fitting inside <=32 MiB; prefer >= maximum so overwrites cannot occur
+    // Choose power-of-2 ring_slots fitting inside <=32 MiB. Slots must be >= effective maximum:
+    // if the budget cannot hold all requested events, cap maximum to ring_slots instead of
+    // rotating slots while userspace may still be copying them (prevents torn events).
     uint32_t ring_slots = 64;
     while (ring_slots < maximum && ring_slots < 8192) ring_slots <<= 1;
     while (ring_slots > 64 && (uint64_t)ring_slots * (uint64_t)ev_vsz > (32ULL << 20)) ring_slots >>= 1;
+    if ((uint64_t)ring_slots * (uint64_t)ev_vsz > (32ULL << 20)) {
+        if (test_child > 0) { close(gate[1]); waitpid(test_child, 0, 0); }
+        errno = EOVERFLOW;
+        return fail("ring-budget");
+    }
+    if (maximum > ring_slots) maximum = ring_slots;
 
     int ctrl_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 8);
     int ev_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, ev_vsz, ring_slots);
@@ -1813,7 +1927,7 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     int gate_perf_fd = -1;
     void *gate_perf_ring = MAP_FAILED;
     if (g_new_threads_only) known_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 4, MAX_KNOWN_TIDS);
-    if (g_gate.enabled) gate_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 8, 4096);
+    if (g_gate.enabled) gate_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, sizeof(struct gate_map_value), GATE_MAP_ENTRIES);
     if (ctrl_fd < 0 || ev_fd < 0 || (g_new_threads_only && known_fd < 0) || (g_gate.enabled && gate_fd < 0)) {
         int e = errno;
         if (ctrl_fd >= 0) close(ctrl_fd);
@@ -1843,7 +1957,7 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     int load_err = 0;
     uint64_t gate_ttl_ns = g_gate.enabled ? (g_gate.ttl_ms * 1000000ULL) : 0ULL;
     if (g_gate.enabled) {
-        gate_prog_fd = build_and_load_gate_prog(gate_fd, (uint32_t)pid);
+        gate_prog_fd = build_and_load_gate_prog(gate_fd, ctrl_fd, (uint32_t)pid);
         if (gate_prog_fd < 0) load_err = errno;
     }
     for (int i = 0; !load_err && i < bp_cfg_count; i++) {
@@ -1999,19 +2113,27 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
         char spath[300];
         snprintf(spath, sizeof(spath), "%s.schema.json", g_bin_out_path);
         FILE *sf = fopen(spath, "wb");
+        int schema_ok = sf != NULL;
         if (sf) {
-            fprintf(sf, "{\"magic\":\"ADHB\",\"frameHeaderBytes\":16,\"evBytes\":%u,\"hdrBytes\":%zu,\"regsOff\":48,\"regCount\":%d,\"stackOff\":%u,\"stackBytes\":%llu,\"mem\":[",
-                    ev_vsz, sizeof(struct uprobe_ev_hdr), REGS, stack_data_off, (unsigned long long)stack_bytes);
-            for (int i = 0; i < mem_count; i++) {
-                fprintf(sf, "%s{\"spec\":\"%s\",\"off\":%u,\"len\":%u}", i ? "," : "", mems[i].text, mem_data_off[i], mems[i].len);
+            int ok = fprintf(sf, "{\"magic\":\"ADHB\",\"frameHeaderBytes\":16,\"evBytes\":%u,\"hdrBytes\":%zu,\"regsOff\":48,\"regCount\":%d,\"stackOff\":%u,\"stackBytes\":%llu,\"mem\":[",
+                    ev_vsz, sizeof(struct uprobe_ev_hdr), REGS, stack_data_off, (unsigned long long)stack_bytes) >= 0;
+            for (int i = 0; ok && i < mem_count; i++) {
+                ok = fprintf(sf, "%s{\"spec\":\"%s\",\"off\":%u,\"len\":%u}", i ? "," : "", mems[i].text, mem_data_off[i], mems[i].len) >= 0;
             }
-            fprintf(sf, "]}\n");
-            fclose(sf);
+            if (ok) ok = fprintf(sf, "]}\n") >= 0;
+            if (fclose(sf) != 0) ok = 0;
+            schema_ok = ok;
+        }
+        if (!schema_ok) {
+            if (g_bin_out_fp) { fclose(g_bin_out_fp); g_bin_out_fp = NULL; }
+            unlink(g_bin_out_path); unlink(spath);
+            g_bin_out_error = 1;
+            stopping = 1;
         }
     }
 
     const char *pf_name = post_filter_name(g_post_filter);
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%d,\"tid\":%d,\"scope\":\"%s\",\"backend\":\"ebpf_uprobe\",\"allThreads\":false,\"perCpu\":false,\"openedCpus\":0,\"possibleCpus\":0,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":false,\"regFilter\":%s,\"gate\":%s,\"postFilter\":%s%s%s,\"binOut\":%s%s%s,\"attachedThreads\":0,\"mode\":\"uprobe\",\"breakpoints\":%d,\"uprobes\":%d,\"mem\":%d,\"dynamicWatch\":false,\"ringSlots\":%u,\"evBytes\":%u,\"atomicFetch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%d,\"tid\":%d,\"scope\":\"%s\",\"backend\":\"ebpf_uprobe\",\"allThreads\":false,\"perCpu\":false,\"openedCpus\":0,\"possibleCpus\":0,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":false,\"regFilter\":%s,\"gate\":%s,\"postFilter\":%s%s%s,\"binOut\":%s%s%s,\"attachedThreads\":0,\"mode\":\"uprobe\",\"breakpoints\":%d,\"uprobes\":%d,\"mem\":%d,\"dynamicWatch\":false,\"ringSlots\":%u,\"evBytes\":%u,\"maxEvents\":%llu,\"atomicFetch\":%s}\n",
            VERSION, getpid(), (int)pid, (int)expected_tid,
            expected_tid > 0 ? "uprobe-one-thread" : "uprobe-process",
            g_exclude_main ? "true" : "false",
@@ -2019,20 +2141,26 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
            g_reg_filter.enabled ? "true" : "false",
            g_gate.enabled ? "true" : "false",
            pf_name ? "\"" : "null", pf_name ? pf_name : "", pf_name ? "\"" : "",
-           g_bin_out_path ? "\"" : "null", g_bin_out_path ? g_bin_out_path : "", g_bin_out_path ? "\"" : "",
+           g_bin_out_fp ? "\"" : "null", g_bin_out_fp ? g_bin_out_path : "", g_bin_out_fp ? "\"" : "",
            bp_cfg_count, bp_cfg_count, mem_count,
-           ring_slots, ev_vsz, use_atomic_fetch ? "true" : "false");
+           ring_slots, ev_vsz, (unsigned long long)maximum, use_atomic_fetch ? "true" : "false");
     fflush(stdout);
 
     if (self_test_mode && gate[1] >= 0) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
 
     unsigned char *rec_buf = (unsigned char *)calloc(1, ev_vsz);
-    uint64_t next_seq = 1, samples = 0, lost = 0, post_filtered = 0, self_ok = 0;
+    int rec_buf_ok = rec_buf != NULL;
+    uint64_t next_seq = 1, samples = 0, post_filtered = 0, self_ok = 0;
     int64_t until = millis() + (int64_t)duration;
-    int disabled = 0;
+    int disabled = 0, stall_passes = 0;
+    int64_t next_gate_prune = 0;
     for (;;) {
         if (stop_file && access(stop_file, F_OK) == 0) stopping = 1;
         int64_t now = millis();
+        if (!disabled && gate_fd >= 0 && gate_ttl_ns > 0 && now >= next_gate_prune) {
+            (void)prune_expired_gate_entries(gate_fd, gate_ttl_ns);
+            next_gate_prune = now + 100;
+        }
         if (!disabled && (stopping || now >= until || samples >= maximum)) {
             if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
             for (int i = 0; i < bp_cfg_count; i++) (void)ioctl(perf_fds[i], PERF_EVENT_IOC_DISABLE, 0);
@@ -2050,10 +2178,7 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             uint64_t got_seq = 0;
             memcpy(&got_seq, rec_buf, 8);
             if (got_seq == 0 || got_seq < next_seq) break; // handler still writing this slot
-            if (got_seq > next_seq) {
-                lost += (got_seq - next_seq);
-                next_seq = got_seq;
-            }
+            if (got_seq > next_seq) next_seq = got_seq;
             if (emit_uprobe_event(rec_buf, ev_vsz, next_seq, mem_data_off, stack_data_off, stack_bytes, self_test_mode, &self_ok)) {
                 samples++;
             } else {
@@ -2084,15 +2209,38 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
             usleep(2000);
             continue;
         }
-        if (disabled) break;
+        if (disabled) {
+            // Drain all reserved hits after disable with bounded retries/rechecks of ctrl[0] so a
+            // slot still mid-write is never lost from completion accounting.
+            if (next_seq > cap_hits || samples >= maximum || !rec_buf) break;
+            if (drained == 0) {
+                if (++stall_passes >= 16) break;
+                usleep(1000);
+            } else stall_passes = 0;
+            continue;
+        }
         if (drained == 0) usleep(1000);
     }
 
-    uint64_t ctrl_vals[6] = {0, 0, 0, 0, 0, 0};
-    for (uint32_t k = 0; k < 6; k++) (void)bpf_map_lookup(ctrl_fd, k, &ctrl_vals[k]);
+    uint64_t ctrl_vals[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t k = 0; k < 7; k++) (void)bpf_map_lookup(ctrl_fd, k, &ctrl_vals[k]);
+    uint64_t expected_hits = ctrl_vals[0] < maximum ? ctrl_vals[0] : maximum;
+    uint64_t processed_hits = samples + post_filtered;
+    uint64_t lost = expected_hits > processed_hits ? expected_hits - processed_hits : 0;
 
     free(rec_buf);
-    if (g_bin_out_fp) { fflush(g_bin_out_fp); fclose(g_bin_out_fp); g_bin_out_fp = NULL; }
+    if (g_bin_out_fp) {
+        int bin_bad = fflush(g_bin_out_fp) != 0;
+        if (fclose(g_bin_out_fp) != 0) bin_bad = 1;
+        g_bin_out_fp = NULL;
+        if (bin_bad) g_bin_out_error = 1;
+    }
+    if (g_bin_out_error && g_bin_out_path) {
+        char spath[300];
+        unlink(g_bin_out_path);
+        snprintf(spath, sizeof(spath), "%s.schema.json", g_bin_out_path);
+        unlink(spath);
+    }
     if (gate_perf_fd >= 0) (void)ioctl(gate_perf_fd, PERF_EVENT_IOC_DISABLE, 0);
     if (gate_perf_ring != MAP_FAILED) munmap(gate_perf_ring, pring_sz);
     if (gate_perf_fd >= 0) close(gate_perf_fd);
@@ -2112,6 +2260,8 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
     int child_status = 0;
     if (test_child > 0) waitpid(test_child, &child_status, 0);
     int capped = samples >= maximum || ctrl_vals[0] > maximum;
+    int complete_ok = rec_buf_ok && !g_bin_out_error && !lost && !capped && !stopping &&
+                      ctrl_vals[6] == 0 && processed_hits == expected_hits;
     int st_pass = 0;
     if (self_test_mode == 1) {
         st_pass = self_ok == 3 && ctrl_vals[1] >= 1 &&
@@ -2120,15 +2270,17 @@ static int run_ebpf_uprobe(pid_t pid, pid_t expected_tid, uint64_t duration, uin
         st_pass = self_ok == 1 && ctrl_vals[1] >= 1 && ctrl_vals[5] >= 1 &&
                   WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
     }
-    printf("{\"done\":true,\"backend\":\"ebpf_uprobe\",\"samples\":%llu,\"totalMatchedHits\":%llu,\"lost\":%llu,\"throttles\":0,\"malformed\":0,\"attachedThreads\":0,\"openedCpus\":0,\"possibleCpus\":0,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"gateFiltered\":%llu,\"postFiltered\":%llu,\"binBytesTotal\":%llu,\"dynamicArms\":0,\"uprobes\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    printf("{\"done\":true,\"backend\":\"ebpf_uprobe\",\"samples\":%llu,\"totalMatchedHits\":%llu,\"lost\":%llu,\"throttles\":0,\"malformed\":0,\"attachedThreads\":0,\"openedCpus\":0,\"possibleCpus\":0,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"gateFiltered\":%llu,\"gateOverflow\":%llu,\"postFiltered\":%llu,\"binBytesTotal\":%llu,\"binError\":%s,\"dynamicArms\":0,\"uprobes\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)ctrl_vals[0], (unsigned long long)lost,
            (unsigned long long)ctrl_vals[4], (unsigned long long)ctrl_vals[2],
            (unsigned long long)ctrl_vals[3], (unsigned long long)ctrl_vals[1],
-           (unsigned long long)ctrl_vals[5], (unsigned long long)post_filtered,
+           (unsigned long long)ctrl_vals[5], (unsigned long long)ctrl_vals[6],
+           (unsigned long long)post_filtered,
            (unsigned long long)g_bin_out_offset,
+           g_bin_out_error ? "true" : "false",
            bp_cfg_count,
-           !lost && !capped && !stopping ? "true" : "false",
-           stopping ? "stopped" : capped ? "event-limit" : "time-budget",
+           complete_ok ? "true" : "false",
+           stopping ? "stopped" : capped ? "event-limit" : ctrl_vals[6] ? "gate-overflow" : "time-budget",
            self_test_mode ? (st_pass ? "true" : "false") : "null");
     fflush(stdout);
     return self_test_mode && !st_pass ? 1 : 0;
@@ -2399,19 +2551,41 @@ int main(int argc, char **argv) {
             bp_cfg_count++;
         } else { fprintf(stderr, "unknown extra arg: %s\n", arg); return 2; }
     }
+    if (g_post_filter != PF_NONE) {
+        uint32_t need = (g_post_filter == PF_AES256) ? 240u
+                      : (g_post_filter == PF_MIN_ENTROPY) ? 64u
+                      : (g_post_filter == PF_ASCII_PREFIX) ? 8u
+                      : (g_post_filter == PF_ZLIB) ? 2u : 176u;
+        int adequate = 0;
+        for (int i = 0; i < mem_count; i++) if (mems[i].len >= need) adequate = 1;
+        if (!adequate) {
+            fprintf(stderr, "post_filter requires at least one mem window >= %u bytes\n", need);
+            return 2;
+        }
+    }
+    if (g_fallback_perf) {
+        int fallback_bad = 0;
+        if (tid > 0 || maximum > MAX_EVENTS_BP || g_post_filter != PF_NONE || g_gate.enabled || mem_total_bytes > MAX_MEM_TOTAL)
+            fallback_bad = 1;
+        for (int i = 0; i < bp_cfg_count; i++) if (bp_cfgs[i].type == HW_BREAKPOINT_RET) fallback_bad = 1;
+        for (int i = 0; i < mem_count; i++) if (mems[i].len > MAX_MEM_BYTES) fallback_bad = 1;
+        if (fallback_bad) {
+            fprintf(stderr, "fallback_perf=1 requires tid=0, entry/x breakpoints, maxEvents<=%d, mem<=%d each/%d total, no gate or post_filter\n",
+                    MAX_EVENTS_BP, MAX_MEM_BYTES, MAX_MEM_TOTAL);
+            return 2;
+        }
+    }
     if (g_use_ebpf_uprobe) {
         int st_mode = self_test_ebpf_v2 ? 2 : (self_test_uprobe ? 1 : 0);
         int rc = run_ebpf_uprobe((pid_t)pid, (pid_t)tid, duration, maximum, stack_bytes,
                                  stop_file, st_mode, test_child, gate);
         if (rc != -42) return rc;
-        // Seamless anonymous-heap fallback: switch to perf per-CPU ARM64 hardware breakpoints
+        // Seamless anonymous-heap fallback: switch to perf per-CPU ARM64 hardware breakpoints.
+        // Unsupported fallback combinations were rejected above; every mem window keeps its
+        // exact declared length and the perf ready record reports backend=perf scope=per-cpu.
         g_use_ebpf_uprobe = 0;
         g_did_fallback_perf = 1;
         g_per_cpu = 1;
-        if (maximum > MAX_EVENTS_BP) maximum = MAX_EVENTS_BP;
-        for (int mi = 0; mi < mem_count; mi++) {
-            if (mems[mi].len > MAX_MEM_BYTES) mems[mi].len = MAX_MEM_BYTES;
-        }
     }
     if (g_new_threads_only) snapshot_known_tids((pid_t)pid);
     all_threads = (!g_per_cpu && tid == 0);

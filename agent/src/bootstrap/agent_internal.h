@@ -61,6 +61,9 @@ int send_line(int fd, const char *s);
  * socket writes and no global Host send lock are used while this sink is set. */
 void adh_frame_capture_begin(int fd, size_t limit);
 int adh_frame_capture_end(char **payload, size_t *length);
+// 1 when the captured handler tried to emit a frame larger than the capture limit (deterministic
+// transport size failure, distinct from a handler that emitted no/malformed frames).
+int adh_frame_capture_oversized(void);
 void send_oom(int fd, const char *idj, const char *op);
 int read_full(int fd, unsigned char *buf, size_t n);
 // Only for a connection whose entire lifetime has one writer on this thread.
@@ -114,6 +117,9 @@ int adh_mem_fd(void);
 void adh_mem_fd_release(void);
 ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr);
 ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr);
+ssize_t adh_mem_read_safe(void *dst, size_t n, unsigned long long addr);
+ssize_t adh_mem_write_safe(unsigned long long addr, const void *src, size_t n);
+void adh_mem_mark_command_thread(int on);
 ssize_t adh_mem_read_in_region(void *dst, size_t n, unsigned long long addr,
                                unsigned long long region_end);
 int adh_mem_region_end(unsigned long long addr, unsigned long long *end);

@@ -251,7 +251,15 @@ int adh_mem_write_checked(unsigned long long addr, const void *src, size_t len) 
     if (!adh_mem_region_of(addr, perms, &lo, &hi)) return 0;
     if (perms[1] != 'w') return 0;
     if (addr + len > hi) return 0;                // leaves the mapping
-    return adh_mem_copy_guarded((void *)(uintptr_t)addr, src, len, perms[2] == 'x') == (ssize_t)len;
+    // Non-faulting kernel write: this runs on arbitrary target threads (hook hit path), so it must
+    // never install a process signal handler. A refused/unwritable pointer answers 0; the hook event
+    // reports write.ok:false rather than crashing the target.
+    if (adh_mem_write_safe(addr, src, len) != (ssize_t)len) return 0;
+    if (perms[2] == 'x') {
+        __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)addr + len);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    return 1;
 }
 
 static int prot_from_perms(const char *perms) {
@@ -453,9 +461,9 @@ void adh_cmd_bulk_memory(int fd,const char *id,const char *addr_hex,size_t size)
     }
     unsigned char *raw=malloc(size);char *encoded=malloc(size*4/3+8);
     if(!raw||!encoded){free(raw);free(encoded);send_oom(fd,idj,"bulk_read");return;}
-    /* Reuse the shipping checked reader, but never acquire/release the shared
+    /* Reuse the non-faulting checked reader, but never acquire/release the shared
      * command-thread /proc/self/mem fd from this independent transport. */
-    ssize_t got=adh_mem_read_direct(raw,size,addr);
+    ssize_t got=adh_mem_read_safe(raw,size,addr);
     if(got<=0){free(raw);free(encoded);snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"ok\":false,\"error\":\"MEMORY_UNREADABLE: addr=0x%llx size=%zu (unmapped, guard page, or unreadable)\"}",idj,addr,size);send_line(fd,out);return;}
     b64_encode(raw,(size_t)got,encoded);free(raw);
     size_t cap=strlen(encoded)+512;char *message=malloc(cap);
@@ -482,6 +490,9 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
     // truncated instead of silently stopping short of it.
     const size_t CHUNK = 1u << 20, PERREGION = 256u << 20, TOTALCAP = 2048u << 20;
     const int MAXHITS = 2048;
+    // Keep the serialized hits array well inside the local control reply budget (768 KiB). Exceeding
+    // it used to be dropped by the controller capture frame and turn scan_magic into `unknown`.
+    const size_t MAX_HITS_BYTES = 512u << 10;
 
     int mem = adh_mem_fd();          // -1 on a non-dumpable target: fall back to a direct read
     const char *route = adh_mem_backend_name();   // captured before the fd is released
@@ -495,7 +506,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
 
     size_t cap = 1 << 16, len = 0;
     char *hits = (char *)malloc(cap); if (hits) hits[0] = 0;
-    int nhits = 0, truncated = 0, clipped = 0;
+    int nhits = 0, truncated = 0, clipped = 0, hits_budget_hit = 0;
     size_t total_scanned = 0;
     unsigned char *cbuf = (unsigned char *)malloc(CHUNK + 8);
     char line[1024];
@@ -522,7 +533,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
 
         unsigned long long o = 0;
         int carry = 0;                                       // bytes kept from previous chunk tail
-        while (o < rsize && nhits < MAXHITS) {
+        while (o < rsize && nhits < MAXHITS && !hits_budget_hit) {
             size_t want = (size_t)((rsize - o) < CHUNK ? (rsize - o) : CHUNK);
             ssize_t got = (mem >= 0)
                 ? pread(mem, cbuf + carry, want, (off_t)(start + o))
@@ -530,7 +541,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
             if (got <= 0) break;                             // unreadable/uncommitted -> skip region
             size_t avail = (size_t)got + (size_t)carry;
             total_scanned += (size_t)got;
-            for (int pi = 0; pi < NP && nhits < MAXHITS; pi++) {
+            for (int pi = 0; pi < NP && nhits < MAXHITS && !hits_budget_hit; pi++) {
                 unsigned char *base = cbuf, *found;
                 size_t remain = avail;
                 while ((found = (unsigned char *)memmem(base, remain, P[pi].pat, (size_t)P[pi].len)) != NULL) {
@@ -545,6 +556,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
                         "%s{\"addr\":\"%llx\",\"magic\":\"%s\",\"region\":\"%s-%s\",\"perms\":\"%s\",\"path\":\"%s\"}",
                         nhits ? "," : "", hitaddr, P[pi].name, sa, ea, perms, epath);
                     if (w > 0) {
+                        if (len + (size_t)w >= MAX_HITS_BYTES) { truncated = 1; hits_budget_hit = 1; break; }
                         if (len + (size_t)w + 1 >= cap) { while (len + (size_t)w + 1 >= cap) cap *= 2; char *nb = realloc(hits, cap); if (!nb) { truncated = 1; break; } hits = nb; }
                         memcpy(hits + len, rec, (size_t)w); len += (size_t)w; hits[len] = 0; nhits++;
                     }
@@ -565,7 +577,7 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
     char window[48];
     if (win_lo || win_hi) snprintf(window, sizeof(window), "0x%llx-0x%llx", win_lo, win_hi);
     else snprintf(window, sizeof(window), "all");
-    size_t hlen = (hits ? strlen(hits) : 0) + 260;
+    size_t hlen = (hits ? strlen(hits) : 0) + 512;
     char *out = (char *)malloc(hlen);
     if (out) {
         snprintf(out, hlen,
@@ -693,7 +705,7 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
     if (win_lo || win_hi) snprintf(window, sizeof(window), "0x%llx-0x%llx", win_lo, win_hi);
     else snprintf(window, sizeof(window), "all");
     int any_truncated = (nhits >= limit || byte_truncated || budget_truncated);
-    size_t hlen = (hits ? strlen(hits) : 0) + 320; char *out = (char *)malloc(hlen);
+    size_t hlen = (hits ? strlen(hits) : 0) + 512; char *out = (char *)malloc(hlen);
     if (out) { snprintf(out, hlen, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"search\",\"ok\":true,\"count\":%d,\"truncated\":%s,\"byteTruncated\":%s,\"regionClipped\":%s,\"scanned\":%zu,\"backend\":\"%s\",\"window\":\"%s\",\"hits\":[%s]}\n", idj, nhits, any_truncated ? "true" : "false", byte_truncated ? "true" : "false", clipped ? "true" : "false", total, route, window, hits ? hits : ""); send_line(fd, out); free(out); }
     free(hits);
 }
@@ -747,7 +759,7 @@ void cmd_maps(int fd, const char *id, int offset, int limit,
     char next_buf[32];
     if (has_more) snprintf(next_buf, sizeof(next_buf), "%d", offset + emitted);
     else snprintf(next_buf, sizeof(next_buf), "null");
-    size_t hlen = strlen(regions) + 320;
+    size_t hlen = strlen(regions) + 512;
     char *out = (char *)malloc(hlen);
     if (out) {
         snprintf(out, hlen,

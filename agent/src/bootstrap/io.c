@@ -26,13 +26,13 @@ int send_all(int fd, const char *s, size_t len) {
 // FRAME_JSON (payload = one JSON object). Binary/bulk types are reserved for later
 // (WS-C capture batch, chunked dump).
 static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread int g_capture_fd = -1, g_capture_failed, g_capture_seen;
+static __thread int g_capture_fd = -1, g_capture_failed, g_capture_seen, g_capture_oversized;
 static __thread size_t g_capture_limit, g_capture_length;
 static __thread char *g_capture_payload;
 void adh_frame_capture_begin(int fd, size_t limit) {
     free(g_capture_payload); g_capture_payload=NULL;
     g_capture_fd=fd;g_capture_limit=limit;g_capture_length=0;
-    g_capture_failed=0;g_capture_seen=0;
+    g_capture_failed=0;g_capture_seen=0;g_capture_oversized=0;
 }
 int adh_frame_capture_end(char **payload, size_t *length) {
     int failed=g_capture_failed;
@@ -40,6 +40,7 @@ int adh_frame_capture_end(char **payload, size_t *length) {
     g_capture_payload=NULL;g_capture_fd=-1;g_capture_length=0;
     return failed?-1:0;
 }
+int adh_frame_capture_oversized(void) { return g_capture_oversized; }
 
 // The opt-in local control stream has exactly one writer, never a capture
 // producer. Its bounds and error state are scoped to that connection/thread,
@@ -79,6 +80,7 @@ static int send_single(int fd, const char *data, size_t size, long long deadline
 
 int send_frame(int fd, unsigned char type, const char *payload, size_t len) {
     if(fd==g_capture_fd) {
+        if (len > g_capture_limit) g_capture_oversized = 1;
         if(g_capture_failed||g_capture_seen||type!=FRAME_JSON||len>g_capture_limit||memchr(payload,0,len)) {
             g_capture_failed=1;return -1;
         }

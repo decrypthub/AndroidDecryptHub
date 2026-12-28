@@ -14,6 +14,7 @@
 
 int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t epoch) {
     uint64_t previous=adh_controller_context_enter(epoch);
+    adh_mem_mark_command_thread(1);
     int result=0;
     if(!strncmp(kind,"native-",7)) {
         char error[512]="";
@@ -59,5 +60,5 @@ int adh_controller_cleanup_resource(const char *kind,const char *key,uint64_t ep
     /* JNI/inline ownership which cannot be proved, bootstrap receipts and
      * irreversible legacy effects deliberately remain residual. No global
      * unhook(0), target-thread cancellation or blind saved-byte write occurs. */
-    adh_controller_context_leave(previous);return result;
+    adh_controller_context_leave(previous);adh_mem_mark_command_thread(0);return result;
 }

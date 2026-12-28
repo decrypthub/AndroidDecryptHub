@@ -151,16 +151,17 @@ void adh_cmd_load_so(int fd, const char *id, const char *path, const char *symbo
     void *handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     const char *error = handle ? "" : dlerror();
     void *resolved = (handle && symbol && symbol[0]) ? dlsym(handle, symbol) : NULL;
-    char pathj[300], errorj[300];
+    char pathj[800], symbolj[600], errorj[800];
     json_escape(path, pathj, sizeof(pathj));
+    json_escape(symbol ? symbol : "", symbolj, sizeof(symbolj));
     json_escape(error ? error : "", errorj, sizeof(errorj));
-    char out[900];
+    char out[4096];
     snprintf(out, sizeof(out),
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"load_so\",\"ok\":%s,"
              "\"path\":\"%s\",\"handle\":\"%llx\",\"symbol\":\"%s\",\"symbolFound\":%s,"
              "\"error\":\"%s\"}\n",
              idj, handle ? "true" : "false", pathj,
-             (unsigned long long)(uintptr_t)handle, symbol ? symbol : "",
+             (unsigned long long)(uintptr_t)handle, symbolj,
              resolved ? "true" : "false", errorj);
     send_line(fd, out);
     LOGI("load_so path=%s ok=%d symFound=%d err=%s", path, handle != NULL,
@@ -351,11 +352,13 @@ void adh_cmd_native_call(int fd, const char *id, const char *module, const char 
         errno = 0;
         char *addr_end = NULL;
         unsigned long long addr_value = strtoull(addr_hex, &addr_end, 0);
-        if (addr_end == addr_hex || (addr_end && *addr_end != 0) || errno == ERANGE || addr_value == 0) {
-            char out[360];
+        if (addr_hex[0] == '-' || addr_hex[0] == '+' ||
+            addr_end == addr_hex || (addr_end && *addr_end != 0) || errno == ERANGE ||
+            addr_value == 0 || (addr_value & 3ull) != 0) {
+            char out[400];
             snprintf(out, sizeof(out),
                      "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"native_call\",\"ok\":false,"
-                     "\"error\":\"bad addr: expected a hex address like 0x7f12345678 (got a partial or non-numeric value)\"}\n", idj);
+                     "\"error\":\"bad addr: expected a nonzero, 4-byte-aligned address like 0x7f12345678 without trailing text\"}\n", idj);
             send_line(fd, out);
             return;
         }

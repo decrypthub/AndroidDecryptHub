@@ -19,9 +19,15 @@ extern "C" {
 #include "agent_internal.h"
 #include "agent_cmds_internal.h"
 }
+#include "runtime_local.h"
 
 namespace {
-constexpr size_t MAX_OPERATIONS=256, MAX_RESULTS=1024*1024, MAX_RESULT=65536;
+// The real outbound bound is the local control channel's single-writer payload limit
+// (ADH_RUNTIME_LOCAL_MAX_OUT). Reserve a small envelope for controller_dispatch's outer
+// cmdResult/operation metadata so a captured handler reply never exceeds the channel frame.
+constexpr size_t MAX_OPERATIONS=256, MAX_RESULTS=1024*1024;
+constexpr size_t MAX_RESULT=ADH_RUNTIME_LOCAL_MAX_OUT-8192;
+static_assert(ADH_RUNTIME_LOCAL_MAX_OUT > 8192, "control channel limit must leave envelope room");
 constexpr size_t MAX_RESOURCES=512;
 struct Op { uint64_t epoch=0, seq=0; std::string id, hash, principal, state, result; };
 struct Resource { uint64_t epoch=0, generation=0; std::string kind, key, state; };
@@ -513,17 +519,27 @@ extern "C" int adh_controller_dispatch(int fd,const char*id,const char*op,const 
     adh_frame_capture_begin(fd,MAX_RESULT);
     int rc=adh_command_dispatch(fd,line);
     char*result=nullptr;size_t length=0;int captured=adh_frame_capture_end(&result,&length);
+    int oversized=adh_frame_capture_oversized();
     local_dispatch=previous_local;context_epoch=old;
     g.lock();if(inflight)--inflight;expire();
     std::string response=result?std::string(result,length):std::string{};free(result);
+    // A deterministic oversized handler reply is a transport/size refusal, not an unknown
+    // execution: return an explicit truncation error instead of quarantining the lease.
+    std::string oversized_reply;
+    if(oversized) {
+        oversized_reply="{\"t\":\"cmdResult\",\"id\":"+q(id?id:"")+",\"op\":"+q(op?op:"")+
+            ",\"ok\":false,\"error\":\"RESPONSE_TOO_LARGE\",\"truncated\":true}";
+    }
     if(!effect) {
         g.unlock();if(rc==ADH_COMMAND_BUSY)return reply(fd,id,"controller_dispatch",false,"BUSY");
+        if(oversized)return reply(fd,id,"controller_dispatch",false,"RESPONSE_TOO_LARGE",",\"truncated\":true");
         if(captured||response.empty())return reply(fd,id,"controller_dispatch",false,"RESULT_UNAVAILABLE");
         return reply(fd,id,"controller_dispatch",true,nullptr,",\"response\":"+response);
     }
     Op*entry=find_op(epoch,seq,r.operation_id);
     if(!entry){unknown_effect=true;return reply(fd,id,"controller_dispatch",false,"OPERATION_STATE_LOST");}
     if(rc==ADH_COMMAND_BUSY)entry->state="failed-before-dispatch";
+    else if(oversized){entry->state="partial";entry->result=oversized_reply;}
     else if(captured||response.empty()){entry->state="unknown";unknown_effect=true;}
     else {entry->state="succeeded";entry->result=response;}
     /* A normal handler failure can have partial effects. Preserve its exact

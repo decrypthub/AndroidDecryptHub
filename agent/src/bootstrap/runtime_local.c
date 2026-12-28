@@ -313,6 +313,13 @@ static int controller_request(int fd,const char *id,const char *op,
     static const char *const reserved[]={"t","id","op","target","command","principalId","controllerId","epoch","leaseToken","operationId","operationSeq","intentFingerprint","expectedControllerVersion","expectedResourceVersion","leaseMs"};
     for(size_t i=0;i<na;i++)for(size_t j=0;j<sizeof(reserved)/sizeof(reserved[0]);j++)
         if(!strcmp(args[i].key,reserved[j])){error_reply(fd,id,op,"RESERVED_ARGUMENT");return 0;}
+    /* The legacy dispatcher re-parses the flattened command line with substring/scalar
+     * extractors. Nested objects/arrays would expose inner keys as if they were top-level
+     * arguments (e.g. {"x":{"action":"write"}}); only scalar JSON values are accepted. */
+    for(size_t i=0;i<na;i++) {
+        char c=*args[i].value.begin;
+        if(c=='{'||c=='['){error_reply(fd,id,op,"INVALID_ARGUMENT");return 0;}
+    }
     struct value ac=find(args,na,"action"),release=find(args,na,"release");int releases=0;
     if(ac.begin&&!text(ac,action,sizeof(action))){error_reply(fd,id,op,"INVALID_COMMAND");return 0;}
     if(release.begin) {
@@ -442,9 +449,10 @@ static int hello(int fd) {
 }
 static void *serve(void *arg) {
     int fd = (int)(intptr_t)arg;
+    adh_mem_mark_command_thread(1);
     struct ucred peer;socklen_t peer_size=sizeof(peer);
     if(getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&peer_size)||peer_size!=sizeof(peer)||adh_controller_peer_begin(peer.pid,peer.uid)) {
-        error_reply(fd,"","controller_status","BROKER_IDENTITY_UNAVAILABLE");close(fd);connection_release();return NULL;
+        error_reply(fd,"","controller_status","BROKER_IDENTITY_UNAVAILABLE");close(fd);adh_mem_mark_command_thread(0);connection_release();return NULL;
     }
     adh_frame_single_writer_begin(fd,ADH_RUNTIME_LOCAL_MAX_OUT,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
     if (hello(fd) == 0) for (;;) {
@@ -464,6 +472,7 @@ static void *serve(void *arg) {
     adh_frame_single_writer_end();
     adh_controller_peer_end();
     shutdown(fd,SHUT_RDWR); close(fd);
+    adh_mem_mark_command_thread(0);
     connection_release();
     return NULL;
 }
@@ -517,7 +526,7 @@ static int bulk_dispatch(int fd,const char*line,size_t size) {
     error_reply(fd,id,op,"UNSUPPORTED_OPERATION");return 0;
 }
 static void *bulk_serve(void *arg) {
-    int fd=(int)(intptr_t)arg;adh_frame_single_writer_begin(fd,98304,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
+    int fd=(int)(intptr_t)arg;adh_mem_mark_command_thread(1);adh_frame_single_writer_begin(fd,98304,ADH_RUNTIME_LOCAL_TIMEOUT_MS);
     struct ucred peer;socklen_t peer_size=sizeof(peer);
     if(!getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&peer_size)&&peer_size==sizeof(peer))adh_controller_peer_begin(peer.pid,peer.uid);
     if(!bulk_hello(fd))for(;;) {
@@ -529,7 +538,7 @@ static void *bulk_serve(void *arg) {
         if(read_deadline(fd,(unsigned char*)line,n,deadline)){free(line);break;}line[n]=0;
         int rc=memchr(line,0,n)||!utf8_valid((const unsigned char*)line,n)?-1:bulk_dispatch(fd,line,n);free(line);if(rc<0)break;
     }
-    adh_frame_single_writer_end();adh_controller_peer_end();shutdown(fd,SHUT_RDWR);close(fd);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);return NULL;
+    adh_frame_single_writer_end();adh_controller_peer_end();shutdown(fd,SHUT_RDWR);close(fd);adh_mem_mark_command_thread(0);__atomic_sub_fetch(&g_bulk_active,1,__ATOMIC_RELEASE);return NULL;
 }
 static int make_bulk_listener(const struct LocalIdentity*identity,const char**stage) {
     struct sockaddr_un address;memset(&address,0,sizeof(address));address.sun_family=AF_UNIX;

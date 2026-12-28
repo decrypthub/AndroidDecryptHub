@@ -107,28 +107,38 @@ static std::string modifiers_of(JNIEnv *env, jint modifiers, jclass modifier_cla
     return out;
 }
 
-static void append_class_array(JNIEnv *env, std::string &out, jobjectArray array, jmethodID get_name) {
+static const size_t JAVA_ENUM_JSON_BUDGET = 512 * 1024;
+
+static bool append_class_array(JNIEnv *env, std::string &out, jobjectArray array, jmethodID get_name) {
     out += "[";
     jsize count = array ? env->GetArrayLength(array) : 0;
+    bool complete = true;
     for (jsize i = 0; i < count; i++) {
         jclass item = (jclass)env->GetObjectArrayElement(array, i);
+        std::string entry = "\"" + json_escape(class_name_of(env, item, get_name)) + "\"";
+        if (out.size() + entry.size() + (i ? 1u : 0u) + 1 > JAVA_ENUM_JSON_BUDGET) { complete = false; if (item) env->DeleteLocalRef(item); break; }
         if (i) out += ",";
-        out += "\"" + json_escape(class_name_of(env, item, get_name)) + "\"";
+        out += entry;
         if (item) env->DeleteLocalRef(item);
     }
     out += "]";
+    return complete;
 }
 
-static void append_params(JNIEnv *env, std::string &out, jobjectArray params, jmethodID get_name) {
+static bool append_params(JNIEnv *env, std::string &out, jobjectArray params, jmethodID get_name) {
     out += "[";
     jsize count = params ? env->GetArrayLength(params) : 0;
+    bool complete = true;
     for (jsize i = 0; i < count; i++) {
         jclass item = (jclass)env->GetObjectArrayElement(params, i);
+        std::string entry = "\"" + json_escape(class_name_of(env, item, get_name)) + "\"";
+        if (out.size() + entry.size() + (i ? 1u : 0u) + 1 > JAVA_ENUM_JSON_BUDGET) { complete = false; if (item) env->DeleteLocalRef(item); break; }
         if (i) out += ",";
-        out += "\"" + json_escape(class_name_of(env, item, get_name)) + "\"";
+        out += entry;
         if (item) env->DeleteLocalRef(item);
     }
     out += "]";
+    return complete;
 }
 
 extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **out_json,
@@ -189,6 +199,7 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     jmethodID field_synthetic = env->GetMethodID(field_class, "isSynthetic", "()Z");
 
     const int MAX_MEMBERS = 500;
+    // Keep one java_enum reply well inside the controller/local reply frame budget.
     bool truncated = false;
     std::string out = "{\"className\":\"" + json_escape(class_name_of(env, target, get_name)) + "\"";
 
@@ -200,7 +211,7 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
 
     jobjectArray interfaces = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_interfaces), "env->CallObjectMethod(target, get_interfaces)");
     out += ",\"interfaces\":";
-    append_class_array(env, out, interfaces, get_name);
+    if (!append_class_array(env, out, interfaces, get_name)) truncated = true;
     if (interfaces) env->DeleteLocalRef(interfaces);
 
     jobject class_loader = reflection_result(env, env->CallObjectMethod(target, get_loader), "env->CallObjectMethod(target, get_loader)");
@@ -224,17 +235,18 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     jobjectArray ctors = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_constructors), "env->CallObjectMethod(target, get_constructors)");
     jsize ctor_count = ctors ? env->GetArrayLength(ctors) : 0;
     if (ctor_count > MAX_MEMBERS) { ctor_count = MAX_MEMBERS; truncated = true; }
-    for (jsize i = 0; i < ctor_count; i++) {
+    for (jsize i = 0; i < ctor_count && !truncated; i++) {
         jobject ctor = env->GetObjectArrayElement(ctors, i);
         jobjectArray params = (jobjectArray)reflection_result(env, env->CallObjectMethod(ctor, ctor_params), "env->CallObjectMethod(ctor, ctor_params)");
         jint modifiers = reflection_result(env, env->CallIntMethod(ctor, ctor_modifiers), "env->CallIntMethod(ctor, ctor_modifiers)");
-        if (i) out += ",";
-        out += "{\"params\":";
-        append_params(env, out, params, get_name);
-        out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
-        out += ",\"synthetic\":";
-        out += reflection_result(env, env->CallBooleanMethod(ctor, ctor_synthetic), "env->CallBooleanMethod(ctor, ctor_synthetic)") ? "true" : "false";
-        out += "}";
+        std::string entry = "{\"params\":";
+        if (!append_params(env, entry, params, get_name)) truncated = true;
+        entry += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
+        entry += ",\"synthetic\":";
+        entry += reflection_result(env, env->CallBooleanMethod(ctor, ctor_synthetic), "env->CallBooleanMethod(ctor, ctor_synthetic)") ? "true" : "false";
+        entry += "}";
+        if (out.size() + entry.size() + 2 > JAVA_ENUM_JSON_BUDGET) truncated = true;
+        else { if (i) out += ","; out += entry; }
         if (params) env->DeleteLocalRef(params);
         if (ctor) env->DeleteLocalRef(ctor);
     }
@@ -245,23 +257,24 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     jobjectArray methods = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_methods), "env->CallObjectMethod(target, get_methods)");
     jsize method_count = methods ? env->GetArrayLength(methods) : 0;
     if (method_count > MAX_MEMBERS) { method_count = MAX_MEMBERS; truncated = true; }
-    for (jsize i = 0; i < method_count; i++) {
+    for (jsize i = 0; i < method_count && !truncated; i++) {
         jobject method = env->GetObjectArrayElement(methods, i);
         jstring name = (jstring)reflection_result(env, env->CallObjectMethod(method, method_name), "env->CallObjectMethod(method, method_name)");
         jclass return_class = (jclass)reflection_result(env, env->CallObjectMethod(method, method_return), "env->CallObjectMethod(method, method_return)");
         jobjectArray params = (jobjectArray)reflection_result(env, env->CallObjectMethod(method, method_params), "env->CallObjectMethod(method, method_params)");
         jint modifiers = reflection_result(env, env->CallIntMethod(method, method_modifiers), "env->CallIntMethod(method, method_modifiers)");
-        if (i) out += ",";
-        out += "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
-        out += ",\"return\":\"" + json_escape(class_name_of(env, return_class, get_name)) + "\"";
-        out += ",\"params\":";
-        append_params(env, out, params, get_name);
-        out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
-        out += ",\"synthetic\":";
-        out += reflection_result(env, env->CallBooleanMethod(method, method_synthetic), "env->CallBooleanMethod(method, method_synthetic)") ? "true" : "false";
-        out += ",\"bridge\":";
-        out += reflection_result(env, env->CallBooleanMethod(method, method_bridge), "env->CallBooleanMethod(method, method_bridge)") ? "true" : "false";
-        out += "}";
+        std::string entry = "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
+        entry += ",\"return\":\"" + json_escape(class_name_of(env, return_class, get_name)) + "\"";
+        entry += ",\"params\":";
+        if (!append_params(env, entry, params, get_name)) truncated = true;
+        entry += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
+        entry += ",\"synthetic\":";
+        entry += reflection_result(env, env->CallBooleanMethod(method, method_synthetic), "env->CallBooleanMethod(method, method_synthetic)") ? "true" : "false";
+        entry += ",\"bridge\":";
+        entry += reflection_result(env, env->CallBooleanMethod(method, method_bridge), "env->CallBooleanMethod(method, method_bridge)") ? "true" : "false";
+        entry += "}";
+        if (out.size() + entry.size() + 2 > JAVA_ENUM_JSON_BUDGET) truncated = true;
+        else { if (i) out += ","; out += entry; }
         if (name) env->DeleteLocalRef(name);
         if (return_class) env->DeleteLocalRef(return_class);
         if (params) env->DeleteLocalRef(params);
@@ -274,24 +287,26 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
     jobjectArray fields = (jobjectArray)reflection_result(env, env->CallObjectMethod(target, get_fields), "env->CallObjectMethod(target, get_fields)");
     jsize field_count = fields ? env->GetArrayLength(fields) : 0;
     if (field_count > MAX_MEMBERS) { field_count = MAX_MEMBERS; truncated = true; }
-    for (jsize i = 0; i < field_count; i++) {
+    for (jsize i = 0; i < field_count && !truncated; i++) {
         jobject field = env->GetObjectArrayElement(fields, i);
         jstring name = (jstring)reflection_result(env, env->CallObjectMethod(field, field_name), "env->CallObjectMethod(field, field_name)");
         jclass type = (jclass)reflection_result(env, env->CallObjectMethod(field, field_type), "env->CallObjectMethod(field, field_type)");
         jint modifiers = reflection_result(env, env->CallIntMethod(field, field_modifiers), "env->CallIntMethod(field, field_modifiers)");
-        if (i) out += ",";
-        out += "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
-        out += ",\"type\":\"" + json_escape(class_name_of(env, type, get_name)) + "\"";
-        out += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
-        out += ",\"synthetic\":";
-        out += reflection_result(env, env->CallBooleanMethod(field, field_synthetic), "env->CallBooleanMethod(field, field_synthetic)") ? "true" : "false";
-        out += "}";
+        std::string entry = "{\"name\":\"" + json_escape(jstring_to_utf(env, name)) + "\"";
+        entry += ",\"type\":\"" + json_escape(class_name_of(env, type, get_name)) + "\"";
+        entry += ",\"modifiers\":\"" + json_escape(modifiers_of(env, modifiers, modifier_class, modifier_to_string)) + "\"";
+        entry += ",\"synthetic\":";
+        entry += reflection_result(env, env->CallBooleanMethod(field, field_synthetic), "env->CallBooleanMethod(field, field_synthetic)") ? "true" : "false";
+        entry += "}";
+        if (out.size() + entry.size() + 2 > JAVA_ENUM_JSON_BUDGET) truncated = true;
+        else { if (i) out += ","; out += entry; }
         if (name) env->DeleteLocalRef(name);
         if (type) env->DeleteLocalRef(type);
         if (field) env->DeleteLocalRef(field);
     }
     if (fields) env->DeleteLocalRef(fields);
     out += "]";
+    if (out.size() > JAVA_ENUM_JSON_BUDGET) truncated = true;
     out += ",\"truncated\":";
     out += truncated ? "true" : "false";
     out += "}";

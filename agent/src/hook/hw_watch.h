@@ -28,9 +28,12 @@ int adh_hw_watch_cmd(const char *action, const char *addr_hex, int len, const ch
 int adh_hw_watch_cmd_tid(const char *action, const char *addr_hex, int len, const char *mode,
                          int slot, int tid, char *out, size_t outsz);
 
-// Arm one watchpoint at an address computed inside a hook's after-stub (regs = saved x0..x8).
-// Configured with adh_hw_watch_config_after(hook uid, "x0:8"). Returns the slot, or -1.
-int adh_hw_watch_arm_for_hook(int hook_uid, const uint64_t *regs);
+// Arm one watchpoint at an address computed inside a hook's after-stub.
+// Configured with adh_hw_watch_config_after(hook uid, "x0:8"). The x0 spec names the function's
+// RETURN VALUE (retval), while x1..x8 name the saved entry registers. Configuration is one-shot:
+// consuming it clears the after slot so repeated hook returns cannot leak watch slots/threads.
+// Returns the slot, or -1.
+int adh_hw_watch_arm_for_hook(int hook_uid, uint64_t retval, const uint64_t *regs);
 int adh_hw_watch_config_after(int hook_uid, const char *spec, char *out, size_t outsz);
 int adh_hw_watch_revoke_after(int hook_uid,uint64_t epoch);
 int adh_hw_watch_revoke_owned(const char *resource,uint64_t epoch);

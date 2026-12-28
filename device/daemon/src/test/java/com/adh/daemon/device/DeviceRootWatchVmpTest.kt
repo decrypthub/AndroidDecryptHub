@@ -248,17 +248,58 @@ class DeviceRootWatchVmpTest {
         }
     }
 
-    @Test fun validatesAndForwardsEbpfUprobeV2GatePostFilterBinAnd32kMem() {
+    @Test fun validatesAndForwardsEbpfUprobeV2GatePostFilterAnd32kMem() {
         val v2 = JSONObject().put("backend", "ebpf_uprobe").put("tid", 0)
             .put("addr", "0x70001000").put("width", 4).put("mode", "x")
             .put("durationMs", 5000).put("maxEvents", 4096).put("stackBytes", 0)
             .put("regFilter", "filter=x21=0x6c80000000..0x6c80200000")
             .put("gate", "gate=0x70000800:250")
             .put("postFilter", "aes128_sched")
-            .put("fallbackPerf", true)
-            .put("outputFormat", "bin")
             .put("mem", org.json.JSONArray(listOf("@@x25+0xc0@-0x28:16384", "x0:32768")))
         DeviceRootWatch.specification(v2)
+        DeviceRootWatch.specification(JSONObject(v2.toString()).put("tid", 7)) // ebpf_uprobe accepts an explicit tid
+
+        val fallback = JSONObject().put("backend", "ebpf_uprobe").put("addr", "0x70001000").put("width", 4).put("mode", "x")
+            .put("durationMs", 5000).put("maxEvents", 2048).put("stackBytes", 0)
+            .put("fallbackPerf", true).put("mem", org.json.JSONArray(listOf("x0:1024")))
+        DeviceRootWatch.specification(fallback)
+
+        val badSpecs = listOf(
+            JSONObject(v2.toString()).put("outputFormat", "bin"),
+            JSONObject(v2.toString()).put("fallbackPerf", true), // postFilter is unsupported by perf fallback
+            JSONObject(v2.toString()).put("gate", "gate=0x70000800:10001"),
+            JSONObject(v2.toString()).put("gate", "gate=0x70000802:250"),
+            JSONObject(v2.toString()).put("gate", "gate=0x0:250"),
+            JSONObject(v2.toString()).put("regFilter", "filter=x21=0x6c80200000..0x6c80000000"),
+            JSONObject(v2.toString()).put("mem", org.json.JSONArray(listOf("x0:128"))), // too short for aes128_sched
+            JSONObject(v2.toString()).put("postFilter", "aes128_sched").put("mem", org.json.JSONArray()),
+            JSONObject(fallback.toString()).put("mem", org.json.JSONArray(listOf("x0:2048"))),
+            JSONObject(fallback.toString()).put("tid", 9),
+            JSONObject(fallback.toString()).put("maxEvents", 4096),
+            JSONObject(fallback.toString()).put("gate", "gate=0x70000800:250"),
+            JSONObject(fallback.toString()).put("outputFormat", "bin"),
+            JSONObject(v2.toString()).put("mem", org.json.JSONArray(listOf("x0+010:8"))),
+            JSONObject(v2.toString()).put("mem", org.json.JSONArray(listOf("x0@0x10:8"))),
+            JSONObject(v2.toString()).put("mem", org.json.JSONArray(listOf("@x0@8@16:8"))),
+        )
+        for (bad in badSpecs) {
+            try {
+                DeviceRootWatch.specification(bad)
+                fail("expected INVALID_ARGUMENT for $bad")
+            } catch (e: DeviceFault) {
+                assertEquals("INVALID_ARGUMENT", e.code)
+            }
+        }
+
+        // Omitted tid defaults to 0 for process-wide scopes (allThreads/perCpu/ebpf_uprobe).
+        DeviceRootWatch.specification(JSONObject().put("tid", 0).put("allThreads", true).put("addr", "0x1000").put("width", 8)
+            .put("mode", "w").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0))
+        DeviceRootWatch.specification(JSONObject().put("allThreads", true).put("addr", "0x1000").put("width", 8)
+            .put("mode", "w").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0))
+        DeviceRootWatch.specification(JSONObject().put("perCpu", true).put("addr", "0x1000").put("width", 4)
+            .put("mode", "x").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0))
+        DeviceRootWatch.specification(JSONObject().put("backend", "ebpf_uprobe").put("addr", "0x70001000").put("width", 4)
+            .put("mode", "x").put("durationMs", 10).put("maxEvents", 8).put("stackBytes", 0))
 
         val dir = Files.createTempDirectory("adh-root-watch-v2-").toFile()
         try {
@@ -280,13 +321,42 @@ class DeviceRootWatchVmpTest {
 """)
             }
             val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
-            service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", v2), TEST_OPERATOR)
+            val started = service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", v2), TEST_OPERATOR)
+            assertEquals("uprobe-process", started.getString("scope"))
+            assertEquals("ebpf_uprobe", started.getString("backend"))
             val argv = capturedArgs.single()
             assertTrue(argv.contains("gate=0x70000800:250"))
             assertTrue(argv.contains("post_filter=aes128_sched"))
-            assertTrue(argv.contains("fallback_perf=1"))
-            assertTrue(argv.any { it.startsWith("bin_out=") && it.endsWith(".bin") })
+            assertTrue(argv.none { it.startsWith("bin_out=") })
             assertTrue(argv.contains("mem=@@x25+0xc0@-0x28:16384"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun reportsCollectorFallbackBackendAndScopeHonestly() {
+        val dir = Files.createTempDirectory("adh-root-watch-fallback-").toFile()
+        try {
+            val proc = File(dir, "proc").apply { mkdirs() }; val p = File(proc, "42").apply { mkdirs() }
+            File(p, "cmdline").writeText("com.adh.fixture\u0000")
+            File(p, "status").writeText("Uid:\t10001 10001 10001 10001\n")
+            File(p, "stat").writeText("42 (fixture) S " + (1..18).joinToString(" ") { "0" } + " 123 0")
+            val files = DeviceFiles(dir); val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+            scopes.replace("""{"version":2,"mode":"allowlist","packages":["com.adh.fixture"]}""")
+            val helper = File(dir, "helper").apply { writeText("fixture executable bytes"); setExecutable(true) }
+            val sha = MessageDigest.getInstance("SHA-256").digest(helper.readBytes()).joinToString("") { "%02x".format(it) }
+            val service = DeviceRootWatch(files, scopes, ProcessCatalog(proc), AgentPackageVerifier { _, _ -> }, sha,
+                { _, _ -> "controller:1" }, helper) { _ ->
+                DoneProcess("""{"ready":true,"version":"ADH_ROOT_WATCH_V1","pid":42,"tid":0,"scope":"per-cpu","backend":"perf","fallbackFrom":"ebpf_uprobe","collectorPid":99}
+{"done":true,"backend":"perf","complete":true}
+""")
+            }
+            val target = JSONObject().put("package", "com.adh.fixture").put("process", "com.adh.fixture").put("pid", 42).put("uid", 10001).put("starttimeTicks", "123")
+            val spec = JSONObject().put("backend", "ebpf_uprobe").put("addr", "0x70001000").put("width", 4).put("mode", "x")
+                .put("durationMs", 10).put("maxEvents", 16).put("stackBytes", 0).put("fallbackPerf", true)
+            val started = service.execute("rootWatch.start", JSONObject().put("target", target).put("handle", "a".repeat(64)).put("spec", spec), TEST_OPERATOR)
+            assertEquals("per-cpu", started.getString("scope"))
+            assertEquals("perf", started.getString("backend"))
         } finally {
             dir.deleteRecursively()
         }

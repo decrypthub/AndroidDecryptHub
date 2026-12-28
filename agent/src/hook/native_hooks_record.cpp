@@ -11,7 +11,9 @@ static thread_local int t_native_recorder_depth;
 extern "C" void adh_native_hook_stack_copy(void *dst,uint64_t orig_sp) {
     NativeErrnoGuard guard;
     memset(dst,0,128);
-    adh_mem_read_direct(dst,128,orig_sp);
+    // Runs on the target thread inside the hook stub: non-faulting copy only (no signal-handler
+    // swap). An unreadable stack range leaves the zeroed buffer and the hook proceeds untouched.
+    (void)hook_mem_copy(orig_sp, (unsigned char *)dst, 128);
 }
 struct NativeRecorderDepth {
     NativeRecorderDepth(){++t_native_recorder_depth;}
@@ -43,7 +45,8 @@ static int adh_walk_x29(uint64_t fp, uint64_t *out, int max) {
     int n = 0;
     while (n < max && fp >= t_stack_lo && fp <= t_stack_hi && t_stack_hi-fp>=16 && !(fp&7)) {
         uint64_t frame[2];
-        if(adh_mem_read_direct(frame,sizeof(frame),fp)!=sizeof(frame)) break;
+        // Target-thread read: process_vm_readv/self-mem only; stop the walk on unreadable frames.
+        if(hook_mem_copy(fp, (unsigned char *)frame, (int)sizeof(frame)) != (int)sizeof(frame)) break;
         uint64_t next=frame[0],ret=frame[1];
         if (!ret) break;
         out[n++] = ret;
@@ -733,7 +736,9 @@ extern "C" uint64_t adh_native_hook_after(uint64_t retval, uint64_t *regs, int h
     // A buffer the function just produced usually does not exist before the call, so the only
     // moment its address is both known and live is right here: arm a watchpoint on it now (the
     // first access after this point is what reveals who transforms the buffer).
-    adh_hw_watch_arm_for_hook(hook_uid, regs);
+    // x0 is the function's RETURN VALUE at this point, not the entry argument; x1..x8 keep the
+    // saved entry registers. The after-arm config is one-shot (consumed by the arm).
+    adh_hw_watch_arm_for_hook(hook_uid, retval, regs);
     return retval;
 }
 

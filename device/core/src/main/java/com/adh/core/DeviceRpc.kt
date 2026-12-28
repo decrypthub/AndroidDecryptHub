@@ -25,6 +25,7 @@ object DeviceRpc {
         require(length in 1..MAX_FRAME) { "invalid device RPC frame length" }
         val payload = ByteArray(length)
         data.readFully(payload)
+        JsonDepth.check(payload)
         val utf8 = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
         return JSONObject(utf8.decode(java.nio.ByteBuffer.wrap(payload)).toString())
     }
@@ -42,6 +43,8 @@ object DeviceRpc {
             else->{val loneHigh=c.isHighSurrogate()&&(i+1==value.length||!value[i+1].isLowSurrogate());val loneLow=c.isLowSurrogate()&&(i==0||!value[i-1].isHighSurrogate());if(c.code<32||loneHigh||loneLow)append("\\u"+c.code.toString(16).padStart(4,'0'))else append(c)}
         };append('"')
     }
+    // Recursive over the parsed tree. Input frames are depth-bounded by JsonDepth (<= 64)
+    // before parsing, so this recursion is bounded; never pass unbounded caller JSON here.
     fun canonical(value: Any?): String = when (value) {
         null, JSONObject.NULL -> "null"
         is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(",", "{", "}") { JSONObject.quote(it) + ":" + canonical(value.get(it)) }

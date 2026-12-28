@@ -70,8 +70,8 @@ class DaemonScopeRepository(
     }
 
     override fun connectionState(): String? {
-        val client = requireClient()
-        return client.connectionStateJson
+        val client = currentClient() ?: return null
+        return runCatching { client.connectionStateJson }.getOrNull()
     }
     override fun configureLan(enabled: Boolean, address: String, port: Int, stateRevision: Long): Result<Unit> = runCatching {
         val client = requireClient()
@@ -83,7 +83,7 @@ class DaemonScopeRepository(
         return runCatching { InstalledAppsJson.decode(client.listApplicationsJson) }
             .getOrDefault(emptyList())
     }
-    override fun hookPlanState(packageName:String):String?{val client=requireClient();return client.hookPlanState(packageName)}
+    override fun hookPlanState(packageName:String):String?{val client=currentClient()?:return null;return runCatching{client.hookPlanState(packageName)}.getOrNull()}
     override fun revokeHookPlan(packageName:String,deploymentId:String,cacheRevision:Long,stateRevision:Long):Result<Unit> = runCatching {
         val client=requireClient()
         check(org.json.JSONObject(client.revokeHookPlan(packageName,deploymentId,cacheRevision,stateRevision)).getString("state")=="succeeded"){"revocation not confirmed; refresh actual state"}
@@ -157,8 +157,13 @@ class DaemonScopeRepository(
         }.getOrElse { ModuleStatus(daemonAvailable = false) }
     }
 
-    private fun currentClient(): DaemonClient? = clientProvider(CONNECT_TIMEOUT_MS)
-        ?.takeIf { it.protocolVersion == AdhProtocol.VERSION }
+    private fun currentClient(): DaemonClient? {
+        val client = runCatching { clientProvider(CONNECT_TIMEOUT_MS) }.getOrNull() ?: return null
+        // A dead/stale Binder proxy throws DeadObjectException from the live version probe;
+        // treat it as unavailable rather than leaking a binder failure into UI/coroutines.
+        val version = runCatching { client.protocolVersion }.getOrNull() ?: return null
+        return client.takeIf { version == AdhProtocol.VERSION }
+    }
 
     private fun requireClient(): DaemonClient = checkNotNull(currentClient()) {
         "ADH Device Daemon is unavailable or has a mismatched Binder protocol; update both components"

@@ -47,6 +47,9 @@ static jobject adh_find_field_walk(JNIEnv *env, jmethodID get_declared_field, jm
 // clipping and dropping are reported in the reply. The escaped copy is sized 2L+1 because
 // json_escape grows escapes (see the allocation below).
 #define INSPECT_VALUE_CAP (64 * 1024)
+// Whole-reply record budget for one object_inspect call; stays well below the runtime control
+// reply cap (768 KiB minus envelope) even with worst-case JSON escaping.
+#define INSPECT_REPLY_BUDGET (512 * 1024)
 
 // Grow a caller-owned buffer to hold at least `need` bytes, keeping it NUL-addressable.
 // Returns the (possibly moved) pointer, or NULL on allocation failure - never a silent short buffer.
@@ -70,7 +73,7 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
 
     size_t cap = 1 << 14; char *out = malloc(cap);
     int ok = 0; char err[128] = ""; char obj_class[160] = ""; int nfields = 0;
-    int nclipped = 0, ndropped = 0;   // reported, never silent
+    int nclipped = 0, ndropped = 0, budget_truncated = 0, stop_fields = 0;   // reported, never silent
     char *recs = malloc(1 << 14); if (recs) recs[0] = 0; size_t rlen = 0, rcap = 1 << 14;   // room for the declaring-class field
 
     jclass cls_class = (*env)->FindClass(env, "java/lang/Class");
@@ -103,13 +106,13 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
 
     // Walk the runtime class AND its superclasses: an inherited field must show up here, otherwise
     // the read path cannot confirm a write to it. Each record names its declaring class.
-    for (jclass walker = object_class; walker && recs; ) {
+    for (jclass walker = object_class; walker && recs && !stop_fields; ) {
     jstring walker_name = (jstring)(*env)->CallObjectMethod(env, walker, get_name);
     char walker_buf[160] = "";
     if (walker_name) { const char *c = (*env)->GetStringUTFChars(env, walker_name, NULL); if (c) { strncpy(walker_buf, c, sizeof(walker_buf)-1); (*env)->ReleaseStringUTFChars(env, walker_name, c); } }
     jobjectArray fields = (jobjectArray)(*env)->CallObjectMethod(env, walker, get_fields);
     jsize field_count = fields ? (*env)->GetArrayLength(env, fields) : 0;
-    for (jsize i = 0; i < field_count && recs; i++) {
+    for (jsize i = 0; i < field_count && recs && !stop_fields; i++) {
         jobject field = (*env)->GetObjectArrayElement(env, fields, i);
         (*env)->CallVoidMethod(env, field, set_accessible, JNI_TRUE);
         jstring name = (jstring)(*env)->CallObjectMethod(env, field, field_get_name);
@@ -152,6 +155,16 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
         static const char *REC_FMT = "%s{\"name\":\"%s\",\"value\":\"%s\",\"class\":\"%s\"%s}";
         const char *clipj = clipped ? ",\"valueTruncated\":true" : "";
         int need = snprintf(NULL, 0, REC_FMT, nfields ? "," : "", namej, valuej ? valuej : "", walkerj, clipj) + 1;
+        if (need > 1 && rlen + (size_t)need > INSPECT_REPLY_BUDGET) {
+            ndropped++;
+            budget_truncated = 1;
+            stop_fields = 1;
+            free(valuej);
+            free(value_buf);
+            (*env)->DeleteLocalRef(env, name);
+            (*env)->DeleteLocalRef(env, field);
+            break;
+        }
         char *grown = adh_grow(recs, &rcap, rlen + (size_t)need);
         if (grown && need > 1) {
             recs = grown;
@@ -167,6 +180,7 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
         (*env)->DeleteLocalRef(env, name);
         (*env)->DeleteLocalRef(env, field);
     }
+    if (stop_fields) break;
     walker = (*env)->CallObjectMethod(env, walker, inspect_get_superclass);
     if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); walker = NULL; }
     }
@@ -188,8 +202,8 @@ done:
                 snprintf(out, cap, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_inspect\",\"ok\":false,\"error\":\"reply too large to allocate\"}\n", idj);
             } else {
                 out = bigger;
-                snprintf(out, cap, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_inspect\",\"ok\":true,\"objectClass\":\"%s\",\"fieldCount\":%d,\"truncatedValues\":%d,\"droppedFields\":%d,\"valueCapBytes\":%d,\"fields\":[%s]}\n",
-                         idj, classj, nfields, nclipped, ndropped, INSPECT_VALUE_CAP, recs ? recs : "");
+                snprintf(out, cap, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_inspect\",\"ok\":true,\"objectClass\":\"%s\",\"fieldCount\":%d,\"truncated\":%s,\"truncatedValues\":%d,\"droppedFields\":%d,\"valueCapBytes\":%d,\"fields\":[%s]}\n",
+                         idj, classj, nfields, (budget_truncated || ndropped > 0) ? "true" : "false", nclipped, ndropped, INSPECT_VALUE_CAP, recs ? recs : "");
             }
         } else {
             snprintf(out, cap, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"object_inspect\",\"ok\":false,\"error\":\"%s\"}\n", idj, errorj);

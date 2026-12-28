@@ -217,6 +217,24 @@ static void copy_cstr(char *dst, size_t size, const char *src) {
     dst[size - 1] = 0;
 }
 
+// Strict code-address parser (M21): no trailing garbage, no sign/overflow, nonzero, and 4-byte
+// aligned (AArch64 instructions are 4 bytes). Used for inline/sites/vtable targets.
+static bool parse_code_addr_strict(const char *text, void **out) {
+    if (!text || !text[0] || !out) return false;
+    const char *p = text;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '-' || *p == '+') return false;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long long v = strtoull(p, &end, 0);
+    if (errno == ERANGE || end == p || v == 0) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end) return false;
+    if ((v & 3ull) != 0) return false;
+    *out = (void *)(uintptr_t)v;
+    return true;
+}
+
 extern "C" int adh_native_hook_install(const char *mode, const char *module, const char *symbol,
                                         const char *addr, int skip_original, int return_set,
                                         uint64_t return_value, int arg_index, uint64_t arg_value,
@@ -262,7 +280,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         char *end = nullptr;
         errno = 0;
         caller_filter = strtoull(return_address, &end, 16);
-        if (errno || end == return_address || *end || !caller_filter || return_address[0] == '-') {
+        if (errno || end == return_address || *end || !caller_filter || return_address[0] == '-' || return_address[0] == '+') {
             set_error(error, error_size, "returnAddress must be a nonzero hexadecimal entry x30 address");
             return 0;
         }
@@ -294,7 +312,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         errno = 0;
         uint64_t lo = strtoull(lo_s, &e1, 16);
         uint64_t hi = strtoull(hi_s, &e2, 16);
-        if (errno || e1 == lo_s || *e1 || e2 == hi_s || *e2 || !lo || lo >= hi || lo_s[0] == '-' || hi_s[0] == '-') {
+        if (errno || e1 == lo_s || *e1 || e2 == hi_s || *e2 || !lo || lo >= hi || lo_s[0] == '-' || hi_s[0] == '-' || lo_s[0] == '+' || hi_s[0] == '+') {
             set_error(error, error_size, "returnAddressRange must be nonzero hex 0xlo-0xhi with lo < hi");
             return 0;
         }
@@ -389,8 +407,9 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         filter_reg = fp[1] - '0';
         fp += 3;
         char *fend = nullptr;
+        errno = 0;
         filter_val = strtoull(fp, &fend, 0);
-        if (fend == fp) {
+        if (fend == fp || errno == ERANGE || fp[0] == '-' || fp[0] == '+') {
             set_error(error, error_size, "filter value must be a number");
             return 0;
         }
@@ -625,7 +644,9 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         }
     } else if (strcmp(mode, "inline") == 0) {
         if (addr && addr[0]) {
-            target = (void *)(uintptr_t)strtoull(addr, nullptr, 0);
+            if (!parse_code_addr_strict(addr, &target)) {
+                return fail("addr must be a nonzero 4-byte-aligned address without trailing text");
+            }
         } else if (module && module[0] && symbol && symbol[0]) {
             target = adh_resolve_sym(module, symbol);
             if (!target && adh_got_slot_value(module, symbol, nullptr, &target)) resolved_via_import = 1;
@@ -669,7 +690,7 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                 // Verify ownership before re-applying the exact saved Dobby branch bytes: current
                 // live code at target must still match the original prologue we restored earlier.
                 unsigned char live_pro[24];
-                if (adh_mem_read_direct(live_pro, (size_t)old.prologue_len, (unsigned long long)(uintptr_t)target) != old.prologue_len ||
+                if (adh_mem_read_safe(live_pro, (size_t)old.prologue_len, (unsigned long long)(uintptr_t)target) != old.prologue_len ||
                     memcmp(live_pro, old.prologue, (size_t)old.prologue_len) != 0) {
                     pthread_mutex_unlock(&g_native_hooks_lock);
                     return fail("ownership-lost: prologue at hard-unhooked target changed; refusing reinstall");
@@ -774,8 +795,21 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         }
         // Snapshot the original prologue so a hard unhook can write it back without asking Dobby
         // to free its trampoline pool (DobbyDestroy breaks later DobbyHook calls on this build).
+        // Validate that the FULL 24-byte prologue sits inside one readable mapping first and read it
+        // through the non-faulting backend: an executable-only (--xp) mapping or a target near the
+        // end of its mapping must fail the hook cleanly, never fault the target with a raw memcpy.
+        char prologue_perms[5] = "";
+        unsigned long long prologue_lo = 0, prologue_hi = 0;
+        unsigned long long taddr = (unsigned long long)(uintptr_t)target;
+        if (!adh_mem_region_of(taddr, prologue_perms, &prologue_lo, &prologue_hi) ||
+            prologue_perms[0] != 'r' || taddr + sizeof(unsigned char) * 24 < taddr ||
+            taddr + sizeof(unsigned char) * 24 > prologue_hi) {
+            return fail("inline target prologue [target,target+24) is not readable within one mapping");
+        }
         unsigned char prologue[24];
-        memcpy(prologue, target, sizeof(prologue));
+        if (adh_mem_read_safe(prologue, sizeof(prologue), taddr) != (ssize_t)sizeof(prologue)) {
+            return fail("inline target prologue read failed (unreadable); refusing raw copy");
+        }
         NativeHookContext &pending=g_native_hooks[slot];
         pending.mode=1;pending.target=target;pending.replacement=stub;pending.exposed=1;
         pending.address=(uintptr_t)target;pending.prologue_len=(int)sizeof(prologue);
@@ -783,23 +817,35 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         copy_cstr(pending.module,sizeof(pending.module),module);copy_cstr(pending.symbol,sizeof(pending.symbol),symbol);
         int installed=adh_inline_hook(target,stub,&g_native_hook_originals[slot]);
         original=g_native_hook_originals[slot];pending.original=original;
-        if(!installed){pending.patches_restored=memcmp(prologue,target,sizeof(prologue))==0;return fail("inline hook installation failed; attempted slot retained");}
-        if (memcmp(prologue, target, 4) == 0) {
-            // Dobby reported success but the entry is unchanged: never claim a hook that is not there.
-            pending.patches_restored=1;
-            return fail("inline patch did not change the target entry (stale backend state?)");
+        if(!installed){
+            unsigned char live_fail[24];
+            int live_ok = adh_mem_read_safe(live_fail, sizeof(prologue), taddr) == (ssize_t)sizeof(prologue);
+            pending.patches_restored=live_ok && memcmp(prologue,live_fail,sizeof(prologue))==0;
+            return fail("inline hook installation failed; attempted slot retained");
+        }
+        {
+            unsigned char live_after[24];
+            int live_ok = adh_mem_read_safe(live_after, sizeof(live_after), taddr) == (ssize_t)sizeof(live_after);
+            if (!live_ok || memcmp(prologue, live_after, 4) == 0) {
+                // Dobby reported success but the entry is unchanged (or unreadable): never claim a
+                // hook that is not there.
+                pending.patches_restored = live_ok && memcmp(prologue, live_after, sizeof(prologue)) == 0;
+                return fail("inline patch did not change the target entry (stale backend state?)");
+            }
         }
         pthread_mutex_lock(&g_native_hooks_lock);
         memcpy(g_native_hooks[slot].prologue, prologue, sizeof(prologue));
         g_native_hooks[slot].prologue_len = (int)sizeof(prologue);
-        if(adh_mem_read_direct(g_native_hooks[slot].installed_prologue,sizeof(prologue),(unsigned long long)(uintptr_t)target)==sizeof(prologue))
+        if(adh_mem_read_safe(g_native_hooks[slot].installed_prologue,sizeof(prologue),taddr)==sizeof(prologue))
             g_native_hooks[slot].installed_prologue_len=(int)sizeof(prologue);
         pthread_mutex_unlock(&g_native_hooks_lock);
         g_native_hook_originals[slot] = original;
         hook_mode = 1;
     } else if (strcmp(mode, "sites") == 0) {
         if (addr && addr[0]) {
-            target = (void *)(uintptr_t)strtoull(addr, nullptr, 0);
+            if (!parse_code_addr_strict(addr, &target)) {
+                return fail("addr must be a nonzero 4-byte-aligned address without trailing text");
+            }
         } else if (module && module[0] && symbol && symbol[0]) {
             target = adh_resolve_sym(module, symbol);
             if (!target && adh_got_slot_value(module, symbol, nullptr, &target)) resolved_via_import = 1;
@@ -824,7 +870,9 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
         hook_mode = 2;
     } else if (strcmp(mode, "vtable") == 0) {
         if (addr && addr[0]) {
-            target = (void *)(uintptr_t)strtoull(addr, nullptr, 0);
+            if (!parse_code_addr_strict(addr, &target)) {
+                return fail("addr must be a nonzero 4-byte-aligned address without trailing text");
+            }
         } else if (module && module[0] && symbol && symbol[0]) {
             target = adh_resolve_sym(module, symbol);
             if (!target && adh_got_slot_value(module, symbol, nullptr, &target)) resolved_via_import = 1;
@@ -1154,7 +1202,7 @@ extern "C" int adh_native_hook_unhook(int hook_id, int hard, char *error, size_t
         set_error(error, error_size, "no captured prologue for id=%d (cannot restore safely)", hook_id);
         return 0;
     }
-    if(installed_len!=prologue_len||adh_mem_read_direct(live,(size_t)prologue_len,(unsigned long long)(uintptr_t)target)!=prologue_len||memcmp(live,installed,(size_t)prologue_len)) {
+    if(installed_len!=prologue_len||adh_mem_read_safe(live,(size_t)prologue_len,(unsigned long long)(uintptr_t)target)!=prologue_len||memcmp(live,installed,(size_t)prologue_len)) {
         set_error(error,error_size,"ownership-lost: current inline patch differs; saved bytes were not written");return 0;
     }
     // Restore the ORIGINAL BYTES ourselves. DobbyDestroy is deliberately not used: on this Dobby

@@ -133,8 +133,9 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
     jfieldID cookie_field = dexfile_class ? (*env)->GetFieldID(env, dexfile_class, "mCookie", "Ljava/lang/Object;") : NULL;
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
 
+    const size_t DEX_REPLY_BUDGET = 512 * 1024;
     size_t capacity = 1 << 14, length = 0; char *records = (char *)malloc(capacity); if (records) records[0] = 0;
-    int record_count = 0, loader_count = 0;
+    int record_count = 0, loader_count = 0, truncated = 0;
     jobject *seen_loaders = NULL; size_t seen_loader_count = 0, seen_loader_capacity = 0;
     unsigned long long seen[512]; int seen_count = 0;
 
@@ -197,7 +198,7 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
                             jlongArray array = (jlongArray)cookie;
                             jsize cookie_count = (*env)->GetArrayLength(env, array);
                             jlong *values = (*env)->GetLongArrayElements(env, array, NULL);
-                            for (jsize cookie_index = 0; values && cookie_index < cookie_count && record_count < 256; cookie_index++) {
+                            for (jsize cookie_index = 0; values && cookie_index < cookie_count; cookie_index++) {
                                 unsigned long long pointer = (unsigned long long)values[cookie_index];
                                 if (pointer < 0x10000) continue;
                                 struct DexView view;
@@ -211,10 +212,11 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
                                         "%s{\"dexFilePtr\":\"%llx\",\"begin\":\"%llx\",\"size\":%u,\"magic\":\"%s\",\"format\":\"%s\",\"version\":%u,\"logical\":\"%llx\",\"dataBegin\":\"%llx\",\"dataSize\":%u,\"confidence\":%d,\"loader\":\"%s\"}",
                                         record_count ? "," : "", pointer, view.begin, view.size, view.format, view.format, view.version, view.logical, view.data_begin, view.data_size, view.confidence, loaderj);
                                     if (written > 0) {
+                                        if (record_count >= 256 || length + (size_t)written >= DEX_REPLY_BUDGET) { truncated = 1; continue; }
                                         if (length + (size_t)written + 1 >= capacity) {
                                             size_t new_capacity = capacity; while (length + (size_t)written + 1 >= new_capacity) new_capacity *= 2;
                                             char *new_records = realloc(records, new_capacity);
-                                            if (!new_records) continue;
+                                            if (!new_records) { truncated = 1; continue; }
                                             records = new_records; capacity = new_capacity;
                                         }
                                         memcpy(records + length, record, (size_t)written); length += (size_t)written; records[length] = 0; record_count++;
@@ -247,9 +249,9 @@ next_loader:
     (*env)->PopLocalFrame(env, NULL);
     adh_jni_detach(did);
 
-    size_t output_size = (records ? strlen(records) : 0) + 200;
+    size_t output_size = (records ? strlen(records) : 0) + 512;
     char *out = (char *)malloc(output_size);
-    if (out) { snprintf(out, output_size, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"art_dexfiles\",\"ok\":true,\"loaders\":%d,\"count\":%d,\"dexfiles\":[%s]}\n", idj, loader_count, record_count, records ? records : ""); send_line(fd, out); free(out); }
+    if (out) { snprintf(out, output_size, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"art_dexfiles\",\"ok\":true,\"loaders\":%d,\"count\":%d,\"truncated\":%s,\"dexfiles\":[%s]}\n", idj, loader_count, record_count, truncated ? "true" : "false", records ? records : ""); send_line(fd, out); free(out); }
     free(records);
     LOGI("art_dexfiles: loaders=%d dexfiles=%d", loader_count, record_count);
 }

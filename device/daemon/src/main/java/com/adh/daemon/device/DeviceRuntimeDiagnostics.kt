@@ -47,7 +47,7 @@ internal class DeviceRuntimeDiagnostics(
                 if (params.keys().asSequence().any { it !in setOf("target", "addr", "size") }) throw DeviceFault("INVALID_ARGUMENT", "unknown oopMemoryRead field")
                 val addrStr = params.optString("addr", "")
                 if (!Regex("0x[0-9a-fA-F]{1,16}").matches(addrStr)) throw DeviceFault("INVALID_ARGUMENT", "addr must be a hex address")
-                if (java.math.BigInteger(addrStr.substring(2), 16).signum() == 0) throw DeviceFault("INVALID_ARGUMENT", "addr must be nonzero")
+                memoryAddress(addrStr)
                 integer(params, "size", -1, 1, 65536)
             }
         }
@@ -73,24 +73,45 @@ internal class DeviceRuntimeDiagnostics(
         val candidates = freezerPaths(cgroup, mounts).filter { it.second == "request" || it.second == "v1" }
         val results = JSONArray()
         var thawedCount = 0
+        var writeErrors = 0
+        var writeAttempts = 0
         for ((path, kind) in candidates) {
             val prev = runCatching { freezerRead(path).trim() }.getOrNull()
             val desired = if (kind == "request") "0\n" else "THAWED\n"
             val row = JSONObject().put("path", path).put("kind", kind).put("previous", prev ?: JSONObject.NULL)
+            var written = false
+            writeAttempts++
             try {
                 freezerWrite(path, desired)
-                val afterVal = runCatching { freezerRead(path).trim() }.getOrNull()
-                row.put("written", desired.trim()).put("current", afterVal ?: JSONObject.NULL).put("ok", true)
-                thawedCount++
+                written = true
             } catch (e: Exception) {
                 row.put("ok", false).put("error", e.message ?: "write failed")
                 errors.put("thaw_failed:$path")
+                writeErrors++
+            }
+            if (written) {
+                val after = runCatching { freezerRead(path).trim() }
+                if (after.isFailure) {
+                    throw DeviceFault("THAW_VERIFY_FAILED", "freezer write completed but verification failed at $path", true)
+                }
+                row.put("written", desired.trim()).put("current", after.getOrNull() ?: JSONObject.NULL).put("ok", true)
+                thawedCount++
             }
             results.put(row)
         }
-        verify(target)
+        // Once any cgroup write has been attempted, a target/scope verification failure
+        // cannot be reported as a definite failure: the thaw may already have taken effect.
+        try { verify(target) }
+        catch (error: DeviceFault) {
+            if (writeAttempts > 0 && !error.uncertain) throw DeviceFault(error.code, error.message, true)
+            throw error
+        } catch (error: Exception) {
+            if (writeAttempts > 0) throw DeviceFault("TARGET_CHANGED", "target verification failed after cgroup writes", true)
+            throw error
+        }
         return JSONObject()
-            .put("ok", thawedCount > 0 || candidates.isEmpty())
+            .put("ok", writeErrors == 0)
+            .put("partial", thawedCount > 0 && writeErrors > 0)
             .put("target", JSONObject(target.toString()))
             .put("thawedPaths", thawedCount)
             .put("candidates", candidates.size)
@@ -109,7 +130,9 @@ internal class DeviceRuntimeDiagnostics(
         val mapsFile = File(proc, "$pid/maps")
         val matched = mutableListOf<JSONObject>()
         var total = 0
-        var hasMore = false
+        var rowsBytes = 0
+        var budgetExceeded = false
+        val maxRowsBytes = MAX_MAPS_RESULT_BYTES - MAPS_RESULT_RESERVE_BYTES
         try {
             mapsFile.bufferedReader(Charsets.UTF_8).use { reader ->
                 var lines = 0
@@ -117,36 +140,55 @@ internal class DeviceRuntimeDiagnostics(
                     val line = reader.readLine() ?: break
                     if (++lines > 65536) break
                     if (filter.isNotEmpty() && !line.lowercase().contains(filter)) continue
-                    if (total >= offset && matched.size < limit) {
-                        val m = MAPS_LINE.matchEntire(line)
-                        if (m != null) {
-                            matched.add(JSONObject()
-                                .put("start", "0x" + m.groupValues[1])
-                                .put("end", "0x" + m.groupValues[2])
-                                .put("perms", m.groupValues[3])
-                                .put("offset", "0x" + m.groupValues[4])
-                                .put("path", m.groupValues[5].trim()))
-                        }
-                    } else if (total >= offset + limit) {
-                        hasMore = true
-                    }
+                    val m = MAPS_LINE.matchEntire(line) ?: continue
+                    val index = total
                     total++
+                    if (index < offset) continue
+                    if (matched.size >= limit || budgetExceeded) continue
+                    val row = JSONObject()
+                        .put("start", "0x" + m.groupValues[1])
+                        .put("end", "0x" + m.groupValues[2])
+                        .put("perms", m.groupValues[3])
+                        .put("offset", "0x" + m.groupValues[4])
+                        .put("path", m.groupValues[5].trim())
+                    val size = row.toString().toByteArray(Charsets.UTF_8).size + if (matched.isEmpty()) 0 else 1
+                    if (rowsBytes + size > maxRowsBytes) {
+                        if (matched.isEmpty()) throw DeviceFault("BYTE_LIMIT", "runtime.oopMaps row exceeds response budget")
+                        budgetExceeded = true
+                        continue
+                    }
+                    matched.add(row)
+                    rowsBytes += size
                 }
             }
-        } catch (e: Exception) {
+        } catch (error: DeviceFault) { throw error }
+        catch (e: Exception) {
             throw DeviceFault("PROC_UNAVAILABLE", "unable to read /proc/$pid/maps: ${e.message ?: "error"}")
         }
         verify(target)
-        return JSONObject()
-            .put("ok", true)
-            .put("target", JSONObject(target.toString()))
-            .put("total", total)
-            .put("offset", offset)
-            .put("count", matched.size)
-            .put("hasMore", hasMore)
-            .put("nextOffset", if (hasMore) offset + matched.size else JSONObject.NULL)
-            .put("maps", JSONArray(matched))
-            .put("agentContacted", false)
+        fun buildResult(): JSONObject {
+            val hasMore = total > offset + matched.size
+            return JSONObject()
+                .put("ok", true)
+                .put("target", JSONObject(target.toString()))
+                .put("total", total)
+                .put("offset", offset)
+                .put("count", matched.size)
+                .put("hasMore", hasMore)
+                .put("nextOffset", if (hasMore) offset + matched.size else JSONObject.NULL)
+                .put("maps", JSONArray(matched))
+                .put("agentContacted", false)
+        }
+        // Reserve for the response envelope/metadata, then enforce the exact result bound.
+        var result = buildResult()
+        while (matched.isNotEmpty() && result.toString().toByteArray(Charsets.UTF_8).size > MAX_MAPS_RESULT_BYTES) {
+            matched.removeAt(matched.size - 1)
+            result = buildResult()
+        }
+        if (result.toString().toByteArray(Charsets.UTF_8).size > MAX_MAPS_RESULT_BYTES) {
+            throw DeviceFault("BYTE_LIMIT", "runtime.oopMaps response metadata exceeds budget")
+        }
+        return result
     }
 
     private fun executeOopMemoryRead(params: JSONObject): JSONObject {
@@ -154,8 +196,9 @@ internal class DeviceRuntimeDiagnostics(
         verify(target)
         val pid = target.getInt("pid")
         val addrStr = params.getString("addr")
-        val rawVa = java.math.BigInteger(addrStr.substring(2), 16).toLong()
-        val cleanVa = rawVa and 0x0000FFFFFFFFFFFFL
+        // Never mask high bits: Android arm64 user VAs are below 2^48; tagged/kernel addresses
+        // are rejected instead of silently reading a different address.
+        val va = memoryAddress(addrStr)
         val size = integer(params, "size", -1, 1, 65536)
         val memFile = File(proc, "$pid/mem")
         val buf = ByteBuffer.allocate(size)
@@ -163,7 +206,7 @@ internal class DeviceRuntimeDiagnostics(
         try {
             FileChannel.open(memFile.toPath(), StandardOpenOption.READ).use { ch ->
                 while (got < size) {
-                    val n = ch.read(buf, cleanVa + got)
+                    val n = ch.read(buf, va + got)
                     if (n <= 0) break
                     got += n
                 }
@@ -176,7 +219,7 @@ internal class DeviceRuntimeDiagnostics(
         return JSONObject()
             .put("ok", true)
             .put("target", JSONObject(target.toString()))
-            .put("addr", "0x" + java.lang.Long.toHexString(cleanVa))
+            .put("addr", "0x" + java.lang.Long.toHexString(va))
             .put("requested", size)
             .put("got", got)
             .put("short", got < size)
@@ -252,8 +295,18 @@ internal class DeviceRuntimeDiagnostics(
         catch (_: Exception) { errors.put("unreadable:${file.path}"); null }
 
     companion object {
+        private const val MAX_MAPS_RESULT_BYTES = 512 * 1024
+        private const val MAPS_RESULT_RESERVE_BYTES = 8 * 1024
         private val STATUS_KEYS = setOf("Name", "State", "Tgid", "Pid", "TracerPid", "Uid", "Threads")
         private val MAPS_LINE = Regex("^([0-9a-fA-F]+)-([0-9a-fA-F]+)\\s+(\\S+)\\s+([0-9a-fA-F]+)\\s+\\S+\\s+\\d+\\s*(.*)$")
+        /** Parses a full 0x-prefixed user VA; rejects anything above 48 bits instead of masking. */
+        fun memoryAddress(addrStr: String): Long {
+            val value = try { java.math.BigInteger(addrStr.substring(2), 16) }
+            catch (_: Exception) { throw DeviceFault("INVALID_ARGUMENT", "addr must be a hex address") }
+            if (value.signum() == 0) throw DeviceFault("INVALID_ARGUMENT", "addr must be nonzero")
+            if (value.bitLength() > 48) throw DeviceFault("INVALID_ARGUMENT", "addr outside supported 48-bit user virtual address range")
+            return value.toLong()
+        }
         fun boundedText(file: File, cap: Int): String = file.inputStream().use { stream ->
             val buffer = ByteArray(cap + 1); var count = 0
             while (count < buffer.size) { val n = stream.read(buffer, count, buffer.size - count); if (n < 0) break; if (n == 0) throw DeviceFault("PROC_UNAVAILABLE", "kernel read did not progress"); count += n }

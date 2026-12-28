@@ -76,7 +76,7 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
     private fun accept(current: Listener) {
         Thread({
             while (!current.socket.isClosed) {
-                val client = try { current.socket.accept() as SSLSocket } catch (_: Exception) { break }
+                val client = try { current.socket.accept() as SSLSocket } catch (_: Throwable) { break }
                 current.clients[client] = true
                 try { workers.execute {
                     try {
@@ -84,9 +84,9 @@ internal class DeviceNetwork(private val operations: DeviceOperations, private v
                         DeviceRpcSession(operations).serve(client.inputStream, client.outputStream, lan = true, lanGuard = {
                             if (listener !== current || current.socket.isClosed) throw DeviceFault("LAN_DISABLED", "LAN listener is no longer current")
                         }) { client.soTimeout = 30_000 }
-                    } catch (_: Exception) { /* broken/TLS/auth streams close; no replay */ }
+                    } catch (_: Throwable) { /* broken/TLS/auth streams close; no replay */ }
                     finally { current.clients.remove(client); runCatching { client.close() } }
-                } } catch (_: java.util.concurrent.RejectedExecutionException) { current.clients.remove(client); client.close() }
+                } } catch (_: Throwable) { current.clients.remove(client); runCatching { client.close() } }
             }
         }, "adh-device-tls").apply { isDaemon = true; start() }
     }

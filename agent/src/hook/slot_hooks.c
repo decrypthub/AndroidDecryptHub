@@ -380,7 +380,7 @@ int adh_slot_hook_revert(int slot, char *error, size_t error_size) {
     for (int i = 0; i < count; i++) {
         if (!ctx->entries[i].exposed) continue;
         void *now=NULL;
-        if(adh_mem_read_direct(&now,sizeof(now),(uintptr_t)ctx->entries[i].at)!=sizeof(now)) {
+        if(adh_mem_read_safe(&now,sizeof(now),(uintptr_t)ctx->entries[i].at)!=sizeof(now)) {
             pthread_mutex_unlock(&g_slot_lock);
             snprintf(error,error_size,"could not read slot %p",ctx->entries[i].at); return 0;
         }
@@ -452,15 +452,28 @@ void adh_slot_hook_slots_json(int slot, char *out, size_t out_size, size_t *used
     if (n < 0 || (size_t)n >= out_size - off) return;
     off += (size_t)n;
     for (int i = 0; i < ctx->count; i++) {
-        void *now = ctx->entries[i].at ? *ctx->entries[i].at : NULL;
+        // Live slot status must never dereference a slot page directly: dlclose/mprotect can leave
+        // the recorded slot address unmapped or inaccessible after install. Read through the
+        // non-faulting backend and report "unreadable" instead of risking the target.
+        void *now = NULL;
+        int readable = 0;
+        if (ctx->entries[i].at &&
+            adh_mem_read_safe(&now, sizeof(now), (unsigned long long)(uintptr_t)ctx->entries[i].at) == (ssize_t)sizeof(now)) {
+            readable = 1;
+        }
+        char now_json[32];
+        if (readable) snprintf(now_json, sizeof(now_json), "\"0x%llx\"", (unsigned long long)(uintptr_t)now);
+        else snprintf(now_json, sizeof(now_json), "\"unreadable\"");
+        char modj[256];
+        json_escape(ctx->entries[i].mod, modj, sizeof(modj));
         n = snprintf(out + off, out_size - off,
                      "%s{\"at\":\"0x%llx\",\"module\":\"%s\",\"perms\":\"%s\",\"kind\":\"%s\",\"orig\":\"0x%llx\","
-                     "\"now\":\"0x%llx\",\"thunk\":\"0x%llx\"}",
+                     "\"now\":%s,\"unreadable\":%s,\"thunk\":\"0x%llx\"}",
                      i ? "," : "", (unsigned long long)(uintptr_t)ctx->entries[i].at,
-                     ctx->entries[i].mod, ctx->entries[i].perms,
+                     modj, ctx->entries[i].perms,
                      ctx->entries[i].kind_got ? "got" : "data",
                      (unsigned long long)(uintptr_t)ctx->entries[i].orig,
-                     (unsigned long long)(uintptr_t)now,
+                     now_json, readable ? "false" : "true",
                      (unsigned long long)(uintptr_t)ctx->entries[i].thunk);
         if (n < 0 || (size_t)n >= out_size - off) return;
         off += (size_t)n;
