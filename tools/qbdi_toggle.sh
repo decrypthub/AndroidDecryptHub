@@ -29,6 +29,7 @@ done
 
 SERIAL="${ANDROID_SERIAL:-$(adb devices | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1; exit}')}"
 [ -n "$SERIAL" ] || { echo "!! no adb device in 'device' state" >&2; exit 1; }
+adh_refuse_daily_serial "$SERIAL" || exit 2
 
 dev_root() { adb -s "$SERIAL" shell "su -c '$1'" | tr -d '\r'; }
 

@@ -215,7 +215,7 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
   const delayed = alreadyConsistent
     ? { ...window }
     : { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
-  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
+  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@[+-]?(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
   if (!match || !Array.isArray(regs) || typeof stack?.hex !== 'string') return delayed;
   const reg = match[2].toLowerCase();
   const index = reg === 'sp' ? 31 : reg === 'pc' ? 32 : reg === 'lr' ? 30 : Number(reg.slice(1));
@@ -231,7 +231,12 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
   const offsetText = match[3];
   const initialOffset = !offsetText ? 0n : (offsetText[0] === '-' ? -1n : 1n) * BigInt(offsetText.slice(1));
   let at = BigInt.asUintN(64, BigInt(regs[index]) + initialOffset);
-  const hops = match[4] ? match[4].slice(1).split('@').map(value => BigInt(value)) : [];
+  const hops = match[4] ? match[4].slice(1).split('@').map(value => {
+    const negative = value[0] === '-';
+    const body = value[0] === '-' || value[0] === '+' ? value.slice(1) : value;
+    const magnitude = BigInt(body);
+    return negative ? -magnitude : magnitude;
+  }) : [];
   if (hops.length > match[1].length) return delayed;
   for (let i = 0; i < match[1].length; i++) {
     const pointer = read(at, 8);

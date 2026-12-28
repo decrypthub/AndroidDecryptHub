@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 
-import { assembleHttpExchanges, type TlsChunk } from '../src/http_exchange.ts';
+import { assembleHttpExchanges, HTTP_DECODE_MAX_BYTES, type TlsChunk } from '../src/http_exchange.ts';
 
 let seq = 1;
 function chunk(func: 'SSL_write' | 'SSL_read', text: string | Buffer, extra: Partial<TlsChunk> = {}): TlsChunk {
@@ -427,4 +427,51 @@ test('bad chunked tail after a valid chunk preserves response status, headers, a
   assert.equal(res.complete, false);
   assert.equal(res.bodyText, 'hello');
   assert.match(res.note ?? '', /分块格式不对/);
+});
+
+test('stacked Content-Encoding values are decoded in reverse order', () => {
+  seq = 1;
+  const plain = Buffer.from('{"stacked":true}');
+  const encoded = zlib.brotliCompressSync(zlib.gzipSync(plain));
+  const resp = Buffer.concat([
+    Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nContent-Length: ${encoded.length}\r\n\r\n`),
+    encoded,
+  ]);
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'GET /stacked HTTP/1.1\r\nHost: h\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', resp, { tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  assert.equal(out.exchanges[0].response?.decoded, true);
+  assert.equal(out.exchanges[0].response?.bodyText, '{"stacked":true}');
+});
+
+test('informational 1xx responses do not shift request/response pairing', () => {
+  seq = 1;
+  const resp = Buffer.from('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok');
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nZ', { tsNs: 1 }),
+    chunk('SSL_read', resp, { tsNs: 2 }),
+  ]);
+  assert.equal(out.exchanges.length, 1);
+  assert.equal(out.exchanges[0].status, '200');
+  assert.equal(out.exchanges[0].response?.bodyText, 'ok');
+});
+
+test('decompression bombs are rejected instead of inflating without bound', () => {
+  seq = 1;
+  const bomb = zlib.gzipSync(Buffer.alloc(HTTP_DECODE_MAX_BYTES + 4096, 0x41));
+  const resp = Buffer.concat([
+    Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${bomb.length}\r\n\r\n`),
+    bomb,
+  ]);
+  const started = Date.now();
+  const out = assembleHttpExchanges([
+    chunk('SSL_write', 'GET /bomb HTTP/1.1\r\nHost: h\r\n\r\n', { tsNs: 1 }),
+    chunk('SSL_read', resp, { tsNs: 2 }),
+  ]);
+  assert.ok(Date.now() - started < 10000);
+  assert.equal(out.exchanges.length, 1);
+  assert.equal(out.exchanges[0].response?.decoded, false);
+  assert.ok((out.exchanges[0].response?.bodyText ?? '').length < 1024);
 });

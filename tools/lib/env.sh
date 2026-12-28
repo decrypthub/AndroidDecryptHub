@@ -75,6 +75,17 @@ fi
 ABI="${ABI:-arm64-v8a}"
 export SDK NDK CMAKE NINJA TOOLCHAIN READELF ROOT ABI
 
+# The daily-driver device must never be flashed, installed on, or have apps started/stopped.
+# Dedicated test devices only (see AGENTS.md -> Test device).
+adh_refuse_daily_serial() {
+  local serial="${1:-}"
+  if [ "$serial" = "a22fecdd" ]; then
+    echo "!! daily device a22fecdd refused for mutating device operations" >&2
+    return 1
+  fi
+  return 0
+}
+
 # ColorOS / OEM `adb install` waits for an on-screen USB confirm. This device is
 # rooted — push + `pm install` as uid=0 and never sit on that prompt.
 install_apk_root() {
@@ -83,6 +94,7 @@ install_apk_root() {
   local serial="${3:-${SERIAL:-${ANDROID_SERIAL:-}}}"
   local adb_cmd="${ADB:-adb}"
   [ -n "$serial" ] || { echo "!! install_apk_root: no serial" >&2; return 1; }
+  adh_refuse_daily_serial "$serial" || return 1
   [ -f "$apk" ] || { echo "!! apk missing: $apk" >&2; return 1; }
   local host="$apk"
   if command -v cygpath >/dev/null 2>&1; then
@@ -107,7 +119,7 @@ refresh_agent_so() {
   local adb_cmd="${ADB:-adb}"
   local so="$ROOT/agent/build/libadh_agent.so"
   [ -n "$serial" ] || { echo 'explicit serial required for Agent deployment' >&2; return 1; }
-  [ "$serial" != a22fecdd ] || { echo 'daily device refused' >&2; return 1; }
+  adh_refuse_daily_serial "$serial" || return 1
   [ -f "$so" ] || { echo 'Agent build missing' >&2; return 1; }
   local expected deployed deployed_prop
   expected="$(sed -n 's/^#define AGENT_VER[[:space:]]*"\(.*\)"/\1/p' "$ROOT/agent/src/bootstrap/agent_internal.h" | tr -d '\r')"

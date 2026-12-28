@@ -40,7 +40,7 @@ interface Rule { code: ErrorCode; re: RegExp }
 // often also contain a timeout or a bad-arg word, and misrouting them to BAD_ARG is exactly the
 // failure mode this module exists to prevent. BAD_ARG is last so it cannot shadow the others.
 const RULES: Rule[] = [
-  { code: 'CAPTURE_LOSS', re: /dropped|evicted|complete:\s*false|ring .*full|storeLoss|incomplete/i },
+  { code: 'CAPTURE_LOSS', re: /dropped|evicted|complete:\s*false|ring .*full|storeLoss|capture[^.\n]*incomplete|incomplete[^.\n]*capture/i },
   { code: 'CLASS_NOT_FOUND', re: /target class not (?:found|initialized)|ClassNotFoundException/i },
   { code: 'METHOD_NOT_FOUND', re: /target (?:method|constructor) not found/i },
   { code: 'AMBIGUOUS_METHOD', re: /ambiguous target|multiple overloads/i },

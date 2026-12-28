@@ -88,11 +88,25 @@ export function readCodeItem(buf: Buffer, co: number): CodeItemInfo | null {
 }
 
 // string_data_item: uleb128 utf16 length, then MUTF-8 bytes NUL-terminated.
-function readMutf8(buf: Buffer, off: number): string {
-  let [, p] = readUleb128(buf, off);   // skip declared utf16 length
+// Hard limits keep a hostile dump from turning a short file into unbounded decoded heap.
+export const DEX_MAX_STRING_BYTES = 1024 * 1024;
+export const DEX_MAX_TOTAL_STRING_BYTES = 64 * 1024 * 1024;
+export const DEX_MAX_PROTO_PARAMS = 256;
+export const DEX_MAX_TOTAL_PROTO_PARAMS = 1_000_000;
+export const DEX_MAX_PROTO_DESCRIPTOR_CHARS = 64 * 1024 * 1024;
+export const DEX_MAX_TYPE_DESCRIPTOR_CHARS = 4096;
+
+function readMutf8Info(buf: Buffer, off: number, maxBytes: number): { value: string; bytes: number; overLimit: boolean } | null {
+  const [, p] = readUleb128(buf, off);   // skip declared utf16 length
+  if (p > buf.length) return null;
+  const limit = Math.min(buf.length, p + maxBytes);
   let end = p;
-  while (end < buf.length && buf[end] !== 0) end++;
-  return buf.subarray(p, end).toString('utf8');   // ASCII identifiers decode fine
+  while (end < limit && buf[end] !== 0) end++;
+  const overLimit = end === p + maxBytes && end < buf.length && buf[end] !== 0;
+  return { value: buf.subarray(p, end).toString('utf8'), bytes: end - p, overLimit };
+}
+function readMutf8(buf: Buffer, off: number): string {
+  return readMutf8Info(buf, off, buf.length)?.value ?? '';
 }
 
 // ---- artifact shape: real code vs carrier ------------------------------------------------
@@ -141,28 +155,77 @@ export function parseDex(buf: Buffer): ParsedDex {
   const methodIdsSize = u32(88), methodIdsOff = u32(92);
   const classDefsSize = u32(96), classDefsOff = u32(100);
 
+  // Validate every header table before indexing it: malformed counts/offsets must be a clean
+  // validation error, not a RangeError or an unbounded walk.
+  const tables: [string, number, number, number][] = [
+    ['string_ids', stringIdsOff, stringIdsSize, 4],
+    ['type_ids', typeIdsOff, typeIdsSize, 4],
+    ['proto_ids', protoIdsOff, protoIdsSize, 12],
+    ['field_ids', fieldIdsOff, fieldIdsSize, 8],
+    ['method_ids', methodIdsOff, methodIdsSize, 8],
+    ['class_defs', classDefsOff, classDefsSize, 32],
+  ];
+  for (const [name, off, count, entry] of tables) {
+    if (count === 0) continue;
+    if (off > buf.length || count > Math.floor((buf.length - off) / entry))
+      throw new Error(`not a valid dex (${name} table out of bounds)`);
+  }
+
   const strings: string[] = new Array(stringIdsSize);
+  const stringCache = new Map<number, string>();
+  let stringBytes = 0;
   for (let i = 0; i < stringIdsSize; i++) {
     const dataOff = u32(stringIdsOff + i * 4);
-    strings[i] = dataOff && dataOff < buf.length ? readMutf8(buf, dataOff) : '';
+    if (!dataOff || dataOff >= buf.length) { strings[i] = ''; continue; }
+    let value = stringCache.get(dataOff);
+    if (value === undefined) {
+      const remaining = DEX_MAX_TOTAL_STRING_BYTES - stringBytes;
+      if (remaining <= 0) throw new Error('not a valid dex (string data exceeds limit)');
+      const info = readMutf8Info(buf, dataOff, Math.min(DEX_MAX_STRING_BYTES, remaining));
+      if (!info) { strings[i] = ''; continue; }
+      if (info.overLimit) throw new Error('not a valid dex (string data too large)');
+      value = info.value;
+      stringBytes += info.bytes;
+      stringCache.set(dataOff, value);
+    }
+    strings[i] = value;
   }
   const types: string[] = new Array(typeIdsSize);
   for (let i = 0; i < typeIdsSize; i++) {
     const sidx = u32(typeIdsOff + i * 4);
-    types[i] = strings[sidx] ?? '';
+    const value = strings[sidx] ?? '';
+    if (value.length > DEX_MAX_TYPE_DESCRIPTOR_CHARS) throw new Error('not a valid dex (type descriptor too long)');
+    types[i] = value;
   }
   const protos: DexProto[] = new Array(protoIdsSize);
+  const typeListCache = new Map<number, string[]>();
+  let totalParams = 0, totalDescriptorChars = 0;
   for (let i = 0; i < protoIdsSize; i++) {
     const o = protoIdsOff + i * 12;
     const shorty = strings[u32(o)] ?? '';
     const returnType = types[u32(o + 4)] ?? '';
     const paramsOff = u32(o + 8);
-    const params: string[] = [];
+    let params: string[] = [];
     if (paramsOff && paramsOff + 4 <= buf.length) {
-      const n = u32(paramsOff);
-      for (let j = 0; j < n && paramsOff + 6 + j * 2 <= buf.length; j++)
-        params.push(types[buf.readUInt16LE(paramsOff + 4 + j * 2)] ?? '');
+      let cached = typeListCache.get(paramsOff);
+      if (!cached) {
+        const declared = u32(paramsOff);
+        const fit = Math.floor((buf.length - (paramsOff + 4)) / 2);
+        if (declared > fit || declared > DEX_MAX_PROTO_PARAMS)
+          throw new Error('not a valid dex (type_list out of bounds or too large)');
+        if (totalParams + declared > DEX_MAX_TOTAL_PROTO_PARAMS)
+          throw new Error('not a valid dex (type_list total entries exceed limit)');
+        cached = new Array(declared);
+        for (let j = 0; j < declared; j++) cached[j] = types[buf.readUInt16LE(paramsOff + 4 + j * 2)] ?? '';
+        typeListCache.set(paramsOff, cached);
+        totalParams += declared;
+      }
+      params = cached;
     }
+    const charCost = params.reduce((n, v) => n + v.length, 0) + returnType.length + 2;
+    totalDescriptorChars += charCost;
+    if (totalDescriptorChars > DEX_MAX_PROTO_DESCRIPTOR_CHARS)
+      throw new Error('not a valid dex (proto descriptors exceed limit)');
     protos[i] = { shorty, returnType, params, descriptor: `(${params.join('')})${returnType}` };
   }
   const fields: DexField[] = new Array(fieldIdsSize);
@@ -246,12 +309,12 @@ function walkCode(buf: Buffer, codeOff: number, methods: DexMethod[]): string[] 
   let pc = 0;
   while (pc < insnsSize) {
     const unit = buf.readUInt16LE(start + pc * 2);
-    if (unit === 0x0100) { const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 2 + 4; continue; }
-    if (unit === 0x0200) { const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 4 + 2; continue; }
-    if (unit === 0x0300) { const ew = buf.readUInt16LE(start + (pc + 1) * 2); const n = buf.readUInt32LE(start + (pc + 2) * 2); pc += Math.ceil((n * ew) / 2) + 4; continue; }
+    if (unit === 0x0100) { if (pc + 2 > insnsSize) return null; const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 2 + 4; continue; }
+    if (unit === 0x0200) { if (pc + 2 > insnsSize) return null; const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 4 + 2; continue; }
+    if (unit === 0x0300) { if (pc + 4 > insnsSize) return null; const ew = buf.readUInt16LE(start + (pc + 1) * 2); const n = buf.readUInt32LE(start + (pc + 2) * 2); pc += Math.ceil((n * ew) / 2) + 4; continue; }
     const op = unit & 0xff;
     const w = INSN_W[op];
-    if (w <= 0) return null;
+    if (w <= 0 || pc + w > insnsSize) return null;
     if ((op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78)) {
       const midx = buf.readUInt16LE(start + (pc + 1) * 2);
       if (methods[midx]) callees.push(methods[midx].cls + '->' + methods[midx].name);
@@ -330,9 +393,9 @@ function analyzeCodeItem(buf: Buffer, codeOff: number, d: ParsedDex, callerIdx: 
   let pc = 0;
   while (pc < insnsSize) {
     const unit = buf.readUInt16LE(start + pc * 2);
-    if (unit === 0x0100) { const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 2 + 4; continue; }
-    if (unit === 0x0200) { const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 4 + 2; continue; }
-    if (unit === 0x0300) { const ew = buf.readUInt16LE(start + (pc + 1) * 2); const n = buf.readUInt32LE(start + (pc + 2) * 2); pc += Math.ceil((n * ew) / 2) + 4; continue; }
+    if (unit === 0x0100) { if (pc + 2 > insnsSize) return null; const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 2 + 4; continue; }
+    if (unit === 0x0200) { if (pc + 2 > insnsSize) return null; const n = buf.readUInt16LE(start + (pc + 1) * 2); pc += n * 4 + 2; continue; }
+    if (unit === 0x0300) { if (pc + 4 > insnsSize) return null; const ew = buf.readUInt16LE(start + (pc + 1) * 2); const n = buf.readUInt32LE(start + (pc + 2) * 2); pc += Math.ceil((n * ew) / 2) + 4; continue; }
     const op = unit & 0xff;
     const width = INSN_W[op];
     if (!width || pc + width > insnsSize) return null;
@@ -385,12 +448,23 @@ function analyzeCodeItem(buf: Buffer, codeOff: number, d: ParsedDex, callerIdx: 
   return pc === insnsSize ? { calls, stringUses, fieldAccesses, reflections } : null;
 }
 
+// Validate the class_defs table once per entry point: a hostile header must fail cleanly rather
+// than throw a RangeError from the first u32() read.
+function classDefsTable(buf: Buffer): { classDefsSize: number; classDefsOff: number } {
+  if (buf.length < 112) return { classDefsSize: 0, classDefsOff: 0 };
+  const classDefsSize = buf.readUInt32LE(96), classDefsOff = buf.readUInt32LE(100);
+  if (classDefsSize === 0) return { classDefsSize, classDefsOff };
+  if (classDefsOff > buf.length || classDefsSize > Math.floor((buf.length - classDefsOff) / 32))
+    throw new Error('not a valid dex (class_defs table out of bounds)');
+  return { classDefsSize, classDefsOff };
+}
+
 // One pass over encoded class_data/code_item structures for the persistent WS-F index.
 // It records concrete caller ids, const-string use sites, invoke edges and resolvable
 // Class.forName targets. Malformed code_items are counted and excluded, never guessed.
 export function analyzeDexCode(buf: Buffer, d: ParsedDex): DexCodeAnalysis {
   const u32 = (o: number) => buf.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(buf);
   const calls: DexCallEdge[] = [], stringUses: DexStringUse[] = [], fieldAccesses: DexFieldAccess[] = [], reflections: DexReflectionEdge[] = [];
   let methodsWithCode = 0, skipped = 0;
   for (let i = 0; i < classDefsSize; i++) {
@@ -399,7 +473,11 @@ export function analyzeDexCode(buf: Buffer, d: ParsedDex): DexCodeAnalysis {
     let p = cdOff; let sf, inf, dm, vm;
     [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
     [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p); }
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p);
+      if (p > buf.length) break;
+    }
+    if (p > buf.length) continue;
     for (const count of [dm, vm]) {
       let methodIdx = 0;
       for (let k = 0; k < count; k++) {
@@ -407,6 +485,7 @@ export function analyzeDexCode(buf: Buffer, d: ParsedDex): DexCodeAnalysis {
         [diff, p] = readUleb128(buf, p); methodIdx += diff;
         [access, p] = readUleb128(buf, p); void access;
         [codeOff, p] = readUleb128(buf, p);
+        if (p > buf.length) break;                   // bounded: attacker-declared item count
         if (!codeOff) continue;
         methodsWithCode++;
         const refs = analyzeCodeItem(buf, codeOff, d, methodIdx);
@@ -424,7 +503,7 @@ export interface MethodCode { method: string; midx: number; access: number; regi
 // (art_dexfiles) and pull the target method's bytecode here.
 export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, methodName?: string): MethodCode[] {
   const u32 = (o: number) => buf.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(buf);
   const methods = d.methods;
   const cp = classPat.toLowerCase();
   const out: MethodCode[] = [];
@@ -435,7 +514,11 @@ export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, m
     let sf, inf, dm, vm;
     [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
     [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p); }
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p);
+      if (p > buf.length) break;
+    }
+    if (p > buf.length) continue;
     for (const count of [dm, vm]) {
       let midx = 0;
       for (let k = 0; k < count; k++) {
@@ -479,7 +562,7 @@ export interface XrefResult { xref: Map<string, string[]>; methodsWithCode: numb
 // Build the invoke cross-reference: callee "cls->name" -> [caller "cls->name"].
 export function invokeXref(buf: Buffer, d: ParsedDex): XrefResult {
   const u32 = (o: number) => buf.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(buf);
   const methods = d.methods;
   const xref = new Map<string, Set<string>>();
   let methodsWithCode = 0, skipped = 0;
@@ -490,7 +573,11 @@ export function invokeXref(buf: Buffer, d: ParsedDex): XrefResult {
     let sf, inf, dm, vm;
     [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
     [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p); }  // skip fields
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p);
+      if (p > buf.length) break;
+    }  // skip fields
+    if (p > buf.length) continue;
     for (const count of [dm, vm]) {
       let midx = 0;
       for (let k = 0; k < count; k++) {
@@ -554,7 +641,7 @@ export interface Coverage {
 // concrete Java methods only (native/abstract have no code_item by definition).
 export function analyzeCoverage(buf: Buffer, d: ParsedDex): Coverage {
   const u32 = (o: number) => buf.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(buf);
   const methods = d.methods;
   let total = 0, nat = 0, abs = 0, present = 0, empty = 0, unresolvable = 0, missingTotal = 0;
   const missing: { midx: number; method: string }[] = [];
@@ -564,7 +651,11 @@ export function analyzeCoverage(buf: Buffer, d: ParsedDex): Coverage {
     let p = cdOff; let sf, inf, dm, vm;
     [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
     [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p); }
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p);
+      if (p > buf.length) break;
+    }
+    if (p > buf.length) continue;
     for (const count of [dm, vm]) {
       let midx = 0;
       for (let k = 0; k < count; k++) {
@@ -866,13 +957,17 @@ export function codeItemOfDetailed(buf: Buffer, midx: number):
     { ok: boolean; hex?: string; size?: number; tries?: number; reason?: string } {
   const u32 = (o: number) => buf.readUInt32LE(o);
   if (buf.length < 112) return { ok: false, reason: 'not a dex (too short)' };
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(buf);
   for (let i = 0; i < classDefsSize; i++) {
     const cdOff = u32(classDefsOff + i * 32 + 24); if (!cdOff) continue;
     let p = cdOff; let sf, inf, dm, vm;
     [sf, p] = readUleb128(buf, p); [inf, p] = readUleb128(buf, p);
     [dm, p] = readUleb128(buf, p); [vm, p] = readUleb128(buf, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p); }
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(buf, p); [, p] = readUleb128(buf, p);
+      if (p > buf.length) break;
+    }
+    if (p > buf.length) continue;
     for (const count of [dm, vm]) {
       let mi = 0;
       for (let k = 0; k < count; k++) {
@@ -895,13 +990,17 @@ export function codeItemOfDetailed(buf: Buffer, midx: number):
 export function stripMethodCode(buf: Buffer, midx: number): Buffer {
   const out = Buffer.from(buf);
   const u32 = (o: number) => out.readUInt32LE(o);
-  const classDefsSize = u32(96), classDefsOff = u32(100);
+  const { classDefsSize, classDefsOff } = classDefsTable(out);
   for (let i = 0; i < classDefsSize; i++) {
     const cdOff = u32(classDefsOff + i * 32 + 24); if (!cdOff) continue;
     let p = cdOff; let sf, inf, dm, vm;
     [sf, p] = readUleb128(out, p); [inf, p] = readUleb128(out, p);
     [dm, p] = readUleb128(out, p); [vm, p] = readUleb128(out, p);
-    for (let k = 0; k < sf + inf; k++) { [, p] = readUleb128(out, p); [, p] = readUleb128(out, p); }
+    for (let k = 0; k < sf + inf; k++) {
+      [, p] = readUleb128(out, p); [, p] = readUleb128(out, p);
+      if (p > out.length) break;
+    }
+    if (p > out.length) continue;
     for (const count of [dm, vm]) {
       let mi = 0;
       for (let k = 0; k < count; k++) {

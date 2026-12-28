@@ -71,6 +71,7 @@ win_path() {
 }
 
 SERIAL="$(resolve_serial)"
+adh_refuse_daily_serial "$SERIAL" || exit 2
 export ANDROID_SERIAL="$SERIAL"
 echo ">> device: $SERIAL"
 

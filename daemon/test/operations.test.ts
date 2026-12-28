@@ -29,7 +29,16 @@ test('read effect classification is exact per tool and unclassified actions fail
   assert.equal(describeTool('java_trace',{action:'digest'}).mode,'read');
   assert.equal(describeHttp('/api/native/future-mutation','POST',{}).mode,'write');
   assert.equal(describeHttp('/api/native/analyze','POST',{}).mode,'analysis');
-  assert.equal(describeHttp('/api/data/clear','POST',{}).global,true,'legacy Host cleanup must share the Host control domain');
+  const clear=describeHttp('/api/data/clear','POST',{what:'dumps'});
+  assert.equal(clear.mode,'write','destructive cleanup must be a guarded write even without dryRun');
+  assert.equal(clear.global,true,'legacy Host cleanup must share the Host control domain');
+});
+
+test('data/clear requires a Host snapshot like any guarded write',()=>{
+  const f=fixture();try{
+    const spec=describeHttp('/api/data/clear','POST',{what:'dumps',confirm:true});
+    assert.throws(()=>f.engine.submit(spec,{what:'dumps',confirm:true},ai,{},async()=>{}),/snapshot/);
+  }finally{f.close();}
 });
 
 test('writes require current state; idempotency never dispatches a target twice',async()=>{

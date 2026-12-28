@@ -43,6 +43,7 @@ if [ -z "$SERIAL" ]; then
   SERIAL="$(adb devices 2>/dev/null | awk 'NR==2 && $2=="device" {print $1; exit}')"
 fi
 [ -n "$SERIAL" ] || { echo "!! no adb device; set ANDROID_SERIAL" >&2; exit 1; }
+if [ "$SERIAL" = "a22fecdd" ]; then echo "!! daily device a22fecdd refused for mutating device operations" >&2; exit 2; fi
 
 GADGET=""; SCRIPT=""; PKG="com.adh.sandbox"
 VERSION="${ADH_FRIDA_VERSION:-latest}"

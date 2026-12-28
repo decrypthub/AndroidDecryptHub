@@ -86,3 +86,16 @@ test('pointer chains use only captured stack pointers and honor hop offsets', ()
   record.stack.hex = bytes.toString('hex');
   assert.equal(projectRootSample(record, {}).mem[0].snapshotConsistent, false);
 });
+
+test('signed per-hop offsets are projected from the captured stack snapshot', () => {
+  const bytes = Buffer.alloc(48);
+  bytes.writeBigUInt64LE(0x1018n, 0);
+  bytes.writeBigUInt64LE(0x1020n, 16);
+  bytes[32] = 0x61;
+  const record = { regs: ['0x1000'],
+    stack: { addr: '0x1000', got: bytes.length, requested: bytes.length, hex: bytes.toString('hex') },
+    mem: [{ spec: '@@x0@-8@+0:1', addr: '0x9000', error: 'unreadable' }] };
+  const projected = projectRootSample(record, {});
+  assert.deepEqual(projected.mem[0], { spec: '@@x0@-8@+0:1', addr: '0x1020', hex: '61',
+    source: 'kernel-stack-sample', snapshotConsistent: true });
+});

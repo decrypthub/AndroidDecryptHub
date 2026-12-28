@@ -33,6 +33,10 @@ verify_resolve_env() {
   HTTP="${ADH_HTTP_PORT:-8088}"
   BASE="http://127.0.0.1:$HTTP"
   SERIAL="${ANDROID_SERIAL:-${ADH_SERIAL:-$(adb devices 2>/dev/null | awk 'NR==2{print $1}')}}"
+  if [ "$SERIAL" = "a22fecdd" ]; then
+    echo "daily device a22fecdd refused before verification" >&2
+    exit 2
+  fi
 }
 verify_resolve_env_host() {
   ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

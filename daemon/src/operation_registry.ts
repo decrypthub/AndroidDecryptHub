@@ -127,7 +127,9 @@ export function describeHttp(path: string, method: string, args: Record<string, 
   }
   if (path === '/api/scope') return describeTool(method === 'POST' ? 'scope_set' : 'scope_list', args);
   if (path === '/api/settings/import') return describeTool('settings', { ...args, action: 'patch' });
-  if (path === '/api/maintenance' || path === '/api/data/clear') return describeTool('settings', { ...args, action: 'maintenance' });
+  if (path === '/api/maintenance') return describeTool('settings', { ...args, action: 'maintenance' });
+  // Destructive cleanup is a guarded Host write regardless of dryRun/body shape.
+  if (path === '/api/data/clear') return { name: 'http:/api/data/clear', mode: 'write', global: true };
   if (alias) return describeTool(alias, args);
   if (readPaths.has(path)) return { name: `http:${path}`, mode: sessions.get(args.session)?.route?.kind==='device-runtime'&&['/api/memory/search','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/trace/digest'].includes(path)?'write':'read', session: args.session };
   if (method === 'GET' && !['/api/hook/selftest','/api/java/probe','/api/compat/probe','/api/debug/frame_echo'].includes(path)) {

@@ -9,21 +9,18 @@ verify_resolve_env
 
 if [ -z "${SERIAL:-}" ] || ! adb -s "$SERIAL" get-state >/dev/null 2>&1; then
   echo "SKIP  verify_v27_zygisk (no device)"
-  echo "RESULT:PASS"
   exit 0
 fi
 
 ROOT_MGR="$(adb -s "$SERIAL" shell 'su -c "if test -x /data/adb/ksud || test -x /data/adb/ksu/bin/ksud; then echo KSU; elif test -d /data/adb/magisk; then echo MAGISK; else echo NO; fi"' 2>/dev/null | tr -d '\r' || true)"
 if [ "$ROOT_MGR" != "KSU" ] && [ "$ROOT_MGR" != "MAGISK" ]; then
   echo "SKIP  verify_v27_zygisk (no Magisk/KernelSU on device)"
-  echo "RESULT:PASS"
   exit 0
 fi
 
 MOD="$(adb -s "$SERIAL" shell 'su -c "test -d /data/adb/modules/adh && echo YES || echo NO"' 2>/dev/null | tr -d '\r' || true)"
 if [ "$MOD" != "YES" ]; then
   echo "SKIP  verify_v27_zygisk (adh Zygisk module not installed — flash injector/zygisk/dist/adh-zygisk.zip)"
-  echo "RESULT:PASS"
   exit 0
 fi
 

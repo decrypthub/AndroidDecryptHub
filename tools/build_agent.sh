@@ -99,6 +99,7 @@ if [ "$DEPLOY" = "1" ]; then
   if [ -z "$SERIAL" ]; then
     echo ">> --deploy: no device attached, skipping"
   else
+    adh_refuse_daily_serial "$SERIAL" || exit 2
     echo ">> deploying to $SERIAL"
     refresh_agent_so "$SERIAL"
   fi

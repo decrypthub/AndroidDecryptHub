@@ -4,6 +4,7 @@ import { buildQuickTriage } from '../src/quick_triage.ts';
 import { errorHint, errorPayload } from '../src/error_codes.ts';
 import { handleMcp, MCP_TOOLS } from '../src/mcp.ts';
 import { sessions } from '../src/session_store.ts';
+import { captures } from '../src/capture_store.ts';
 import { dumps } from '../src/artifact_store.ts';
 import { describeTool } from '../src/operation_registry.ts';
 
@@ -79,6 +80,24 @@ test('quick_triage focuses on an explicit online session and surfaces artifacts'
     else sessions.delete(sid);
     if (prevDump) dumps.set(sha, prevDump);
     else dumps.delete(sha);
+  }
+});
+
+test('quick_triage buckets captures by their category field', () => {
+  const sid = 'r_test_triage_cat_0001';
+  const prevSession = sessions.get(sid);
+  const cap: any = { id: 900001, sessionId: sid, source: 'native', func: 'EVP_EncryptUpdate', algo: 'AES', op: 'encrypt',
+    category: 'crypto', inl: 1, tid: 1, tsNs: 1, ts: 1, hex: '41', preview: 'A', package: 'com.example.triage' };
+  sessions.set(sid, { sessionId: sid, package: 'com.example.triage', process: 'com.example.triage', pid: 4322, online: true,
+    agentVer: '3.6.0', entry: 'device-runtime', connectedAt: Date.now(), lastSeen: Date.now() } as any);
+  captures.push(cap);
+  try {
+    const out = buildQuickTriage({ session: sid }, MCP_TOOLS.length);
+    assert.equal(out.captures.byCategory.crypto, 1);
+    assert.equal(out.captures.byCategory.other, undefined);
+  } finally {
+    const i = captures.indexOf(cap); if (i >= 0) captures.splice(i, 1);
+    if (prevSession) sessions.set(sid, prevSession); else sessions.delete(sid);
   }
 });
 

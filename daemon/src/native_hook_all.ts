@@ -87,8 +87,8 @@ export function selectExportSymbols(symbols: DynSymbol[], opts: SelectOptions): 
     if (opts.exact && s.name !== opts.exact) return false;
     if (opts.prefix && !s.name.startsWith(opts.prefix)) return false;
     if (opts.contains && !s.name.includes(opts.contains)) return false;
-    if (!opts.exact && !opts.prefix && !opts.contains) return true;   // no filter = every exported function
     for (const e of exclude) if (s.name.includes(e)) return false;
+    if (!opts.exact && !opts.prefix && !opts.contains) return true;   // no filter = every exported function
     return true;
   });
   // Deterministic order: address ascending, so two runs pick the same subset.

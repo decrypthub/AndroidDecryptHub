@@ -225,13 +225,22 @@ function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string |
     const status = kind === 'response' ? Number(head.startLine.split(' ')[1]) : undefined;
     const body = takeBody(buf, head.next, head.headers, kind, method, status);
     if (body === 'bad') return { messages, note: '正文分块格式不对' };
+    // Informational responses (100 Continue, 103 Early Hints) are not final replies: consume
+    // them without occupying a pairing slot so the next response pairs with the same request.
+    const informational = kind === 'response' && status != null && status >= 100 && status < 200;
     if (body === 'need') {
+      if (informational) return { messages };
       messages.push({
         at, end: buf.length,
         startLine: head.startLine, headerText: head.headerText, headers: head.headers,
         body: buf.subarray(head.next), complete: false, note: '正文还不完整', method, status,
       });
       return { messages };
+    }
+    if (informational) {
+      at = body.end;
+      if (!body.complete) return { messages };
+      continue;
     }
     messages.push({
       at, end: body.end,
@@ -244,25 +253,31 @@ function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string |
   return { messages };
 }
 
+// Upper bound for any decoded HTTP body. A tiny captured compressed payload must never inflate
+// beyond this synchronously on the Host event loop (decompression-bomb guard).
+export const HTTP_DECODE_MAX_BYTES = 64 * 1024 * 1024;
+
 function decodeBody(body: Buffer, encoding: string, complete = true): { body: Buffer; decoded: boolean; note?: string } {
   const steps = encoding.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && s !== 'identity');
   if (!steps.length || !body.length) return { body, decoded: false };
+  // Content-Encoding lists the order in which codings were APPLIED, so decoding runs in reverse.
+  const decodeSteps = [...steps].reverse();
   if (!complete) {
     // Best-effort streaming prefix decompression for truncated gzip/deflate/br responses so
     // an SSL_read capture cap does not turn an entire compressed JSON response into empty bodyText.
     let cur = body;
     let anyDecoded = false;
-    for (const step of steps) {
+    for (const step of decodeSteps) {
       try {
         if (step === 'gzip' || step === 'x-gzip') {
-          cur = zlib.gunzipSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+          cur = zlib.gunzipSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: HTTP_DECODE_MAX_BYTES });
           anyDecoded = true;
         } else if (step === 'deflate') {
-          try { cur = zlib.inflateSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH }); }
-          catch { cur = zlib.inflateRawSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH }); }
+          try { cur = zlib.inflateSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: HTTP_DECODE_MAX_BYTES }); }
+          catch { cur = zlib.inflateRawSync(cur, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: HTTP_DECODE_MAX_BYTES }); }
           anyDecoded = true;
         } else if (step === 'br') {
-          cur = zlib.brotliDecompressSync(cur, { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH });
+          cur = zlib.brotliDecompressSync(cur, { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH, maxOutputLength: HTTP_DECODE_MAX_BYTES });
           anyDecoded = true;
         } else {
           return { body: cur, decoded: anyDecoded, note: '正文还不完整，先不解压' };
@@ -277,13 +292,13 @@ function decodeBody(body: Buffer, encoding: string, complete = true): { body: Bu
     return { body, decoded: false, note: '正文还不完整，先不解压' };
   }
   let cur = body;
-  for (const step of steps) {
+  for (const step of decodeSteps) {
     try {
-      if (step === 'gzip' || step === 'x-gzip') cur = zlib.gunzipSync(cur);
+      if (step === 'gzip' || step === 'x-gzip') cur = zlib.gunzipSync(cur, { maxOutputLength: HTTP_DECODE_MAX_BYTES });
       else if (step === 'deflate') {
-        try { cur = zlib.inflateSync(cur); }
-        catch { cur = zlib.inflateRawSync(cur); }
-      } else if (step === 'br') cur = zlib.brotliDecompressSync(cur);
+        try { cur = zlib.inflateSync(cur, { maxOutputLength: HTTP_DECODE_MAX_BYTES }); }
+        catch { cur = zlib.inflateRawSync(cur, { maxOutputLength: HTTP_DECODE_MAX_BYTES }); }
+      } else if (step === 'br') cur = zlib.brotliDecompressSync(cur, { maxOutputLength: HTTP_DECODE_MAX_BYTES });
       else return { body: cur, decoded: false, note: `未解的 Content-Encoding: ${step}` };
     } catch {
       return { body: cur, decoded: false, note: `${step} 解开失败` };

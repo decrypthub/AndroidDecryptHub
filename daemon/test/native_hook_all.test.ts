@@ -52,6 +52,12 @@ test('exclude removes noisy symbols (init/fini style) from the selection', () =>
   assert.equal(matched, 2);
 });
 
+test('exclude filters even when no include filter is given', () => {
+  const { selected, matched } = selectExportSymbols(TABLE, { exclude: ['EVP_'], limit: 16 });
+  assert.deepEqual(selected.map((s) => s.name), ['SSL_write', 'crypto_lock']);
+  assert.equal(matched, 2);
+});
+
 test('contains and exact are alternatives to the prefix filter', () => {
   const contains = selectExportSymbols(TABLE, { contains: 'Decrypt', limit: 8 });
   assert.deepEqual(contains.selected.map((s) => s.name), ['EVP_DecryptUpdate']);

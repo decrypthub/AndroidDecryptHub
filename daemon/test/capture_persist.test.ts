@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import {
   appendCaptureLine, clearAllPersistedCaptures, clearPackagePersistedCaptures,
   evictPackageFromMemory, listPackageCaptureStats, loadCapturesFromDisk,
-  pruneCapturesOlderThan, readPackageCapturesJsonl, safePackageDirName,
+  packageCapturesPath, pruneCapturesOlderThan, readPackageCapturesJsonl, safePackageDirName,
   trimPackageCapturesFile,
 } from '../src/capture_persist.ts';
 
@@ -23,6 +23,10 @@ test('rejects unsafe package directory names', () => {
   assert.equal(safePackageDirName('a/b'), null);
   assert.equal(safePackageDirName(''), null);
   assert.equal(safePackageDirName('?'), null);
+  assert.equal(safePackageDirName('.'), null);
+  assert.equal(safePackageDirName('..'), null);
+  assert.equal(packageCapturesPath('/tmp/adh-test', '.'), null);
+  assert.equal(packageCapturesPath('/tmp/adh-test', '..'), null);
 });
 
 test('append + load + trim keeps newest per package across restart', () => {

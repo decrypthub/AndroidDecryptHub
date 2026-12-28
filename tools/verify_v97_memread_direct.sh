@@ -151,12 +151,13 @@ echo "$OUT"
 PID="$(adb -s "$SERIAL" shell pidof com.adh.sandbox 2>/dev/null | tr -d '\r' | awk '{print $1}')"
 MEM_FDS="?"
 if [ -n "$PID" ]; then
-  MEM_FDS="$(adb -s "$SERIAL" shell "su -c 'ls -l /proc/$PID/fd'" 2>/dev/null | grep -c 'self/mem' | tr -d '\r')"
+  MEM_FDS="$(adb -s "$SERIAL" shell "su -c 'ls -l /proc/$PID/fd'" 2>/dev/null | grep -cE '/proc/[0-9]+/mem$' | tr -d '\r')"
   [ -z "$MEM_FDS" ] && MEM_FDS=0
 fi
 echo "standing /proc/self/mem fds in sandbox pid=${PID:-none}: $MEM_FDS"
 if [ "$MEM_FDS" != "0" ]; then
   echo "RESULT:FAIL (a /proc/self/mem fd outlived the command)"
+  exit 1
 fi
 
 verify_sandbox_alive

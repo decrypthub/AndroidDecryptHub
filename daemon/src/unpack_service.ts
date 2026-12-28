@@ -17,6 +17,7 @@ import {broadcast} from "./live_events.ts";
 import {dumps} from "./artifact_store.ts";
 import {writeStoredZip} from "./zip_store.ts";
 import {persistArtifactStream} from "./artifact_service.ts";
+import {safePackageDirName} from './capture_persist.ts';
 /** Online agent sessions for one package (main process first). */
 export function onlineSessionsForPackage(pkg: string): AgentSession[] {
   const connectionId = deviceRequestScope()?.connectionId;
@@ -42,8 +43,8 @@ export async function runUnpackBundle(opts: {
   const pkg = (opts.package && opts.package !== '?')
     ? opts.package
     : (sidHint ? sessionPackage(sidHint) : '');
-  if (!pkg || pkg === '?') {
-    return { ok: false, error: '需要 package 或在线 session', package: pkg || null, bundle: null, included: [] };
+  if (!pkg || pkg === '?' || !safePackageDirName(pkg)) {
+    return { ok: false, error: '需要合法的 package 或在线 session', package: pkg || null, bundle: null, included: [] };
   }
 
   // Must be set BEFORE cold start: hello races startCaptureLoop and would otherwise
@@ -320,9 +321,9 @@ export function listUnpackRuns(pkg?: string): UnpackRun[] {
   // Authoritative: on-disk manifest from each unpack/<runId>/
   const pkgs = pkg
     ? [pkg]
-    : [...new Set([...(existsSync(join(DATA_DIR,'packages'))?readdirSync(join(DATA_DIR,'packages')):[]),...[...dumps.values()].map((d) => d.package)].filter((p) => p && p !== '?'&&/^[A-Za-z0-9._-]+$/.test(p)))];
+    : [...new Set([...(existsSync(join(DATA_DIR,'packages'))?readdirSync(join(DATA_DIR,'packages')):[]),...[...dumps.values()].map((d) => d.package)].filter((p) => p && safePackageDirName(p)))];
   for (const p of pkgs) {
-    if(!/^[A-Za-z0-9._-]+$/.test(p))continue;
+    if(!safePackageDirName(p))continue;
     const root = join(DATA_DIR, 'packages', p, 'unpack');
     if (!existsSync(root)) continue;
     let dirs: string[] = [];

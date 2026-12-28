@@ -73,7 +73,7 @@ const src = read('daemon/src/module_symbols.ts');
 say(/export async function moduleSymbols/.test(src), 'module_symbols.ts must export moduleSymbols');
 say(/export function pageModuleSymbols/.test(src), 'module_symbols.ts must export pageModuleSymbols (the pure page)');
 say(/export function resolveModule/.test(src), 'module_symbols.ts must export resolveModule');
-say(/from '\.\/service\.ts'/.test(src), 'module_symbols.ts must import the dump chain from service.ts');
+say(/from ['"]\.\/dump_service\.ts['"]/.test(src), 'module_symbols.ts must import the dump chain from dump_service.ts');
 say(/reconstructSo\(/.test(src), 'module_symbols.ts must reconstruct the module instead of reading raw memory');
 say(/parseDynSymbols\(/.test(src), 'module_symbols.ts must reuse parseDynSymbols, not re-implement an ELF reader');
 say(/modulesFromMaps/.test(src) || /loadModuleTable/.test(src), 'module_symbols.ts must resolve modules through the shared maps path');
@@ -93,9 +93,10 @@ notes.push('host layer: service.reconstructSo + backtrace.parseDynSymbols + serv
 say(/deps:\s*\{[^}]*loadModuleTable/.test(src), 'moduleSymbols lost its injectable dump chain, so the archive branch can no longer be executed by a test');
 
 // ---- 3. no new agent op (the red line: agent_caps.test.ts parses the real C dispatch) ----
-const agent = read('agent/src/bootstrap/agent_main.c');
+const agent = read('agent/src/bootstrap/agent_cmds.c');
 const caps = /ADH_AGENT_OPS\[\]\s*=\s*\{([\s\S]*?)\};/.exec(agent)?.[1] ?? '';
 const opNames = [...caps.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]);
+say(opNames.length > 0, 'ADH_AGENT_OPS must parse from agent_cmds.c (empty list makes the red-line check vacuous)');
 for (const name of opNames) say(!!new RegExp(`strcmp\\(op, "${name}"\\)`).test(agent), `ADH_AGENT_OPS lists ${name} but the dispatch does not`);
 say(!opNames.includes('native_symbols'), 'native_symbols must NOT become an agent op (symbol parsing is host-side)');
 say(!opNames.includes('dynsym'), 'a dynsym agent op must not exist (red line: agent does parse work it should not)');

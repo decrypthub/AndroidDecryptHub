@@ -22,6 +22,11 @@ import {type DumpMeta} from "../host_types.ts";
 import type { Route, RouteContext } from './types.ts';
 
 
+/** Case-insensitive literal matcher for /api/native/analyze q= (never a caller-supplied RegExp). */
+export function matchesAnalyzeQuery(value: string, query: unknown): boolean {
+  return value.toLowerCase().includes(String(query).toLowerCase());
+}
+
 export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
   const routes: Route[] = [
     { method: 'POST', path: '/api/native/syscall_scan', handler: async () => {
@@ -59,9 +64,10 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       try { ({ path, tmp } = await dumpBufPath({ b64, sha })); } catch (e: any) { return send(e.status ?? 400, { error: e.message }); }
       try {
         const a = await analyzeSo(path);
-        if (q) { const rx = new RegExp(String(q), 'i');
-          a.exports = a.exports.filter((s: string) => rx.test(s)); a.imports = a.imports.filter((s: string) => rx.test(s));
-          a.strings = a.strings.filter((s: string) => rx.test(s)); }
+        // Plain case-insensitive substring match: a caller-supplied RegExp over untrusted ELF
+        // strings is a synchronous ReDoS vector on the Host event loop.
+        if (q) { a.exports = a.exports.filter((s: string) => matchesAnalyzeQuery(s, q)); a.imports = a.imports.filter((s: string) => matchesAnalyzeQuery(s, q));
+          a.strings = a.strings.filter((s: string) => matchesAnalyzeQuery(s, q)); }
         const CAP_SYM = 20000, CAP_STR = 1000;
         a.truncated = { exports: a.exports.length > CAP_SYM, imports: a.imports.length > CAP_SYM, strings: a.strings.length > CAP_STR };
         a.exports = a.exports.slice(0, CAP_SYM); a.imports = a.imports.slice(0, CAP_SYM); a.strings = a.strings.slice(0, CAP_STR);

@@ -26,6 +26,12 @@ test('capture loss wins over the words it is usually wrapped in', () => {
   // one fact that matters (do not conclude from this window).
   assert.equal(classifyError(new Error('dropped=30249 emitted=712 complete:false')), 'CAPTURE_LOSS');
   assert.equal(classifyError(new Error('906 record(s) were evicted (retain 1000)')), 'CAPTURE_LOSS');
+  assert.equal(classifyError(new Error('capture window incomplete: 3 records dropped')), 'CAPTURE_LOSS');
+});
+
+test('non-capture incomplete acknowledgements are not misclassified as CAPTURE_LOSS', () => {
+  assert.equal(classifyError(new Error('controller recovery acknowledgement is incomplete')), 'UNKNOWN');
+  assert.equal(classifyError(new Error('controller claim acknowledgement is incomplete')), 'UNKNOWN');
 });
 
 test('the payload keeps ok:false and the original prose', () => {

@@ -439,6 +439,7 @@ export function systemRoutes({ req, res, url, send }: RouteContext): Route[] {
       assertRequestedTarget(undefined,pkg);
       if(captureScopeKey()&&what!=='captures')return send(409,{error:'事件和产物尚不支持按设备安全清理，请使用明确的全局维护入口'});
       if (!['captures', 'events', 'dumps'].includes(what)) return send(400, { error: 'what 必须是 captures|events|dumps' });
+      if (body.confirm !== true) return send(400, { error: 'confirm:true required for data deletion', requiresConfirm: true });
       localEffect(() => {
         if (what === 'captures') {
           exchangeCache.clear();

@@ -50,7 +50,7 @@ const PKG_RE = /^[a-zA-Z0-9._-]+$/;
 
 // Reject path traversal and junk so a package name never escapes packages/.
 export function safePackageDirName(pkg: string): string | null {
-  if (!pkg || pkg === '?' || !PKG_RE.test(pkg)) return null;
+  if (!pkg || pkg === '?' || pkg === '.' || pkg === '..' || !PKG_RE.test(pkg)) return null;
   return pkg;
 }
 

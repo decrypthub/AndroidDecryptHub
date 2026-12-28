@@ -9,6 +9,15 @@ import assert from 'node:assert/strict';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+export function defaultCliVersion() {
+  try {
+    const text = readFileSync(join(repo, 'cli', 'pyproject.toml'), 'utf8');
+    const match = /^\s*version\s*=\s*["']([^"']+)["']/m.exec(text);
+    if (match) return match[1];
+  } catch { /* fall through */ }
+  return 'unknown';
+}
+
 export function platformTag(platform = process.platform, arch = process.arch) {
   const osName = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : null;
   assert(osName, `unsupported host release platform: ${platform}`);
@@ -74,7 +83,7 @@ export function inventory(root) {
   return files;
 }
 
-export function hostReadme(version, candidate = false, target = 'windows-x64', cliVersion = '0.4.0') {
+export function hostReadme(version, candidate = false, target = 'windows-x64', cliVersion = defaultCliVersion()) {
   const isWin = target.startsWith('windows-');
   const startCmd = isWin ? 'start.cmd' : './start.sh';
   const cliShell = isWin ? 'cli.cmd' : './cli.sh';
@@ -134,7 +143,7 @@ function main() {
   const adbDir = adbDirRaw ? resolve(adbDirRaw) : null;
   const pythonLicense = resolve(opt('--python-license'));
   const pyinstallerLicense = resolve(opt('--pyinstaller-license'));
-  const cliVersion = opt('--cli-version', false) || '0.4.0';
+  const cliVersion = opt('--cli-version', false) || defaultCliVersion();
 
   const pkg = JSON.parse(readFileSync(join(repo, 'daemon/package.json'), 'utf8'));
   const lock = JSON.parse(readFileSync(join(repo, 'daemon/package-lock.json'), 'utf8'));
