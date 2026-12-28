@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -9,10 +10,18 @@ import pytest
 from adh import cli
 from adh.emu_workbench import Arm64EmuWorkbench
 
-BENCH_SO = Path(__file__).resolve().parents[2] / "vmp-benchmark" / "build" / "libadhvmp_bench.so"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH_SO = Path(
+    os.environ.get("ADH_VMP_BENCH_SO")
+    or os.environ.get("VMP_BENCH_SO")
+    or (REPO_ROOT / "vmp-benchmark" / "build" / "libadhvmp_bench.so")
+).expanduser()
 
 
-@pytest.mark.skipif(not BENCH_SO.exists(), reason="compiled ARM64 VMP benchmark .so not present")
+@pytest.mark.skipif(
+    not BENCH_SO.is_file(),
+    reason=f"compiled ARM64 VMP benchmark .so not present at {BENCH_SO} (build vmp-benchmark or set ADH_VMP_BENCH_SO)",
+)
 def test_adh_analyze_binary_and_trace_and_emu_run(tmp_path: Path, capsys):
     rc1 = cli.main(["analyze-binary", str(BENCH_SO), "--json"])
     assert rc1 == 0

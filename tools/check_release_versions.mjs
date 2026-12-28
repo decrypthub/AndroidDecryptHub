@@ -16,4 +16,14 @@ for(const component of ['manager','daemon']){
 assert.equal(/#define AGENT_VER\s+"([^"]+)"/.exec(read('agent/src/bootstrap/agent_internal.h'))?.[1],version);
 const pkg=JSON.parse(read('daemon/package.json')),lock=JSON.parse(read('daemon/package-lock.json'));
 assert.equal(pkg.version,version);assert.equal(lock.version,version);assert.equal(lock.packages[''].version,version);
-console.log('PASS release source versions '+version+' / code '+update.versionCode);
+// On a pushed tag, the release workflow must not publish assets built from a different source version.
+const refType=process.env.GITHUB_REF_TYPE??'';
+const refName=process.env.GITHUB_REF_NAME??'';
+const ref=process.env.GITHUB_REF??'';
+const isTag=refType==='tag'||(!refType&&ref.startsWith('refs/tags/'));
+if(isTag){
+  const tag=refName||(/^refs\/tags\/(.+)$/.exec(ref)?.[1]??'');
+  assert.ok(tag,`GITHUB_REF_NAME is required to verify a tag release (ref=${ref||'<unset>'})`);
+  assert.equal(tag,`v${version}`,`release tag ${tag} does not match source version v${version}`);
+}
+console.log('PASS release source versions '+version+' / code '+update.versionCode+(isTag?` / tag ${refName||ref}`:''));

@@ -6,6 +6,7 @@ no live Android/iOS device daemon is running.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from typing import Any
@@ -15,15 +16,25 @@ from .mcp_tools import VMP_TOOL_NAMES, dispatch_vmp_tool, vmp_tool_definitions
 PROTOCOL_VERSION = "2024-11-05"
 
 
+def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
 def handle_mcp_request(msg: Any) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        return _rpc_error(None, -32600, "Invalid Request")
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
 
     if method == "notifications/initialized" or (isinstance(method, str) and method.startswith("notifications/")):
         return None
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif not isinstance(raw_params, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: params must be an object")
+    else:
+        params = raw_params
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -51,18 +62,21 @@ def handle_mcp_request(msg: Any) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": vmp_tool_definitions()}}
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif not isinstance(raw_args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
+        else:
+            args = raw_args
         if not isinstance(name, str) or name not in VMP_TOOL_NAMES:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32602, "message": f"Unknown tool: {name!r}"},
-            }
+            return _rpc_error(req_id, -32602, f"Unknown tool: {name!r}")
         try:
             payload = dispatch_vmp_tool(name, args, bridge=None)
             is_err = payload.get("ok") is False
-        except Exception as exc:  # noqa: BLE001
-            payload = {"ok": False, "error": str(exc), "tool": name}
+        except BaseException as exc:  # noqa: BLE001 — malformed params/candidate errors stay correlated
+            detail = f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)
+            payload = {"ok": False, "error": detail, "tool": name}
             is_err = True
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         return {
@@ -73,7 +87,7 @@ def handle_mcp_request(msg: Any) -> dict[str, Any] | None:
                 "isError": is_err,
             },
         }
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method!r}"}}
+    return _rpc_error(req_id, -32601, f"Method not found: {method!r}")
 
 
 def serve_stdio() -> int:
@@ -84,6 +98,7 @@ def serve_stdio() -> int:
                 s.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+    protocol_out = sys.stdout
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -91,16 +106,19 @@ def serve_stdio() -> int:
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as exc:
-            resp: dict[str, Any] | None = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
+            resp: dict[str, Any] | None = _rpc_error(None, -32700, f"Parse error: {exc}")
         else:
-            resp = handle_mcp_request(msg)
+            try:
+                # Tool code may print diagnostics; keep the JSON-RPC stream clean and survive BaseException.
+                with contextlib.redirect_stdout(sys.stderr):
+                    resp = handle_mcp_request(msg)
+            except BaseException as exc:  # noqa: BLE001 — one bad line must not kill the server
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                detail = f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)
+                resp = _rpc_error(req_id, -32603, f"Internal error: {detail}")
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
+            protocol_out.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
+            protocol_out.flush()
     return 0
 
 

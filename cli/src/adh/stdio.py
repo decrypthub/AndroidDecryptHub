@@ -190,7 +190,8 @@ class TransparentProxy:
         return LiveBridge(platform="android", read_mem=_read_mem)
 
     def _handle_vmp_tool(self, message: dict[str, Any], name: str) -> dict[str, Any]:
-        args = message.get("params", {}).get("arguments") or {}
+        params = message.get("params")
+        args = (params.get("arguments") or {}) if isinstance(params, dict) else {}
         if not isinstance(args, dict):
             return {
                 "jsonrpc": "2.0",
@@ -209,8 +210,8 @@ class TransparentProxy:
                     "isError": is_err,
                 },
             }
-        except Exception as exc:
-            err_payload = {"ok": False, "error": str(exc)}
+        except BaseException as exc:  # noqa: BLE001 — candidate/SystemExit must not strand or kill a worker
+            err_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)}
             return {
                 "jsonrpc": "2.0",
                 "id": _request_id(message),
@@ -222,7 +223,8 @@ class TransparentProxy:
             }
 
     def _handle_find_tools(self, message: dict[str, Any]) -> dict[str, Any]:
-        args = message.get("params", {}).get("arguments") or {}
+        params = message.get("params")
+        args = (params.get("arguments") or {}) if isinstance(params, dict) else {}
         if not isinstance(args, dict):
             return {
                 "jsonrpc": "2.0",
@@ -316,12 +318,17 @@ class TransparentProxy:
         snap = self._parse_tool_payload(snap_resp)
         if not snap or snap.get("ok") is not True:
             return first_response
-        # Never override operator-held, paused, or quarantined resources.
+        # Never override real Host snapshot blockers: operator holds, paused controls,
+        # blocking holder entries, or uncertain resources requiring explicit resolution.
+        holders = snap.get("holders")
+        uncertain_resources = snap.get("uncertainResources")
+        uncertain_ops = snap.get("uncertainOperations")
         if (
             snap.get("owner") == "operator"
-            or snap.get("held") is True
             or snap.get("paused") is True
-            or snap.get("quarantined") is True
+            or bool(holders)
+            or bool(uncertain_resources)
+            or bool(uncertain_ops)
         ):
             return first_response
         rev, epoch, host_epoch = snap.get("revision"), snap.get("epoch"), snap.get("hostEpoch")
@@ -423,8 +430,9 @@ class TransparentProxy:
             return self._client.send(message)
         except MCPTransportError as exc:
             return _error_response(message, -32000, str(exc))
-        except Exception as exc:  # noqa: BLE001 — preserve correlation on unexpected failures
-            return _error_response(message, -32603, f"Internal error: {exc}")
+        except BaseException as exc:  # noqa: BLE001 — preserve correlation on unexpected/BaseException failures
+            detail = f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)
+            return _error_response(message, -32603, f"Internal error: {detail}")
 
 
 def configure_stdio_utf8() -> None:
@@ -492,8 +500,9 @@ def serve_stdio(
                 write_response(response)
             except MCPTransportError as exc:
                 write_response(_error_response(message, -32000, str(exc)))
-            except Exception as exc:  # noqa: BLE001 — one bad message must not kill stdio
-                write_response(_error_response(message, -32603, f"Internal error: {exc}"))
+            except BaseException as exc:  # noqa: BLE001 — one bad message/SystemExit must not strand a worker
+                detail = f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)
+                write_response(_error_response(message, -32603, f"Internal error: {detail}"))
         finally:
             slots.release()
 

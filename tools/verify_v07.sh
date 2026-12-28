@@ -12,15 +12,37 @@ TLS_PORT="${ADH_TLS_PORT:-8762}"
 MARKER="ADH_NET_MARKER_v1"; RESP="ADH_NET_RESPONSE_v1"
 CLASS="com.adh.sandbox.Network"
 
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/adh-v07.XXXXXX")" || { echo "RESULT:FAIL"; echo "❌ mktemp failed"; exit 1; }
+TLS_LOG="$TMP_WORK/tls.log"
+TLS_SERVER_PID=""
+REVERSE_ADDED=0
+cleanup() {
+  if [ -n "${TLS_SERVER_PID:-}" ]; then
+    kill "$TLS_SERVER_PID" 2>/dev/null || true
+    wait "$TLS_SERVER_PID" 2>/dev/null || true
+    TLS_SERVER_PID=""
+  fi
+  if [ "${REVERSE_ADDED:-0}" = "1" ]; then
+    adb -s "$SERIAL" reverse --remove "tcp:$TLS_PORT" >/dev/null 2>&1 || true
+    REVERSE_ADDED=0
+  fi
+  if [ -n "${TMP_WORK:-}" ]; then rm -rf "$TMP_WORK"; TMP_WORK=""; fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
 # start a fresh local HTTPS server (kill any stale one holding the port)
 verify_kill_port "$TLS_PORT" >/dev/null   # cross-platform: the old powershell/taskkill pair was a silent no-op on Linux
-( node "$ROOT/daemon/tls_test_server.mjs" > /tmp/adh_tls.log 2>&1 & )
+node "$ROOT/daemon/tls_test_server.mjs" >"$TLS_LOG" 2>&1 &
+TLS_SERVER_PID=$!
 # Wait for the LISTENER, not for a fixed 2s: node has to read the script off this SMB tree, and the
 # first start after a kill was measured taking longer than that - the fixed sleep made v07 fail
 # with "nothing is listening" while the very next script bound fine (2s is a guess, the listener is
 # a fact).
 for _ in $(seq 1 30); do [ -n "$(daemon_pid_on_port "$TLS_PORT")" ] && break; sleep 1; done
-adb -s "$SERIAL" reverse tcp:$TLS_PORT tcp:$TLS_PORT >/dev/null
+if adb -s "$SERIAL" reverse tcp:$TLS_PORT tcp:$TLS_PORT >/dev/null; then REVERSE_ADDED=1; fi
 
 # Prove the FIXTURE before blaming the target. Without this a broken server or a dead tunnel shows
 # up only as the app's "error:connection closed", which names neither - and a gate run where the
@@ -35,7 +57,7 @@ case "$FIXTURE_BODY" in
   *ADH_NET_RESPONSE_v1*) echo "fixture: server + tunnel OK" ;;
   *) echo "RESULT:FAIL"
      echo "❌ TLS fixture FAIL (host-side GET through the tunnel returned '${FIXTURE_BODY:0:60}')"
-     tail -3 /tmp/adh_tls.log 2>/dev/null | sed 's/^/   /'
+     tail -3 "$TLS_LOG" 2>/dev/null | sed 's/^/   /'
      exit 1 ;;
 esac
 

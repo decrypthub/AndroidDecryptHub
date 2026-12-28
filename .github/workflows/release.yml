@@ -17,13 +17,15 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -34,11 +36,16 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e ".[dev]" && python -m pytest -q
         working-directory: cli
-      - run: node tools/check_release_versions.mjs
+      - name: Release source version and tag consistency
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: node tools/check_release_versions.mjs
       - run: node tools/check_docs_index.mjs
       - run: node --test tools/test_docs_index.mjs
       - run: node --test tools/test_module_scripts.mjs
       - run: node --test tools/test_host_release.mjs
+      - run: node --test tools/test_tooling_hardening.mjs
       - run: npm ci
         working-directory: daemon
       - run: npm run typecheck
@@ -66,6 +73,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -146,6 +155,8 @@ jobs:
           fi
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.run == 'true'
         with:
@@ -173,7 +184,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: agent/third_party
-          key: adh-agent-tp-${{ hashFiles('tools/fetch_dobby.sh', 'tools/fetch_lsplant.sh', 'tools/fetch_qbdi.sh', 'tools/fetch_quickjs.sh', 'tools/patch_vendor_signatures.sh') }}
+          key: adh-agent-tp-${{ hashFiles('tools/fetch_dobby.sh', 'tools/fetch_lsplant.sh', 'tools/fetch_qbdi.sh', 'tools/fetch_quickjs.sh', 'tools/lib/fetch_common.sh', 'tools/patch_vendor_signatures.sh') }}
       - name: Fetch pinned native dependencies
         if: steps.gate.outputs.run == 'true'
         shell: bash
@@ -217,8 +228,12 @@ jobs:
     if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.verify.result == 'success' && needs.build-host.result == 'success' && (needs.build-bundle.result == 'success' || needs.build-bundle.result == 'skipped') }}
     needs: [verify, build-host, build-bundle]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: _artifacts
@@ -249,6 +264,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

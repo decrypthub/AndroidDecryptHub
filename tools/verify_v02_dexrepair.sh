@@ -12,8 +12,10 @@ verify_resolve_env_host
 APK="$ROOT/sandbox-app/app/build/outputs/apk/debug/app-debug.apk"
 [ -f "$APK" ] || { echo "❌ APK missing (build sandbox first)"; echo "RESULT:FAIL"; exit 1; }
 
-# extract classes.dex
-TMP="$ROOT/_classes.dex"
+# extract classes.dex fresh from the APK into a unique temp dir
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/adh-v02-dexrepair.XXXXXX")" || { echo "❌ mktemp failed"; echo "RESULT:FAIL"; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
+TMP="$WORK/classes.dex"
 unzip -p "$APK" classes.dex > "$TMP" 2>/dev/null
 [ -s "$TMP" ] || { echo "❌ could not extract classes.dex"; echo "RESULT:FAIL"; exit 1; }
 
@@ -54,5 +56,4 @@ console.log(pass?'RESULT:PASS':'RESULT:FAIL');
 EOF
 )"
 echo "$OUT"
-rm -f "$TMP"
 verify_gate "v0.2 dex-repair (corrupted header restored to match real dex byte-for-byte)" 0 && exit 0 || exit 1

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -20,11 +21,14 @@ from adh.vmp_core import (
     strip_arm64_pac,
 )
 
-WORKSPACE = Path(__file__).resolve().parents[4]
-BENCH_SO = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/build/libadhvmp_bench.so"
-BENCH_ORACLE = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/tools/vmp_cc.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_ENV_BENCH_SO = os.environ.get("ADH_VMP_BENCH_SO") or os.environ.get("VMP_BENCH_SO")
+_ENV_ORACLE = os.environ.get("ADH_VMP_BENCH_ORACLE") or os.environ.get("VMP_BENCH_ORACLE")
+_ENV_IDH = os.environ.get("ADH_IDH_VMP_DIR") or os.environ.get("IDH_VMP_DIR")
+BENCH_SO = Path(_ENV_BENCH_SO or (REPO_ROOT / "vmp-benchmark/build/libadhvmp_bench.so")).expanduser()
+BENCH_ORACLE = Path(_ENV_ORACLE or (REPO_ROOT / "vmp-benchmark/tools/vmp_cc.py")).expanduser()
 SYNC_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_vmp_core.py"
-IDH_VMP_DIR = WORKSPACE / "IDH/IOSDecryptHub/cli/src/idh/vmp_core"
+IDH_VMP_DIR = Path(_ENV_IDH).expanduser() if _ENV_IDH else None
 
 
 def _make_aes256_schedule_le(key32: bytes) -> bytes:
@@ -86,17 +90,27 @@ def mock_adh_host():
         th.join(3)
 
 
-def test_vmp_core_sync_parity_and_aes256_and_pac():
-    if SYNC_SCRIPT.is_file() and IDH_VMP_DIR.is_dir():
-        proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--check"], capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-
+def test_vmp_core_aes256_and_pac():
     assert strip_arm64_pac(0x0082_0001_0002_3456) == 0x0000_0001_0002_3456
 
     key32 = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
     sched = b"\x00" * 12 + _make_aes256_schedule_le(key32) + b"\xFF" * 16
     hits = scan_buffer_aes256_schedules(sched, 0x4000_0000)
     assert any(h["keyHex"] == key32.hex() and h["keyBits"] == 256 for h in hits)
+
+
+@pytest.mark.skipif(
+    IDH_VMP_DIR is None or not IDH_VMP_DIR.is_dir(),
+    reason="IDH sibling vmp_core not available; set ADH_IDH_VMP_DIR to run ADH/IDH parity sync check",
+)
+def test_vmp_core_sync_parity():
+    proc = subprocess.run(
+        [sys.executable, str(SYNC_SCRIPT), "--check"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ADH_IDH_VMP_DIR": str(IDH_VMP_DIR)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_lazy_live_fetch_and_jni_env_stub(tmp_path):
@@ -144,7 +158,10 @@ def test_lazy_live_fetch_and_jni_env_stub(tmp_path):
     assert res_jni["returnX0"] == 0x00010006  # JNI_VERSION_1_6
 
 
-@pytest.mark.skipif(not BENCH_SO.is_file(), reason="compiled VMP benchmark .so not present")
+@pytest.mark.skipif(
+    not BENCH_SO.is_file(),
+    reason=f"compiled ARM64 VMP benchmark .so not present at {BENCH_SO} (build vmp-benchmark or set ADH_VMP_BENCH_SO)",
+)
 def test_all_9_vmp_mcp_tools_over_adh_proxy(mock_adh_host, tmp_path):
     proxy = TransparentProxy(HostEndpoint.from_url(mock_adh_host), profile="focused")
 

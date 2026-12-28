@@ -386,7 +386,7 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         snprintf(extra, sizeof(extra),
                  "\"watch\":{\"armed\":%s,\"fired\":%s,\"module\":\"%s\",\"skipOriginal\":%s,\"returnValue\":%d,\"error\":\"%s\"},\"dlopenWatch\":%d",
                  g_watch_armed ? "true" : "false", g_watch_fired ? "true" : "false", wmj,
-                 g_onload_skip_original ? "true" : "false", (int)g_onload_return_value, wej, adh_dlopen_watch_installed());
+                 g_watch_skip_original ? "true" : "false", (int)g_watch_return_value, wej, adh_dlopen_watch_installed());
         pthread_mutex_unlock(&g_onload_lock);
         send_action_result(fd, id, action, 1, g_onload_module, "", extra);
         return;

@@ -254,7 +254,7 @@ def test_response_serialization_failure_is_correlated():
 class Response(io.BytesIO):
     status = 200
 
-    def __init__(self, payload=b'{"result":{}}', session=None):
+    def __init__(self, payload=b'{"jsonrpc":"2.0","id":1,"result":{}}', session=None):
         super().__init__(payload)
         self.headers = {"Mcp-Session-Id": session} if session else {}
 
@@ -322,11 +322,13 @@ def test_late_response_cannot_overwrite_a_newer_session(monkeypatch):
     client.session_id = "initial-session"
 
     def urlopen(request, **_kwargs):
-        if json.loads(request.data)["id"] == "late":
+        req_id = json.loads(request.data)["id"]
+        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}).encode()
+        if req_id == "late":
             entered.set()
             assert release.wait(3)
-            return Response(session="stale-session")
-        return Response(session="new-session")
+            return Response(payload=payload, session="stale-session")
+        return Response(payload=payload, session="new-session")
 
     monkeypatch.setattr("adh.http_mcp.urlopen", urlopen)
     thread = Thread(target=lambda: client.send(rpc("late")), daemon=True)

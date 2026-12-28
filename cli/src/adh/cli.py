@@ -1042,4 +1042,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "analyze-trace": _cmd_analyze_trace,
         "emu-run": _cmd_emu_run,
     }
-    return commands[args.command](args)
+    try:
+        return commands[args.command](args)
+    except ValueError as exc:
+        print(f"adh: {exc}", file=sys.stderr)
+        return 1

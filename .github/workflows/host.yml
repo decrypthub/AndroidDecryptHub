@@ -13,12 +13,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   host:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -45,6 +50,7 @@ jobs:
           node tools/check_release_versions.mjs
           node --test tools/test_module_scripts.mjs
           node --test tools/test_host_release.mjs
+          node --test tools/test_tooling_hardening.mjs
       # Host-only, no device: every agent op must remain reachable from the MCP import graph, and
       # no target-specific name may reappear in product code; the one owned-Demo declaration in local_observer.ts is the deliberate boundary.
       - name: Operability + red line

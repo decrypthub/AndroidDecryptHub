@@ -34,7 +34,12 @@ static int got_write_slot(void **slot, void *newval, int orig_prot, long pagesz)
     if (mprotect(page, pagesz, PROT_READ | PROT_WRITE) != 0) return 0;
     *slot = newval;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   // publish before restoring protection
-    mprotect(page, pagesz, orig_prot);         // RELRO r-- goes back to r--
+    if (mprotect(page, pagesz, orig_prot) != 0) {
+        // The pointer was published but the original protection could not be restored (for
+        // example the mapping was replaced/unmapped concurrently). Report failure so callers do
+        // not claim the slot is safely installed with its RELRO/JNIEnv protection intact.
+        return 0;
+    }
     return 1;
 }
 

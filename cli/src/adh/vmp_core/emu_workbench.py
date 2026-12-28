@@ -76,9 +76,19 @@ MIN_POINTER_WINDOW_BYTES = 4096
 MAX_EXTRA_RANGES = 32
 MAX_EXTRA_RANGE_BYTES = 1_048_576
 MAX_JNI_CALLBACKS = 64
+MAX_STUB_MEM_BYTES = 4 * 1024 * 1024
+MAX_STUB_CSTR_BYTES = 65_536
+MAX_FORMAT_WIDTH = 4096
+MAX_FORMAT_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_JNI_ARRAY_BYTES = 1_048_576
+MAX_IMAGE_MAP_BYTES = 1 << 30
 U64_MAX = (1 << 64) - 1
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+
+
+class EmuEmulationError(ValueError, RuntimeError):
+    """Controlled guest emulation failure (unsafe guest size/range or failing stub)."""
 
 
 class VmpArgumentError(ValueError):
@@ -446,6 +456,8 @@ class Arm64EmuWorkbench:
         self.fixed_time_sec = fixed_time_sec
         self.img: LoadedImage | None = None
         self.image_slide = 0
+        self._darwin = False
+        self.platform = "android"
         self.bundle: EmuBundle | None = None
         self._page_fetcher = page_fetcher
         self._max_lazy_pages = max_lazy_pages
@@ -544,6 +556,10 @@ class Arm64EmuWorkbench:
     # Memory & String Helpers
     # ------------------------------------------------------------------
     def malloc(self, size: int) -> int:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise EmuEmulationError(f"malloc: invalid guest size {size!r}")
+        if size > _HEAP_SIZE:
+            raise EmuEmulationError(f"malloc: size {size:#x} exceeds heap capacity {_HEAP_SIZE:#x}")
         sz = max(16, _align_up(size, 16))
         for i, (addr, cap) in enumerate(self._free_list):
             if cap >= sz:
@@ -573,18 +589,113 @@ class Arm64EmuWorkbench:
         raw = text.encode("utf-8") if isinstance(text, str) else text
         return self.alloc_bytes(raw + b"\x00")
 
+    def _validate_guest_range(self, addr: int, size: int, *, write: bool = False, what: str = "memory") -> None:
+        addr = int(addr)
+        size = int(size)
+        if size < 0 or size > MAX_STUB_MEM_BYTES:
+            raise EmuEmulationError(
+                f"{what}: guest size {size:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}"
+            )
+        if size == 0:
+            return
+        if addr < 0 or addr + size > (1 << 64):
+            raise EmuEmulationError(f"{what}: guest range {addr:#x}+{size:#x} overflows address space")
+        end = addr + size
+        cursor = addr
+        for begin, region_end_incl, perms in sorted(self.uc.mem_regions(), key=lambda r: r[0]):
+            if region_end_incl < cursor:
+                continue
+            if begin > cursor:
+                break
+            if write and not (perms & UC_PROT_WRITE):
+                raise EmuEmulationError(f"{what}: guest range {addr:#x}+{size:#x} is not writable")
+            if not write and not (perms & UC_PROT_READ):
+                raise EmuEmulationError(f"{what}: guest range {addr:#x}+{size:#x} is not readable")
+            cursor = max(cursor, region_end_incl + 1)
+            if cursor >= end:
+                return
+        raise EmuEmulationError(f"{what}: guest range {addr:#x}+{size:#x} is not mapped")
+
+    def _read_guest(self, addr: int, size: int, *, what: str = "read") -> bytes:
+        self._validate_guest_range(addr, size, what=what)
+        if size == 0:
+            return b""
+        try:
+            return bytes(self.uc.mem_read(addr, size))
+        except Exception as exc:
+            raise EmuEmulationError(f"{what}: guest read {addr:#x}+{size:#x} failed: {exc}") from exc
+
+    def _write_guest(self, addr: int, data: bytes, *, what: str = "write") -> None:
+        raw = bytes(data)
+        self._validate_guest_range(addr, len(raw), write=True, what=what)
+        if not raw:
+            return
+        try:
+            self.uc.mem_write(addr, raw)
+        except Exception as exc:
+            raise EmuEmulationError(f"{what}: guest write {addr:#x}+{len(raw):#x} failed: {exc}") from exc
+
     def read_cstr(self, addr: int, max_len: int = 4096) -> bytes:
         if addr == 0:
             return b""
-        raw = bytes(self.uc.mem_read(addr, min(max_len, 4096)))
-        nul = raw.find(b"\x00")
-        return raw[:nul] if nul >= 0 else raw
+        limit = int(max_len)
+        if limit <= 0:
+            return b""
+        limit = min(limit, MAX_STUB_CSTR_BYTES)
+        regions = [(begin, end) for begin, end, _perms in self.uc.mem_regions()]
+        out = bytearray()
+        cur = int(addr)
+        while len(out) < limit:
+            containing = next(((b, e) for b, e in regions if b <= cur <= e), None)
+            if containing is None:
+                if not out:
+                    raise EmuEmulationError(f"read_cstr: address {addr:#x} is not mapped")
+                break
+            region_end = containing[1] + 1
+            take = min(limit - len(out), region_end - cur)
+            if take <= 0:
+                break
+            try:
+                chunk = bytes(self.uc.mem_read(cur, take))
+            except Exception as exc:
+                raise EmuEmulationError(f"read_cstr: guest read {cur:#x}+{take:#x} failed: {exc}") from exc
+            nul = chunk.find(b"\x00")
+            if nul >= 0:
+                out.extend(chunk[:nul])
+                return bytes(out)
+            out.extend(chunk)
+            cur += take
+        return bytes(out)
+
+    def _file_va_in_image(self, va: int) -> bool:
+        if self.img is None:
+            return False
+        if self.img.va_to_off(va) is not None:
+            return True
+        for seg in self.img.segments:
+            if seg.name == "__PAGEZERO":
+                continue
+            if seg.memsz > 0 and seg.vaddr <= va < seg.vaddr + seg.memsz:
+                return True
+        return False
+
+    def _normalize_numeric_va(self, va: int) -> int:
+        va = int(va)
+        if self.img is None or not self.image_slide:
+            return va
+        if self.image_slide <= va and self._file_va_in_image(va - self.image_slide):
+            return va
+        if va < self.image_base and self._file_va_in_image(va):
+            return va + self.image_slide
+        return va
 
     def resolve_symbol(self, name_or_addr: str | int) -> int:
         if isinstance(name_or_addr, int):
-            return name_or_addr
+            return self._normalize_numeric_va(name_or_addr)
         if name_or_addr.startswith(("0x", "0X")):
-            return int(name_or_addr, 16)
+            return self._normalize_numeric_va(int(name_or_addr, 16))
+        if name_or_addr.isdigit():
+            return self._normalize_numeric_va(int(name_or_addr, 10))
         if self.img is None:
             raise ValueError("No binary image loaded")
         if name_or_addr in self.img.symbols:
@@ -596,16 +707,57 @@ class Arm64EmuWorkbench:
     # ------------------------------------------------------------------
     # Image / Snapshot Loading
     # ------------------------------------------------------------------
+    @staticmethod
+    def _image_is_pie(img: LoadedImage) -> bool:
+        if img.fmt == "elf":
+            if len(img.data) >= 20 and img.data[:4] == b"\x7fELF":
+                endian = ">" if img.data[5] == 2 else "<"
+                e_type = struct.unpack_from(endian + "H", img.data, 16)[0]
+                return e_type == 3  # ET_DYN (PIE / shared object)
+            return False
+        if img.fmt == "macho":
+            if len(img.data) >= 28:
+                filetype = struct.unpack_from("<I", img.data, 12)[0]
+                flags = struct.unpack_from("<I", img.data, 24)[0]
+                if filetype in (6, 8):  # MH_DYLIB, MH_BUNDLE
+                    return True
+                return filetype == 2 and bool(flags & 0x200000)  # MH_EXECUTE + MH_PIE
+            return False
+        return False
+
     def load_image(self, path: str | Path) -> None:
         self.img = load_binary(path)
-        min_va = min(seg.vaddr for seg in self.img.segments)
-        max_va = max(seg.vaddr + seg.memsz for seg in self.img.segments)
-        # If ELF starts near 0 (PIE), relocate to self.image_base
-        self.image_slide = self.image_base if min_va < 0x10000000 else 0
+        self._darwin = self.img.fmt == "macho"
+        self.platform = "ios" if self._darwin else "android"
+        layout_segments = [
+            seg for seg in self.img.segments
+            if seg.memsz > 0
+            and seg.name != "__PAGEZERO"
+            and not (
+                seg.filesz <= 0
+                and seg.vaddr == 0
+                and not (seg.readable or seg.writable or seg.executable)
+            )
+        ]
+        if not layout_segments:
+            layout_segments = [seg for seg in self.img.segments if seg.memsz > 0]
+        if not layout_segments:
+            raise ValueError(f"binary has no loadable segments: {path}")
+        min_va = min(seg.vaddr for seg in layout_segments)
+        max_va = max(seg.vaddr + seg.memsz for seg in layout_segments)
+        pie = self._image_is_pie(self.img)
+        # Only ET_DYN/PIE or Mach-O dylib/PIE relocates; ET_EXEC at low addresses stays fixed.
+        self.image_slide = self.image_base if pie and min_va < self.image_base else 0
         lo = _align_down(min_va + self.image_slide)
         hi = _align_up(max_va + self.image_slide)
+        if hi - lo > MAX_IMAGE_MAP_BYTES:
+            raise ValueError(
+                f"image mapping too large: {hi - lo:#x} bytes exceeds limit {MAX_IMAGE_MAP_BYTES:#x}"
+            )
         self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
         for seg in self.img.segments:
+            if seg.name == "__PAGEZERO":
+                continue
             if seg.filesz > 0:
                 blob = self.img.data[seg.fileoff:seg.fileoff + seg.filesz]
                 self.uc.mem_write(seg.vaddr + self.image_slide, blob)
@@ -656,10 +808,15 @@ class Arm64EmuWorkbench:
         if "schemaVersion" in manifest:
             bundle = EmuBundle.load(root)
             self.bundle = bundle
+            bundle_platform = str(bundle.platform or "android").lower()
+            self.platform = bundle_platform
+            self._darwin = bundle_platform in ("ios", "darwin", "macos", "iphoneos")
             image_path = bundle.resolve_image_path()
             if image_path is not None and self.img is None:
                 self.image_base = bundle.image_base
                 self.load_image(image_path)
+                self.platform = bundle_platform
+                self._darwin = self._darwin or bundle_platform in ("ios", "darwin", "macos", "iphoneos")
             for seg in bundle.segments:
                 base = _align_down(seg.va)
                 end = _align_up(seg.va + max(seg.size, 1))
@@ -677,6 +834,9 @@ class Arm64EmuWorkbench:
                 self.uc.mem_write(page_va, blob[:_PAGE].ljust(_PAGE, b"\x00"))
             regs = bundle.regs
         else:
+            legacy_platform = str(manifest.get("platform") or "android").lower()
+            self.platform = legacy_platform
+            self._darwin = legacy_platform in ("ios", "darwin", "macos", "iphoneos")
             legacy_image = manifest.get("imagePath")
             if legacy_image is not None:
                 resolve_bundle_path(root, legacy_image, what="imagePath")
@@ -825,10 +985,12 @@ class Arm64EmuWorkbench:
         def j_get_string_utf_chars() -> None:
             obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), "")
             text = obj if isinstance(obj, str) else str(obj)
+            if len(text.encode("utf-8")) > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError("JNIEnv::GetStringUTFChars: string exceeds guest array limit")
             ptr = self.alloc_cstr(text)
             is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
             if is_copy:
-                uc.mem_write(is_copy, b"\x01")
+                self._write_guest(is_copy, b"\x01", what="JNIEnv::GetStringUTFChars")
             uc.reg_write(A.UC_ARM64_REG_X0, ptr)
 
         def j_release_string_utf_chars() -> None:
@@ -842,17 +1004,37 @@ class Arm64EmuWorkbench:
             obj = self._jni_objects.get(int(uc.reg_read(A.UC_ARM64_REG_X1)), b"")
             uc.reg_write(A.UC_ARM64_REG_X0, len(obj) if isinstance(obj, (bytes, bytearray, list)) else 0)
 
+        def _jni_byte_array(handle: int, what: str) -> bytes:
+            obj = self._jni_objects.get(handle)
+            if obj is None:
+                return b""
+            if isinstance(obj, (bytes, bytearray)):
+                raw = bytes(obj)
+            elif isinstance(obj, (list, tuple)) and len(obj) <= MAX_JNI_ARRAY_BYTES:
+                raw = bytes(obj)
+            else:
+                raise EmuEmulationError(f"{what}: JNI byte array has invalid contents")
+            if len(raw) > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError(
+                    f"{what}: JNI byte array length {len(raw)} exceeds limit {MAX_JNI_ARRAY_BYTES}"
+                )
+            return raw
+
         def j_new_byte_array() -> None:
             ln = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if ln > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError(
+                    f"JNIEnv::NewByteArray: length {ln:#x} exceeds limit {MAX_JNI_ARRAY_BYTES:#x}"
+                )
             uc.reg_write(A.UC_ARM64_REG_X0, self.jni_register_object(bytearray(max(0, ln))))
 
         def j_get_byte_array_elements() -> None:
             h = int(uc.reg_read(A.UC_ARM64_REG_X1))
-            raw = bytes(self._jni_objects.get(h, b""))
+            raw = _jni_byte_array(h, "JNIEnv::GetByteArrayElements")
             ptr = self.alloc_bytes(raw)
             is_copy = int(uc.reg_read(A.UC_ARM64_REG_X2))
             if is_copy:
-                uc.mem_write(is_copy, b"\x01")
+                self._write_guest(is_copy, b"\x01", what="JNIEnv::GetByteArrayElements")
             uc.reg_write(A.UC_ARM64_REG_X0, ptr)
 
         def j_release_byte_array_elements() -> None:
@@ -860,8 +1042,10 @@ class Arm64EmuWorkbench:
             ptr = int(uc.reg_read(A.UC_ARM64_REG_X2))
             mode = int(uc.reg_read(A.UC_ARM64_REG_X3))
             cur = self._jni_objects.get(h)
+            if isinstance(cur, bytearray) and len(cur) > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError("JNIEnv::ReleaseByteArrayElements: array exceeds guest array limit")
             if isinstance(cur, bytearray) and ptr and mode != 2:  # not JNI_ABORT
-                cur[:] = bytes(uc.mem_read(ptr, len(cur)))
+                cur[:] = self._read_guest(ptr, len(cur), what="JNIEnv::ReleaseByteArrayElements")
             if ptr and mode != 1:  # not JNI_COMMIT
                 self.free(ptr)
 
@@ -870,18 +1054,31 @@ class Arm64EmuWorkbench:
             start = int(uc.reg_read(A.UC_ARM64_REG_X2))
             ln = int(uc.reg_read(A.UC_ARM64_REG_X3))
             dst = int(uc.reg_read(A.UC_ARM64_REG_X4))
-            raw = bytes(self._jni_objects.get(h, b""))
+            if ln > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError(
+                    f"JNIEnv::GetByteArrayRegion: length {ln:#x} exceeds limit {MAX_JNI_ARRAY_BYTES:#x}"
+                )
+            raw = _jni_byte_array(h, "JNIEnv::GetByteArrayRegion")
+            if start < 0 or ln < 0 or start + ln > len(raw):
+                raise EmuEmulationError("JNIEnv::GetByteArrayRegion: region out of bounds")
             if dst and ln > 0:
-                uc.mem_write(dst, raw[start:start + ln])
+                self._write_guest(dst, raw[start:start + ln], what="JNIEnv::GetByteArrayRegion")
 
         def j_set_byte_array_region() -> None:
             h = int(uc.reg_read(A.UC_ARM64_REG_X1))
             start = int(uc.reg_read(A.UC_ARM64_REG_X2))
             ln = int(uc.reg_read(A.UC_ARM64_REG_X3))
             src = int(uc.reg_read(A.UC_ARM64_REG_X4))
+            if ln > MAX_JNI_ARRAY_BYTES:
+                raise EmuEmulationError(
+                    f"JNIEnv::SetByteArrayRegion: length {ln:#x} exceeds limit {MAX_JNI_ARRAY_BYTES:#x}"
+                )
             cur = self._jni_objects.get(h)
-            if isinstance(cur, bytearray) and src and ln > 0:
-                cur[start:start + ln] = bytes(uc.mem_read(src, ln))
+            if isinstance(cur, bytearray):
+                if start < 0 or ln < 0 or start + ln > len(cur):
+                    raise EmuEmulationError("JNIEnv::SetByteArrayRegion: region out of bounds")
+                if src and ln > 0:
+                    cur[start:start + ln] = self._read_guest(src, ln, what="JNIEnv::SetByteArrayRegion")
 
         def j_exception_check() -> None:
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
@@ -949,21 +1146,31 @@ class Arm64EmuWorkbench:
         entry = self._stubs.get(addr)
         if entry is not None:
             _name, fn = entry
-            fn()
+            try:
+                fn()
+            except EmuEmulationError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 — wrap stub failures into controlled emulation errors
+                detail = f"{type(exc).__name__}: {exc}" if not isinstance(exc, Exception) else str(exc)
+                raise EmuEmulationError(f"emulator stub {_name} failed: {detail}") from exc
 
     def _register_default_stubs(self) -> None:
         uc = self.uc
 
         def s_malloc() -> None:
-            sz = uc.reg_read(A.UC_ARM64_REG_X0)
-            uc.reg_write(A.UC_ARM64_REG_X0, self.malloc(int(sz)))
+            sz = int(uc.reg_read(A.UC_ARM64_REG_X0))
+            uc.reg_write(A.UC_ARM64_REG_X0, self.malloc(sz))
 
         def s_calloc() -> None:
             nm = int(uc.reg_read(A.UC_ARM64_REG_X0))
             sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if nm > MAX_STUB_MEM_BYTES or sz > MAX_STUB_MEM_BYTES or nm * sz > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(
+                    f"calloc: guest size {nm:#x} * {sz:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}"
+                )
             total = max(1, nm * sz)
             p = self.malloc(total)
-            uc.mem_write(p, b"\x00" * total)
+            self._write_guest(p, b"\x00" * total, what="calloc")
             uc.reg_write(A.UC_ARM64_REG_X0, p)
 
         def s_free() -> None:
@@ -972,7 +1179,7 @@ class Arm64EmuWorkbench:
             cap = self._allocs.get(p)
             if cap and cap >= 176:
                 try:
-                    raw = bytes(uc.mem_read(p, min(cap, 65536)))
+                    raw = self._read_guest(p, min(cap, 65536), what="free pre-scan")
                     for h in scan_buffer_aes128_schedules(raw, p):
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
@@ -989,18 +1196,25 @@ class Arm64EmuWorkbench:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"memcpy: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
             if n > 0:
-                uc.mem_write(dst, bytes(uc.mem_read(src, n)))
+                raw = self._read_guest(src, n, what="memcpy")
+                self._write_guest(dst, raw, what="memcpy")
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
         def s_memset() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             val = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"memset: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            if n > 0:
+                self._validate_guest_range(dst, n, write=True, what="memset")
             if n >= 176 and val == 0:
                 # Capture any AES-128 key schedule right before it gets zeroized!
                 try:
-                    raw = bytes(uc.mem_read(dst, min(n, 65536)))
+                    raw = self._read_guest(dst, min(n, 65536), what="memset pre-scan")
                     for h in scan_buffer_aes128_schedules(raw, dst):
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
@@ -1012,7 +1226,7 @@ class Arm64EmuWorkbench:
                 except Exception:
                     pass
             if n > 0:
-                uc.mem_write(dst, bytes([val]) * n)
+                self._write_guest(dst, bytes([val]) * n, what="memset")
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
         def s_strlen() -> None:
@@ -1044,10 +1258,37 @@ class Arm64EmuWorkbench:
             uc.reg_write(A.UC_ARM64_REG_X0, val & 0xFFFFFFFF)
 
         def _format_from_args(dst: int, cap: int, fmt_ptr: int, var_regs: list[int]) -> None:
+            if cap > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(
+                    f"snprintf: guest buffer size {cap:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}"
+                )
             fmt = self.read_cstr(fmt_ptr).decode("latin1")
             vi = 0
-            out = []
+            out: list[str] = []
+            total_chars = 0
             i = 0
+
+            def _emit(piece: str) -> None:
+                nonlocal total_chars
+                total_chars += len(piece)
+                if total_chars > MAX_FORMAT_OUTPUT_BYTES:
+                    raise EmuEmulationError(
+                        f"snprintf: formatted output exceeds limit {MAX_FORMAT_OUTPUT_BYTES:#x}"
+                    )
+                out.append(piece)
+
+            def _bounded_field(digits: str) -> int:
+                if not digits:
+                    return 0
+                if len(digits) > 7:
+                    raise EmuEmulationError("snprintf: format width/precision is absurdly large")
+                value = int(digits)
+                if value > MAX_FORMAT_WIDTH:
+                    raise EmuEmulationError(
+                        f"snprintf: format width/precision {value} exceeds limit {MAX_FORMAT_WIDTH}"
+                    )
+                return value
+
             while i < len(fmt):
                 if fmt[i] == "%" and i + 1 < len(fmt):
                     j = i + 1
@@ -1055,41 +1296,42 @@ class Arm64EmuWorkbench:
                         j += 1
                     spec = fmt[i + 1:j + 1] if j < len(fmt) else ""
                     conv = fmt[j] if j < len(fmt) else ""
+                    width_str = "".join(c for c in spec[:-1] if c.isdigit())
+                    width = _bounded_field(width_str)
                     if conv == "%":
-                        out.append("%")
+                        _emit("%")
                     elif conv in ("d", "i", "u"):
                         v = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
                         if conv == "u" and "ll" not in spec:
                             v &= 0xFFFFFFFF
-                        out.append(str(v))
+                        _emit(str(v))
                     elif conv in ("x", "X"):
                         v = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
                         if "ll" not in spec:
                             v &= 0xFFFFFFFF
-                        width_str = "".join(c for c in spec[:-1] if c.isdigit())
                         pad_zero = spec.startswith("0")
-                        width = int(width_str) if width_str else 0
-                        s_val = format(v, f"{'0' if pad_zero else ''}{width}{conv}")
-                        out.append(s_val)
+                        _emit(format(v, f"{'0' if pad_zero else ''}{width}{conv}"))
                     elif conv == "s":
                         ptr = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
-                        out.append(self.read_cstr(ptr).decode("latin1"))
+                        _emit(self.read_cstr(ptr).decode("latin1"))
                     i = j + 1
                 else:
-                    out.append(fmt[i])
+                    _emit(fmt[i])
                     i += 1
             rendered = "".join(out).encode("latin1")
-            if cap > 0:
+            if cap > 0 and dst:
                 trimmed = rendered[:cap - 1]
-                uc.mem_write(dst, trimmed + b"\x00")
+                self._write_guest(dst, trimmed + b"\x00", what="snprintf")
             uc.reg_write(A.UC_ARM64_REG_X0, len(rendered))
 
         def _read_aapcs64_va_list(ap_ptr: int, max_args: int = 8) -> list[int]:
             """Read GP integer/pointer args from an ARM64 AAPCS64 va_list struct."""
-            stack_p, gr_top, _vr_top, gr_offs, _vr_offs = struct.unpack("<QQQii", bytes(uc.mem_read(ap_ptr, 32)))
+            stack_p, gr_top, _vr_top, gr_offs, _vr_offs = struct.unpack(
+                "<QQQii", self._read_guest(ap_ptr, 32, what="va_list")
+            )
             args: list[int] = []
             while len(args) < max_args:
                 if gr_offs < 0:
@@ -1099,7 +1341,7 @@ class Arm64EmuWorkbench:
                     addr = stack_p
                     stack_p += 8
                 try:
-                    args.append(struct.unpack("<Q", bytes(uc.mem_read(addr, 8)))[0])
+                    args.append(struct.unpack("<Q", self._read_guest(addr, 8, what="va_list arg"))[0])
                 except Exception:
                     break
             return args
@@ -1133,13 +1375,18 @@ class Arm64EmuWorkbench:
         def s_gettimeofday() -> None:
             tv = int(uc.reg_read(A.UC_ARM64_REG_X0))
             if tv:
-                uc.mem_write(tv, struct.pack("<QQ", self.fixed_time_sec, 123456))
+                self._write_guest(tv, struct.pack("<QQ", self.fixed_time_sec, 123456), what="gettimeofday")
             uc.reg_write(A.UC_ARM64_REG_X0, 0)
 
         def s_mmap() -> None:
-            sz = _align_up(max(4096, int(uc.reg_read(A.UC_ARM64_REG_X1))))
+            raw_sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if raw_sz > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"mmap: guest size {raw_sz:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            sz = _align_up(max(4096, raw_sz))
+            if sz > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"mmap: aligned size {sz:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
             p = self.malloc(sz)
-            uc.mem_write(p, b"\x00" * sz)
+            self._write_guest(p, b"\x00" * sz, what="mmap")
             self._mmap_regions[p] = sz
             uc.reg_write(A.UC_ARM64_REG_X0, p)
 
@@ -1174,6 +1421,8 @@ class Arm64EmuWorkbench:
         def s_realloc() -> None:
             old_p = int(uc.reg_read(A.UC_ARM64_REG_X0))
             new_sz = int(uc.reg_read(A.UC_ARM64_REG_X1))
+            if new_sz > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"realloc: guest size {new_sz:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
             if old_p == 0:
                 uc.reg_write(A.UC_ARM64_REG_X0, self.malloc(new_sz))
                 return
@@ -1186,8 +1435,9 @@ class Arm64EmuWorkbench:
                 uc.reg_write(A.UC_ARM64_REG_X0, old_p)
                 return
             new_p = self.malloc(new_sz)
-            if old_cap > 0:
-                uc.mem_write(new_p, bytes(uc.mem_read(old_p, old_cap)))
+            copy_n = min(old_cap, new_sz)
+            if copy_n > 0:
+                self._write_guest(new_p, self._read_guest(old_p, copy_n, what="realloc"), what="realloc")
             self.free(old_p)
             uc.reg_write(A.UC_ARM64_REG_X0, new_p)
 
@@ -1195,20 +1445,25 @@ class Arm64EmuWorkbench:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             s = self.read_cstr(src)
-            uc.mem_write(dst, s + b"\x00")
+            self._write_guest(dst, s + b"\x00", what="strcpy")
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
         def s_strncpy() -> None:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"strncpy: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            if n == 0:
+                uc.reg_write(A.UC_ARM64_REG_X0, dst)
+                return
+            self._validate_guest_range(dst, n, write=True, what="strncpy")
             s = self.read_cstr(src, max_len=n)
             if len(s) < n:
                 s = s + b"\x00" * (n - len(s))
             else:
                 s = s[:n]
-            if n > 0:
-                uc.mem_write(dst, s)
+            self._write_guest(dst, s, what="strncpy")
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
         def s_strcmp() -> None:
@@ -1218,6 +1473,11 @@ class Arm64EmuWorkbench:
 
         def s_strncmp() -> None:
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"strncmp: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            if n <= 0:
+                uc.reg_write(A.UC_ARM64_REG_X0, 0)
+                return
             a = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X0)), max_len=n)[:n]
             b = self.read_cstr(int(uc.reg_read(A.UC_ARM64_REG_X1)), max_len=n)[:n]
             uc.reg_write(A.UC_ARM64_REG_X0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
@@ -1226,8 +1486,10 @@ class Arm64EmuWorkbench:
             p1 = int(uc.reg_read(A.UC_ARM64_REG_X0))
             p2 = int(uc.reg_read(A.UC_ARM64_REG_X1))
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            a = bytes(uc.mem_read(p1, n)) if n > 0 else b""
-            b = bytes(uc.mem_read(p2, n)) if n > 0 else b""
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"memcmp: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            a = self._read_guest(p1, n, what="memcmp") if n > 0 else b""
+            b = self._read_guest(p2, n, what="memcmp") if n > 0 else b""
             uc.reg_write(A.UC_ARM64_REG_X0, 0 if a == b else (1 if a > b else 0xFFFFFFFF))
 
         def s_strchr() -> None:
@@ -1244,7 +1506,9 @@ class Arm64EmuWorkbench:
             p = int(uc.reg_read(A.UC_ARM64_REG_X0))
             ch = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            buf = bytes(uc.mem_read(p, n)) if n > 0 else b""
+            if n > MAX_STUB_MEM_BYTES:
+                raise EmuEmulationError(f"memchr: guest size {n:#x} exceeds limit {MAX_STUB_MEM_BYTES:#x}")
+            buf = self._read_guest(p, n, what="memchr") if n > 0 else b""
             idx = buf.find(bytes([ch]))
             uc.reg_write(A.UC_ARM64_REG_X0, (p + idx) if idx >= 0 else 0)
 
@@ -1316,57 +1580,120 @@ class Arm64EmuWorkbench:
     # ------------------------------------------------------------------
     # Linux ARM64 Direct Syscall (`svc #0`) Handler — NO double PC+=4!
     # ------------------------------------------------------------------
+    def _detect_svc_darwin(self, uc: Uc, pc: int) -> bool:
+        for addr in (pc, pc - 4):
+            if addr < 4:
+                continue
+            try:
+                w = struct.unpack("<I", bytes(uc.mem_read(addr, 4)))[0]
+            except Exception:
+                continue
+            if w == 0xD4001001:  # svc #0x80 (Darwin)
+                return True
+            if w == 0xD4000001:  # svc #0 (Linux)
+                return False
+        return self._darwin
+
     def _on_intr(self, uc: Uc, intno: int, user_data: Any) -> None:
-        nr = int(uc.reg_read(A.UC_ARM64_REG_X8))
+        pc = int(uc.reg_read(A.UC_ARM64_REG_PC))
+        is_darwin = self._detect_svc_darwin(uc, pc)
+        nr = int(uc.reg_read(A.UC_ARM64_REG_X16 if is_darwin else A.UC_ARM64_REG_X8))
         x0 = int(uc.reg_read(A.UC_ARM64_REG_X0))
         x1 = int(uc.reg_read(A.UC_ARM64_REG_X1))
         x2 = int(uc.reg_read(A.UC_ARM64_REG_X2))
-        ret = -38  # -ENOSYS
+        ret = -78 if is_darwin else -38  # Darwin ENOSYS / Linux -ENOSYS
         detail: dict[str, Any] = {
             "nr": nr,
-            "name": lookup_arm64_syscall_name(nr, darwin=False),
-            "pc": hex(uc.reg_read(A.UC_ARM64_REG_PC)),
+            "name": lookup_arm64_syscall_name(nr, darwin=is_darwin),
+            "pc": hex(pc),
+            "abi": "darwin" if is_darwin else "linux",
         }
 
-        if nr == 56:  # openat
-            path = self.read_cstr(x1).decode("utf-8", "replace")
-            detail["path"] = path
-            if path == "/proc/self/status":
-                content = f"Name:\tvmp_emu\nPid:\t12345\nTracerPid:\t{self.tracer_pid}\n".encode("ascii")
-                fd = self._next_fd
-                self._next_fd += 1
-                self._fds[fd] = (content, 0)
-                ret = fd
-            else:
-                ret = -2  # -ENOENT
-        elif nr == 63:  # read
-            entry = self._fds.get(x0)
-            if entry is None:
-                ret = -9  # -EBADF
-            else:
-                data, pos = entry
-                chunk = data[pos:pos + x2]
-                if chunk:
-                    uc.mem_write(x1, chunk)
-                self._fds[x0] = (data, pos + len(chunk))
-                ret = len(chunk)
-        elif nr == 57:  # close
-            self._fds.pop(x0, None)
-            ret = 0
-        elif nr == 178:  # gettid
-            ret = 12345
-        elif nr == 172:  # getpid
-            ret = 12345
-        elif nr == 113:  # clock_gettime
-            if x1:
-                uc.mem_write(x1, struct.pack("<QQ", self.fixed_time_sec, 123456000))
-            ret = 0
-        elif nr == 278:  # getrandom
-            if x0 and x1:
-                uc.mem_write(x0, bytes((i * 37 + 11) & 0xFF for i in range(min(x1, 4096))))
-                ret = min(x1, 4096)
-            else:
+        if is_darwin:
+            if nr == 1:  # exit
+                uc.emu_stop()
                 ret = 0
+            elif nr == 3:  # read
+                entry = self._fds.get(x0)
+                if entry is None:
+                    ret = -9
+                else:
+                    data, pos = entry
+                    chunk = data[pos:pos + min(x2, MAX_STUB_MEM_BYTES)]
+                    if chunk:
+                        self._write_guest(x1, chunk, what="syscall read")
+                    self._fds[x0] = (data, pos + len(chunk))
+                    ret = len(chunk)
+            elif nr == 4:  # write
+                ret = min(x2, MAX_STUB_MEM_BYTES)
+            elif nr == 5:  # open
+                try:
+                    path = self.read_cstr(x0).decode("utf-8", "replace")
+                except Exception:
+                    path = ""
+                detail["path"] = path
+                if path == "/proc/self/status":
+                    content = f"Name:\tvmp_emu\nPid:\t12345\nTracerPid:\t{self.tracer_pid}\n".encode("ascii")
+                    fd = self._next_fd
+                    self._next_fd += 1
+                    self._fds[fd] = (content, 0)
+                    ret = fd
+                else:
+                    ret = -2
+            elif nr == 6:  # close
+                self._fds.pop(x0, None)
+                ret = 0
+            elif nr == 20:  # getpid
+                ret = 12345
+            elif nr == 24:  # getuid
+                ret = 501
+            elif nr == 26:  # ptrace (anti-debug): report success without tracing
+                ret = 0
+            elif nr == 116:  # gettimeofday
+                if x0:
+                    self._write_guest(x0, struct.pack("<QQ", self.fixed_time_sec, 123456), what="gettimeofday")
+                ret = 0
+        else:
+            if nr == 56:  # openat
+                path = self.read_cstr(x1).decode("utf-8", "replace")
+                detail["path"] = path
+                if path == "/proc/self/status":
+                    content = f"Name:\tvmp_emu\nPid:\t12345\nTracerPid:\t{self.tracer_pid}\n".encode("ascii")
+                    fd = self._next_fd
+                    self._next_fd += 1
+                    self._fds[fd] = (content, 0)
+                    ret = fd
+                else:
+                    ret = -2  # -ENOENT
+            elif nr == 63:  # read
+                entry = self._fds.get(x0)
+                if entry is None:
+                    ret = -9  # -EBADF
+                else:
+                    data, pos = entry
+                    chunk = data[pos:pos + min(x2, MAX_STUB_MEM_BYTES)]
+                    if chunk:
+                        self._write_guest(x1, chunk, what="syscall read")
+                    self._fds[x0] = (data, pos + len(chunk))
+                    ret = len(chunk)
+            elif nr == 57:  # close
+                self._fds.pop(x0, None)
+                ret = 0
+            elif nr == 178:  # gettid
+                ret = 12345
+            elif nr == 172:  # getpid
+                ret = 12345
+            elif nr == 113:  # clock_gettime
+                if x1:
+                    self._write_guest(x1, struct.pack("<QQ", self.fixed_time_sec, 123456000), what="clock_gettime")
+                ret = 0
+            elif nr == 278:  # getrandom
+                if x0 and x1:
+                    n = min(x1, 4096)
+                    self._write_guest(x0, bytes((i * 37 + 11) & 0xFF for i in range(n)), what="getrandom")
+                    ret = n
+                else:
+                    ret = 0
 
         detail["ret"] = ret
         self.syscalls.append(detail)
@@ -1437,9 +1764,7 @@ class Arm64EmuWorkbench:
                 if isinstance(raw_pc, str) and not raw_pc.startswith(("0x", "0X")) and not raw_pc.isdigit():
                     hpc = self.resolve_symbol(raw_pc)
                 else:
-                    hpc = int(raw_pc, 0) if isinstance(raw_pc, str) else int(raw_pc)
-                    if hpc < _IMG_BASE and self.image_slide:
-                        hpc += self.image_slide
+                    hpc = self._normalize_numeric_va(int(raw_pc, 0) if isinstance(raw_pc, str) else int(raw_pc))
                 max_h = max(1, min(int(spec.get("max_hits", 16)), 128))
                 reg_names = [str(r).lower() for r in (spec.get("regs") or ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "sp", "lr"])]
                 derefs = list(spec.get("deref") or [])[:6]
@@ -1635,9 +1960,7 @@ class Arm64EmuWorkbench:
             invalid_argument("trace_dispatch supports at most 32 arguments")
         args = [parse_int_arg(a, f"args[{i}]", minimum=I64_MIN, maximum=U64_MAX) for i, a in enumerate(args)]
         entry_addr = self.resolve_symbol(target)
-        disp_va = int(dispatch_pc_val)
-        if disp_va < _IMG_BASE and self.image_slide:
-            disp_va += self.image_slide
+        disp_va = self._normalize_numeric_va(int(dispatch_pc_val))
 
         def _reg_const(name: str | None) -> int | None:
             if not name:

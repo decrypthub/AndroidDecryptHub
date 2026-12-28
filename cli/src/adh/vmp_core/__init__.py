@@ -19,6 +19,7 @@ from .binary_vmp import (
 from .emu_bundle import BundleSegment, EmuBundle, snapshot_bundle_via_reader
 from .emu_workbench import (
     Arm64EmuWorkbench,
+    EmuEmulationError,
     scan_buffer_aes128_schedules,
     scan_buffer_aes256_schedules,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "BinaryIndexCache",
     "BundleSegment",
     "EmuBundle",
+    "EmuEmulationError",
     "LoadedImage",
     "Section",
     "Segment",

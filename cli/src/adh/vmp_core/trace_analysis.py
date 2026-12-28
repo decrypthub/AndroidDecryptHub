@@ -478,8 +478,8 @@ def diff_trace_rows(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]) 
             for ri in range(min(len(regs_a), len(regs_b))):
                 if regs_a[ri] != regs_b[ri]:
                     reg_diffs.append({"reg": f"x{ri}", "valA": regs_a[ri], "valB": regs_b[ri]})
-            if a.get("sp") and b.get("sp") and a["sp"] != b["sp"]:
-                reg_diffs.append({"reg": "sp", "valA": a["sp"], "valB": b["sp"]})
+        if a.get("sp") is not None and b.get("sp") is not None and a["sp"] != b["sp"]:
+            reg_diffs.append({"reg": "sp", "valA": a["sp"], "valB": b["sp"]})
         if first_data_div is None and (mem_diffs or reg_diffs):
             first_data_div = {
                 "index": i,

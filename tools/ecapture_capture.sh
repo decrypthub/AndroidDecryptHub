@@ -57,6 +57,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 suroot() { "$ADB" -s "$SERIAL" shell "su -c '$1'" 2>/dev/null | tr -d '\r'; }
+REMOTE_BIN=/data/local/tmp/ecapture
+REMOTE_OUT=""
+cleanup_remote() {
+  if [ -n "${REMOTE_OUT:-}" ]; then suroot "rm -f $REMOTE_OUT" >/dev/null 2>&1 || true; fi
+  suroot "rm -f $REMOTE_BIN" >/dev/null 2>&1 || true
+}
 
 # ---- preflight: root + kernel + eBPF/BTF -------------------------------------------------
 UID_NOW="$(suroot 'id -u')"
@@ -105,8 +111,9 @@ fi
 if [ -n "${ECAPTURE_BIN:-}" ]; then BIN="$ECAPTURE_BIN"; else BIN="$(bash "$ROOT/tools/fetch_ecapture.sh" "$VERSION" "$ABI" 2>/dev/null)"; fi
 [ -f "$BIN" ] || die "ecapture binary not found (run tools/fetch_ecapture.sh)"
 BIN_HOST="$BIN"; command -v cygpath >/dev/null 2>&1 && BIN_HOST="$(cygpath -w "$BIN")"
-"$ADB" -s "$SERIAL" push "$BIN_HOST" /data/local/tmp/ecapture >/dev/null
-suroot 'chmod 755 /data/local/tmp/ecapture' >/dev/null
+trap cleanup_remote EXIT
+"$ADB" -s "$SERIAL" push "$BIN_HOST" "$REMOTE_BIN" >/dev/null
+suroot "chmod 755 $REMOTE_BIN" >/dev/null
 
 # ---- target -------------------------------------------------------------------------------
 TARGET=""
@@ -119,6 +126,7 @@ else TARGET="-u $UID_T"; fi
 
 TS="$(date +%Y%m%d-%H%M%S)"
 DEV_OUT="/data/local/tmp/ecapture-$TS.txt"
+REMOTE_OUT="$DEV_OUT"
 RUN="./ecapture tls -m text $TARGET -d > $DEV_OUT 2>&1"
 echo ">> running eCapture (text, ${SECONDS_RUN}s) on $SERIAL: $TARGET" >&2
 suroot "cd /data/local/tmp && timeout $SECONDS_RUN $RUN; true" >/dev/null || true

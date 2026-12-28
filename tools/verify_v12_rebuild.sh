@@ -9,8 +9,10 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/verify_common.sh"
 verify_resolve_env_host
 APK="$ROOT/sandbox-app/app/build/outputs/apk/debug/app-debug.apk"
-DEX="/tmp/base.dex"
-[ -s "$DEX" ] || unzip -p "$APK" classes.dex > "$DEX" 2>/dev/null
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/adh-v12-rebuild.XXXXXX")" || { echo "mktemp failed"; echo "RESULT:FAIL"; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
+DEX="$WORK/base.dex"
+unzip -p "$APK" classes.dex > "$DEX" 2>/dev/null
 [ -s "$DEX" ] || { echo "no base dex (build the app first)"; echo "RESULT:FAIL"; exit 1; }
 
 set +e

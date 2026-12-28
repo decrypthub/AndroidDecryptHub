@@ -197,7 +197,7 @@ export function capturePackage(c: { package?: string; sessionId?: string }): str
 export function filterLiveCaptures<T extends { category: string; func?: string; package?: string; sessionId: string; hookId?: number }>(
   list: readonly T[], opts: { category?: string; session?: string; package?: string; hookId?: number; func?: string; kind?: string; hookKey?: string },
 ): T[] {
-  let out = list.filter(entry=>captureMatchesDevice(entry as {deviceBinding?:Readonly<AgentDeviceBinding>})) as readonly T[];
+  let out = list.filter(entry=>captureMatchesScope(entry)) as readonly T[];
   if (opts.category) out = out.filter((c) => c.category === opts.category);
   if (opts.session) out = out.filter((c) => c.sessionId === opts.session);
   if (opts.package) out = out.filter((c) => capturePackage(c) === opts.package);

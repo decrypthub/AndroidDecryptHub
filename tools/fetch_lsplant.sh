@@ -17,27 +17,119 @@
 #      second candidate so JIT movement tracking actually initializes (see patch 5).
 #   7. API 31+ class-init backup uses kInitialized (14). 15 is kVisiblyInitialized.
 #
+# Pinned versions are checked out by exact commit (LSPlant + both required submodules). A
+# different LSPLANT_VERSION requires all three commit env vars. The cache records the
+# version/commit pin and verifies checked-out HEADs before reuse; --force re-clones.
+#
+# Usage: tools/fetch_lsplant.sh [--force]
+# Env:
+#   LSPLANT_VERSION                  default v6.4 (pinned)
+#   LSPLANT_COMMIT                   parent commit (required for unpinned version)
+#   LSPLANT_DEX_BUILDER_COMMIT       dex_builder submodule commit (required for unpinned version)
+#   LSPLANT_PARALLEL_HASHMAP_COMMIT  parallel_hashmap nested submodule commit (required for unpinned version)
+#   LSPLANT_REPO_URL                 override LSPlant clone URL
+#   ADH_LSPLANT_DIR                  override checkout directory (default agent/third_party/lsplant)
+#
 # The script is idempotent and fail-loud. Dobby is fetched through the existing script.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if command -v cygpath >/dev/null 2>&1; then ROOT="$(cygpath -m "$ROOT")"; fi
+source "$ROOT/tools/lib/fetch_common.sh"
 TP="$ROOT/agent/third_party"
-LSP="$TP/lsplant"
+LSP="${ADH_LSPLANT_DIR:-$TP/lsplant}"
 LSP_VER="${LSPLANT_VERSION:-v6.4}"
-mkdir -p "$TP"
+FORCE=0
+usage() {
+  sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "!! unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
 
-if [ -f "$LSP/lsplant/src/main/jni/lsplant.cc" ] \
-   && [ -f "$LSP/lsplant/src/main/jni/external/dex_builder/dex_builder.cc" ] \
-   && [ -d "$LSP/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap/parallel_hashmap" ]; then
-  echo ">> LSPlant sources already present ($LSP)"
+KNOWN_COMMIT=""
+KNOWN_DEXB=""
+KNOWN_PHM=""
+case "$LSP_VER" in
+  v6.4)
+    KNOWN_COMMIT="7217ac6f41e2bda549e4acb54e632abb03e5ccaf"
+    KNOWN_DEXB="9d57844a301077abf4c29e061b2458c56a363c8f"
+    KNOWN_PHM="65775fa09fecaa65d0b0022ab6bf091c0e509445"
+    ;;
+esac
+PARENT_COMMIT="${LSPLANT_COMMIT:-$KNOWN_COMMIT}"
+DEXB_COMMIT="${LSPLANT_DEX_BUILDER_COMMIT:-$KNOWN_DEXB}"
+PHM_COMMIT="${LSPLANT_PARALLEL_HASHMAP_COMMIT:-$KNOWN_PHM}"
+if [ -z "$PARENT_COMMIT" ] || [ -z "$DEXB_COMMIT" ] || [ -z "$PHM_COMMIT" ]; then
+  fetch_die "LSPlant version '$LSP_VER' is not pinned; set LSPLANT_COMMIT, LSPLANT_DEX_BUILDER_COMMIT and LSPLANT_PARALLEL_HASHMAP_COMMIT to 40-hex commit SHAs"
+fi
+PARENT_COMMIT="$(fetch_require_commit LSPLANT_COMMIT "$PARENT_COMMIT")"
+DEXB_COMMIT="$(fetch_require_commit LSPLANT_DEX_BUILDER_COMMIT "$DEXB_COMMIT")"
+PHM_COMMIT="$(fetch_require_commit LSPLANT_PARALLEL_HASHMAP_COMMIT "$PHM_COMMIT")"
+MARKER_EXPECTED="lsplant $LSP_VER $PARENT_COMMIT $DEXB_COMMIT $PHM_COMMIT"
+LSP_REPO_URL="${LSPLANT_REPO_URL:-https://github.com/LSPosed/LSPlant.git}"
+
+USE_CACHE=0
+if [ "$FORCE" -ne 1 ]; then
+  MARKER="$(fetch_cache_marker "$LSP")"
+  if [ -n "$MARKER" ]; then
+    if [ "$MARKER" = "$MARKER_EXPECTED" ]; then
+      if [ -f "$LSP/lsplant/src/main/jni/lsplant.cc" ] \
+         && [ -f "$LSP/lsplant/src/main/jni/external/dex_builder/dex_builder.cc" ] \
+         && [ -d "$LSP/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap/parallel_hashmap" ]; then
+        ACTUAL_PARENT="$(git -C "$LSP" rev-parse HEAD 2>/dev/null || true)"
+        ACTUAL_DEXB="$(git -C "$LSP/lsplant/src/main/jni/external/dex_builder" rev-parse HEAD 2>/dev/null || true)"
+        ACTUAL_PHM="$(git -C "$LSP/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap" rev-parse HEAD 2>/dev/null || true)"
+        if [ "$ACTUAL_PARENT" = "$PARENT_COMMIT" ] && [ "$ACTUAL_DEXB" = "$DEXB_COMMIT" ] && [ "$ACTUAL_PHM" = "$PHM_COMMIT" ]; then
+          USE_CACHE=1
+        else
+          fetch_die "cached LSPlant checkout does not match pinned commits (parent=${ACTUAL_PARENT:-?} dex_builder=${ACTUAL_DEXB:-?} parallel_hashmap=${ACTUAL_PHM:-?}); re-run with --force to refetch"
+        fi
+      else
+        echo ">> cached LSPlant is incomplete; re-fetching $LSP_VER"
+      fi
+    else
+      echo ">> cached LSPlant marker is for another version/commit; re-fetching $LSP_VER"
+    fi
+  elif [ -e "$LSP" ]; then
+    echo ">> cached LSPlant has no version/commit marker; re-fetching $LSP_VER"
+  fi
+fi
+
+if [ "$USE_CACHE" -eq 1 ]; then
+  echo ">> LSPlant sources already present and verified ($LSP)"
 else
-  echo ">> cloning LSPlant $LSP_VER"
-  rm -rf "$LSP"
-  git clone --depth 1 --branch "$LSP_VER" https://github.com/LSPosed/LSPlant.git "$LSP"
+  command -v git >/dev/null 2>&1 || fetch_die "missing required tool: git"
+  echo ">> cloning LSPlant $LSP_VER at $PARENT_COMMIT"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  NEW="$tmp/lsplant"
+  git init -q "$NEW" || fetch_die "could not init LSPlant checkout"
+  git -C "$NEW" remote add origin "$LSP_REPO_URL"
+  git -C "$NEW" -c protocol.file.allow=always fetch --depth 1 origin "$PARENT_COMMIT" \
+    || fetch_die "could not fetch pinned LSPlant commit $PARENT_COMMIT"
+  git -C "$NEW" checkout -q --detach FETCH_HEAD || fetch_die "could not checkout LSPlant $PARENT_COMMIT"
+  ACTUAL_PARENT="$(git -C "$NEW" rev-parse HEAD 2>/dev/null || true)"
+  [ "$ACTUAL_PARENT" = "$PARENT_COMMIT" ] || fetch_die "LSPlant checkout mismatch: wanted $PARENT_COMMIT got ${ACTUAL_PARENT:-?}"
   echo ">> init dex_builder submodule"
-  git -C "$LSP" submodule update --init --depth 1 lsplant/src/main/jni/external/dex_builder
+  git -C "$NEW" -c protocol.file.allow=always submodule update --init --depth 1 lsplant/src/main/jni/external/dex_builder \
+    || fetch_die "could not init dex_builder submodule"
+  DEXB_DIR="$NEW/lsplant/src/main/jni/external/dex_builder"
+  ACTUAL_DEXB="$(git -C "$DEXB_DIR" rev-parse HEAD 2>/dev/null || true)"
+  [ "$ACTUAL_DEXB" = "$DEXB_COMMIT" ] || fetch_die "dex_builder submodule mismatch: wanted $DEXB_COMMIT got ${ACTUAL_DEXB:-?}"
   echo ">> init parallel_hashmap submodule"
-  git -C "$LSP/lsplant/src/main/jni/external/dex_builder" \
-      submodule update --init --depth 1 external/parallel_hashmap
+  git -C "$DEXB_DIR" -c protocol.file.allow=always submodule update --init --depth 1 external/parallel_hashmap \
+    || fetch_die "could not init parallel_hashmap submodule"
+  PHM_DIR="$DEXB_DIR/external/parallel_hashmap"
+  ACTUAL_PHM="$(git -C "$PHM_DIR" rev-parse HEAD 2>/dev/null || true)"
+  [ "$ACTUAL_PHM" = "$PHM_COMMIT" ] || fetch_die "parallel_hashmap submodule mismatch: wanted $PHM_COMMIT got ${ACTUAL_PHM:-?}"
+  printf '%s\n' "$MARKER_EXPECTED" > "$NEW/.adh-fetch-version"
+  rm -rf "$LSP"
+  mkdir -p "$(dirname "$LSP")"
+  mv "$NEW" "$LSP"
 fi
 
 [ -f "$LSP/lsplant/src/main/jni/lsplant.cc" ] || { echo "!! lsplant.cc missing after clone"; exit 1; }
@@ -77,7 +169,11 @@ fi
 # Signature scrub: the vendored strings are renamed so the shipped .rodata does not carry the
 # framework name (and so the generated dex source name is neutral). Idempotent; verified by
 # tools/verify_v88_agent_signatures.sh via the artifact scan.
-bash "$ROOT/tools/patch_vendor_signatures.sh"
+if [ -n "${ADH_LSPLANT_DIR:-}" ]; then
+  ADH_THIRDPARTY_DIR="$(dirname "$LSP")" bash "$ROOT/tools/patch_vendor_signatures.sh"
+else
+  bash "$ROOT/tools/patch_vendor_signatures.sh"
+fi
 LSC="$LSP/lsplant/src/main/jni/lsplant.cc"
 if ! grep -q 'JIT code cache unavailable' "$LSC"; then
   perl -0777 -pi -e 's/if \(!JitCodeCache::Init\(handler\)\) \{\s*\n\s*LOGE\("Failed to init jit code cache"\);\s*\n\s*return false;\s*\n\s*\}/if (!JitCodeCache::Init(handler)) {\n        LOGW("JIT code cache unavailable - continuing without JIT movement tracking");\n    }/s' "$LSC"

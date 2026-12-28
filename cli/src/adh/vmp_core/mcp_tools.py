@@ -906,29 +906,34 @@ def dispatch_vmp_tool(
         seed = require_int_arg(args.get("seed", 20261227), "seed", minimum=I64_MIN, maximum=I64_MAX)
         use_live_oracle = _validate_bool_optional(args, "use_live_oracle", False)
         candidate = load_python_candidate(candidate_script, candidate_func)
-        vectors = generate_test_vectors(count, seed=seed)
+        try:
+            vectors = generate_test_vectors(count, seed=seed)
 
-        # Reusable Unicorn instance across vectors for high speed
-        wb = Arm64EmuWorkbench(binary)
+            # Reusable Unicorn instance across vectors for high speed
+            wb = Arm64EmuWorkbench(binary)
 
-        def _emu_oracle(payload: bytes, ts: int, nonce: int, dev: str) -> bytes:
-            call_args, reader = _standard_sign_call(wb, payload, ts, nonce, dev, out_sz)
-            wb.run_call(symbol, call_args, max_insns=5_000_000)
-            out = reader(wb)
-            # Free temporary buffers to keep heap bounded across 100+ vectors
-            wb.free(call_args[0])
-            wb.free(call_args[4])
-            wb.free(call_args[5])
-            return out
+            def _emu_oracle(payload: bytes, ts: int, nonce: int, dev: str) -> bytes:
+                call_args, reader = _standard_sign_call(wb, payload, ts, nonce, dev, out_sz)
+                wb.run_call(symbol, call_args, max_insns=5_000_000)
+                out = reader(wb)
+                # Free temporary buffers to keep heap bounded across 100+ vectors
+                wb.free(call_args[0])
+                wb.free(call_args[4])
+                wb.free(call_args[5])
+                return out
 
-        sec_oracle = bridge.live_oracle if (use_live_oracle and bridge is not None) else None
-        res = verify_oracle_parity(
-            candidate,
-            _emu_oracle,
-            vectors,
-            secondary_oracle_fn=sec_oracle,
-            secondary_label=f"{bridge.platform}-live" if bridge else "live",
-        )
-        return res
+            sec_oracle = bridge.live_oracle if (use_live_oracle and bridge is not None) else None
+            res = verify_oracle_parity(
+                candidate,
+                _emu_oracle,
+                vectors,
+                secondary_oracle_fn=sec_oracle,
+                secondary_label=f"{bridge.platform}-live" if bridge else "live",
+            )
+            return res
+        finally:
+            close = getattr(candidate, "close", None)
+            if callable(close):
+                close()
 
     invalid_argument(f"unknown vmp tool: {name!r}")

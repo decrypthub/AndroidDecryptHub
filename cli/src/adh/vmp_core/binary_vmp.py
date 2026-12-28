@@ -259,21 +259,36 @@ def _load_elf(path: Path, data: bytes) -> LoadedImage:
 
 def _load_macho(path: Path, data: bytes) -> LoadedImage:
     # Handle fat/universal binary by selecting arm64 slice (CPU_TYPE_ARM64 = 0x0100000c)
+    if len(data) < 4:
+        raise ValueError("Mach-O file too small (missing magic)")
     magic = struct.unpack_from(">I", data, 0)[0]
     slice_off = 0
     slice_data = data
     if magic in (0xCAFEBABE, 0xCAFEBABF):
+        if len(data) < 8:
+            raise ValueError("truncated Mach-O fat header")
         nfat = struct.unpack_from(">I", data, 4)[0]
+        entry_size = 20 if magic == 0xCAFEBABE else 32
+        if nfat == 0 or nfat > 4096 or 8 + nfat * entry_size > len(data):
+            raise ValueError(f"invalid Mach-O fat header (nfat={nfat})")
+        found = False
         for i in range(nfat):
             if magic == 0xCAFEBABE:
                 cputype, _sub, off, sz, _align = struct.unpack_from(">IIIII", data, 8 + i * 20)
             else:
                 cputype, _sub, off, sz, _align, _res = struct.unpack_from(">IIQQII", data, 8 + i * 32)
             if cputype == 0x0100000C:
+                if off > len(data) or sz < 4 or sz > len(data) - off:
+                    raise ValueError(f"invalid Mach-O fat slice bounds (offset={off:#x}, size={sz:#x})")
                 slice_off = off
                 slice_data = data[off:off + sz]
+                found = True
                 break
+        if not found:
+            raise ValueError("Mach-O fat binary has no arm64 slice")
 
+    if len(slice_data) < 32:
+        raise ValueError("truncated Mach-O header")
     mh_magic = struct.unpack_from("<I", slice_data, 0)[0]
     if mh_magic != 0xFEEDFACF:
         raise ValueError(f"Unsupported Mach-O magic: {mh_magic:#x}")
@@ -281,15 +296,28 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
     _cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from("<7I", slice_data, 4)
     img = LoadedImage(path=str(path), fmt="macho", data=slice_data)
 
+    max_commands = (len(slice_data) - 32) // 8
+    if ncmds > max_commands:
+        raise ValueError(f"Mach-O ncmds {ncmds} exceeds file capacity ({max_commands} load commands)")
     pos = 32
     symtab_cmd = None
     for _ in range(ncmds):
+        if pos + 8 > len(slice_data):
+            raise ValueError("truncated Mach-O load command header")
         cmd, cmdsize = struct.unpack_from("<II", slice_data, pos)
+        if cmdsize < 8 or cmdsize % 8 != 0 or pos + cmdsize > len(slice_data):
+            raise ValueError(f"invalid Mach-O load command size {cmdsize} at offset {pos} (cmd={cmd:#x})")
         if cmd == 0x19:  # LC_SEGMENT_64
+            if cmdsize < 72:
+                raise ValueError(f"LC_SEGMENT_64 load command too small: {cmdsize}")
             segname = slice_data[pos + 8:pos + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
             vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects, _sflags = struct.unpack_from(
                 "<QQQQIIII", slice_data, pos + 24
             )
+            if 72 + nsects * 80 > cmdsize:
+                raise ValueError(
+                    f"LC_SEGMENT_64 section table exceeds load command size (nsects={nsects}, cmdsize={cmdsize})"
+                )
             img.segments.append(Segment(
                 name=segname,
                 vaddr=vmaddr,
@@ -322,14 +350,22 @@ def _load_macho(path: Path, data: bytes) -> LoadedImage:
                 ))
                 spos += 80
         elif cmd == 0x2:  # LC_SYMTAB
+            if cmdsize < 24:
+                raise ValueError(f"LC_SYMTAB load command too small: {cmdsize}")
             symtab_cmd = struct.unpack_from("<IIII", slice_data, pos + 8)
         pos += cmdsize
 
     if symtab_cmd:
         symoff, nsyms, stroff, strsize = symtab_cmd
+        if symoff > len(slice_data) or nsyms > (len(slice_data) - symoff) // 16:
+            raise ValueError("Mach-O LC_SYMTAB symbol table exceeds file bounds")
+        if stroff > len(slice_data) or strsize > len(slice_data) - stroff:
+            raise ValueError("Mach-O LC_SYMTAB string table exceeds file bounds")
         strtab = slice_data[stroff:stroff + strsize]
         for i in range(min(nsyms, 500000)):
-            n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", slice_data, symoff + i * 16)
+            n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from(
+                "<IBBHQ", slice_data, symoff + i * 16
+            )
             if n_value > 0 and (n_type & 0x0E) == 0x0E and n_strx < len(strtab):
                 end = strtab.find(b"\x00", n_strx)
                 if end > n_strx:
@@ -344,7 +380,12 @@ def load_binary(path: str | Path) -> LoadedImage:
     p = Path(path).expanduser()
     data = p.read_bytes()
     if data[:4] == b"\x7fELF":
-        return _load_elf(p, data)
+        try:
+            return _load_elf(p, data)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"cannot parse ELF binary {p}: {exc}") from exc
     return _load_macho(p, data)
 
 
@@ -371,7 +412,11 @@ def index_macho_cfstrings(img: LoadedImage, *, limit: int = 50000) -> list[dict[
         return []
     out: list[dict[str, Any]] = []
     # Each CFConstantString is 32 bytes: [isa, flags, data_ptr, length]
-    count = min(sec.size // 32, limit)
+    if sec.fileoff < 0 or sec.fileoff >= len(img.data):
+        return []
+    count = min(sec.size // 32, limit, (len(img.data) - sec.fileoff) // 32)
+    if count <= 0:
+        return []
     for i in range(count):
         va = sec.vaddr + i * 32
         off = sec.fileoff + i * 32
@@ -429,7 +474,7 @@ def detect_x30_dispatchers(img: LoadedImage) -> list[dict[str, Any]]:
         # Fast pre-scan over 32-bit words for `add x30, x30, wN, uxtw` (encoding: 0x8b2043de | (Rm << 16))
         # ARM64 ADD (extended register, 64-bit): sf=1 op=0 S=0 01011 opt=00 1 Rm option=010(uxtw) imm3=000 Rn=30 Rd=30
         # => 1 0 0 01011 00 1 Rm[4:0] 010 000 11110 11110 = 0x8b2043de (mask ~0x001f0000)
-        for off in range(4, len(raw) - 8, 4):
+        for off in range(4, len(raw) - 3, 4):
             w = struct.unpack_from("<I", raw, off)[0]
             if (w & 0xFFE0FFFF) != 0x8B2043DE:
                 continue
@@ -486,7 +531,7 @@ def detect_x30_dispatchers(img: LoadedImage) -> list[dict[str, Any]]:
         if not sec.executable or sec.size < 16 or sec.name not in {".plt", "__stubs", "__auth_stubs"}:
             continue
         raw = img.data[sec.fileoff:sec.fileoff + sec.size]
-        for off in range(0, len(raw) - 12, 4):
+        for off in range(0, len(raw) - 7, 4):
             w0 = struct.unpack_from("<I", raw, off)[0]
             # ADRP x16, #page: (w0 & 0x9F00001F) == 0x90000010
             if (w0 & 0x9F00001F) != 0x90000010:
@@ -511,7 +556,7 @@ def detect_x30_dispatchers(img: LoadedImage) -> list[dict[str, Any]]:
     # Scan all executable sections for `bl <dispatcherVa>` or `bl <dispatcher@plt>`
     for sec in img.exec_sections():
         raw = img.data[sec.fileoff:sec.fileoff + sec.size]
-        for off in range(0, len(raw) - 4, 4):
+        for off in range(0, len(raw) - 3, 4):
             w = struct.unpack_from("<I", raw, off)[0]
             pc = sec.vaddr + off
             tgt = _decode_arm64_bl_target(w, pc)
@@ -695,7 +740,7 @@ def scan_indirect_and_syscalls(img: LoadedImage, *, max_hits: int = 128) -> dict
 
     for sec in img.exec_sections():
         raw = img.data[sec.fileoff:sec.fileoff + sec.size]
-        for off in range(0, len(raw) - 4, 4):
+        for off in range(0, len(raw) - 3, 4):
             w = struct.unpack_from("<I", raw, off)[0]
             va = sec.vaddr + off
             # ARM64e `pacibsp` (0xd503237f) / `paciasp` (0xd503233f)
@@ -874,7 +919,7 @@ def cluster_interpreter_calls(
 
     for sec in img.exec_sections():
         raw = img.data[sec.fileoff:sec.fileoff + sec.size]
-        for off in range(0, len(raw) - 4, 4):
+        for off in range(0, len(raw) - 3, 4):
             w = struct.unpack_from("<I", raw, off)[0]
             op_hi = w & 0xFC000000
             if op_hi not in (0x94000000, 0x14000000):  # BL or tail-call B

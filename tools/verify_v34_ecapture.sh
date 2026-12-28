@@ -23,14 +23,47 @@ MARKER="ADH_NET_MARKER_v1"; RESP="ADH_NET_RESPONSE_v1"
 PKG="com.adh.sandbox"
 CAP_SECONDS="${ADH_ECAPTURE_SECONDS:-15}"
 
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/adh-v34-ecapture.XXXXXX")" || { echo "RESULT:FAIL"; echo "❌ mktemp failed"; exit 1; }
+FETCH_ERR="$TMP_WORK/fetch.err"
+TLS_LOG="$TMP_WORK/tls.log"
+TLS_SERVER_PID=""
+CAP_PID=""
+REVERSE_ADDED=0
+REMOTE_CLEANUP=0
+cleanup() {
+  if [ -n "${CAP_PID:-}" ]; then
+    kill "$CAP_PID" 2>/dev/null || true
+    wait "$CAP_PID" 2>/dev/null || true
+    CAP_PID=""
+  fi
+  if [ -n "${TLS_SERVER_PID:-}" ]; then
+    kill "$TLS_SERVER_PID" 2>/dev/null || true
+    wait "$TLS_SERVER_PID" 2>/dev/null || true
+    TLS_SERVER_PID=""
+  fi
+  if [ "${REMOTE_CLEANUP:-0}" = "1" ] && [ -n "${SERIAL:-}" ]; then
+    adb -s "$SERIAL" shell "su -c 'rm -f /data/local/tmp/ecapture /data/local/tmp/ecapture-*.txt'" >/dev/null 2>&1 || true
+    REMOTE_CLEANUP=0
+  fi
+  if [ "${REVERSE_ADDED:-0}" = "1" ] && [ -n "${SERIAL:-}" ]; then
+    adb -s "$SERIAL" reverse --remove "tcp:$TLS_PORT" >/dev/null 2>&1 || true
+    REVERSE_ADDED=0
+  fi
+  if [ -n "${TMP_WORK:-}" ]; then rm -rf "$TMP_WORK"; TMP_WORK=""; fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
 skip() { echo "$1"; echo "⏭ eCapture SKIP ($2)"; exit 0; }
 [ -n "${SERIAL:-}" ] || skip "RESULT:SKIP no device" "no serial"
 adb -s "$SERIAL" get-state >/dev/null 2>&1 || skip "RESULT:SKIP no device" "adb offline"
 
 # 1) official binary -----------------------------------------------------------------------
-BIN="$(bash "$ROOT/tools/fetch_ecapture.sh" 2>/tmp/adh_ecapture_fetch.err)" || BIN=""
+BIN="$(bash "$ROOT/tools/fetch_ecapture.sh" 2>"$FETCH_ERR")" || BIN=""
 if [ -z "$BIN" ] || [ ! -f "$BIN" ]; then
-  tail -2 /tmp/adh_ecapture_fetch.err 2>/dev/null | sed 's/^/   /'
+  tail -2 "$FETCH_ERR" 2>/dev/null | sed 's/^/   /'
   skip "RESULT:SKIP eCapture binary unavailable" "download failed (see tools/fetch_ecapture.sh)"
 fi
 echo "binary: $BIN ($(stat -c %s "$BIN" 2>/dev/null || echo '?') bytes)"
@@ -49,16 +82,18 @@ adb -s "$SERIAL" shell "su -c 'am start -n $PKG/.MainActivity'" >/dev/null 2>&1
 sleep 4
 verify_sandbox_alive
 verify_kill_port "$TLS_PORT" >/dev/null   # cross-platform: the old powershell/taskkill pair was a silent no-op on Linux
-( node "$ROOT/daemon/tls_test_server.mjs" > /tmp/adh_tls.log 2>&1 & )
+node "$ROOT/daemon/tls_test_server.mjs" >"$TLS_LOG" 2>&1 &
+TLS_SERVER_PID=$!
 # Wait for the LISTENER, not for a fixed 2s: node has to read the script off this SMB tree, and the
 # first start after a kill was measured taking longer than that - the fixed sleep made v07 fail
 # with "nothing is listening" while the very next script bound fine (2s is a guess, the listener is
 # a fact).
 for _ in $(seq 1 30); do [ -n "$(daemon_pid_on_port "$TLS_PORT")" ] && break; sleep 1; done
-adb -s "$SERIAL" reverse tcp:$TLS_PORT tcp:$TLS_PORT >/dev/null
+if adb -s "$SERIAL" reverse tcp:$TLS_PORT tcp:$TLS_PORT >/dev/null; then REVERSE_ADDED=1; fi
 
 # 4) capture in the background, then drive traffic through the plugin ------------------------
-CAP_LOG="$(mktemp)"
+CAP_LOG="$TMP_WORK/capture.log"
+REMOTE_CLEANUP=1
 bash "$ROOT/tools/ecapture_capture.sh" --package "$PKG" --seconds "$CAP_SECONDS" >"$CAP_LOG" 2>&1 &
 CAP_PID=$!
 sleep 5
@@ -87,6 +122,7 @@ EOF
 )"
 echo "$TRIG" | sed 's/^/   /'
 wait "$CAP_PID"; CAP_RC=$?
+CAP_PID=""
 set +e
 CAP_FILE="$(tail -1 "$CAP_LOG" 2>/dev/null)"
 

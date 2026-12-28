@@ -20,6 +20,24 @@ class MCPTransportError(RuntimeError):
     pass
 
 
+def _validate_response_correlation(message: Any, value: Any) -> None:
+    """Reject missing/mismatched JSON-RPC response ids and responses to notifications."""
+    if not isinstance(message, dict):
+        return
+    if "id" not in message:
+        raise MCPTransportError("Host returned a JSON-RPC response for a notification")
+    request_id = message["id"]
+    if not isinstance(value, dict):
+        raise MCPTransportError("Host returned a non-object JSON-RPC response")
+    if "id" not in value:
+        raise MCPTransportError(f"Host JSON-RPC response is missing id (expected {request_id!r})")
+    response_id = value["id"]
+    if type(response_id) is not type(request_id) or response_id != request_id:
+        raise MCPTransportError(
+            f"Host JSON-RPC response id mismatch: expected {request_id!r}, got {response_id!r}"
+        )
+
+
 class MCPHTTPClient:
     def __init__(self, endpoint: HostEndpoint, *, timeout: float = 120.0, operator: bool = False) -> None:
         self.endpoint = endpoint
@@ -67,9 +85,17 @@ class MCPHTTPClient:
                             if self._endpoint_generation == generation and self.session_id == session_id:
                                 self.session_id = received_session
                     payload = response.read()
-                    if response.status in (202, 204) or not payload:
+                    if not payload:
+                        if isinstance(message, dict) and "id" in message:
+                            raise MCPTransportError(
+                                f"Host returned an empty JSON-RPC response (expected id {message['id']!r})"
+                            )
                         return None
                     value = json.loads(payload)
+                    _validate_response_correlation(message, value)
+                    if response.status in (202, 204):
+                        if isinstance(message, dict) and "id" not in message:
+                            raise MCPTransportError("Host returned a JSON-RPC response for a notification")
                     return observe_result(message, value, request.full_url, response.geturl())
             except HTTPError as exc:
                 with exc:

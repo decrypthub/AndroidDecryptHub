@@ -522,11 +522,11 @@ void cmd_scan_magic(int fd, const char *id, unsigned long long win_lo, unsigned 
         unsigned long long start = strtoull(sa, NULL, 16);
         unsigned long long end = strtoull(ea, NULL, 16);
         if (end <= start) continue;
-        // Optional window. A 3700-region app burns the whole budget on framework OAT before the scan
-        // reaches its heap, and there was no way to aim it. Regions outside the window are SKIPPED
-        // (not clipped), so the caps apply to the part the caller actually asked about.
-        if (win_hi && start >= win_hi) continue;
-        if (win_lo && end <= win_lo) continue;
+        // Optional window: clip each region to [win_lo, win_hi) so the scan stays inside the
+        // caller's range and its budget is spent only on the requested bytes.
+        if (win_lo && start < win_lo) start = win_lo;
+        if (win_hi && end > win_hi) end = win_hi;
+        if (end <= start) continue;
         unsigned long long rsize = end - start;
         if (rsize > PERREGION) { rsize = PERREGION; clipped = 1; }   // say so, don't clip silently
         if (total_scanned >= TOTALCAP) { truncated = 1; break; }
@@ -643,10 +643,11 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
         if (anon_only && pp[0] != '\0' && pp[0] != '[') continue;
         unsigned long long start = strtoull(sa, NULL, 16), end = strtoull(ea, NULL, 16);
         if (end <= start) continue;
-        // Same optional window as scan_magic: aim the bounded scan instead of spending its budget on
-        // whatever happens to come first in address order.
-        if (win_hi && start >= win_hi) continue;
-        if (win_lo && end <= win_lo) continue;
+        // Same optional window as scan_magic: clip each region to [win_lo, win_hi) so the scan
+        // stays inside the requested range and its budget is spent only on those bytes.
+        if (win_lo && start < win_lo) start = win_lo;
+        if (win_hi && end > win_hi) end = win_hi;
+        if (end <= start) continue;
         // NEVER scan this thread's own stack. The pattern was just decoded into a buffer in this
         // very function, so its bytes live in the frame we are standing in: every search would
         // then "find" its own input at a fixed stack address, and such a hit is indistinguishable

@@ -63,9 +63,29 @@ def remove_endpoint(value: str, path: Path | None = None) -> bool:
     return True
 
 
+def _backup_corrupt_config(target: Path) -> None:
+    """Preserve an unreadable config before replacing it with a clean one."""
+    try:
+        backup = target.with_name(target.name + ".corrupt.bak")
+        suffix = 1
+        while backup.exists():
+            backup = target.with_name(f"{target.name}.corrupt-{suffix}.bak")
+            suffix += 1
+        target.replace(backup)
+    except OSError:
+        pass
+
+
 def clear_endpoints(path: Path | None = None) -> int:
     target = path or config_path()
-    existing = load_saved_endpoints(target)
+    if not target.exists():
+        return 0
+    try:
+        existing = load_saved_endpoints(target)
+    except ValueError:
+        _backup_corrupt_config(target)
+        _write_endpoints([], target)
+        return 0
     if existing or target.exists():
         _write_endpoints([], target)
     return len(existing)

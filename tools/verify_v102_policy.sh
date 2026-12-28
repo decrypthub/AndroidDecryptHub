@@ -52,10 +52,12 @@ if ! adb -s "$SERIAL" shell "pm list packages" 2>/dev/null | tr -d '\r' | grep -
 fi
 
 set +e
-OUT="$(node - "$HTTP" "$SERIAL" "$TARGET" <<'EOF'
-const [http, serial, target] = process.argv.slice(2);
+OUT="$(node - "$HTTP" "$SERIAL" "$TARGET" "$ROOT" <<'EOF'
+const [http, serial, target, repo] = process.argv.slice(2);
 const base = `http://127.0.0.1:${http}`;
 const { spawnSync } = await import('node:child_process');
+const { pathToFileURL } = await import('node:url');
+const { captureScope, restoreScope } = await import(pathToFileURL(`${repo}/tools/lib/scope_guard.mjs`).href);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const adb = (...args) => spawnSync('adb', ['-s', serial, ...args], { encoding: 'utf8' });
 const sh = (...args) => String(adb('shell', ...args).stdout ?? '').replace(/\r/g, '');
@@ -97,17 +99,26 @@ const ROUNDS = [
   },
 ];
 
-const priorScope = root('base64 /data/adb/adh/scope.json 2>/dev/null || true').replace(/\s+/g, '');
+const prior = captureScope(root);
+if (prior.state === 'unreadable') {
+  console.error(`FAIL: cannot safely read /data/adb/adh/scope.json (${prior.detail}); refusing to modify or overwrite it`);
+  console.log('RESULT:FAIL');
+  process.exit(1);
+}
 let restored = false;
+let restoreResult = null;
 const restore = () => {
-  if (restored) return;
+  if (restored) return restoreResult;
   restored = true;
-  const b64 = priorScope || Buffer.from('{"version":1,"mode":"allowlist","packages":[]}').toString('base64');
-  root(`echo ${b64} | base64 -d > /data/adb/adh/scope.json && chmod 644 /data/adb/adh/scope.json`);
+  restoreResult = restoreScope(root, prior);
+  if (!restoreResult.ok) console.error(`WARN: failed to restore prior Zygisk scope (${restoreResult.detail ?? 'unknown error'})`);
   adb('shell', 'am', 'force-stop', target);
+  return restoreResult;
 };
-process.on('exit', restore);
-process.on('SIGINT', () => { restore(); process.exit(130); });
+process.on('exit', () => { restore(); });
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(signal, () => { restore(); process.exit(code); });
+}
 
 const fail = (msg, extra) => {
   restore();

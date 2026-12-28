@@ -14,8 +14,9 @@ OUT="$(node - "$HTTP" <<'EOF'
 const [http] = process.argv.slice(2);
 const base = `http://127.0.0.1:${http}`;
 const agents = await (await fetch(`${base}/api/agents`)).json();
-const a = agents.filter(x => x.online).sort((x, y) => (y.connectedAt ?? 0) - (x.connectedAt ?? 0))[0];
-if (!a) { console.log('NO_AGENT'); console.log('RESULT:SKIP'); process.exit(0); }
+const a = agents.filter((x) => x.online && x.package === 'com.adh.sandbox')
+  .sort((x, y) => (y.connectedAt ?? 0) - (x.connectedAt ?? 0))[0];
+if (!a) { console.log('NO_AGENT (no online com.adh.sandbox agent session)'); console.log('RESULT:SKIP'); process.exit(0); }
 const r = await (await fetch(`${base}/api/java/probe?session=${encodeURIComponent(a.sessionId)}`)).json();
 const err = String(r.error ?? '');
 if (!r.ok && /unsupported|unknown op|lsplant not built|java hook backend not built/i.test(err)) {

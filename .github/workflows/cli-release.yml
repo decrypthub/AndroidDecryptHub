@@ -19,16 +19,22 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     defaults:
       run:
         working-directory: cli
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -75,12 +81,30 @@ jobs:
             cli/dist/android_decrypt_hub-*.tar.gz
             cli/dist/adh-*-any.zip
             cli/dist/adh-*-any.zip.sha256
+
+  publish:
+    needs: build-and-verify
+    if: ${{ github.ref_type == 'tag' || inputs.create_github_release == true || inputs.publish_pypi == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: adh-cli-release-${{ needs.build-and-verify.outputs.version }}
+          path: cli/dist
       - name: Publish GitHub Release
         if: github.ref_type == 'tag' || inputs.create_github_release == true
         env:
           GH_TOKEN: ${{ github.token }}
-          VER: ${{ steps.meta.outputs.version }}
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('decrypthub-v{0}', steps.meta.outputs.version) }}
+          VER: ${{ needs.build-and-verify.outputs.version }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('decrypthub-v{0}', needs.build-and-verify.outputs.version) }}
         run: |
           set -euo pipefail
           ASSETS=(
@@ -97,6 +121,10 @@ jobs:
               --generate-notes \
               --latest=false
           fi
+      - uses: actions/setup-python@v5
+        if: github.ref_type == 'tag' || inputs.publish_pypi == true
+        with:
+          python-version: '3.12'
       - name: Publish to PyPI (when PYPI_API_TOKEN is configured)
         if: github.ref_type == 'tag' || inputs.publish_pypi == true
         env:
@@ -108,5 +136,6 @@ jobs:
             echo "PYPI_API_TOKEN secret is not set; skipping PyPI upload."
             exit 0
           fi
+          python -m pip install --upgrade twine
           python -m twine upload --non-interactive --disable-progress-bar \
             dist/android_decrypt_hub-*.whl dist/android_decrypt_hub-*.tar.gz

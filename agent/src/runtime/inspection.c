@@ -142,12 +142,10 @@ void adh_cmd_object_inspect(int fd, const char *id, const char *class_name,
         if (value) (*env)->DeleteLocalRef(env, value);
 
         const char *vsrc = value_buf ? value_buf : "";
-        // json_escape is allowed to GROW its input: it writes two bytes for every '"' and '\\', and
-        // its loop guard is `o + 2 < n`, so it needs n >= L + 2 just to emit L unchanged characters.
-        // Sizing this as L + 1 silently dropped the last character of EVERY field value - which is
-        // the very truncation this rewrite exists to remove, and it broke a device test that reads
-        // a two-digit value back. Worst case is 2L bytes plus the NUL; no scope for overflow.
-        size_t vesc_cap = strlen(vsrc) * 2 + 1;
+        // json_escape may expand each byte up to 6 bytes (`\u00XX` for other control characters).
+        // Size for the true worst case (6L + NUL) so a value containing control bytes is never
+        // silently clipped while `valueTruncated` stays false.
+        size_t vesc_cap = strlen(vsrc) * 6 + 1;
         char *valuej = malloc(vesc_cap);
         if (valuej) json_escape(vsrc, valuej, vesc_cap);
         char namej[120]; json_escape(name_buf, namej, sizeof(namej));
