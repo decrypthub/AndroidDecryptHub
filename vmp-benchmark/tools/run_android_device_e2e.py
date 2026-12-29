@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -38,8 +39,8 @@ sys.path.insert(0, str(ADH_ROOT / "cli" / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import vmp_cc
-from adh.vmp_core.emu_bundle import EmuBundle
-from adh.vmp_core.mcp_tools import LiveBridge, dispatch_vmp_tool
+from decrypthub_vmp_core.emu_bundle import EmuBundle
+from decrypthub_vmp_core.mcp_tools import LiveBridge, dispatch_vmp_tool
 
 
 def adb(serial: str, *args: str, timeout: float = 30.0, check: bool = True) -> subprocess.CompletedProcess[str]:

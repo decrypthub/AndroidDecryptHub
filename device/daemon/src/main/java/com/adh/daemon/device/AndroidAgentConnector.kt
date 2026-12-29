@@ -44,7 +44,7 @@ internal class AndroidAgentConnector : AgentConnector {
     override fun connectBulk(process: JSONObject, timeoutMs: Int): AgentConnection = connection(process, timeoutMs, true)
     private fun connection(process: JSONObject, timeoutMs: Int, bulk: Boolean): AgentConnection {
         check(Process.myUid() == Process.ROOT_UID) { "Agent local transport requires root" }
-        require(timeoutMs in 1..AgentRuntime.REQUEST_BUDGET_MS)
+        require(timeoutMs in 1..AgentRuntime.MAX_REQUEST_BUDGET_MS)
         val key = Key(process.getInt("pid"), process.getInt("uid"), process.getString("starttimeTicks"), bulk)
         if (!active.tryAcquire()) throw DeviceFault("AGENT_BUSY", "bounded Agent connection leases are busy")
         var socket: LocalSocket? = null

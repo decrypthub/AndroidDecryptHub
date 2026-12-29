@@ -5,6 +5,7 @@
 import { svcScan } from './analysis.ts';
 import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
+import { NATIVE_HOOK_SLOT_CEILING } from './native_hook_all.ts';
 import { resolveModule } from './memory.ts';   // one strict module-name resolution for the whole daemon
 import { nativeHookInstallPayload, normalizeThrottleMs } from './native_hook_args.ts';
 
@@ -200,7 +201,7 @@ export async function watchSyscalls(sid: string, opts: SyscallWatchOptions): Pro
   const buf = await reconstructSo(sid, String(mod.base));
   const scan = svcScan(buf);
   const scanTruncated = (scan as any).truncated === true;
-  const limit = Math.max(1, Math.min(16, Math.trunc(Number(opts.limit ?? 8))));
+  const limit = Math.max(1, Math.min(NATIVE_HOOK_SLOT_CEILING, Math.trunc(Number(opts.limit ?? 8))));
   const base = BigInt(`0x${String(mod.base).replace(/^0x/i, '')}`);
 
   // Attribute every site (cheap: a few words of arithmetic each, bounded by the scanner's 4096 cap),

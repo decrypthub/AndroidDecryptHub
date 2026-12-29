@@ -1,6 +1,7 @@
 package com.adh.daemon.device
 
 import com.adh.core.AgentControl
+import com.adh.core.AgentRuntime
 import com.adh.core.DeviceRpc
 import org.json.JSONObject
 import java.math.BigInteger
@@ -9,8 +10,21 @@ import java.security.SecureRandom
 internal class PreparedAgentWrite(val evidence: JSONObject, val dispatch: () -> JSONObject)
 
 /** Server-owned opaque handles. Raw Runtime tokens never leave this in-memory broker. */
-internal class AgentControllers(private val call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject, private val now: () -> Long) {
+internal class AgentControllers private constructor(
+    private val callWithBudget: (JSONObject, String, JSONObject, DevicePrincipal, Boolean, Int) -> JSONObject,
+    private val now: () -> Long,
+) {
+    constructor(call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject, now: () -> Long) :
+        this({ target, op, fields, principal, effect, _ -> call(target, op, fields, principal, effect) }, now)
     constructor(call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean) -> JSONObject) : this(call, System::nanoTime)
+    companion object {
+        fun withBudget(
+            call: (JSONObject, String, JSONObject, DevicePrincipal, Boolean, Int) -> JSONObject,
+            now: () -> Long = System::nanoTime,
+        ): AgentControllers = AgentControllers(call, now)
+    }
+    private fun call(target: JSONObject, op: String, fields: JSONObject, principal: DevicePrincipal, effect: Boolean, budgetMs: Int = AgentRuntime.REQUEST_BUDGET_MS): JSONObject =
+        callWithBudget(target, op, fields, principal, effect, budgetMs)
     private data class Lease(val handle: String, val owner: String, val target: String, val id: String, val epoch: String, val token: String, val principal: DevicePrincipal, @Volatile var expiresAt: Long,
         var operationSeq: BigInteger = BigInteger.ZERO, var renewalSeq: BigInteger = BigInteger.ZERO, var renewal: Renewal? = null)
     private data class Renewal(val id: String, val fingerprint: String, var result: JSONObject? = null, var rejection: DeviceFault? = null)
@@ -74,7 +88,7 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         return JSONObject().put("target", JSONObject(t.toString())).put("response", safe(reply)).put("readOnly", true)
     }
 
-    fun prepare(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
+    fun prepare(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String, budgetMs: Int = AgentRuntime.REQUEST_BUDGET_MS): PreparedAgentWrite {
         principal.authorize(method)
         val t = target(params)
         val command: JSONObject
@@ -116,8 +130,9 @@ internal class AgentControllers(private val call: (JSONObject, String, JSONObjec
         val evidence = JSONObject().put("runtimeOp", runtimeOp).put("target", JSONObject(t.toString())).put("principalId", owner(principal))
         for (key in listOf("controllerId", "epoch", "operationId", "operationSeq", "intentFingerprint", "expectedControllerVersion", "expectedResourceVersion", "disposition")) if (command.has(key)) evidence.put(key, command.get(key))
         val active = selected
+        val effectiveBudgetMs = budgetMs.coerceIn(1, AgentRuntime.MAX_REQUEST_BUDGET_MS)
         return PreparedAgentWrite(evidence) {
-            val raw = checked(call(t, runtimeOp, command, principal, true))
+            val raw = checked(call(t, runtimeOp, command, principal, true, effectiveBudgetMs))
             val clean = safe(raw)
             if (method == "agent.controller.claim" || method == "agent.controller.recover") {
                 val controller = raw.getJSONObject("controller")

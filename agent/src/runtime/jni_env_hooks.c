@@ -4,6 +4,7 @@
 
 #include "jni_env_hooks_internal.h"
 #include "../bootstrap/runtime_control.h"
+#include <sys/prctl.h>
 
  struct EnvHookSlot g_env_hooks[] = {
     ADH_FIXED_SLOT_LIST(ADH_FIXED_INIT)
@@ -106,10 +107,14 @@ static unsigned long long g_env_hook_table = 0;
         snprintf(g_env_hooks[index].last, sizeof(g_env_hooks[index].last), "%s", value ? value : "");
         pthread_mutex_unlock(&g_env_hook_lock);
     }
-    char valuej[1024], json[1344];
+    char tname[32] = "", tnamej[64] = "";
+    if (prctl(PR_GET_NAME, (unsigned long)tname, 0UL, 0UL, 0UL) != 0) tname[0] = 0;
+    tname[sizeof(tname) - 1] = 0;
+    if (tname[0]) json_escape(tname, tnamej, sizeof(tnamej));
+    char valuej[1024], json[1440];
     json_escape(value ? value : "", valuej, sizeof(valuej));
-    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"tid\":%d,\"value\":\"%s\",\"ok\":%s}",
-             g_env_hooks[index].name, (int)gettid(), valuej, ok ? "true" : "false");
+    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"tid\":%d,\"thread\":\"%s\",\"value\":\"%s\",\"ok\":%s}",
+             g_env_hooks[index].name, (int)gettid(), tnamej, valuej, ok ? "true" : "false");
     adh_capture_push_text("JNI_ENV", json);
 }
 
@@ -527,7 +532,7 @@ static void send_env_result(int fd, const char *id, const char *action, const ch
                         "\"slotValue\":\"0x%llx\",\"original\":\"0x%llx\",\"override\":%s,\"last\":\"%s\"}",
                         first ? "" : ",", g_env_hooks[i].name,
                         g_env_hooks[i].installed ? "true" : "false",
-                        slot_active(i) ? "true" : "false",
+                        slot_active_raw(i) ? "true" : "false",
                         __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED), __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
                         (unsigned long long)(uintptr_t)g_env_hooks[i].slot, slot_perms,
                         (unsigned long long)(uintptr_t)live,

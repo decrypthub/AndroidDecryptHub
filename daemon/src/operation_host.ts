@@ -6,6 +6,8 @@ import { Operations, operationFailure, type OperationMeta, type Principal } from
 import { describeTool, runtimeEffectTools, type OperationSpec } from './operation_registry.ts';
 import { initializeOperatorAccess } from './access_context.ts';
 import { OperationError } from './execution_context.ts';
+import { errorHint } from './error_codes.ts';
+import { declaredResourceScope } from './operation_scope.ts';
 import { postResolveNextSteps, sessionFromTargetResource, unknownExecutionHint, unknownExecutionNextSteps } from './recovery_guide.ts';
 
 export function scopedCallback(spec:OperationSpec,fn:()=>Promise<any>):()=>Promise<any>{
@@ -68,10 +70,22 @@ export function resolveSpec(spec: OperationSpec, args: any) {
 export function responseForOperation(op: any,transport:'mcp'|'http'='mcp') {
   const metadata={ id:op.id,taskId:op.taskId,state:op.state,resource:op.resource,mayHaveExecuted:op.mayHaveExecuted,
     cancelRequested:op.cancelRequested,inFlight:op.inFlight,revision:op.appliedRevision,controlEpoch:op.controlEpoch };
+  const opSession=sessionFromTargetResource(op.resource);
   const opDeviceId=Array.isArray(op.effects)?op.effects.find((e:any)=>typeof e?.deviceId==='string')?.deviceId:undefined;
+  const resolvedDeviceId=opDeviceId
+    ?? (opSession ? sessions.get(opSession)?.route?.target.deviceId : undefined)
+    ?? (typeof op.resource==='string' ? declaredResourceScope(op.resource)?.deviceId : undefined);
+  const errMsg=typeof op.error?.message==='string'?op.error.message:'';
+  const isDeviceUnresolved=/device has unresolved|unresolved side effects/i.test(errMsg);
   const unknownRecovery=op.state==='unknown'?{
-    hint:unknownExecutionHint(''),
-    nextSteps:unknownExecutionNextSteps({operationId:op.id,resource:op.resource,session:sessionFromTargetResource(op.resource),...(opDeviceId?{deviceId:opDeviceId}:{})}),
+    hint:unknownExecutionHint(errMsg),
+    nextSteps:unknownExecutionNextSteps({
+      operationId:op.id,
+      resource:op.resource,
+      session:opSession,
+      ...(resolvedDeviceId?{deviceId:resolvedDeviceId}:{}),
+      ...(isDeviceUnresolved?{deviceUnresolved:true}:{}),
+    }),
   }:{};
   if(op.result!==undefined) {
     const stored=op.result;
@@ -100,16 +114,36 @@ export function responseForOperation(op: any,transport:'mcp'|'http'='mcp') {
   if (Array.isArray(op.error?.nextSteps) && op.error.nextSteps.length) {
     errExtra.nextSteps = op.error.nextSteps;
   } else if (isUnknownFailure && !errExtra.nextSteps) {
+    // When a later retry failed with UNKNOWN_EXECUTION (op.state === 'failed'), op.id is the
+    // rejected retry — NOT the original uncertain operation. Look up an actual unresolved Host
+    // unknown operation if one exists, otherwise omit operationId so step 1 lists unknowns instead
+    // of pointing the operator at the rejected retry.
+    let originalUnknownId: string | undefined;
+    if (op.state === 'unknown') {
+      originalUnknownId = op.id;
+    } else if (coordinator && typeof op.resource === 'string') {
+      try {
+        const snap = coordinator.snapshot(op.resource);
+        originalUnknownId = snap.uncertainOperations?.[0] ?? snap.uncertainResources?.[0]?.operationId;
+      } catch { /* best-effort lookup only */ }
+    }
     errExtra.nextSteps = unknownExecutionNextSteps({
-      operationId: op.id,
+      ...(originalUnknownId ? { operationId: originalUnknownId } : {}),
       resource: op.resource,
-      session: sessionFromTargetResource(op.resource),
-      ...(opDeviceId ? { deviceId: opDeviceId } : {}),
+      session: opSession,
+      ...(resolvedDeviceId ? { deviceId: resolvedDeviceId } : {}),
+      ...(isDeviceUnresolved ? { deviceUnresolved: true } : {}),
     });
   }
-  if (isUnknownFailure && op.error?.message && !errExtra.hint) errExtra.hint = unknownExecutionHint(String(op.error.message));
-  return {ok:false,code:op.error?.code || (op.state==='unknown'?'UNKNOWN_EXECUTION':'OPERATION_PENDING'),
-    error:op.error?.message || 'operation has not completed',...errExtra,_operation:metadata};
+  const finalCode = op.error?.code || (op.state==='unknown'?'UNKNOWN_EXECUTION':'OPERATION_PENDING');
+  const finalError = errMsg || 'operation has not completed';
+  if (isUnknownFailure && errMsg && !errExtra.hint) errExtra.hint = unknownExecutionHint(errMsg);
+  if (!errExtra.hint) {
+    const h = errorHint(String(finalCode), finalError);
+    if (h) errExtra.hint = h;
+  }
+  return {ok:false,code:finalCode,
+    error:finalError,...errExtra,_operation:metadata};
 }
 export async function executeManaged(spec: OperationSpec,args:any,principal:Principal,fn:()=>Promise<any>,transport:'mcp'|'http'='mcp') {
   spec=resolveSpec(spec,args);

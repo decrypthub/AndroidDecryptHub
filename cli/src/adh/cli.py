@@ -69,13 +69,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target)")
     host.add_argument("action", choices=["start", "stop", "status", "logs", "restart-target"])
-    host.add_argument("--port", type=int, default=DEFAULT_PORT)
+    host.add_argument("--port", type=int, default=None, help=f"local Host port (default {DEFAULT_PORT}; `host stop`/`status` reuse the managed port from host-state.json when omitted)")
     host.add_argument("--host-dir", help="path to extracted Host bundle or AndroidDecryptHub repo")
     host.add_argument("--data-dir", help="override ADH_DATA_DIR")
     host.add_argument("--lan-only", action="store_true", help="start Host with ADH_LAN_ONLY=1")
     host.add_argument("--force", action="store_true", help="for `host stop`, stop a verified unmanaged ADH Daemon listening on --port")
     host.add_argument("--reconnect", metavar="SERIAL", help="for `host start`, explicitly reconnect ADB device SERIAL after Host is online")
     host.add_argument("--package", metavar="PKG", help="for `host restart-target`, package name to cold-restart and wait for injected session")
+    host.add_argument("--device-id", dest="device_id", metavar="UUID", help="for `host restart-target`, pin target authenticated deviceId (fail-closed on multi-device hosts)")
+    host.add_argument("--connection-id", dest="connection_id", metavar="ID", help="for `host restart-target`, pin target active connectionId")
+    host.add_argument("--serial", metavar="SERIAL", help="for `host restart-target`, pin target connected ADB serial (fail-closed on multi-device hosts)")
     host.add_argument("--endpoint", help="for `host restart-target`, override saved Host endpoint")
     host.add_argument("--operator", action="store_true", help="for `host restart-target`, send ADH_OPERATOR_TOKEN")
     host.add_argument("--release", action="store_true", help="for `host restart-target --operator`, release host control back to AI after restart (before --claim)")
@@ -340,7 +343,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 def _cmd_host(args: argparse.Namespace) -> int:
     if args.action == "start":
         result = start_host(
-            port=args.port,
+            port=args.port if args.port is not None else DEFAULT_PORT,
             host_dir=args.host_dir,
             data_dir=args.data_dir,
             lan_only=args.lan_only,
@@ -413,10 +416,17 @@ def _cmd_host(args: argparse.Namespace) -> int:
         try:
             client = MCPHTTPClient(endpoint, timeout=max(30.0, timeout_ms / 1000.0 + 15.0), operator=bool(args.operator))
             tool_args = {"package": pkg, "forceRestart": True, "autoScope": True, "triage": False, "timeoutMs": timeout_ms}
+            if getattr(args, "device_id", None):
+                tool_args["deviceId"] = args.device_id.strip()
+            if getattr(args, "connection_id", None):
+                tool_args["connectionId"] = args.connection_id.strip()
+            if getattr(args, "serial", None):
+                tool_args["serial"] = args.serial.strip()
             snapshot = _operation_rpc(client, {"action": "snapshot", "tool": "analyze_app", "arguments": tool_args})
             if snapshot.get("ok") is False:
                 print(json.dumps(snapshot, ensure_ascii=False, indent=2))
                 return 1
+            snapshot_resource = snapshot.get("resource") or "host"
             call_args = {
                 **tool_args,
                 "_operation": {
@@ -464,7 +474,7 @@ def _cmd_host(args: argparse.Namespace) -> int:
             }
             release_ok = True
             if restart_ok and args.operator and getattr(args, "release", False):
-                r_snap = _operation_rpc(client, {"action": "snapshot", "resource": "host"})
+                r_snap = _operation_rpc(client, {"action": "snapshot", "resource": snapshot_resource})
                 if r_snap.get("ok") is False:
                     parsed["release"] = r_snap
                     release_ok = False
@@ -473,7 +483,7 @@ def _cmd_host(args: argparse.Namespace) -> int:
                         client,
                         {
                             "action": "release",
-                            "resource": "host",
+                            "resource": snapshot_resource,
                             "_operation": {
                                 "expectedRevision": r_snap["revision"],
                                 "controlEpoch": r_snap["epoch"],
@@ -483,12 +493,16 @@ def _cmd_host(args: argparse.Namespace) -> int:
                     )
                     parsed["release"] = rel
                     release_ok = isinstance(rel, dict) and rel.get("ok") is True
+                    if release_ok and isinstance(rel.get("staleControllers"), list) and rel["staleControllers"]:
+                        stale_hint = rel.get("hint") or "active runtime session(s) have stale handles after release; run capture_controls(action='recover')"
+                        warnings.append(str(stale_hint))
                 steps["release"] = {
                     "ok": release_ok,
+                    **({"resource": snapshot_resource} if snapshot_resource else {}),
                     **({"error": parsed["release"].get("error")} if isinstance(parsed.get("release"), dict) and not release_ok and parsed["release"].get("error") else {}),
                 }
             elif restart_ok and args.operator and not getattr(args, "release", False):
-                warnings.append("host control was taken over by --operator (paused for AI); pass --release or run `adh control release --resource host --operator` to resume AI writes")
+                warnings.append(f"control ({snapshot_resource}) was taken over by --operator (paused for AI); pass --release or run `adh control release --resource {snapshot_resource} --operator` to resume AI writes")
 
             claim_ok = True
             if restart_ok and release_ok and parsed.get("session") and args.claim:
@@ -934,24 +948,52 @@ def _cmd_analyze_binary(args: argparse.Namespace) -> int:
         return 1
 
 
+def _require_cli_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if value < minimum or value > maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum} (got {value})")
+    return value
+
+
+def _parse_cli_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{name} must not be empty")
+        try:
+            parsed = int(text, 0)
+        except ValueError:
+            raise ValueError(f"{name} must be an integer or 0x-prefixed hex string") from None
+    else:
+        raise ValueError(f"{name} must be an integer or hex string")
+    if parsed < minimum or parsed > maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum} (got {parsed})")
+    return parsed
+
+
 def _cmd_analyze_trace(args: argparse.Namespace) -> int:
     try:
         from .trace_analysis import analyze_vmp_rows, diff_trace_rows, load_trace_file, slice_trace_rows
-        from .vmp_core.emu_workbench import I64_MAX, parse_int_arg, require_int_arg
+        i64_max = (1 << 63) - 1
         if args.mode == "vmp":
             rows = load_trace_file(args.path)
             res = {"ok": True, "mode": "vmp", "path": str(args.path), **analyze_vmp_rows(rows)}
         elif args.mode == "slice":
-            mem_size = require_int_arg(args.mem_size, "mem_size", minimum=1, maximum=64)
+            mem_size = _require_cli_int(args.mem_size, "mem_size", minimum=1, maximum=64)
             before_seq = (
                 None
                 if args.before_seq is None
-                else require_int_arg(args.before_seq, "before_seq", minimum=0, maximum=I64_MAX)
+                else _require_cli_int(args.before_seq, "before_seq", minimum=0, maximum=i64_max)
             )
-            max_scan = require_int_arg(args.max_scan, "max_scan", minimum=1, maximum=131072)
+            max_scan = _require_cli_int(args.max_scan, "max_scan", minimum=1, maximum=131072)
             mem_addr = args.mem_addr
             if mem_addr is not None:
-                parse_int_arg(mem_addr, "mem_addr", minimum=0, maximum=(1 << 64) - 1)
+                _parse_cli_int(mem_addr, "mem_addr", minimum=0, maximum=(1 << 64) - 1)
             rows = load_trace_file(args.path)
             res = {
                 "ok": True,
@@ -984,18 +1026,18 @@ def _cmd_analyze_trace(args: argparse.Namespace) -> int:
 def _cmd_emu_run(args: argparse.Namespace) -> int:
     try:
         from pathlib import Path
-        from .emu_workbench import Arm64EmuWorkbench, MAX_EMU_INSNS, parse_int_arg, require_int_arg
+        from .emu_workbench import Arm64EmuWorkbench
         parsed_args = json.loads(args.args)
         if not isinstance(parsed_args, list):
             raise ValueError("--args must be a JSON array of integers")
         if len(parsed_args) > 32:
             raise ValueError("--args supports at most 32 integers")
         coerce_args = [
-            parse_int_arg(x, f"--args[{i}]", minimum=-(1 << 63), maximum=(1 << 64) - 1)
+            _parse_cli_int(x, f"--args[{i}]", minimum=-(1 << 63), maximum=(1 << 64) - 1)
             for i, x in enumerate(parsed_args)
         ]
-        max_insns = require_int_arg(args.max_insns, "max_insns", minimum=1, maximum=MAX_EMU_INSNS)
-        tracer_pid = require_int_arg(args.tracer_pid, "tracer_pid", minimum=0, maximum=0x7FFFFFFF)
+        max_insns = _require_cli_int(args.max_insns, "max_insns", minimum=1, maximum=50_000_000)
+        tracer_pid = _require_cli_int(args.tracer_pid, "tracer_pid", minimum=0, maximum=0x7FFFFFFF)
         emu = Arm64EmuWorkbench(args.path, tracer_pid=tracer_pid)
         res = emu.run_call(
             args.target,

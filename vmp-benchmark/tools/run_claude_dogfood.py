@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Closed-loop AI Agent Dogfooding & Behavior Audit Harness (Claude Code / ACP + ADH/IDH MCP).
+"""Closed-loop AI Agent Dogfooding & Behavior Audit Harness (Claude Code / ACP + ADH MCP).
 
 Spawns Claude Code in a strictly isolated temp sandbox containing ONLY the target binary
 (no source code, no Ground-Truth Oracle, NO WebSearch/WebFetch/Bash), connected strictly to
-our local ADH/IDH MCP server (`--strict-mcp-config`), and records every single tool call,
+our local ADH MCP server (`--strict-mcp-config`), and records every single tool call,
 error, retry, latency, token count, and Oracle parity result to expose real tool-UX gaps.
 
 Supports:
@@ -25,7 +25,6 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 ADH_ROOT = ROOT.parent
-IDH_ROOT = ADH_ROOT.parents[1] / "IDH" / "IOSDecryptHub"
 
 SCENARIOS: dict[str, str] = {
     "crack_l1": (
@@ -93,7 +92,7 @@ def build_mcp_config(server_kind: str, adh_host: str | None = None) -> dict[str,
             "mcpServers": {
                 "adh-vmp": {
                     "command": py_exe,
-                    "args": ["-m", "adh.vmp_core.stdio_server"],
+                    "args": ["-m", "decrypthub_vmp_core.stdio_server"],
                     "env": {
                         "PYTHONPATH": str(ADH_ROOT / "cli" / "src"),
                         "PYTHONUTF8": "1",
@@ -112,19 +111,6 @@ def build_mcp_config(server_kind: str, adh_host: str | None = None) -> dict[str,
                     "args": args,
                     "env": {
                         "PYTHONPATH": str(ADH_ROOT / "cli" / "src"),
-                        "PYTHONUTF8": "1",
-                    },
-                }
-            }
-        }
-    if server_kind == "idh-offline-vmp":
-        return {
-            "mcpServers": {
-                "adh-vmp": {
-                    "command": py_exe,
-                    "args": ["-m", "idh.vmp_core.stdio_server"],
-                    "env": {
-                        "PYTHONPATH": str(IDH_ROOT / "cli" / "src"),
                         "PYTHONUTF8": "1",
                     },
                 }
@@ -529,11 +515,11 @@ def run_via_acp(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Closed-loop Claude Code / ACP dogfooding harness for ADH/IDH VMP MCP tools")
+    ap = argparse.ArgumentParser(description="Closed-loop Claude Code / ACP dogfooding harness for ADH VMP MCP tools")
     ap.add_argument("--scenario", choices=sorted(SCENARIOS.keys()), default="triage_l2_l3")
     ap.add_argument("--prompt", help="Custom prompt overriding --scenario (may use {binary} placeholder)")
     ap.add_argument("--binary", type=Path, default=ROOT / "build" / "libadhvmp_bench_stripped.so")
-    ap.add_argument("--server", choices=["offline-vmp", "adh-mcp", "idh-offline-vmp"], default="offline-vmp")
+    ap.add_argument("--server", choices=["offline-vmp", "adh-mcp"], default="offline-vmp")
     ap.add_argument("--adh-host", help="Optional ADH Host URL for --server adh-mcp")
     ap.add_argument("--transport", choices=["stream-json", "acp"], default="stream-json")
     ap.add_argument("--model", default="sonnet", help="Claude Code model alias (default: sonnet)")

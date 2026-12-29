@@ -314,8 +314,13 @@ struct RunCtx {
     unsigned long long runaway_pc;
     int budget_hit, time_hit, runaway, returned, capped, text_clipped;
     // Standalone sink.
+    int trace_mode;
     struct QInsn *insns;
     struct QRegs *regs_out;
+    uint64_t *compact_out;
+    struct QEdge *edges_out;
+    unsigned long long prev_pc;
+    int have_prev_pc;
     int max_insns;
     int n_insns;
     int record_mem;
@@ -375,7 +380,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
     c->last_rec_idx = -1;
     // Instruction budget. `seen` counts instructions actually EXECUTED, so a stop at the budget
     // reports exactly the budget instead of "budget + 1".
-    if ((int)c->seen >= c->budget) {
+    if (c->seen >= (unsigned long long)c->budget) {
         c->budget_hit = 1;
         return QBDI_STOP;
     }
@@ -408,7 +413,15 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         c->last_pc = pc;
     }
     c->seen++;
-    if (c->insns && !c->sum) {
+    const int has_sink = (c->insns != NULL || c->compact_out != NULL || c->edges_out != NULL);
+    if (has_sink && !c->sum) {
+        const unsigned long long prev_exec_pc = c->prev_pc;
+        const int had_prev_exec_pc = c->have_prev_pc;
+        // Always advance prev_pc on every executed instruction BEFORE filtering/skipping so
+        // pcRanges / skipInsns never fabricate phantom edges from a stale in-range PC!
+        c->prev_pc = pc;
+        c->have_prev_pc = 1;
+
         // Fast VMP checkpoint / PC-range filter BEFORE requesting disassembly.
         if (c->only_pc_count > 0) {
             int hit = 0;
@@ -426,6 +439,30 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         }
         if (c->skipped < c->skip_insns) {
             c->skipped++;
+            return QBDI_CONTINUE;
+        }
+        // Ultra-fast zero-disassembly modes for multi-million-step commercial VMP functions:
+        // skip LLVM MCInst disassembly completely inside the hot loop (10x-30x faster, 8-24B/record).
+        if (c->compact_out) {
+            if (c->n_insns >= c->max_insns) {
+                c->capped = 1;
+            } else {
+                c->compact_out[c->n_insns++] = (uint64_t)pc;
+            }
+            return QBDI_CONTINUE;
+        }
+        if (c->edges_out) {
+            // Emit real non-sequential control-flow transitions only (never a synthetic 0x0 -> entry edge).
+            if (had_prev_exec_pc && pc != prev_exec_pc + 4ULL) {
+                if (c->n_insns >= c->max_insns) {
+                    c->capped = 1;
+                } else {
+                    struct QEdge *e = &c->edges_out[c->n_insns++];
+                    e->seq = (uint64_t)(c->seen - 1ULL);
+                    e->from_pc = (uint64_t)prev_exec_pc;
+                    e->to_pc = (uint64_t)pc;
+                }
+            }
             return QBDI_CONTINUE;
         }
     }
@@ -550,17 +587,50 @@ static __thread int t_qbdi_depth = 0;
 static pthread_key_t g_tv_key;
 static pthread_once_t g_tv_key_once = PTHREAD_ONCE_INIT;
 static int g_tv_key_ok = 0;
+static pthread_mutex_t g_shared_tv_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct QbdiApi g_shared_tv_api;
+static int g_shared_tv_api_ready = 0;
+static int g_tv_active_count = 0;
+
+// Load libQBDI.so ONCE for all per-thread VMs instead of copying a fresh 6.5 MB memfd per worker thread.
+// The shared handle stays resident for process lifetime so terminating one worker thread never unmaps
+// code still executed by sibling ThreadVMs.
+static const struct QbdiApi *shared_tv_api(char *err, size_t errsz) {
+    pthread_mutex_lock(&g_shared_tv_lock);
+    if (!g_shared_tv_api_ready) {
+        if (!api_load(&g_shared_tv_api, "libQBDI.so", err, errsz)) {
+            memset(&g_shared_tv_api, 0, sizeof(g_shared_tv_api));
+            pthread_mutex_unlock(&g_shared_tv_lock);
+            return NULL;
+        }
+        g_shared_tv_api_ready = 1;
+    }
+    pthread_mutex_unlock(&g_shared_tv_lock);
+    return &g_shared_tv_api;
+}
+
+static int reserve_tv_slot(void) {
+    int cur = __atomic_load_n(&g_tv_active_count, __ATOMIC_RELAXED);
+    while (cur < ADH_QTRACE_MAX_THREAD_VMS) {
+        if (__atomic_compare_exchange_n(&g_tv_active_count, &cur, cur + 1, 1,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void release_tv_slot(void) {
+    __atomic_sub_fetch(&g_tv_active_count, 1, __ATOMIC_RELEASE);
+}
 
 static void tv_destroy(void *p) {
     struct ThreadVM *tv = (struct ThreadVM *)p;
     if (!tv) return;
     if (tv->stack && tv->api && tv->api->alignedFree) tv->api->alignedFree(tv->stack);
     if (tv->vm && tv->api && tv->api->terminateVM) tv->api->terminateVM(tv->vm);
-    if (tv->api) {
-        if (tv->api->handle) (void)dlclose(tv->api->handle);
-        free((void *)tv->api);
-    }
     free(tv);
+    release_tv_slot();
 }
 
 static void tv_key_init(void) {
@@ -576,19 +646,17 @@ static struct ThreadVM *thread_vm(char *err, size_t errsz) {
     struct ThreadVM *tv = (struct ThreadVM *)pthread_getspecific(g_tv_key);
     if (tv) return tv;
 
-    struct QbdiApi *api = (struct QbdiApi *)calloc(1, sizeof(*api));
-    if (!api) {
-        snprintf(err, errsz, "out of memory allocating the QBDI API table");
-        return NULL;
-    }
-    if (!api_load(api, "libQBDI.so", err, errsz)) {
-        free(api);
+    const struct QbdiApi *api = shared_tv_api(err, errsz);
+    if (!api) return NULL;
+    if (!reserve_tv_slot()) {
+        snprintf(err, errsz,
+                 "vm-pool-limit: per-thread QBDI VM cap (%d) reached; scope hook with threadName/tid/excludeMainThread",
+                 ADH_QTRACE_MAX_THREAD_VMS);
         return NULL;
     }
     tv = (struct ThreadVM *)calloc(1, sizeof(*tv));
     if (!tv) {
-        (void)dlclose(api->handle);
-        free(api);
+        release_tv_slot();
         snprintf(err, errsz, "out of memory allocating the per-thread QBDI VM");
         return NULL;
     }
@@ -621,9 +689,8 @@ fail:
     // reached by a later hit (it would be reported as "ok, 0 instructions").
     if (tv->stack && api->alignedFree) api->alignedFree(tv->stack);
     if (tv->vm) api->terminateVM(tv->vm);
-    (void)dlclose(api->handle);
-    free(api);
     free(tv);
+    release_tv_slot();
     return NULL;
 }
 
@@ -1076,9 +1143,9 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         snprintf(out, outsz, "\"ok\":false,\"error\":\"paged trace needs an executable mapping snapshot covering the entry\"");
         return -1;
     }
-    struct QbdiApi api;
-    char apierr[128];
-    if (!api_load(&api, "libQBDI.so", apierr, sizeof(apierr))) {
+    char apierr[128] = "";
+    const struct QbdiApi *api = shared_tv_api(apierr, sizeof(apierr));
+    if (!api) {
         char safe_err[128];
         sanitize_text(safe_err, sizeof(safe_err), apierr);
         snprintf(out, outsz, "\"ok\":false,\"error\":\"%s\"", safe_err);
@@ -1086,56 +1153,58 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     }
     struct RunCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.api = &api;
+    ctx.api = api;
     ctx.map = map;
     ctx.budget = budget;
     ctx.deadline_ms = monotonic_ms() + (unsigned long long)time_ms;
+    ctx.trace_mode = (paged && filter) ? filter->trace_mode : ADH_QTRACE_MODE_FULL;
     ctx.insns = paged ? g_paged : g_qtrace;
-    ctx.regs_out = (paged && filter && filter->record_regs) ? adh_trace_paged_regs : NULL;
+    ctx.regs_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_FULL && filter && filter->record_regs) ? adh_trace_paged_regs : NULL;
+    ctx.compact_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? adh_trace_paged_compact : NULL;
+    ctx.edges_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? adh_trace_paged_edges : NULL;
     ctx.max_insns = capacity;
     ctx.last_rec_idx = -1;
     if (filter) {
-        ctx.record_mem = filter->record_mem ? 1 : 0;
-        ctx.record_regs = (paged && filter->record_regs && adh_trace_paged_regs) ? 1 : 0;
+        ctx.record_mem = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && filter->record_mem) ? 1 : 0;
+        ctx.record_regs = (paged && ctx.trace_mode == ADH_QTRACE_MODE_FULL && filter->record_regs && adh_trace_paged_regs) ? 1 : 0;
         ctx.skip_insns = filter->skip_insns;
         ctx.only_pc_count = filter->only_pc_count > ADH_QTRACE_MAX_ONLY_PCS ? ADH_QTRACE_MAX_ONLY_PCS : filter->only_pc_count;
         if (ctx.only_pc_count > 0) memcpy(ctx.only_pcs, filter->only_pcs, (size_t)ctx.only_pc_count * sizeof(ctx.only_pcs[0]));
         ctx.pc_range_count = filter->pc_range_count > ADH_QTRACE_MAX_PC_RANGES ? ADH_QTRACE_MAX_PC_RANGES : filter->pc_range_count;
         if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, filter->pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
     }
-    if (ctx.record_mem && (!api.recordMemoryAccess || !api.getInstMemoryAccess)) {
+    if (ctx.record_mem && (!api->recordMemoryAccess || !api->getInstMemoryAccess)) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"libQBDI build lacks qbdi_recordMemoryAccess/qbdi_getInstMemoryAccess\"");
-        (void)dlclose(api.handle);
         return -1;
     }
 
     VMInstanceRef vm = NULL;
-    api.initVM(&vm, NULL, NULL, (Options)0);
+    api->initVM(&vm, NULL, NULL, (Options)0);
     // Every step is checked: running on a half-initialised VM used to be reported as
     // "ok:true, count:0", which the digest could only describe as "nothing was executed".
-    if (!vm) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_initVM failed\""); (void)dlclose(api.handle); return -1; }
-    GPRState *st = api.getGPRState(vm);
-    if (!st) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_getGPRState failed\""); api.terminateVM(vm); (void)dlclose(api.handle); return -1; }
+    if (!vm) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_initVM failed\""); return -1; }
+    GPRState *st = api->getGPRState(vm);
+    if (!st) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_getGPRState failed\""); api->terminateVM(vm); return -1; }
     uint8_t *stack = NULL;
-    if (!api.allocateVirtualStack(st, 0x100000, &stack) || !stack) {
+    if (!api->allocateVirtualStack(st, 0x100000, &stack) || !stack) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_allocateVirtualStack failed\"");
-        api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+        api->terminateVM(vm); return -1;
     }
-    if (!api.addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)func)) {
+    if (!api->addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)func)) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addInstrumentedModuleFromAddr failed (module not instrumentable?)\"");
-        api.alignedFree(stack); api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+        api->alignedFree(stack); api->terminateVM(vm); return -1;
     }
     // QBDI event IDs are opaque; zero is a valid ID (and commonly the first callback registered on a
     // fresh VM). Only the documented sentinel means registration failed.
-    if (api.addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+    if (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeCB failed\"");
-        api.alignedFree(stack); api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+        api->alignedFree(stack); api->terminateVM(vm); return -1;
     }
     if (ctx.record_mem) {
-        if (!api.recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
-            api.addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+        if (!api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
+            api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
             snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_recordMemoryAccess/POSTINST setup failed\"");
-            api.alignedFree(stack); api.terminateVM(vm); (void)dlclose(api.handle); return -1;
+            api->alignedFree(stack); api->terminateVM(vm); return -1;
         }
     }
     rword ret = 0;
@@ -1144,21 +1213,20 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     if (argc > 8) argc = 8;
     t_qbdi_depth++;
     switch (argc) {
-        case 0: called = api.call(vm, &ret, (rword)(uintptr_t)func, 0); break;
-        case 1: called = api.call(vm, &ret, (rword)(uintptr_t)func, 1, (rword)args[0]); break;
-        case 2: called = api.call(vm, &ret, (rword)(uintptr_t)func, 2, (rword)args[0], (rword)args[1]); break;
-        case 3: called = api.call(vm, &ret, (rword)(uintptr_t)func, 3, (rword)args[0], (rword)args[1], (rword)args[2]); break;
-        case 4: called = api.call(vm, &ret, (rword)(uintptr_t)func, 4, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3]); break;
-        case 5: called = api.call(vm, &ret, (rword)(uintptr_t)func, 5, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4]); break;
-        case 6: called = api.call(vm, &ret, (rword)(uintptr_t)func, 6, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5]); break;
-        case 7: called = api.call(vm, &ret, (rword)(uintptr_t)func, 7, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5], (rword)args[6]); break;
-        default: called = api.call(vm, &ret, (rword)(uintptr_t)func, 8, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5], (rword)args[6], (rword)args[7]); break;
+        case 0: called = api->call(vm, &ret, (rword)(uintptr_t)func, 0); break;
+        case 1: called = api->call(vm, &ret, (rword)(uintptr_t)func, 1, (rword)args[0]); break;
+        case 2: called = api->call(vm, &ret, (rword)(uintptr_t)func, 2, (rword)args[0], (rword)args[1]); break;
+        case 3: called = api->call(vm, &ret, (rword)(uintptr_t)func, 3, (rword)args[0], (rword)args[1], (rword)args[2]); break;
+        case 4: called = api->call(vm, &ret, (rword)(uintptr_t)func, 4, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3]); break;
+        case 5: called = api->call(vm, &ret, (rword)(uintptr_t)func, 5, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4]); break;
+        case 6: called = api->call(vm, &ret, (rword)(uintptr_t)func, 6, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5]); break;
+        case 7: called = api->call(vm, &ret, (rword)(uintptr_t)func, 7, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5], (rword)args[6]); break;
+        default: called = api->call(vm, &ret, (rword)(uintptr_t)func, 8, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5], (rword)args[6], (rword)args[7]); break;
     }
     t_qbdi_depth--;
     int n = ctx.n_insns;
-    api.alignedFree(stack);
-    api.terminateVM(vm);
-    (void)dlclose(api.handle);
+    api->alignedFree(stack);
+    api->terminateVM(vm);
 
     // Decide how many records the reply can carry BEFORE writing the header: the record text is
     // bounded (56 bytes) so a conservative per-record estimate is enough, and the counters then
@@ -1179,18 +1247,20 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     int retval_valid = called && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit;
     if (paged) {
         g_paged_count = n;
+        const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
+                             : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge" : "full";
         snprintf(out, outsz,
-            "\"ok\":%s,\"traceId\":%llu,\"execution\":\"active-call\",\"virtualStack\":true,"
+            "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"active-call\",\"virtualStack\":true,"
             "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
             "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
             "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
             "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
-            ctx.seen ? "true" : "false", g_paged_id, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
+            ctx.seen ? "true" : "false", g_paged_id, mode_str, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
             (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
             ctx.runaway ? ctx.runaway_pc : ctx.last_pc, budget, time_ms, n, ctx.seen,
             ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
             capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
-        return n;
+        return ctx.seen > 0 ? n : -1;
     }
     int o = snprintf(out, outsz,
                      "\"ok\":true,\"retval\":%llu,\"retvalValid\":%s,\"stopReason\":\"%s\","
@@ -1236,8 +1306,16 @@ int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc
                             const adh_trace_filter_t *filter, char *out, int outsz) {
     if (!budget) budget = ADH_QTRACE_BUDGET;
     if (!time_ms) time_ms = ADH_QTRACE_TIME_MS;
+    int mode = filter ? filter->trace_mode : ADH_QTRACE_MODE_FULL;
     int rec_regs = filter && filter->record_regs ? 1 : 0;
-    int max_cap = rec_regs ? 32768 : 65536;
+    int rec_mem = filter && filter->record_mem ? 1 : 0;
+    if (mode != ADH_QTRACE_MODE_FULL && (rec_regs || rec_mem)) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"recordMem/recordRegs require mode=full\"");
+        return -1;
+    }
+    int max_cap = mode == ADH_QTRACE_MODE_COMPACT ? ADH_QTRACE_COMPACT_MAX
+                : mode == ADH_QTRACE_MODE_EDGE ? ADH_QTRACE_EDGE_MAX
+                : (rec_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX);
     if (!capacity) capacity = max_cap;
     if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
         capacity < 1 || capacity > max_cap) {
@@ -1245,11 +1323,11 @@ int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc
                  ADH_QTRACE_BUDGET_MAX, ADH_QTRACE_TIME_MAX_MS, max_cap);
         return -1;
     }
-    if (filter && filter->skip_insns > ADH_QTRACE_BUDGET_MAX) {
+    if (filter && filter->skip_insns > (unsigned long long)ADH_QTRACE_BUDGET_MAX) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"skipInsns must be 0..%d\"", ADH_QTRACE_BUDGET_MAX);
         return -1;
     }
-    if(adh_trace_paged_begin_ex(capacity,rec_regs,out,outsz))return -1;
+    if(adh_trace_paged_begin_mode(mode,capacity,rec_regs,out,outsz))return -1;
     int result = trace_collect(func, args, argc, out, outsz, 1, budget, time_ms, capacity, filter);
     adh_trace_paged_end(result>=0);
     return result;

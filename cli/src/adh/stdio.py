@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import io
 import json
 import math
@@ -12,12 +14,47 @@ from typing import Any, Callable, TextIO
 
 from .endpoint import HostEndpoint
 from .http_mcp import MCPHTTPClient, MCPTransportError
-from .vmp_core.mcp_tools import (
+from decrypthub_vmp_core.mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
     dispatch_vmp_tool,
     vmp_tool_definitions,
 )
+
+
+_VMP_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
+    "vmp_analyze_binary": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    "vmp_disasm": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    "vmp_snapshot_for_emu": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+    "vmp_emu_run": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+    "vmp_emu_dispatch": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    "vmp_emu_diff": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    "vmp_analyze_trace": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    "vmp_probe_crypto": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    "vmp_verify_oracle": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+}
+
+
+def _vmp_tool_definitions() -> list[dict[str, Any]]:
+    """Return ADH-scoped VMP tool definitions with honest write/execution annotations."""
+    tools = copy.deepcopy(vmp_tool_definitions(platform="android"))
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        annotations = _VMP_TOOL_ANNOTATIONS.get(str(name))
+        if annotations is not None:
+            tool["annotations"] = dict(annotations)
+        if name == "vmp_analyze_binary":
+            props = (tool.get("inputSchema") or {}).get("properties")
+            cache = props.get("use_cache") if isinstance(props, dict) else None
+            if isinstance(cache, dict):
+                cache["default"] = False
+                cache["description"] = (
+                    "Persist/reuse <binary>.dhidx.sqlite cache beside the binary "
+                    "(default false; opt-in filesystem write)"
+                )
+    return tools
 
 
 def _request_id(message: Any) -> Any:
@@ -45,6 +82,8 @@ class TransparentProxy:
         "analyze_app",
         "process_list",
         "devices",
+        "capture_controls",
+        "runtime_diagnostics",
         "analysis_guide",
         "unpack_package",
         "dex_index_search",
@@ -54,9 +93,11 @@ class TransparentProxy:
         "crypto_variant_scan",
         "java_hook",
         "java_call",
+        "java_call_result",
         "java_enum",
         "native_hook",
         "native_look",
+        "native_backtrace",
         "native_call",
         "memory_read",
         "memory_read_chain",
@@ -65,6 +106,7 @@ class TransparentProxy:
         "script_eval",
         "root_watch",
         "live_captures",
+        "capture_detail",
         "http_exchanges",
         "crypto_evidence",
         "batch_ops",
@@ -148,13 +190,13 @@ class TransparentProxy:
             with self._tools_lock:
                 self._cached_tools = list(merged)
             return list(merged)
-        return list(vmp_tool_definitions())
+        return _vmp_tool_definitions()
 
     @staticmethod
     def _merge_vmp_tools(host_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         existing = {t.get("name") for t in host_tools if isinstance(t, dict)}
         out = list(host_tools)
-        for vtool in vmp_tool_definitions():
+        for vtool in _vmp_tool_definitions():
             if vtool["name"] not in existing:
                 out.append(vtool)
         return out
@@ -198,8 +240,13 @@ class TransparentProxy:
                 "id": _request_id(message),
                 "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}], "isError": True},
             }
+        dispatch_args = dict(args)
+        if name == "vmp_analyze_binary" and "use_cache" not in dispatch_args:
+            dispatch_args["use_cache"] = False
         try:
-            payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
+            # Candidate scripts / tool code must never write into the JSON-RPC stdout stream.
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = dispatch_vmp_tool(name, dispatch_args, bridge=self._build_live_bridge(args))
             is_err = payload.get("ok") is False
             return {
                 "jsonrpc": "2.0",
@@ -383,7 +430,7 @@ class TransparentProxy:
                         return {
                             "jsonrpc": "2.0",
                             "id": _request_id(message),
-                            "result": {"tools": vmp_tool_definitions()},
+                            "result": {"tools": _vmp_tool_definitions()},
                         }
                     if method == "notifications/initialized":
                         return None

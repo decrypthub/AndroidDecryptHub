@@ -195,6 +195,12 @@ M1 的只读/实验开关是历史阶段，不是当前兼容策略。当前 Run
 - 正常源码启动使用 `daemon/` 的 `npm start`，测试使用 `npm test`；首次只需在 `daemon/` 执行 `npm ci`。浏览器工作台已移除，不再有 panel 构建前提。
 - 本机原数据根通过私有 `daemon/.env.local` 的 `ADH_DATA_DIR` / `ADH_CAPTURES_DIR` 选择，正常启动与 Host watch 共用；外部显式环境变量优先。不在该文件示例或 Git 中加入 operator 凭据。切换运行源码不迁移、清空或改写历史归属。
 
+## 独立 Agent 专职维护边界（2026-12-29 用户确立）
+
+- **单仓自治**：负责本仓的 Agent 仅在 `ADH/AndroidDecryptHub` 范围内开发与验证。共享 18 模块 PC 侧 VMP 核心已拆为独立仓/包 `decrypthub-vmp-core`（`decrypthub_vmp_core`，本仓 `cli/pyproject.toml` 按依赖引入），不得在本仓重新拷贝 `vmp_core/` 副本，且**严禁**跨目录读写 `IDH/`。
+- **同机端口与设备隔离**：宿主机 `127.0.0.1:8088` 归本仓 `Host ADH Daemon`（`adhd`）使用，操作前先查 `/health` 是否已有在线会话，严禁盲杀或重启活跃守护进程；所有 `adb` 命令必须显式指定 `-s <serial>`（日常机 `a22fecdd` 禁刷机/禁装包/禁强退应用），严禁触碰同机连接的 iOS 设备。
+- **记忆隔离**：仅读写 `memory/repos/android/MEMORY.md`、`memory/module-memory/adh.md` 及 `memory/FACTS.md` 的 `ADH` 小节，不修改其他产品账本。
+
 ## 本仓记忆（开工先读）
 
 在本工作区（聚合工作区根目录）开发时，开工前先读仓根 `MEMORY.md`（本机指针，指向工作区记忆仓库 `memory/repos/android/MEMORY.md`）；本仓可复用结论写回该账本，不写进本文件。记忆读写规则见工作区 `.cursor/rules/agent-learning.mdc`。

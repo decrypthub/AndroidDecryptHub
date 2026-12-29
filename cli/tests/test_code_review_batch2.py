@@ -6,22 +6,14 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from adh import cli, host_manager
-from adh.vmp_core import EmuBundle
-from adh.vmp_core.emu_bundle import BundleSegment
-from adh.vmp_core.emu_workbench import (
-    MAX_ARG_BYTES,
-    Arm64EmuWorkbench,
-    invalid_argument,
-)
-from adh.vmp_core.mcp_tools import LiveBridge, dispatch_vmp_tool, vmp_tool_definitions
+from adh import cli, host_manager, stdio as adh_stdio
+from adh.endpoint import HostEndpoint
 
 
 def _free_port() -> int:
@@ -241,338 +233,74 @@ def test_stop_host_stops_matching_identity_fixture(tmp_path: Path, monkeypatch) 
 
 
 # ---------------------------------------------------------------------------
-# H8 (CR-03): emu_bundle path containment
+# H9 / H10: CLI validation bounds and ADH-scoped VMP metadata/cache defaults
 # ---------------------------------------------------------------------------
 
-def _write_bundle_manifest(bundle: Path, manifest: dict) -> Path:
-    bundle.mkdir(parents=True, exist_ok=True)
-    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (bundle / "regs.json").write_text("{}", encoding="utf-8")
-    return bundle
-
-
-def test_emu_bundle_rejects_absolute_path_segment(tmp_path: Path) -> None:
-    bundle = _write_bundle_manifest(tmp_path / "abs-bundle", {
-        "schemaVersion": 1,
-        "segments": [{"va": "0x1000", "size": 10, "file": "/etc/hostname"}],
-    })
-    with pytest.raises(ValueError):
-        EmuBundle.load(bundle)
-    with pytest.raises(ValueError):
-        Arm64EmuWorkbench().load_snapshot_bundle(bundle)
-
-    valid_root = tmp_path / "manual"
-    valid_root.mkdir()
-    bad_seg = BundleSegment(va=0x1000, size=10, file="/etc/hostname")
-    bundle_obj = EmuBundle(root=valid_root, segments=[bad_seg])
-    with pytest.raises(ValueError):
-        bundle_obj.read_segment_bytes(bad_seg)
-
-
-def test_emu_bundle_rejects_parent_traversal_segment(tmp_path: Path) -> None:
-    outside = tmp_path / "outside.bin"
-    outside.write_bytes(b"SECRET")
-    bundle = _write_bundle_manifest(tmp_path / "trav-bundle", {
-        "schemaVersion": 1,
-        "segments": [{"va": "0x1000", "size": 6, "file": "../outside.bin"}],
-    })
-    with pytest.raises(ValueError):
-        EmuBundle.load(bundle)
-    with pytest.raises(ValueError):
-        Arm64EmuWorkbench().load_snapshot_bundle(bundle)
-
-
-def test_emu_bundle_rejects_symlink_escape_for_segment_lazy_page_and_image(tmp_path: Path) -> None:
-    outside = tmp_path / "outside.bin"
-    outside.write_bytes(b"SECRETDATA")
-    bundle = _write_bundle_manifest(tmp_path / "sym-bundle", {
-        "schemaVersion": 1,
-        "segments": [{"va": "0x1000", "size": 10, "file": "segments/link.bin"}],
-        "imagePath": "image-link.so",
-    })
-    (bundle / "segments").mkdir()
-    (bundle / "segments" / "link.bin").symlink_to(outside)
-    (bundle / "image-link.so").symlink_to(outside)
-    with pytest.raises(ValueError):
-        EmuBundle.load(bundle)
-
-    # Remove image escape and verify segment symlink is still rejected.
-    (bundle / "image-link.so").unlink()
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    del manifest["imagePath"]
-    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError):
-        EmuBundle.load(bundle)
-    with pytest.raises(ValueError):
-        Arm64EmuWorkbench().load_snapshot_bundle(bundle)
-
-    # Lazy page symlink escape is rejected at read/list time.
-    valid = EmuBundle.create(tmp_path / "lazy-bundle")
-    lazy_dir = valid.root / "lazy_pages"
-    lazy_dir.mkdir(exist_ok=True)
-    page_name = f"page_{0x55550000:016x}.bin"
-    (lazy_dir / page_name).symlink_to(outside)
-    with pytest.raises(ValueError):
-        valid.get_lazy_page(0x55550000)
-    with pytest.raises(ValueError):
-        valid.list_lazy_pages()
-
-
-def test_emu_bundle_rejects_bad_schema_version_and_legacy_traversal(tmp_path: Path) -> None:
-    for bad_ver in (2, 0, True, "1", None):
-        bundle = _write_bundle_manifest(tmp_path / f"schema-{bad_ver}", {
-            "schemaVersion": bad_ver,
-            "segments": [],
-        })
-        with pytest.raises(ValueError):
-            EmuBundle.load(bundle)
-
-    outside = tmp_path / "outside.bin"
-    outside.write_bytes(b"SECRET")
-    legacy = _write_bundle_manifest(tmp_path / "legacy", {
-        "segments": [{"va": "0x1000", "size": 6, "file": "../outside.bin"}],
-    })
-    with pytest.raises(ValueError):
-        Arm64EmuWorkbench().load_snapshot_bundle(legacy)
-
-
-def test_emu_bundle_image_path_is_contained_and_external_image_is_copied(tmp_path: Path) -> None:
-    bad = _write_bundle_manifest(tmp_path / "bad-image", {
-        "schemaVersion": 1,
-        "segments": [],
-        "imagePath": "/etc/hostname",
-    })
-    with pytest.raises(ValueError):
-        EmuBundle.load(bad)
-    bad2 = _write_bundle_manifest(tmp_path / "bad-image2", {
-        "schemaVersion": 1,
-        "segments": [],
-        "imagePath": "../outside.so",
-    })
-    with pytest.raises(ValueError):
-        EmuBundle.load(bad2)
-
-    external = tmp_path / "external.so"
-    external.write_bytes(b"\x7fELF-stub")
-    good = EmuBundle.create(tmp_path / "good-bundle", image_path=external)
-    assert good.image_path == "image/external.so"
-    assert (tmp_path / "good-bundle" / "image" / "external.so").read_bytes() == b"\x7fELF-stub"
-    loaded = EmuBundle.load(tmp_path / "good-bundle")
-    assert loaded.resolve_image_path() == (tmp_path / "good-bundle" / "image" / "external.so").resolve()
-
-
-def test_emu_bundle_declared_size_mismatch_rejected(tmp_path: Path) -> None:
-    img = tmp_path / "img.bin"
-    img.write_bytes(b"x")
-    bundle = EmuBundle.create(tmp_path / "size-bundle", raw_segments=[{"va": 0x1000, "data": b"abcd"}])
-    bundle.segments[0].size = 99
-    with pytest.raises(ValueError):
-        bundle.read_segment_bytes(bundle.segments[0])
-
-
-# ---------------------------------------------------------------------------
-# H9 (CR-04): VMP parameter bounds validation
-# ---------------------------------------------------------------------------
-
-def _call_invalid(tool: str, args: dict, bridge: LiveBridge | None = None) -> None:
-    with pytest.raises(ValueError, match="INVALID_ARGUMENT"):
-        dispatch_vmp_tool(tool, args, bridge=bridge)
-
-
-def test_vmp_dispatch_rejects_analyze_binary_and_disasm_bounds() -> None:
-    _call_invalid("vmp_analyze_binary", {"path": "missing.so", "use_cache": "yes"})
-    _call_invalid("vmp_analyze_binary", {"path": "missing.so", "cluster_interpreter": True})
-    _call_invalid("vmp_analyze_binary", {"path": ""})
-    _call_invalid("vmp_analyze_binary", {"path": 123})
-
-    for bad in (
-        {"count": 0}, {"count": 401}, {"count": True}, {"count": 1.5}, {"count": "10"},
-        {"size": 0}, {"size": 4097}, {"limit": 0}, {"limit": 501},
-        {"mode": "bogus"}, {"target": ""}, {"filter": 123},
+def test_cli_vmp_commands_reject_out_of_range_bounds(tmp_path: Path, capsys) -> None:
+    missing = tmp_path / "missing.so"
+    for argv, needle in (
+        (["emu-run", str(missing), "f", "--max-insns", "0"], "max_insns"),
+        (["emu-run", str(missing), "f", "--max-insns", "50000001"], "max_insns"),
+        (["emu-run", str(missing), "f", "--tracer-pid", "-1"], "tracer_pid"),
+        (["emu-run", str(missing), "f", "--args", "[true]"], "--args[0]"),
+        (["emu-run", str(missing), "f", "--args", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33]"], "at most 32"),
+        (["analyze-trace", str(missing), "--mode", "slice", "--mem-size", "65"], "mem_size"),
+        (["analyze-trace", str(missing), "--mode", "slice", "--max-scan", "0"], "max_scan"),
+        (["analyze-trace", str(missing), "--mode", "slice", "--mem-addr", "zz"], "mem_addr"),
     ):
-        args = {"path": "missing.so"}
-        args.update(bad)
-        _call_invalid("vmp_disasm", args)
+        rc = cli.main(argv)
+        assert rc == 1, argv
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert needle in combined, (argv, combined)
+        assert "Traceback" not in combined
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert needle in payload["error"]
 
-
-def test_vmp_dispatch_rejects_emu_run_bounds_before_file_access() -> None:
-    base = {"binary": "definitely-missing.so", "symbol": "f"}
-    for bad in (
-        {"max_insns": 0}, {"max_insns": -1}, {"max_insns": True}, {"max_insns": 1.5},
-        {"max_insns": "10"}, {"max_insns": 50_000_001},
-        {"max_trace_rows": 0}, {"max_trace_rows": 1_000_001},
-        {"skip_insns": -1}, {"skip_insns": 50_000_001},
-        {"record_trace": "yes"}, {"record_mem": 1}, {"lazy_live_fetch": "true"},
-        {"tracer_pid": -1}, {"tracer_pid": True}, {"fixed_time_sec": True},
-        {"args": [{"type": "outbuf", "size": 0}]},
-        {"args": [{"type": "outbuf", "size": 65537}]},
-        {"args": [{"type": "outbuf", "size": True}]},
-        {"args": [{"type": "bytes", "hex": "00" * (MAX_ARG_BYTES + 1)}]},
-        {"args": [{"type": "bytes", "hex": "zz"}]},
-        {"args": [{"type": "bytes", "hex": 123}]},
-        {"args": [{"type": "cstr", "value": "x" * 65537}]},
-        {"args": [{"type": "int", "value": True}]},
-        {"args": [True]},
-        {"args": [{"type": "bogus"}]},
-        {"args": [0, 1, 2, 3, 4, 5, 6, 7, 8]},
-        {"args": "not-a-list"},
-        {"hook_pcs": [{"pc": "0x1000", "max_hits": 0}]},
-        {"hook_pcs": [{"pc": "0x1000", "max_hits": 129}]},
-        {"hook_pcs": [{"pc": f"0x{0x1000 + i:x}"} for i in range(9)]},
-        {"hook_pcs": [{"pc": "0x1000", "deref": [{"reg": "x0", "size": 4097}]}]},
-        {"hook_pcs": "not-a-list"},
-        {"jni_callbacks": {"a": object()}},
-        {"jni_callbacks": "not-an-object"},
-        {"patch_hex": {"target": "0x1000", "hex": "00" * (MAX_ARG_BYTES + 1)}},
-        {"patch_hex": {"target": "0x1000", "hex": "zz"}},
-        {"trace_out": 123},
-    ):
-        args = dict(base)
-        args.update(bad)
-        _call_invalid("vmp_emu_run", args)
-    _call_invalid("vmp_emu_run", {"symbol": "f"})
-
-
-def test_vmp_dispatch_rejects_dispatch_diff_and_trace_bounds(tmp_path: Path) -> None:
-    for bad in (
-        {"probe_range": 0}, {"probe_range": 257}, {"probe_range": True},
-        {"max_insns": 0}, {"max_insns": 20_000_001}, {"max_insns": True},
-        {"probe_opcodes": "yes"}, {"opcode_reg": 123},
-        {"args": [{"type": "outbuf", "size": 65537}]},
-    ):
-        args = {"binary": "missing.so", "symbol": "f", "dispatch_pc": "0x1000"}
-        args.update(bad)
-        _call_invalid("vmp_emu_dispatch", args)
-    _call_invalid("vmp_emu_dispatch", {"binary": "missing.so", "symbol": "f", "dispatch_pc": "not-a-va"})
-
-    for bad in (
-        {"max_insns": 0}, {"max_insns": 10_000_001}, {"max_insns": True},
-        {"out_arg_index": 8}, {"out_arg_index": -1}, {"out_arg_index": True},
-        {"args_a": [{"type": "outbuf", "size": 70000}]},
-    ):
-        args = {"binary": "missing.so", "symbol": "f", "args_a": [], "args_b": []}
-        args.update(bad)
-        _call_invalid("vmp_emu_diff", args)
-    _call_invalid("vmp_emu_diff", {"binary": "missing.so", "symbol": "f", "args_a": []})
-
-    missing = tmp_path / "missing-trace.jsonl"
-    for bad in (
-        {"mode": "slice", "mem_size": 0}, {"mode": "slice", "mem_size": 65},
-        {"mode": "slice", "mem_size": True}, {"mode": "slice", "register": "x0", "max_scan": 0},
-        {"mode": "slice", "register": "x0", "max_scan": 131073},
-        {"mode": "slice", "register": "x0", "before_seq": -1},
-        {"mode": "slice", "register": "x0", "include_address_deps": "yes"},
-        {"mode": "slice", "mem_addr": "zz"}, {"mode": "slice", "mem_addr": True},
-        {"mode": "vmp", "max_preview": 7}, {"mode": "vmp", "max_preview": 257},
-        {"mode": "diff"}, {"mode": "diff", "other_path": 123},
-        {"mode": "bogus"},
-    ):
-        args = {"path": str(missing)}
-        args.update(bad)
-        _call_invalid("vmp_analyze_trace", args)
-
-
-def test_vmp_dispatch_rejects_probe_and_oracle_bounds(tmp_path: Path) -> None:
-    for bad in (
-        {"out_size": 0}, {"out_size": 1025}, {"out_size": 10**9}, {"out_size": True},
-        {"max_probe_bytes": 0}, {"max_probe_bytes": 65}, {"max_probe_bytes": True},
-        {"payload_hex": "00" * (MAX_ARG_BYTES + 1)}, {"payload_hex": "zz"}, {"payload_hex": True},
-        {"ts": True}, {"nonce": True}, {"device_id": 123}, {"device_id": "x" * 65537},
-        {"probe_extra_args": "yes"},
-    ):
-        args = {"binary": "missing.so", "symbol": "f", "payload_hex": "00"}
-        args.update(bad)
-        _call_invalid("vmp_probe_crypto", args)
-    _call_invalid("vmp_probe_crypto", {"binary": "missing.so", "symbol": "f"})
-
-    for bad in (
-        {"out_size": 0}, {"out_size": 1025}, {"out_size": True}, {"out_size": 10**9},
-        {"count": 0}, {"count": 501}, {"count": True},
-        {"seed": True}, {"use_live_oracle": "yes"},
-        {"candidate_script": ""}, {"candidate_func": ""}, {"candidate_func": 123},
-    ):
-        args = {
-            "binary": "missing.so",
-            "symbol": "f",
-            "candidate_script": str(tmp_path / "candidate.py"),
-            "candidate_func": "compute",
-        }
-        args.update(bad)
-        _call_invalid("vmp_verify_oracle", args)
-    _call_invalid("vmp_verify_oracle", {"binary": "missing.so", "symbol": "f"})
-
-
-def test_vmp_dispatch_rejects_snapshot_bounds(tmp_path: Path) -> None:
-    bridge = LiveBridge(platform="android", read_mem=lambda va, size: None)
-    out_dir = tmp_path / "should-not-exist"
-    base = {"output_dir": str(out_dir), "regs": {"x0": 0}}
-    for bad in (
-        {"stack_bytes": 4095}, {"stack_bytes": 262145}, {"stack_bytes": True},
-        {"pointer_window_bytes": 4095}, {"pointer_window_bytes": 65537},
-        {"extra_ranges": [{"va": "0x1000", "size": 0}]},
-        {"extra_ranges": [{"va": "0x1000", "size": 1_048_577}]},
-        {"extra_ranges": [{"va": True, "size": 1}]},
-        {"extra_ranges": "not-a-list"},
-        {"extra_ranges": [{"va": "0x1000", "size": 1}] * 33},
-        {"regs": {"x0": True}}, {"regs": {"x0": -1}}, {"regs": "not-an-object"},
-        {"regs": {"x0": 1, **{f"x{i}": 0 for i in range(1, 65)}}},
-        {"image_base": True}, {"image_path": ""}, {"output_dir": ""},
-    ):
-        args = dict(base)
-        args.update(bad)
-        _call_invalid("vmp_snapshot_for_emu", args, bridge=bridge)
-    assert not out_dir.exists()
-
-
-def test_vmp_dispatch_accepts_valid_small_calls(tmp_path: Path) -> None:
+    # Valid small CLI call still works without writing a cache.
     sample = tmp_path / "sample.elf"
     shutil.copyfile("/bin/true", sample)
-
-    # H10: default caching is off (no filesystem write unless explicitly requested).
-    res = dispatch_vmp_tool("vmp_analyze_binary", {"path": str(sample)})
-    assert res["ok"] is True
-    assert res["fromCache"] is False
-    cache_file = Path(str(sample) + ".dhidx.sqlite")
-    assert not cache_file.exists()
-
-    res_cached = dispatch_vmp_tool("vmp_analyze_binary", {"path": str(sample), "use_cache": True})
-    assert res_cached["ok"] is True
-    assert res_cached["fromCache"] is False
-    assert cache_file.is_file()
-    res_hit = dispatch_vmp_tool("vmp_analyze_binary", {"path": str(sample), "use_cache": True})
-    assert res_hit["fromCache"] is True
-
-    trace = tmp_path / "tiny.jsonl"
-    trace.write_text(json.dumps({"seq": 0, "addr": "0x1000", "text": "ret"}) + "\n", encoding="utf-8")
-    tr = dispatch_vmp_tool("vmp_analyze_trace", {"path": str(trace), "mode": "vmp"})
-    assert tr["ok"] is True
-
-    # CLI analyze-binary also defaults to no cache write.
-    sample2 = tmp_path / "sample2.elf"
-    shutil.copyfile("/bin/true", sample2)
-    rc = cli.main(["analyze-binary", str(sample2), "--json"])
+    rc = cli.main(["analyze-binary", str(sample), "--json"])
     assert rc == 0
-    assert not Path(str(sample2) + ".dhidx.sqlite").exists()
+    assert not Path(str(sample) + ".dhidx.sqlite").exists()
 
 
-# ---------------------------------------------------------------------------
-# H10 (CR-05): honest read-only/destructive annotations
-# ---------------------------------------------------------------------------
-
-def test_vmp_tool_annotations_reflect_writes_and_code_execution() -> None:
-    defs = {t["name"]: t for t in vmp_tool_definitions()}
-
+def test_adh_vmp_tool_metadata_is_honest_and_cache_defaults_off(monkeypatch) -> None:
+    defs = {t["name"]: t for t in adh_stdio._vmp_tool_definitions()}
     for name in ("vmp_analyze_binary", "vmp_snapshot_for_emu", "vmp_emu_run", "vmp_verify_oracle"):
-        annotations = defs[name]["annotations"]
-        assert annotations["readOnlyHint"] is False, name
-
-    for name in ("vmp_verify_oracle", "vmp_emu_run", "vmp_snapshot_for_emu"):
+        assert defs[name]["annotations"]["readOnlyHint"] is False, name
+    for name in ("vmp_snapshot_for_emu", "vmp_emu_run", "vmp_verify_oracle"):
         assert defs[name]["annotations"]["destructiveHint"] is True, name
-
     for name in ("vmp_disasm", "vmp_emu_dispatch", "vmp_emu_diff", "vmp_analyze_trace", "vmp_probe_crypto"):
-        annotations = defs[name]["annotations"]
-        assert annotations["readOnlyHint"] is True, name
-        assert annotations["destructiveHint"] is False, name
+        assert defs[name]["annotations"]["readOnlyHint"] is True, name
+        assert defs[name]["annotations"]["destructiveHint"] is False, name
+    cache = defs["vmp_analyze_binary"]["inputSchema"]["properties"]["use_cache"]
+    assert cache.get("default") is False
+    assert "default false" in cache["description"].lower()
 
-    cache_desc = defs["vmp_analyze_binary"]["inputSchema"]["properties"]["use_cache"]["description"]
-    assert "default false" in cache_desc.lower()
+    calls: list[tuple[str, dict]] = []
+
+    def fake_dispatch(name: str, args: dict, bridge=None):
+        calls.append((name, dict(args)))
+        return {"ok": True}
+
+    monkeypatch.setattr(adh_stdio, "dispatch_vmp_tool", fake_dispatch)
+    proxy = adh_stdio.TransparentProxy(HostEndpoint.from_url("http://127.0.0.1:1"))
+    resp = proxy.handle({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "vmp_analyze_binary", "arguments": {"path": "/tmp/sample.so"}},
+    })
+    assert resp["result"]["isError"] is False
+    assert calls == [("vmp_analyze_binary", {"path": "/tmp/sample.so", "use_cache": False})]
+
+    # Explicit opt-in is preserved.
+    proxy.handle({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "vmp_analyze_binary", "arguments": {"path": "/tmp/sample.so", "use_cache": True}},
+    })
+    assert calls[-1][1]["use_cache"] is True

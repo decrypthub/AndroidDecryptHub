@@ -7,9 +7,14 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+// Process-wide lock serializing RELRO mprotect(RW)->write/CAS->mprotect(RO) across
+// concurrent jni_hook / jni_env_hook / GOT mutations sharing a read-only page.
+static pthread_mutex_t g_ro_page_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- GOT/PLT hook engine (E.8.1) -----------------------------------------
 // Replace the GOT slot that holds `orig` with `wrapper` in modules matching name.
@@ -32,15 +37,9 @@ static int perms_to_prot(const char *perms) {
 static int got_write_slot(void **slot, void *newval, int orig_prot, long pagesz) {
     void *page = (void *)((unsigned long long)slot & ~((unsigned long long)pagesz - 1));
     if (mprotect(page, pagesz, PROT_READ | PROT_WRITE) != 0) return 0;
-    *slot = newval;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);   // publish before restoring protection
-    if (mprotect(page, pagesz, orig_prot) != 0) {
-        // The pointer was published but the original protection could not be restored (for
-        // example the mapping was replaced/unmapped concurrently). Report failure so callers do
-        // not claim the slot is safely installed with its RELRO/JNIEnv protection intact.
-        return 0;
-    }
-    return 1;
+    __atomic_store_n(slot, newval, __ATOMIC_SEQ_CST);
+    int restored = (mprotect(page, pagesz, orig_prot) == 0);
+    return restored ? 1 : 0;
 }
 
 // Debug/verification: last successfully-hooked slot + its original maps perms, so a
@@ -72,38 +71,45 @@ int adh_swap_pointer_in_ro_page(void **slot, void *newval) {
     if (!slot) return 0;
     long pagesz = sysconf(_SC_PAGESIZE);
     if (pagesz <= 0) pagesz = 4096;
+    pthread_mutex_lock(&g_ro_page_lock);
     char perms[8];
     perms_of_addr((unsigned long long)(uintptr_t)slot, perms, sizeof(perms));
-    if (perms[0] == '?') return 0;
-    if (perms[1] == 'w') {                 // already writable: plain aligned store
-        *slot = newval;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        return 1;
+    int ok = 0;
+    if (perms[0] != '?') {
+        if (perms[1] == 'w') {                 // already writable: plain aligned atomic store
+            __atomic_store_n(slot, newval, __ATOMIC_SEQ_CST);
+            ok = 1;
+        } else {
+            ok = got_write_slot(slot, newval, perms_to_prot(perms), pagesz);
+        }
     }
-    return got_write_slot(slot, newval, perms_to_prot(perms), pagesz);
+    pthread_mutex_unlock(&g_ro_page_lock);
+    return ok;
 }
 
 int adh_restore_pointer_if_owned(void **slot, void *replacement, void *original) {
     if (!slot || (uintptr_t)slot % sizeof(void *)) return 0;
+    pthread_mutex_lock(&g_ro_page_lock);
     char perms[8];
     perms_of_addr((unsigned long long)(uintptr_t)slot, perms, sizeof(perms));
-    if (perms[0] != 'r') return 0;
+    if (perms[0] != 'r') { pthread_mutex_unlock(&g_ro_page_lock); return 0; }
     void *current=NULL;
-    if(adh_mem_read_direct(&current,sizeof(current),(uintptr_t)slot)!=sizeof(current)) return 0;
-    if (current == original) return 1;
-    if (current != replacement) return -1;
+    if(adh_mem_read_direct(&current,sizeof(current),(uintptr_t)slot)!=sizeof(current)) { pthread_mutex_unlock(&g_ro_page_lock); return 0; }
+    if (current == original) { pthread_mutex_unlock(&g_ro_page_lock); return 1; }
+    if (current != replacement) { pthread_mutex_unlock(&g_ro_page_lock); return -1; }
     long pagesz = sysconf(_SC_PAGESIZE);
     if (pagesz <= 0) pagesz = 4096;
     void *page = (void *)((uintptr_t)slot & ~((uintptr_t)pagesz - 1));
     const int writable = perms[1] == 'w';
     const int prot = perms_to_prot(perms);
-    if (!writable && mprotect(page, pagesz, prot | PROT_WRITE) != 0) return 0;
+    if (!writable && mprotect(page, pagesz, prot | PROT_WRITE) != 0) { pthread_mutex_unlock(&g_ro_page_lock); return 0; }
     // The slot may have changed after our first read or while making RELRO writable.
     // A check followed by an unconditional store would still erase that writer's value.
     void *expected = replacement;
     const int swapped = __atomic_compare_exchange_n(slot, &expected, original, 0,
                                                     __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
     const int protected_again = writable || mprotect(page, pagesz, prot) == 0;
+    pthread_mutex_unlock(&g_ro_page_lock);
     if (!protected_again) return 0;
     return swapped || expected == original ? 1 : -1;
 }

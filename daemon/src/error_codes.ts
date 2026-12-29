@@ -77,12 +77,23 @@ export function errorHint(code: string, message = ''): string | undefined {
         return 'Host control epoch changed after takeover/release, so the cached runtime handle cannot be silently reused. Call capture_controls(action="recover", session=..., disposition="retain") (or `adh control recover --session <sid> --disposition retain`) to establish a fresh controller epoch while keeping existing hooks, or disposition="cleanup" to remove prior hooks.';
       }
       return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
-    case 'CONTROL_HELD':
+    case 'CONTROL_HELD': {
+      const heldMatch = /\[held:\s*([^;\]]+)/i.exec(message);
+      const heldResources = heldMatch
+        ? heldMatch[1].split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      if (heldResources.length > 0) {
+        const cmds = heldResources.map((r) => `\`adh control release --resource ${r} --operator\``).join(' and ');
+        return `An operator currently holds or paused control on ${heldResources.join(', ')}; do not retry writes until the operator releases/resumes (run ${cmds}).`;
+      }
       return 'An operator currently holds or paused control; do not retry writes until the operator releases/resumes (e.g. `adh control release --resource host --operator`).';
+    }
     case 'AUTH_FAILED':
       return 'Operator credential was missing or rejected. Set ADH_OPERATOR_TOKEN (or inspect <ADH_DATA_DIR>/operations/operator-access.json) and pass --operator.';
     case 'DEVICE_REQUIRED':
       return 'Pass an explicit verified deviceId from devices(action="list"), not an ADB serial.';
+    case 'AMBIGUOUS_DEVICE':
+      return 'Multiple devices are active; call devices(action="list") and pass an explicit deviceId (or session / connectionId) to disambiguate.';
     case 'UNSUPPORTED_TRANSPORT':
       return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port); "usb" is not a valid transport name.';
     case 'NO_SESSION':
@@ -114,6 +125,9 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'TARGET_NOT_FOUND':
       return 'Target process exited on the device; session has been marked offline. Call process_list(package=...) after restarting the app to discover the new runtime session.';
     case 'CLASS_NOT_FOUND':
+      if (/not initialized/i.test(message)) {
+        return 'Target class is loaded/referenced in DEX but has not been initialized yet in this process (e.g., lazy SDK init or pre-consent/first-use gate). Trigger the target feature or retry after initialization, or hook an earlier bootstrap/caller class.';
+      }
       return 'Class was not found across searched ClassLoaders (obfuscated name or dynamic dex not yet loaded). Use dex_index_search or art_dexfiles to verify the exact class name, or hook a boot-class sink (e.g. org.json.JSONObject.put with stack:true) to observe dynamic callers.';
     case 'METHOD_NOT_FOUND':
       return 'Method or parameter signature did not match. Inspect the available overloads listed in the error, call java_enum on the class, or use java_hook(action="hookAll", params="*").';
@@ -130,6 +144,9 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'DEVICE_OPERATION_FAILED':
       return 'Check runtime_diagnostics(session=...) or operations(action="get", id=...) for the underlying device/agent rejection details.';
     default:
+      if (/perf_event_open failed|perf_event_paranoid/i.test(message)) {
+        return 'App-domain hw_watch is denied by Android SELinux or kernel.perf_event_paranoid. Switch to root-side root_watch(action="prepare") + root_watch(action="start", backend="perf"|"ebpf_uprobe", ...), or use native_hook(..., traceInsns=..., traceWatch=...) for in-process write tracking.';
+      }
       if (/only adb and explicit LAN/i.test(message)) {
         return 'Use transport="adb" (with serial) or transport="lan" (with phone IP address and port).';
       }

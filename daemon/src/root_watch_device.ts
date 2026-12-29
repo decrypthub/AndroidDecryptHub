@@ -84,7 +84,7 @@ export async function statusDeviceRootWatch(id:string){
 }
 export async function readDeviceRootWatch(id:string,args:Record<string,any>){
  const run=get(id),state=await statusDeviceRootWatch(id);const after=args.afterSeq??0,limit=args.limit??8;
- if(!Number.isSafeInteger(after)||after<0||after>8192||!Number.isSafeInteger(limit)||limit<1||limit>32)throw new DeviceError('INVALID_ARGUMENT','collector page outside budget');
+ if(!Number.isSafeInteger(after)||after<0||after>8192||!Number.isSafeInteger(limit)||limit<1||limit>32)throw new DeviceError('INVALID_ARGUMENT',`collector page outside budget: afterSeq must be integer 0..8192 (got ${JSON.stringify(after)}) and limit must be integer 1..32 (got ${JSON.stringify(limit)})`);
  const selected:any[]=[];
  for(const line of scanJsonlSync(run.file,{strict:true,maxLineBytes:512*1024})){const record=JSON.parse(line.text);if(record.seq>after){selected.push(record);if(selected.length>limit)break;}}
  const page=selected.slice(0,limit);return {...state,events:page.map(record=>projectRootSample(record,args)),nextSeq:page.at(-1)?.seq??after,hasMore:selected.length>limit};

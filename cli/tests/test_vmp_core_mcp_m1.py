@@ -4,8 +4,6 @@ from __future__ import annotations
 import json
 import os
 import struct
-import subprocess
-import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -14,7 +12,7 @@ import pytest
 
 from adh.endpoint import HostEndpoint
 from adh.stdio import TransparentProxy
-from adh.vmp_core import (
+from decrypthub_vmp_core import (
     Arm64EmuWorkbench,
     EmuBundle,
     scan_buffer_aes256_schedules,
@@ -22,17 +20,12 @@ from adh.vmp_core import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_ENV_BENCH_SO = os.environ.get("ADH_VMP_BENCH_SO") or os.environ.get("VMP_BENCH_SO")
-_ENV_ORACLE = os.environ.get("ADH_VMP_BENCH_ORACLE") or os.environ.get("VMP_BENCH_ORACLE")
-_ENV_IDH = os.environ.get("ADH_IDH_VMP_DIR") or os.environ.get("IDH_VMP_DIR")
-BENCH_SO = Path(_ENV_BENCH_SO or (REPO_ROOT / "vmp-benchmark/build/libadhvmp_bench.so")).expanduser()
-BENCH_ORACLE = Path(_ENV_ORACLE or (REPO_ROOT / "vmp-benchmark/tools/vmp_cc.py")).expanduser()
-SYNC_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_vmp_core.py"
-IDH_VMP_DIR = Path(_ENV_IDH).expanduser() if _ENV_IDH else None
+BENCH_SO = Path(os.environ.get("ADH_VMP_BENCH_SO") or os.environ.get("VMP_BENCH_SO") or (REPO_ROOT / "vmp-benchmark/build/libadhvmp_bench.so")).expanduser()
+BENCH_ORACLE = Path(os.environ.get("ADH_VMP_BENCH_ORACLE") or os.environ.get("VMP_BENCH_ORACLE") or (REPO_ROOT / "vmp-benchmark/tools/vmp_cc.py")).expanduser()
 
 
 def _make_aes256_schedule_le(key32: bytes) -> bytes:
-    from adh.vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
+    from decrypthub_vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
 
     words = list(struct.unpack(">8I", key32))
     for i in range(8, 60):
@@ -91,26 +84,19 @@ def mock_adh_host():
 
 
 def test_vmp_core_aes256_and_pac():
+    from decrypthub_vmp_core.mcp_tools import vmp_tool_definitions
+
+    defs = {t["name"]: t for t in vmp_tool_definitions(platform="android")}
+    snap_props = defs["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
+    assert "session" in snap_props
+    assert "bundleId" not in snap_props and "processGeneration" not in snap_props
+
     assert strip_arm64_pac(0x0082_0001_0002_3456) == 0x0000_0001_0002_3456
 
     key32 = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
     sched = b"\x00" * 12 + _make_aes256_schedule_le(key32) + b"\xFF" * 16
     hits = scan_buffer_aes256_schedules(sched, 0x4000_0000)
     assert any(h["keyHex"] == key32.hex() and h["keyBits"] == 256 for h in hits)
-
-
-@pytest.mark.skipif(
-    IDH_VMP_DIR is None or not IDH_VMP_DIR.is_dir(),
-    reason="IDH sibling vmp_core not available; set ADH_IDH_VMP_DIR to run ADH/IDH parity sync check",
-)
-def test_vmp_core_sync_parity():
-    proc = subprocess.run(
-        [sys.executable, str(SYNC_SCRIPT), "--check"],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "ADH_IDH_VMP_DIR": str(IDH_VMP_DIR)},
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_lazy_live_fetch_and_jni_env_stub(tmp_path):

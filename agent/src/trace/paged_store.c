@@ -4,43 +4,139 @@
 #include "../bootstrap/runtime_control.h"
 #include <limits.h>
 #include <pthread.h>
+
 struct QInsn *adh_trace_paged_records;
 struct QRegs *adh_trace_paged_regs;
+uint64_t *adh_trace_paged_compact;
+struct QEdge *adh_trace_paged_edges;
+int adh_trace_paged_mode;
 int adh_trace_paged_count;
 unsigned long long adh_trace_paged_id;
 static pthread_mutex_t paged_lock=PTHREAD_MUTEX_INITIALIZER;
 static unsigned long long paged_epoch;
-int adh_trace_paged_begin_ex(int capacity,int record_regs,char *out,int outsz) {
-    if(capacity<1||capacity>65536||(record_regs&&capacity>32768)||!adh_controller_install_permitted(adh_controller_current_epoch())||
+
+static const char *trace_mode_name(int mode) {
+    if (mode == ADH_QTRACE_MODE_COMPACT) return "compact";
+    if (mode == ADH_QTRACE_MODE_EDGE) return "edge";
+    return "full";
+}
+
+static int paged_has_active_buffer(void) {
+    return adh_trace_paged_records != NULL || adh_trace_paged_compact != NULL || adh_trace_paged_edges != NULL;
+}
+
+static void paged_free_buffers(void) {
+    free(adh_trace_paged_records); adh_trace_paged_records = NULL;
+    free(adh_trace_paged_regs);    adh_trace_paged_regs = NULL;
+    free(adh_trace_paged_compact); adh_trace_paged_compact = NULL;
+    free(adh_trace_paged_edges);   adh_trace_paged_edges = NULL;
+    adh_trace_paged_count = 0;
+    adh_trace_paged_mode = ADH_QTRACE_MODE_FULL;
+}
+
+int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *out,int outsz) {
+    int max_cap = ADH_QTRACE_FULL_MAX;
+    if (mode == ADH_QTRACE_MODE_COMPACT) max_cap = ADH_QTRACE_COMPACT_MAX;
+    else if (mode == ADH_QTRACE_MODE_EDGE) max_cap = ADH_QTRACE_EDGE_MAX;
+    else if (mode == ADH_QTRACE_MODE_FULL) max_cap = record_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX;
+    else { snprintf(out,outsz,"\"ok\":false,\"error\":\"invalid trace mode\""); return -1; }
+    if (mode != ADH_QTRACE_MODE_FULL && record_regs) {
+        snprintf(out,outsz,"\"ok\":false,\"error\":\"recordRegs is supported only in mode=full\""); return -1;
+    }
+    if(capacity<1||capacity>max_cap||!adh_controller_install_permitted(adh_controller_current_epoch())||
        !adh_controller_resource_allowed("trace",NULL,adh_controller_current_epoch())){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_NOT_OWNED\"");return -1;}
     if(pthread_mutex_trylock(&paged_lock)){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     if(adh_trace_paged_id==ULLONG_MAX){pthread_mutex_unlock(&paged_lock);snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_ID_EXHAUSTED\"");return -1;}
-    struct QInsn *next=calloc((size_t)capacity,sizeof(*next));
-    struct QRegs *next_regs=record_regs?calloc((size_t)capacity,sizeof(*next_regs)):NULL;
-    if(!next||(record_regs&&!next_regs)){free(next);free(next_regs);pthread_mutex_unlock(&paged_lock);snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\"");return -1;}
-    if(adh_trace_paged_records){char previous[32];snprintf(previous,sizeof(previous),"%llu",adh_trace_paged_id);adh_controller_resource_done("trace",previous,paged_epoch,1);}
-    free(adh_trace_paged_records);free(adh_trace_paged_regs);
-    adh_trace_paged_records=next;adh_trace_paged_regs=next_regs;adh_trace_paged_count=0;adh_trace_paged_id++;paged_epoch=adh_controller_current_epoch();
-    char id[32];snprintf(id,sizeof(id),"%llu",adh_trace_paged_id);adh_controller_resource("trace",id,paged_epoch);return 0;
+
+    struct QInsn *next_rec = NULL;
+    struct QRegs *next_regs = NULL;
+    uint64_t *next_compact = NULL;
+    struct QEdge *next_edges = NULL;
+    if (mode == ADH_QTRACE_MODE_COMPACT) {
+        next_compact = (uint64_t *)calloc((size_t)capacity, sizeof(*next_compact));
+        if (!next_compact) { pthread_mutex_unlock(&paged_lock); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
+    } else if (mode == ADH_QTRACE_MODE_EDGE) {
+        next_edges = (struct QEdge *)calloc((size_t)capacity, sizeof(*next_edges));
+        if (!next_edges) { pthread_mutex_unlock(&paged_lock); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
+    } else {
+        next_rec = (struct QInsn *)calloc((size_t)capacity, sizeof(*next_rec));
+        next_regs = record_regs ? (struct QRegs *)calloc((size_t)capacity, sizeof(*next_regs)) : NULL;
+        if(!next_rec||(record_regs&&!next_regs)){free(next_rec);free(next_regs);pthread_mutex_unlock(&paged_lock);snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\"");return -1;}
+    }
+
+    if(paged_has_active_buffer()){char previous[32];snprintf(previous,sizeof(previous),"%llu",adh_trace_paged_id);adh_controller_resource_done("trace",previous,paged_epoch,1);}
+    paged_free_buffers();
+    adh_trace_paged_records = next_rec;
+    adh_trace_paged_regs = next_regs;
+    adh_trace_paged_compact = next_compact;
+    adh_trace_paged_edges = next_edges;
+    adh_trace_paged_mode = mode;
+    adh_trace_paged_count = 0;
+    adh_trace_paged_id++;
+    paged_epoch = adh_controller_current_epoch();
+    char id[32];snprintf(id,sizeof(id),"%llu",adh_trace_paged_id);adh_controller_resource("trace",id,paged_epoch);
+    return 0;
 }
+
+int adh_trace_paged_begin_ex(int capacity,int record_regs,char *out,int outsz) {
+    return adh_trace_paged_begin_mode(ADH_QTRACE_MODE_FULL, capacity, record_regs, out, outsz);
+}
+
 int adh_trace_paged_begin(int capacity,char *out,int outsz) {
-    return adh_trace_paged_begin_ex(capacity,0,out,outsz);
+    return adh_trace_paged_begin_mode(ADH_QTRACE_MODE_FULL, capacity, 0, out, outsz);
 }
+
 void adh_trace_paged_end(int success) {
-    if(!success){free(adh_trace_paged_records);adh_trace_paged_records=NULL;free(adh_trace_paged_regs);adh_trace_paged_regs=NULL;adh_trace_paged_count=0;char id[32];snprintf(id,sizeof(id),"%llu",adh_trace_paged_id);adh_controller_resource_done("trace",id,paged_epoch,1);}
+    if(!success){paged_free_buffers();char id[32];snprintf(id,sizeof(id),"%llu",adh_trace_paged_id);adh_controller_resource_done("trace",id,paged_epoch,1);}
     pthread_mutex_unlock(&paged_lock);
 }
-int adh_qbdi_read(unsigned long long trace_id,int offset,int limit,int release,char*out,int outsz) {
+
+int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int release,int binary_format,char*out,int outsz) {
     char id[32];snprintf(id,sizeof(id),"%llu",trace_id);
     if(!adh_controller_resource_allowed("trace",id,adh_controller_current_epoch())){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_NOT_OWNED\"");return -1;}
     if(pthread_mutex_trylock(&paged_lock)){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     int result=-1;
-    if(!adh_trace_paged_records||!trace_id||trace_id!=adh_trace_paged_id||paged_epoch!=adh_controller_current_epoch()){snprintf(out,outsz,"\"ok\":false,\"error\":\"trace expired, released, replaced or not owned; do not join runs\"");goto done;}
-    if(release){free(adh_trace_paged_records);adh_trace_paged_records=NULL;free(adh_trace_paged_regs);adh_trace_paged_regs=NULL;adh_trace_paged_count=0;adh_controller_resource_done("trace",id,paged_epoch,1);result=snprintf(out,outsz,"\"ok\":true,\"released\":true,\"traceId\":%llu",trace_id);goto done;}
-    if(offset<0||offset>adh_trace_paged_count||limit<1||limit>128){snprintf(out,outsz,"\"ok\":false,\"error\":\"offset outside recording or limit outside 1..128\"");goto done;}
+    if(!paged_has_active_buffer()||!trace_id||trace_id!=adh_trace_paged_id||paged_epoch!=adh_controller_current_epoch()){snprintf(out,outsz,"\"ok\":false,\"error\":\"trace expired, released, replaced or not owned; do not join runs\"");goto done;}
+    if(release){paged_free_buffers();adh_controller_resource_done("trace",id,paged_epoch,1);result=snprintf(out,outsz,"\"ok\":true,\"released\":true,\"traceId\":%llu",trace_id);goto done;}
+
+    if (binary_format && (adh_trace_paged_mode == ADH_QTRACE_MODE_COMPACT || adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE)) {
+        const int is_edge = (adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE);
+        const int rec_bytes = is_edge ? (int)sizeof(struct QEdge) : (int)sizeof(uint64_t);
+        const int max_lim = is_edge ? 1536 : 4096;
+        if (offset < 0 || adh_trace_paged_count <= 0 || offset >= adh_trace_paged_count || limit < 1 || limit > max_lim) {
+            snprintf(out,outsz,"\"ok\":false,\"error\":\"offset outside recording or binary limit outside 1..%d\"", max_lim);
+            goto done;
+        }
+        int cnt = adh_trace_paged_count - offset;
+        if (cnt > limit) cnt = limit;
+        const size_t raw_bytes = (size_t)cnt * (size_t)rec_bytes;
+        const size_t b64_need = ((raw_bytes + 2u) / 3u) * 4u + 1u;
+        const int header_reserve = 220;
+        if ((size_t)outsz <= (size_t)header_reserve + b64_need) {
+            snprintf(out,outsz,"\"ok\":false,\"error\":\"binary trace page does not fit\"");
+            goto done;
+        }
+        char *b64 = (char *)malloc(b64_need + 16u);
+        if (!b64) { snprintf(out,outsz,"\"ok\":false,\"error\":\"trace page allocation failed\""); goto done; }
+        const unsigned char *src = is_edge
+            ? (const unsigned char *)(adh_trace_paged_edges + offset)
+            : (const unsigned char *)(adh_trace_paged_compact + offset);
+        size_t b64_len = b64_encode(src, raw_bytes, b64);
+        b64[b64_len] = 0;
+        int actual_end = offset + cnt;
+        result = snprintf(out, outsz,
+            "\"ok\":true,\"traceId\":%llu,\"mode\":\"%s\",\"format\":\"bin\",\"recordBytes\":%d,"
+            "\"offset\":%d,\"nextOffset\":%d,\"total\":%d,\"count\":%d,\"dataB64\":\"%s\"",
+            trace_id, trace_mode_name(adh_trace_paged_mode), rec_bytes,
+            offset, actual_end, adh_trace_paged_count, cnt, b64);
+        free(b64);
+        goto done;
+    }
+
+    if(offset<0||adh_trace_paged_count<=0||offset>=adh_trace_paged_count||limit<1||limit>128){snprintf(out,outsz,"\"ok\":false,\"error\":\"offset outside recording or limit outside 1..128\"");goto done;}
     int max_end=offset+limit;if(max_end>adh_trace_paged_count)max_end=adh_trace_paged_count;
     // Reserve header headroom so adaptive page truncation can report the exact nextOffset.
-    const int header_reserve=160;
+    const int header_reserve=180;
     if(outsz<=header_reserve+64){snprintf(out,outsz,"\"ok\":false,\"error\":\"trace page does not fit\"");goto done;}
     size_t items_cap=(size_t)(outsz-header_reserve);
     char *items=malloc(items_cap);
@@ -48,47 +144,65 @@ int adh_qbdi_read(unsigned long long trace_id,int offset,int limit,int release,c
     size_t ioff=0;
     int actual_end=offset;
     for(int i=offset;i<max_end;i++) {
-        const struct QInsn *rec=&adh_trace_paged_records[i];
-        char text[337];json_escape(rec->text,text,sizeof(text));
         char row[1536];
-        int rn=snprintf(row,sizeof(row),"%s{\"seq\":%d,\"addr\":\"0x%llx\",\"text\":\"%s\"",
-                        i==offset?"":",",i,rec->addr,text);
-        if(rn<0||(size_t)rn>=sizeof(row)-32) break;
-        size_t roff=(size_t)rn;
-        if(rec->mem_n>0) {
-            int mn=snprintf(row+roff,sizeof(row)-roff,",\"mem\":[");
-            if(mn<0||(size_t)mn>=sizeof(row)-roff) break;
-            roff+=(size_t)mn;
-            uint8_t cnt=rec->mem_n>ADH_QINSN_MAX_MEM?ADH_QINSN_MAX_MEM:rec->mem_n;
-            for(uint8_t m=0;m<cnt;m++) {
-                const char *op_s=rec->mem[m].op==3?"rw":(rec->mem[m].op==2?"w":"r");
-                mn=snprintf(row+roff,sizeof(row)-roff,"%s{\"op\":\"%s\",\"addr\":\"0x%llx\",\"size\":%u,\"val\":\"0x%llx\"}",
-                            m?",":"",op_s,(unsigned long long)rec->mem[m].addr,(unsigned)rec->mem[m].size,
-                            (unsigned long long)rec->mem[m].val);
-                if(mn<0||(size_t)mn>=sizeof(row)-roff) { roff=sizeof(row); break; }
+        size_t roff=0;
+        if (adh_trace_paged_mode == ADH_QTRACE_MODE_COMPACT && adh_trace_paged_compact) {
+            int rn = snprintf(row, sizeof(row), "%s{\"seq\":%d,\"addr\":\"0x%llx\",\"text\":\"\"}",
+                              i == offset ? "" : ",", i, (unsigned long long)adh_trace_paged_compact[i]);
+            if (rn < 0 || (size_t)rn >= sizeof(row)) break;
+            roff = (size_t)rn;
+        } else if (adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE && adh_trace_paged_edges) {
+            const struct QEdge *e = &adh_trace_paged_edges[i];
+            int rn = snprintf(row, sizeof(row), "%s{\"seq\":%d,\"execSeq\":%llu,\"from\":\"0x%llx\",\"to\":\"0x%llx\",\"addr\":\"0x%llx\",\"text\":\"\"}",
+                              i == offset ? "" : ",", i, (unsigned long long)e->seq,
+                              (unsigned long long)e->from_pc, (unsigned long long)e->to_pc,
+                              (unsigned long long)e->to_pc);
+            if (rn < 0 || (size_t)rn >= sizeof(row)) break;
+            roff = (size_t)rn;
+        } else if (adh_trace_paged_records) {
+            const struct QInsn *rec=&adh_trace_paged_records[i];
+            char text[337];json_escape(rec->text,text,sizeof(text));
+            int rn=snprintf(row,sizeof(row),"%s{\"seq\":%d,\"addr\":\"0x%llx\",\"text\":\"%s\"",
+                            i==offset?"":",",i,rec->addr,text);
+            if(rn<0||(size_t)rn>=sizeof(row)-32) break;
+            roff=(size_t)rn;
+            if(rec->mem_n>0) {
+                int mn=snprintf(row+roff,sizeof(row)-roff,",\"mem\":[");
+                if(mn<0||(size_t)mn>=sizeof(row)-roff) break;
                 roff+=(size_t)mn;
+                uint8_t cnt=rec->mem_n>ADH_QINSN_MAX_MEM?ADH_QINSN_MAX_MEM:rec->mem_n;
+                for(uint8_t m=0;m<cnt;m++) {
+                    const char *op_s=rec->mem[m].op==3?"rw":(rec->mem[m].op==2?"w":"r");
+                    mn=snprintf(row+roff,sizeof(row)-roff,"%s{\"op\":\"%s\",\"addr\":\"0x%llx\",\"size\":%u,\"val\":\"0x%llx\"}",
+                                m?",":"",op_s,(unsigned long long)rec->mem[m].addr,(unsigned)rec->mem[m].size,
+                                (unsigned long long)rec->mem[m].val);
+                    if(mn<0||(size_t)mn>=sizeof(row)-roff) { roff=sizeof(row); break; }
+                    roff+=(size_t)mn;
+                }
+                if(roff>=sizeof(row)-4) break;
+                row[roff++]=']';
+                row[roff]=0;
             }
-            if(roff>=sizeof(row)-4) break;
-            row[roff++]=']';
-            row[roff]=0;
-        }
-        if(rec->has_regs&&adh_trace_paged_regs) {
-            const struct QRegs *rg=&adh_trace_paged_regs[i];
-            int rgn=snprintf(row+roff,sizeof(row)-roff,",\"sp\":\"0x%llx\",\"regs\":[",(unsigned long long)rg->sp);
-            if(rgn<0||(size_t)rgn>=sizeof(row)-roff) break;
-            roff+=(size_t)rgn;
-            for(int r=0;r<31;r++) {
-                rgn=snprintf(row+roff,sizeof(row)-roff,"%s\"0x%llx\"",r?",":"",(unsigned long long)rg->x[r]);
-                if(rgn<0||(size_t)rgn>=sizeof(row)-roff) { roff=sizeof(row); break; }
+            if(rec->has_regs&&adh_trace_paged_regs) {
+                const struct QRegs *rg=&adh_trace_paged_regs[i];
+                int rgn=snprintf(row+roff,sizeof(row)-roff,",\"sp\":\"0x%llx\",\"regs\":[",(unsigned long long)rg->sp);
+                if(rgn<0||(size_t)rgn>=sizeof(row)-roff) break;
                 roff+=(size_t)rgn;
+                for(int r=0;r<31;r++) {
+                    rgn=snprintf(row+roff,sizeof(row)-roff,"%s\"0x%llx\"",r?",":"",(unsigned long long)rg->x[r]);
+                    if(rgn<0||(size_t)rgn>=sizeof(row)-roff) { roff=sizeof(row); break; }
+                    roff+=(size_t)rgn;
+                }
+                if(roff>=sizeof(row)-4) break;
+                row[roff++]=']';
+                row[roff]=0;
             }
-            if(roff>=sizeof(row)-4) break;
-            row[roff++]=']';
+            if(roff+2>=sizeof(row)) break;
+            row[roff++]='}';
             row[roff]=0;
+        } else {
+            break;
         }
-        if(roff+2>=sizeof(row)) break;
-        row[roff++]='}';
-        row[roff]=0;
         if(ioff+roff+2>=items_cap) {
             if(actual_end==offset) { free(items); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace page does not fit\""); goto done; }
             break;
@@ -98,8 +212,8 @@ int adh_qbdi_read(unsigned long long trace_id,int offset,int limit,int release,c
         actual_end=i+1;
     }
     items[ioff]=0;
-    int o=snprintf(out,outsz,"\"ok\":true,\"traceId\":%llu,\"offset\":%d,\"nextOffset\":%d,\"total\":%d,\"insns\":[",
-                   trace_id,offset,actual_end,adh_trace_paged_count);
+    int o=snprintf(out,outsz,"\"ok\":true,\"traceId\":%llu,\"mode\":\"%s\",\"offset\":%d,\"nextOffset\":%d,\"total\":%d,\"insns\":[",
+                   trace_id,trace_mode_name(adh_trace_paged_mode),offset,actual_end,adh_trace_paged_count);
     if(o<0||(size_t)o+ioff+2>=(size_t)outsz) {
         free(items); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace page does not fit\""); goto done;
     }
@@ -108,4 +222,8 @@ int adh_qbdi_read(unsigned long long trace_id,int offset,int limit,int release,c
     free(items);
     result=o+snprintf(out+o,(size_t)(outsz-o),"]");
 done:pthread_mutex_unlock(&paged_lock);return result;
+}
+
+int adh_qbdi_read(unsigned long long trace_id,int offset,int limit,int release,char*out,int outsz) {
+    return adh_qbdi_read_ex(trace_id,offset,limit,release,0,out,outsz);
 }

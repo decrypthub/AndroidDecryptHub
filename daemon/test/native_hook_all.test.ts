@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { effectiveBatchLimit, selectExportSymbols } from '../src/native_hook_all.ts';
+import { effectiveBatchLimit, installSymbolHooks, NATIVE_HOOK_SLOT_CEILING, selectExportSymbols } from '../src/native_hook_all.ts';
 import type { DynSymbol } from '../src/backtrace.ts';
 
 // Fixture builder: DynSymbol.addr/size are bigint while the table below reads better with small
@@ -39,10 +39,11 @@ test('matched counts every match while selected is limited, and the subset is de
 
 test('the limit is clamped to the native slot ceiling', () => {
   const many = [];
-  for (let i = 0; i < 40; i++) many.push(sym(`fn_${i}`, BigInt(0x1000 + i * 0x10), 16));
+  for (let i = 0; i < 80; i++) many.push(sym(`fn_${i}`, BigInt(0x1000 + i * 0x10), 16));
   const { selected, matched } = selectExportSymbols(many, { prefix: 'fn_', limit: 100 });
-  assert.equal(matched, 40);
-  assert.equal(selected.length, 16);
+  assert.equal(matched, 80);
+  assert.equal(selected.length, NATIVE_HOOK_SLOT_CEILING);
+  assert.equal(selected.length, 64);
 });
 
 test('exclude removes noisy symbols (init/fini style) from the selection', () => {
@@ -97,11 +98,44 @@ test('the batch limit comes from the agent slot budget, not from a guess', () =>
   assert.equal(none.limit, 0);
   assert.match(none.reason, /retired slots require a new target process/);
 
-  // plenty free: keep the request; an absurd request still clamps to the agent ceiling
+  // plenty free: keep the request; an absurd request still clamps to the 64-slot agent ceiling
   assert.equal(effectiveBatchLimit(8, 16).limit, 8);
-  assert.equal(effectiveBatchLimit(1000, 16).limit, 16);
-  assert.equal(effectiveBatchLimit(8, 64).blocked, true);
+  assert.equal(effectiveBatchLimit(8, 64).limit, 8);
+  assert.equal(effectiveBatchLimit(8, 64, 64).blocked, false);
+  assert.equal(effectiveBatchLimit(1000, 64, 64).limit, 64);
+  assert.equal(effectiveBatchLimit(1000, 16, 16).limit, 16);
+  // free > reported max (or > 64 ceiling) is still rejected as corrupt
+  assert.equal(effectiveBatchLimit(8, 17, 16).blocked, true);
+  assert.equal(effectiveBatchLimit(8, 65).blocked, true);
   assert.equal(effectiveBatchLimit(8, 1.5).blocked, true);
+});
+
+test('installSymbolHooks skips symbols blocked by VMP inline-patch hazard guard without aborting the batch', async () => {
+  const sent: string[] = [];
+  const fakeSend = (async (_s: string, op: string, args?: any) => {
+    if (op === 'native_hook' && args?.action === 'status') return { ok: true, status: { observationControlsVersion: 2 } };
+    sent.push(String(args?.addr ?? ''));
+    return { ok: true, hookId: sent.length };
+  }) as any;
+  const { hooks, failures } = await installSymbolHooks(
+    's1',
+    0x7000000000n,
+    [
+      { name: 'safe_fn', address: '0x1000', offset: '0x1000', size: 64 },
+      { name: 'vmp_stub', address: '0x2000', offset: '0x2000', size: 12 },
+    ],
+    {},
+    fakeSend,
+    async (addr) => addr === '0x7000002000'
+      ? { ok: false, inspected: true, code: 'VMP_SHORT_FUNCTION_HAZARD', error: 'too short (<16B)', hint: 'use allowVmpHazard:true' }
+      : { ok: true, inspected: true },
+  );
+  assert.equal(hooks.length, 1);
+  assert.equal(hooks[0].symbol, 'safe_fn');
+  assert.equal(sent.length, 1);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].symbol, 'vmp_stub');
+  assert.match(failures[0].error, /VMP_SHORT_FUNCTION_HAZARD/);
 });
 
 test('a corrupt or oddly-typed slot budget is handled explicitly', () => {

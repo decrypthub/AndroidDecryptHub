@@ -1,6 +1,6 @@
 # 状态、控制与操作结果：跨层实现导航
 
-> 当前实现；2026-11-30 核对。入口：[文档索引](../INDEX.md)。线协议见 [协议现状](../../proto/PROTOCOL.md)，业务契约以当前三方源码与能力目录为准；旧 M1 CONTRACT 是历史冻结。
+> 当前实现；2026-12-29 核对。入口：[文档索引](../INDEX.md)。线协议见 [协议现状](../../proto/PROTOCOL.md)，业务契约以当前三方源码与能力目录为准；旧 M1 CONTRACT 是历史冻结。
 
 ## 1. 观察和写入分路
 
@@ -26,9 +26,9 @@ MCP / CLI / explicit API callers
 
 | 层 / 入口 | 所有权 | 不能做 |
 |---|---|---|
-| [operation_host](../../daemon/src/operation_host.ts)：`executeManaged` / `targetResource` | Host 意图、设备/APP 归属、协调与结果投影 | 用另一 APP 的控制锁拦住当前 APP |
+| [operation_host](../../daemon/src/operation_host.ts)：`executeManaged` / `targetResource`；[operation_registry](../../daemon/src/operation_registry.ts)：`TOOL_POLICIES` | Host 意图、100 项 MCP 工具唯一真源策略表、设备/APP 归属、协调与结果投影 | 用另一 APP 的控制锁拦住当前 APP，或在多张表间重复维护工具分类 |
 | [operation_scope](../../daemon/src/operation_scope.ts) | 明确的设备与包名冲突关系 | 单纯按任意字符串前缀扩大冲突域 |
-| [runtime_gateway](../../daemon/src/runtime_gateway.ts)：`maintainRuntimeController` | 当前租约 / 代际、有界续租与命令编排 | 续租变认领、过期自动接管、unknown 自动重发 |
+| [runtime_gateway](../../daemon/src/runtime_gateway.ts)：`maintainRuntimeController` / `inspectSessionControlHealth` | 当前租约 / 代际、有界续租、命令编排与只读控制锁健康诊断（由 `quick_triage` 暴露恢复建议） | 续租变认领、过期自动接管、unknown 自动重发 |
 | [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision、操作去重/回执、派发前容量检查 | 已执行却把回执丢失当作未执行 |
 | [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | 完整目标代际、控制 epoch、资源变更位置的围栏 | 只检查入口，不检查排队后真正生效的位置 |
 | shared / client projections | 展示数据和纯投影 | 自行发控制请求来“确认”只读状态 |

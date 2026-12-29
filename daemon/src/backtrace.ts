@@ -13,6 +13,7 @@ import {captures} from "./capture_store.ts";
 import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
 import {readMem} from "./memory_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
+import {stripArm64PacCandidates} from "./native_hook_args.ts";
 
 export interface BacktraceOptions {
   session: string;
@@ -240,6 +241,14 @@ export async function nativeBacktrace(opts: BacktraceOptions, deps: BacktraceDep
   const regions = (maps.regions ?? []) as any[];
   const modules = modulesFromMaps(regions);
   const inRegion = (addr: bigint) => regions.find((r) => addr >= BigInt(`0x${r.start}`) && addr < BigInt(`0x${r.end}`));
+  // Strip ARM64 PAC/TBI upper bits when raw return addresses come from Android 15 PAC-enabled processes
+  // (including events captured by older deployed agents before agent-side XPACLRI stripping).
+  const resolveMappedCodeAddr = (rawAddr: bigint): bigint | null => {
+    for (const cand of stripArm64PacCandidates(rawAddr)) {
+      if (inRegion(cand)) return cand;
+    }
+    return null;
+  };
   // Resolve the module by the region that CONTAINS the address: several paths (base.apk, anon
   // ranges, driver nodes) have scattered mappings whose naive [min,max) span swallows the whole
   // address space - min/max matching attributed sandbox frames to base.apk. Fall back to the
@@ -295,11 +304,12 @@ export async function nativeBacktrace(opts: BacktraceOptions, deps: BacktraceDep
   let stopReason: string | null = null;
   let truncated = false;
   if (pcs) {
-    for (const pc of pcs) {
+    for (const rawPc of pcs) {
       // The agent walks the frame records without the maps, so a corrupt chain can end in a value
-      // that is not mapped at all. Stop there instead of listing garbage as if it were a frame.
-      if (!inRegion(pc)) { stopReason = 'return-address-not-mapped'; truncated = true; break; }
-      frames.push(await describe(pc, frames.length));
+      // that is not mapped at all. Try PAC-stripped candidates before declaring unmapped.
+      const mappedPc = resolveMappedCodeAddr(rawPc);
+      if (mappedPc == null) { stopReason = 'return-address-not-mapped'; truncated = true; break; }
+      frames.push(await describe(mappedPc, frames.length));
     }
     if (atHitCount != null && atHitCount > pcs.length) truncated = true;
     if (atHitTruncated) {
@@ -309,7 +319,8 @@ export async function nativeBacktrace(opts: BacktraceOptions, deps: BacktraceDep
   } else {
     if (lr == null || lr === 0n) throw new Error('no return address (x30) captured for this hit');
     // Live walk (explicit fp/lr): best effort - the stack may already have been reused.
-    frames.push(await describe(adjustReturnAddress(lr), 0));
+    const strippedLr = resolveMappedCodeAddr(lr) ?? lr;
+    frames.push(await describe(adjustReturnAddress(strippedLr), 0));
     stopReason = fp == null || fp === 0n ? 'no-frame-pointer' : null;
     let cur = fp;
     const visited = new Set<string>();
@@ -324,9 +335,10 @@ export async function nativeBacktrace(opts: BacktraceOptions, deps: BacktraceDep
       const nextFp = mem.readBigUInt64LE(0);
       const ret = mem.readBigUInt64LE(8);
       if (ret === 0n) { stopReason = 'zero-return-address'; break; }
-      // The stored return address points AFTER the bl: step back one instruction so the symbol lookup
-      // lands inside the calling function instead of the next one.
-      frames.push(await describe(adjustReturnAddress(ret), frames.length));
+      // Strip PAC bits before stepping back 4 bytes so high PAC signature bits never prevent symbol lookup.
+      const strippedRet = resolveMappedCodeAddr(ret) ?? ret;
+      const callSitePc = strippedRet > 4n ? (resolveMappedCodeAddr(strippedRet - 4n) ?? (strippedRet - 4n)) : strippedRet;
+      frames.push(await describe(callSitePc, frames.length));
       if (nextFp <= cur) { stopReason = 'frame-pointer-not-ascending'; break; }
       cur = nextFp;
       if (frames.length >= maxFrames) truncated = true;

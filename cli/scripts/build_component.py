@@ -11,12 +11,12 @@ root = pathlib.Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description='Build an independently installable DecryptHub MCP gateway component.')
 parser.add_argument('--output', default=str(root / 'dist'))
 args = parser.parse_args()
-plugin = 'idh' if (root / 'src' / 'idh').is_dir() else 'adh'
+plugin = 'adh'
 metadata = (root / 'pyproject.toml').read_text(encoding='utf-8')
 version = re.search(r'^version\s*=\s*"([^"]+)"', metadata, re.M).group(1)
 if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[\w.-]+)?', version):
     raise SystemExit('Unsupported component version')
-repository = 'decrypthub/IOSDecryptHub' if plugin == 'idh' else 'decrypthub/AndroidDecryptHub'
+repository = 'decrypthub/AndroidDecryptHub'
 commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
 launcher = ('import pathlib, runpy, sys\n'
             'sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "src"))\n'

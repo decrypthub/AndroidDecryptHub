@@ -468,14 +468,20 @@ def _tail_log(lines: int = 20) -> str:
         return ""
 
 
-def host_status(port: int = DEFAULT_PORT, *, timeout: float = 2.0) -> dict[str, Any]:
+def host_status(port: int | None = None, *, timeout: float = 2.0) -> dict[str, Any]:
     state = _read_state()
-    effective_port = port or (int(state["port"]) if state and isinstance(state.get("port"), int) else DEFAULT_PORT)
+    state_pid = state.get("pid") if state and _is_valid_pid(state.get("pid")) else None
+    state_port = int(state["port"]) if state and isinstance(state.get("port"), int) else None
+    state_alive = _pid_alive(state_pid) if state_pid else False
+    if port is None:
+        effective_port = state_port if (state_alive and state_port) else DEFAULT_PORT
+    else:
+        effective_port = port
     endpoint = HostEndpoint.from_url(f"http://127.0.0.1:{effective_port}")
     probed = probe_endpoint(endpoint, timeout=timeout)
     online = probed.properties.get("status") == "online"
     state_matches_port = bool(state and (state.get("port") is None or state.get("port") == effective_port))
-    managed_pid = state.get("pid") if state_matches_port else None
+    managed_pid = state_pid if state_matches_port else None
     managed_alive = False
     if _is_valid_pid(managed_pid) and _pid_alive(managed_pid):
         managed_alive, _why = _verify_pid_identity(managed_pid, _state_identity(state))
@@ -773,9 +779,11 @@ def _terminate_pid(pid: int, *, expected_identity: dict[str, Any] | None = None)
     return None
 
 
-def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any]:
+def stop_host(*, port: int | None = None, force: bool = False) -> dict[str, Any]:
     state = _read_state()
-    state_matches_port = bool(state and (state.get("port") is None or state.get("port") == port))
+    state_matches_port = bool(
+        state and (port is None or state.get("port") is None or state.get("port") == port)
+    )
     if state_matches_port and state is not None and "pid" in state and state.get("pid") is not None:
         pid = state.get("pid")
         if not _is_valid_pid(pid):
@@ -805,36 +813,37 @@ def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any
             return {"ok": True, "stopped": True, "pid": pid, "port": state.get("port")}
         _clear_state()
 
-    # Check whether an unmanaged ADH Daemon is listening on `port`.
-    endpoint = HostEndpoint.from_url(f"127.0.0.1:{port}")
+    # Check whether an unmanaged ADH Daemon is listening on `target_port`.
+    target_port = port if port is not None else DEFAULT_PORT
+    endpoint = HostEndpoint.from_url(f"127.0.0.1:{target_port}")
     probed = probe_endpoint(endpoint, timeout=1.5)
     service = str(probed.properties.get("service") or "")
     if probed.properties.get("status") == "online" and service in ("adhd", "ADH Daemon"):
-        detected_pid = _find_listening_pid(port)
+        detected_pid = _find_listening_pid(target_port)
         if not force:
             pid_hint = f" (pid={detected_pid})" if detected_pid else ""
             return {
                 "ok": False,
                 "stopped": False,
                 "unmanaged": True,
-                "port": port,
+                "port": target_port,
                 "endpoint": endpoint.base_url,
                 "pid": detected_pid,
-                "error": f"Host on :{port} is running outside CLI management{pid_hint}; re-run with `adh host stop --force` to stop it",
+                "error": f"Host on :{target_port} is running outside CLI management{pid_hint}; re-run with `adh host stop --force` to stop it",
             }
         if not detected_pid:
             return {
                 "ok": False,
                 "stopped": False,
                 "unmanaged": True,
-                "port": port,
+                "port": target_port,
                 "endpoint": endpoint.base_url,
-                "error": f"Verified ADH Daemon on :{port}, but could not resolve its listening PID to stop it",
+                "error": f"Verified ADH Daemon on :{target_port}, but could not resolve its listening PID to stop it",
             }
         detected_identity = _process_identity(detected_pid)
         err = _terminate_pid(detected_pid, expected_identity=detected_identity if detected_identity else None)
         if err:
-            return {"ok": False, "stopped": False, "unmanaged": True, "pid": detected_pid, "port": port, "error": err}
+            return {"ok": False, "stopped": False, "unmanaged": True, "pid": detected_pid, "port": target_port, "error": err}
         still_online = True
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -848,12 +857,12 @@ def stop_host(*, port: int = DEFAULT_PORT, force: bool = False) -> dict[str, Any
                 "stopped": False,
                 "unmanaged": True,
                 "pid": detected_pid,
-                "port": port,
-                "error": f"Host on :{port} remained online after terminating pid={detected_pid}",
+                "port": target_port,
+                "error": f"Host on :{target_port} remained online after terminating pid={detected_pid}",
             }
         if state_matches_port:
             _clear_state()
-        return {"ok": True, "stopped": True, "forced": True, "unmanaged": True, "pid": detected_pid, "port": port}
+        return {"ok": True, "stopped": True, "forced": True, "unmanaged": True, "pid": detected_pid, "port": target_port}
 
     return {"ok": True, "stopped": False, "message": "No managed Host process recorded"}
 

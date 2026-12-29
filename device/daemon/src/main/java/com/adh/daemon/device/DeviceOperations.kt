@@ -244,7 +244,8 @@ internal class DeviceOperations(val identity: DeviceIdentity, private val files:
             }
         }
         if (records().length() >= maxLedgerEntries) throw DeviceFault("LEDGER_FULL", "device ledger needs explicit archival; nothing dispatched")
-        val agentWrite = if (method in AgentControl.WRITE_METHODS) agents!!.prepareWrite(method, params, principal, operationId) else null
+        val remainingBudgetMs = (budgetMs - (System.nanoTime() - receivedAt) / 1_000_000L).coerceIn(1L, DeviceRpc.MAX_BUDGET_MS).toInt()
+        val agentWrite = if (method in AgentControl.WRITE_METHODS) agents!!.prepareWrite(method, params, principal, operationId, remainingBudgetMs) else null
         val record = JSONObject().put("operationId", operationId).put("method", method).put("bootId", identity.bootId).put("fingerprint", fingerprint)
             .put("principalId", principal.id).put("principalSource", principal.source).put("principalSessionId", principal.sessionId)
             .put("actor", actor?.take(128) ?: principal.source).put("state", "running").put("mayHaveExecuted", true).put("startedAt", System.currentTimeMillis())

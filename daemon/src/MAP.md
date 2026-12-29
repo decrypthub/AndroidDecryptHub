@@ -34,7 +34,7 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
 | unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
 | root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖（2.0 支持 `mode=profile` 零插桩 CPU 采样、`allThreads:true` 全进程含新建线程自动挂接、`dynamicWatch` 两阶段动态硬件观察点） |
-| trace_store.ts / vmp_trace_analyzer.ts | 宿主侧 QBDI 轨迹持久化（支持 `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`）与 VMP 离线分析（内存感知反向污点切片 `str->ldr`、`diff` 差异轨迹定位、VMP 分发器/Handler 折叠、只读查表 LUT/VM 状态区/加密密度热点检测） |
+| trace_store.ts / tracedb_exporter.ts / vmp_trace_analyzer.ts / trace_slicer.ts | 宿主侧 QBDI 轨迹持久化（支持 `full`/`compact`/`edge`、`format:"bin"` 高速分页与 `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`）、`xdec` 兼容 `TraceDB` 流式导出（含 IDA/Ghidra XREF 脚本）、VMP 流式分发器/LUT/状态区分析与无环叶子层内存感知反向污点切片 `str->ldr` / `diff` |
 
 service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。旧 hello 自动 pre-arm、startup 配置和沙盒专属自动挂钩已删除；自动化使用显式当前 Hook plan。
 

@@ -509,17 +509,22 @@ static int bulk_dispatch(int fd,const char*line,size_t size) {
         }
         if(strcmp(source,"file")&&strcmp(source,"trace")){error_reply(fd,id,op,"UNSUPPORTED_SOURCE");return 0;}
         char principal[129],controller[65],epoch_text[21],token[65];unsigned long long epoch_value,offset;
-        if(n!=12||!text(find(m,n,"principalId"),principal,sizeof(principal))||!text(find(m,n,"controllerId"),controller,sizeof(controller))||!text(find(m,n,"epoch"),epoch_text,sizeof(epoch_text))||!text(find(m,n,"leaseToken"),token,sizeof(token))||!decimal_value(find(m,n,"epoch"),&epoch_value)||!decimal_value(find(m,n,"offset"),&offset)){error_reply(fd,id,op,"CONTROLLER_PROOF_REQUIRED");return 0;}
+        int is_trace=!strcmp(source,"trace");
+        struct value fmtv=is_trace?find(m,n,"format"):(struct value){0,0};
+        size_t expected_n=(is_trace&&fmtv.begin)?13:12;
+        if(n!=expected_n||!text(find(m,n,"principalId"),principal,sizeof(principal))||!text(find(m,n,"controllerId"),controller,sizeof(controller))||!text(find(m,n,"epoch"),epoch_text,sizeof(epoch_text))||!text(find(m,n,"leaseToken"),token,sizeof(token))||!decimal_value(find(m,n,"epoch"),&epoch_value)||!decimal_value(find(m,n,"offset"),&offset)){error_reply(fd,id,op,"CONTROLLER_PROOF_REQUIRED");return 0;}
         struct AdhControllerRequest proof={.principal_id=principal,.controller_id=controller,.epoch=epoch_text,.token=token};
         if(!adh_controller_proof_valid(&proof)){error_reply(fd,id,op,"CONTROLLER_PROOF_INVALID");return 0;}
         uint64_t previous=adh_controller_context_enter((uint64_t)epoch_value);
-        if(!strcmp(source,"file")) {
+        if(!is_trace) {
             char ticket[65];if(!text(find(m,n,"transferId"),ticket,sizeof(ticket))||!small_integer(count,&amount,65536))error_reply(fd,id,op,"INVALID_FILE_RANGE");
             else adh_cmd_bulk_file(fd,id,ticket,offset,amount);
         } else {
-            unsigned long long trace;size_t limit;
-            if(!decimal_value(find(m,n,"traceId"),&trace)||!small_integer(find(m,n,"limit"),&limit,128))error_reply(fd,id,op,"INVALID_TRACE_RANGE");
-            else adh_cmd_bulk_trace(fd,id,trace,offset,(int)limit);
+            char fmt[16]="";
+            if(fmtv.begin&&(!text(fmtv,fmt,sizeof(fmt))||(strcmp(fmt,"json")&&strcmp(fmt,"bin")))){error_reply(fd,id,op,"INVALID_TRACE_RANGE");adh_controller_context_leave(previous);return 0;}
+            unsigned long long trace;size_t limit;size_t max_lim=!strcmp(fmt,"bin")?4096:128;
+            if(!decimal_value(find(m,n,"traceId"),&trace)||!small_integer(find(m,n,"limit"),&limit,max_lim))error_reply(fd,id,op,"INVALID_TRACE_RANGE");
+            else adh_cmd_bulk_trace(fd,id,trace,offset,(int)limit,fmt);
         }
         adh_controller_context_leave(previous);return 0;
     }

@@ -512,7 +512,16 @@ export class Operations {
           if(op.resource==='host' && op.owner!=='operator' && Object.values(data.controls).some(c=>c.owner==='operator'||c.paused))fail('STALE_CONTROL','operator took target control; later Host-wide effects blocked');
           if(session) {
             const resource=this.targetResource(session), prior=targetEpochs.get(session);
-            if(op.resource!=='host' && resource!==op.resource)fail('TARGET_CHANGED','operation is bound to a different process generation');
+            if(op.resource!=='host' && resource!==op.resource) {
+              const opScope = declaredResourceScope(op.resource);
+              const tScope = this.targetScope?.(session);
+              const covered = Boolean(
+                opScope && tScope &&
+                opScope.deviceId.toLowerCase() === tScope.deviceId.toLowerCase() &&
+                (!opScope.package || opScope.package === tScope.package),
+              );
+              if (!covered) fail('TARGET_CHANGED','operation is bound to a different process generation');
+            }
             if(prior && prior.resource!==resource)fail('TARGET_CHANGED','process generation changed');
             const target=data.controls[resource] ?? freshControl();
             const epoch=prior?.epoch ?? initial.controls[resource]?.epoch ?? target.epoch;

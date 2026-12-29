@@ -57,8 +57,12 @@ export function validateRuntimeAgentParams(method:string,params:any,peer:Pick<De
     if(params.source==='memory'){
       exact(['target','source','addr','size']);if(typeof params.addr!=='string'||!/^(?:0x)?[a-f0-9]{1,16}$/i.test(params.addr)||!Number.isInteger(params.size)||params.size<1||params.size>65536)deviceFail('INVALID_ARGUMENT','memory bulk requires a hex address and 1..65536 bytes');
     }else if(params.source==='file'||params.source==='trace'){
-      const file=params.source==='file';exact(['target','source','dataTicket','offset',...(file?['transferId','size']:['traceId','limit'])]);
-      if(!/^[a-f0-9]{64}$/.test(params.dataTicket??'')||!canonicalUint64(params.offset)||file&&(!/^[a-f0-9]{64}$/.test(params.transferId??'')||!Number.isInteger(params.size)||params.size<1||params.size>65536)||!file&&(!canonicalUint64(params.traceId)||!Number.isInteger(params.limit)||params.limit<1||params.limit>128))deviceFail('INVALID_ARGUMENT','bulk file/trace source requires a bounded offset and data ticket');
+      const file=params.source==='file';
+      const hasFormat=!file&&params.format!==undefined;
+      exact(['target','source','dataTicket','offset',...(file?['transferId','size']:['traceId','limit',...(hasFormat?['format']:[])])]);
+      if(hasFormat&&params.format!=='json'&&params.format!=='bin')deviceFail('INVALID_ARGUMENT','trace bulk format must be json or bin');
+      const maxTraceLimit=params.format==='bin'?4096:128;
+      if(!/^[a-f0-9]{64}$/.test(params.dataTicket??'')||!canonicalUint64(params.offset)||file&&(!/^[a-f0-9]{64}$/.test(params.transferId??'')||!Number.isInteger(params.size)||params.size<1||params.size>65536)||!file&&(!canonicalUint64(params.traceId)||!Number.isInteger(params.limit)||params.limit<1||params.limit>maxTraceLimit))deviceFail('INVALID_ARGUMENT','bulk file/trace source requires a bounded offset and data ticket');
     }else deviceFail('UNSUPPORTED_SOURCE','bulk source was not negotiated');return;
   }
   if(method==='agent.request.controlledRead'||method==='agent.request.write'){exact(['target','handle','op','args']);handle();}
