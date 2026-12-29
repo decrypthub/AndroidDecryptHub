@@ -35,10 +35,25 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
   const traceWs = createWriteStream(tracePath, { flags: 'w', mode: 0o600 });
   const flowWs = createWriteStream(flowPath, { flags: 'w', mode: 0o600 });
   const cgWs = createWriteStream(callgraphPath, { flags: 'w', mode: 0o600 });
-  await Promise.all([once(traceWs, 'open'), once(flowWs, 'open'), once(cgWs, 'open')]);
+  let streamError: Error | null = null;
+  for (const ws of [traceWs, flowWs, cgWs]) {
+    ws.on('error', (err) => { if (!streamError) streamError = err; });
+  }
+  const writeChecked = async (ws: ReturnType<typeof createWriteStream>, chunk: string) => {
+    if (streamError) throw streamError;
+    await writeChunk(ws, chunk);
+    if (streamError) throw streamError;
+  };
+  try {
+    await Promise.all([once(traceWs, 'open'), once(flowWs, 'open'), once(cgWs, 'open')]);
+  } catch (openErr) {
+    traceWs.destroy(); flowWs.destroy(); cgWs.destroy();
+    throw openErr;
+  }
 
   const acc = createVmpTraceAccumulator(Math.min(Number(meta.recorded ?? 0) || 0, maxScan));
   const uniquePcs = new Set<string>();
+  const dispSources = new Set<string>();
   let totalRows = 0;
   let edgeCount = 0;
   let callEvents = 0;
@@ -49,9 +64,9 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
   let cgBuf: string[] = [];
 
   const flushBuffers = async () => {
-    if (traceBuf.length) { await writeChunk(traceWs, traceBuf.join('\n') + '\n'); traceBuf = []; }
-    if (flowBuf.length) { await writeChunk(flowWs, flowBuf.join('\n') + '\n'); flowBuf = []; }
-    if (cgBuf.length) { await writeChunk(cgWs, cgBuf.join('\n') + '\n'); cgBuf = []; }
+    if (traceBuf.length) { await writeChecked(traceWs, traceBuf.join('\n') + '\n'); traceBuf = []; }
+    if (flowBuf.length) { await writeChecked(flowWs, flowBuf.join('\n') + '\n'); flowBuf = []; }
+    if (cgBuf.length) { await writeChecked(cgWs, cgBuf.join('\n') + '\n'); cgBuf = []; }
   };
 
   const stream = createReadStream(jsonlPath);
@@ -59,6 +74,7 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
+      if (totalRows >= maxScan) break;
       const r: TraceRow = JSON.parse(line);
       totalRows++;
       acc.push(r);
@@ -67,7 +83,6 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
         const fromBi = BigInt(r.from);
         const toBi = BigInt(r.to);
         if (fromBi === 0n) {
-          traceBuf.push(formatRebased(toBi));
           continue;
         }
         const fromOut = formatRebased(fromBi);
@@ -75,6 +90,7 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
         if (uniquePcs.size < 2_000_000) { uniquePcs.add(fromOut); uniquePcs.add(toOut); }
         traceBuf.push(toOut);
         flowBuf.push(`${r.seq}\t${r.from}\t${r.to}\t${fromOut}\t${toOut}\tedge`);
+        dispSources.add(r.from);
         edgeCount++;
         if (modBase !== null && inMod(fromBi) !== inMod(toBi)) {
           const kind = inMod(fromBi) ? 'external_call' : 'external_return';
@@ -99,7 +115,13 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
             const tgtOut = formatRebased(tgtBi);
             if (uniquePcs.size < 2_000_000) uniquePcs.add(tgtOut);
             flowBuf.push(`${prevRow.seq}\t${prevRow.addr}\t${prevRegTgt}\t${fromOut}\t${tgtOut}\tindirect-reg`);
+            dispSources.add(prevRow.addr);
             edgeCount++;
+            if (modBase !== null && inMod(prevPcVal) !== inMod(tgtBi)) {
+              const ck = inMod(prevPcVal) ? 'external_call' : 'external_return';
+              cgBuf.push(JSON.stringify({ seq: prevRow.seq, from: prevRow.addr, to: prevRegTgt, fromOff: fromOut, toOff: tgtOut, kind: ck }));
+              callEvents++;
+            }
           } else {
             const isCall = prevMnem === 'bl' || prevMnem === 'blr' || prevMnem.startsWith('blra');
             const isRet = prevMnem === 'ret' || prevMnem.startsWith('reta');
@@ -108,9 +130,11 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
               const fromOut = formatRebased(prevPcVal);
               const kind = isCall ? 'call' : (isRet ? 'ret' : (prevMnem || 'jump'));
               flowBuf.push(`${prevRow.seq}\t${prevRow.addr}\t${r.addr}\t${fromOut}\t${curOut}\t${kind}`);
+              dispSources.add(prevRow.addr);
               edgeCount++;
               if (isCall || isRet || (modBase !== null && inMod(prevPcVal) !== inMod(curBi))) {
-                cgBuf.push(JSON.stringify({ seq: prevRow.seq, from: prevRow.addr, to: r.addr, fromOff: fromOut, toOff: curOut, kind }));
+                const ck = (isCall || isRet) ? kind : (inMod(prevPcVal) ? 'external_call' : 'external_return');
+                cgBuf.push(JSON.stringify({ seq: prevRow.seq, from: prevRow.addr, to: r.addr, fromOff: fromOut, toOff: curOut, kind: ck }));
                 callEvents++;
               }
             }
@@ -129,7 +153,8 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
       const prevMnem = (prevParts[0] ?? '').toLowerCase();
       const prevIsPlt = prevMnem === 'br' && (prevParts[1]?.toLowerCase() === 'x16' || prevParts[1]?.toLowerCase() === 'x17');
       const isIndBr = /^(?:br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)$/.test(prevMnem);
-      const tailRegTgt = (!prevIsPlt && isIndBr && prevRow.text) ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
+      const isKnownSparseRet = /^(?:ret|retaa|retab)$/.test(prevMnem) && dispSources.has(prevRow.addr);
+      const tailRegTgt = (!prevIsPlt && (isIndBr || isKnownSparseRet) && prevRow.text) ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
       if (tailRegTgt !== null) {
         const tgtBi = BigInt(tailRegTgt);
         const fromOut = formatRebased(prevPcVal);
@@ -137,41 +162,57 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
         if (uniquePcs.size < 2_000_000) uniquePcs.add(tgtOut);
         flowBuf.push(`${prevRow.seq}\t${prevRow.addr}\t${tailRegTgt}\t${fromOut}\t${tgtOut}\tindirect-reg`);
         edgeCount++;
+        if (modBase !== null && inMod(prevPcVal) !== inMod(tgtBi)) {
+          const ck = inMod(prevPcVal) ? 'external_call' : 'external_return';
+          cgBuf.push(JSON.stringify({ seq: prevRow.seq, from: prevRow.addr, to: tailRegTgt, fromOff: fromOut, toOff: tgtOut, kind: ck }));
+          callEvents++;
+        }
       }
     }
     await flushBuffers();
   } finally {
     lines.close();
     stream.destroy();
-    traceWs.end(); flowWs.end(); cgWs.end();
-    await Promise.all([
-      traceWs.closed ? Promise.resolve() : once(traceWs, 'close'),
-      flowWs.closed ? Promise.resolve() : once(flowWs, 'close'),
-      cgWs.closed ? Promise.resolve() : once(cgWs, 'close'),
-    ]);
+    for (const ws of [traceWs, flowWs, cgWs]) {
+      if (!ws.destroyed) ws.end();
+    }
+    await Promise.all([traceWs, flowWs, cgWs].map(ws =>
+      (ws.closed || ws.destroyed) ? Promise.resolve() : once(ws, 'close').catch(() => undefined)
+    ));
   }
 
   const idaScriptPath = join(targetDir, 'apply_tracedb_ida.py');
   const ghidraScriptPath = join(targetDir, 'apply_tracedb_ghidra.py');
   writeFileSync(idaScriptPath, [
     '# Auto-generated by ADH TraceDB (xdec-compatible). Run in IDA Pro: File -> Script file...',
-    'import os',
+    'import json, os',
     'from collections import Counter, defaultdict',
     'import ida_bytes, ida_xref, idaapi, idc',
     'DIR = os.path.dirname(os.path.abspath(__file__))',
+    'MANIFEST = os.path.join(DIR, "manifest.json")',
     'BASE = idaapi.get_imagebase()',
+    'REBASED = True',
+    'if os.path.isfile(MANIFEST):',
+    '    try:',
+    '        _m = json.load(open(MANIFEST, "r", encoding="utf-8"))',
+    '        REBASED = bool(_m["rebased"]) if "rebased" in _m else bool(_m.get("moduleBase"))',
+    '    except Exception: pass',
+    'def _to_ea(off):',
+    '    return BASE + off if (REBASED and off < 0x40000000 and (BASE == 0 or off < BASE or not ida_bytes.is_mapped(off))) else off',
     'edges = defaultdict(Counter)',
     'with open(os.path.join(DIR, "flow.row"), "r", encoding="utf-8") as fh:',
     '    for line in fh:',
     '        parts = line.rstrip("\\n").split("\\t")',
-    '        if len(parts) >= 5: edges[int(parts[3], 16)][int(parts[4], 16)] += 1',
+    '        if len(parts) >= 5:',
+    '            w = int(parts[6]) if len(parts) >= 7 and parts[6].isdigit() else 1',
+    '            edges[int(parts[3], 16)][int(parts[4], 16)] += w',
     'added = 0',
     'for f_off, targets in edges.items():',
     '    if len(targets) < 2: continue',
-    '    f_ea = BASE + f_off if f_off < BASE else f_off',
+    '    f_ea = _to_ea(f_off)',
     '    idc.set_cmt(f_ea, f"[ADH TraceDB] {sum(targets.values())} hits -> {len(targets)} targets: " + ", ".join(f"0x{t:x}({c})" for t, c in targets.most_common(12)), 1)',
     '    for t_off in targets:',
-    '        t_ea = BASE + t_off if t_off < BASE else t_off',
+    '        t_ea = _to_ea(t_off)',
     '        if ida_bytes.is_mapped(f_ea) and ida_bytes.is_mapped(t_ea):',
     '            ida_xref.add_cref(f_ea, t_ea, ida_xref.fl_JN | ida_xref.XREF_USER); added += 1',
     'print(f"[ADH TraceDB] Applied {added} indirect-branch XREFs across {len(edges)} sources (base={BASE:#x}).")',
@@ -180,27 +221,37 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
   writeFileSync(ghidraScriptPath, [
     '# Auto-generated by ADH TraceDB (xdec-compatible). Run in Ghidra Script Manager.',
     '# @category DecryptHub',
-    'import os',
+    'import json, os',
     'from collections import Counter, defaultdict',
     'from ghidra.program.model.symbol import RefType, SourceType',
     'DIR = os.path.dirname(os.path.abspath(sourceFile.getAbsolutePath()))',
+    'MANIFEST = os.path.join(DIR, "manifest.json")',
     'base = currentProgram.getImageBase().getOffset()',
+    'rebased = True',
+    'if os.path.isfile(MANIFEST):',
+    '    try:',
+    '        _m = json.load(open(MANIFEST, "r", encoding="utf-8"))',
+    '        rebased = bool(_m["rebased"]) if "rebased" in _m else bool(_m.get("moduleBase"))',
+    '    except Exception: pass',
     'af = currentProgram.getAddressFactory().getDefaultAddressSpace()',
     'rm = currentProgram.getReferenceManager(); listing = currentProgram.getListing()',
+    'def _to_addr(off): return af.getAddress(base + off if (rebased and off < 0x40000000) else off)',
     'edges = defaultdict(Counter)',
     'with open(os.path.join(DIR, "flow.row"), "r", encoding="utf-8") as fh:',
     '    for line in fh:',
     '        parts = line.rstrip("\\n").split("\\t")',
-    '        if len(parts) >= 5: edges[int(parts[3], 16)][int(parts[4], 16)] += 1',
+    '        if len(parts) >= 5:',
+    '            w = int(parts[6]) if len(parts) >= 7 and parts[6].isdigit() else 1',
+    '            edges[int(parts[3], 16)][int(parts[4], 16)] += w',
     'added = 0',
     'for f_off, targets in edges.items():',
     '    if len(targets) < 2: continue',
-    '    f_addr = af.getAddress(base + f_off if f_off < base else f_off)',
+    '    f_addr = _to_addr(f_off)',
     '    cu = listing.getCodeUnitAt(f_addr)',
     '    if cu is not None:',
     '        cu.setComment(cu.EOL_COMMENT, "[ADH TraceDB] %d hits -> %d targets: %s" % (sum(targets.values()), len(targets), ", ".join("0x%x(%d)" % (t, c) for t, c in targets.most_common(12))))',
     '    for t_off in targets:',
-    '        rm.addMemoryReference(f_addr, af.getAddress(base + t_off if t_off < base else t_off), RefType.COMPUTED_JUMP, SourceType.USER_DEFINED, 0); added += 1',
+    '        rm.addMemoryReference(f_addr, _to_addr(t_off), RefType.COMPUTED_JUMP, SourceType.USER_DEFINED, 0); added += 1',
     'println("[ADH TraceDB] Applied %d indirect-branch refs across %d sources." % (added, len(edges)))',
     '',
   ].join('\n'), { mode: 0o600 });
@@ -208,6 +259,7 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
   const vmpSummary = acc.finish();
   const manifest = {
     format: 'adh-tracedb/v6-compat',
+    rebased: modBase !== null,
     traceId: id,
     mode: meta.mode ?? vmpSummary.traceKind,
     complete: meta.complete === true,

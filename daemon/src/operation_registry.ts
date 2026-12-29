@@ -97,7 +97,7 @@ export const TOOL_POLICIES: Readonly<Record<string, ToolPolicy>> = {
   dump_all_dex:        { mode: 'analysis', runtimeEffect: true },
 
   // ---- Controlled runtime probes & digests ----
-  trace_digest:        { mode: 'write', runtimeEffect: true, readonlyProbe: true },
+  trace_digest:        { mode: 'write', runtimeEffect: true },
   jni_field_digest:    { mode: 'write', runtimeEffect: true, readonlyProbe: true },
   detect_java:         { mode: 'write', runtimeEffect: true }, // confirm !== true -> read
   mem_backend:         { mode: 'write', runtimeEffect: true }, // !backend || status -> read
@@ -169,20 +169,44 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
     const steps = Array.isArray(args.steps) ? args.steps : [];
     let mode: Mode = steps.length > 0 ? 'read' : 'write';
     let global = false;
-    let session = typeof args.session === 'string' && args.session ? args.session : undefined;
+    const seenSessions = new Set<string>();
+    const seenDevices = new Set<string>();
+    let singlePkg: string | undefined;
+    let mixedPkg = false;
+    let allSecurityOnly = steps.length > 0;
+    const topSession = typeof args.session === 'string' && args.session ? args.session : undefined;
+    if (topSession) seenSessions.add(topSession);
     for (const step of steps) {
       if (!step || typeof step !== 'object' || typeof step.tool !== 'string' || step.tool === 'batch_ops' || step.tool === 'operations') {
         mode = 'write';
+        allSecurityOnly = false;
         continue;
       }
       const stepArgs = { ...(step.arguments && typeof step.arguments === 'object' ? step.arguments : {}) };
-      if (!stepArgs.session && session) stepArgs.session = session;
+      if (!stepArgs.session && topSession) stepArgs.session = topSession;
       const sub = describeTool(step.tool, stepArgs);
       if (sub.mode !== 'read') mode = 'write';
       if (sub.global) global = true;
-      if (!session && sub.session) session = sub.session;
+      if (sub.session) seenSessions.add(sub.session);
+      if (sub.deviceId) seenDevices.add(sub.deviceId);
+      if (sub.package) {
+        if (!singlePkg) singlePkg = sub.package;
+        else if (singlePkg !== sub.package) mixedPkg = true;
+      }
+      if (!sub.securityOnly) allSecurityOnly = false;
     }
-    return { name, mode, session, global };
+    if (seenSessions.size > 1 || seenDevices.size > 1 || (seenSessions.size > 0 && seenDevices.size > 0)) global = true;
+    const session = !global && seenSessions.size === 1 ? [...seenSessions][0] : topSession;
+    const deviceId = !global && seenDevices.size === 1 ? [...seenDevices][0] : undefined;
+    return {
+      name,
+      mode,
+      session,
+      ...(deviceId ? { deviceId } : {}),
+      ...(deviceId && singlePkg && !mixedPkg ? { package: singlePkg } : {}),
+      global,
+      ...(allSecurityOnly && mode === 'write' ? { securityOnly: true } : {}),
+    };
   }
   const policy = Object.hasOwn(TOOL_POLICIES, name) ? TOOL_POLICIES[name] : undefined;
   // Resolve exactly as the command handler would before assigning its execution class.
@@ -260,8 +284,13 @@ const analysisPaths = new Set(['/api/native/syscall_scan','/api/native/crypto_co
   '/api/native/analyze','/api/native/disasm','/api/module/dump','/api/dex/index','/api/dex/recover',
   '/api/dex/strip','/api/dex/rebuild','/api/dex/repair','/api/art/dump','/api/memory/dump',
   '/api/unpack/dump-one','/api/unpack/dump-so-one','/api/unpack/pull-so','/api/unpack/dump-all','/api/unpack/dump-so']);
+const runtimeEffectHttpPaths = new Set([
+  '/api/memory/search', '/api/memory/scan_magic', '/api/native/got_enum',
+  '/api/java/enum', '/api/art/dexfiles', '/api/file/probe',
+  '/api/object/inspect', '/api/jni/field_digest', '/api/trace/digest',
+]);
 export function describeHttp(path: string, method: string, args: Record<string, any> = {}): OperationSpec {
-  if(readPaths.has(path)&&['/api/memory/search','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/trace/digest'].includes(path))bindTarget(args);
+  if (runtimeEffectHttpPaths.has(path)) bindTarget(args);
   if(path==='/api/devices')return describeTool('devices',args);
   if(path==='/api/capture/controls')return describeTool('capture_controls',args);
   if(path==='/api/hook-plans')return describeTool('hook_plans',args);
@@ -278,7 +307,10 @@ export function describeHttp(path: string, method: string, args: Record<string, 
   if (path === '/api/settings/import') return describeTool('settings', { ...args, action: 'patch' });
   if (path === '/api/maintenance' || path === '/api/data/clear') return describeTool('settings', { ...args, action: 'maintenance' });
   if (alias) return describeTool(alias, args);
-  if (readPaths.has(path)) return { name: `http:${path}`, mode: sessions.get(args.session)?.route?.kind==='device-runtime'&&['/api/memory/search','/api/java/enum','/api/object/inspect','/api/jni/field_digest','/api/trace/digest'].includes(path)?'write':'read', session: args.session };
+  if (readPaths.has(path) || runtimeEffectHttpPaths.has(path)) {
+    const isRuntime = sessions.get(args.session)?.route?.kind === 'device-runtime';
+    return { name: `http:${path}`, mode: isRuntime && runtimeEffectHttpPaths.has(path) ? 'write' : 'read', session: args.session };
+  }
   if (method === 'GET' && !['/api/hook/selftest','/api/java/probe','/api/compat/probe','/api/debug/frame_echo'].includes(path)) {
     return { name: `http:${path}`, mode: 'read', session: args.session };
   }

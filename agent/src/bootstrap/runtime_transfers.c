@@ -70,7 +70,10 @@ void adh_cmd_bulk_trace(int fd,const char *id,unsigned long long trace_id,unsign
     int bin=(format&&strcmp(format,"bin")==0)?1:0;
     int max_limit=bin?4096:128;
     if(offset>INT_MAX||limit<1||limit>max_limit){transfer_error(fd,id,"bulk_read","INVALID_TRACE_RANGE");return;}
-    char *body=malloc(60000),*out=malloc(60512);if(!body||!out){free(body);free(out);send_oom(fd,id,"bulk_read");return;}
-    int result=adh_qbdi_read_ex(trace_id,(int)offset,limit,0,bin,body,60000);char ij[128];json_escape(id,ij,sizeof(ij));
-    snprintf(out,60512,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"source\":\"trace\",%s}",ij,body);(void)result;send_line(fd,out);free(out);free(body);
+    // Device validateTracePage enforces <= 33280B on JSON pages while binary pages carry up to ~49KB Base64.
+    int body_cap=bin?60000:30000;
+    size_t out_cap=(size_t)body_cap+512;
+    char *body=malloc((size_t)body_cap),*out=malloc(out_cap);if(!body||!out){free(body);free(out);send_oom(fd,id,"bulk_read");return;}
+    int result=adh_qbdi_read_ex(trace_id,(int)offset,limit,0,bin,body,body_cap);char ij[128];json_escape(id,ij,sizeof(ij));
+    snprintf(out,out_cap,"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"source\":\"trace\",%s}",ij,body);(void)result;send_line(fd,out);free(out);free(body);
 }

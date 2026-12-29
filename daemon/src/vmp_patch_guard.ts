@@ -50,7 +50,7 @@ function isAdjacentFunctionPrologue(w: number): boolean {
     u === 0xd503237f ||                  // PACIBSP
     u === 0xd503245f ||                  // BTI c
     u === 0xd50324df ||                  // BTI jc
-    maskEq(u, 0xffe07fff, 0xa9807bfd) || // STP x29, x30, [sp, #-imm]!
+    maskEq(u, 0xffc07fff, 0xa9807bfd) || // STP x29, x30, [sp, #-imm]! (imm7 is bits 21:15)
     maskEq(u, 0xffc07fff, 0xa9007bfd) || // STP x29, x30, [sp, #imm]
     maskEq(u, 0xff8003ff, 0xd10003ff)    // SUB sp, sp, #imm
   );
@@ -92,7 +92,7 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
       let hasLdr = false;
       let hasBr = false;
       for (let k = p0 + 1; k <= Math.min(n - 1, p0 + 3); k++) {
-        if (maskEq(w[k], 0xffc003df, 0xf9400211)) hasLdr = true;
+        if (maskEq(w[k], 0xffc003de, 0xf9400210)) hasLdr = true;
         if (w[k] === 0xd61f0220 || w[k] === 0xd61f0200) hasBr = true;
       }
       if (hasLdr && hasBr) {
@@ -190,10 +190,10 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
     if (!lrLive) continue;
     const rn = (insn >>> 5) & 0x1f;
     if (rn === 30) {
-      // Unsigned-immediate load, unscaled LDUR, or register-offset LDR/LDRSW using x30 as base pointer.
+      // Unsigned-immediate load, unscaled/pre/post-index LDUR/LDR, or register-offset LDR/LDRSW using x30 as base pointer.
       const isUnsignedImmLoad = maskEq(insn, 0x3f000000, 0x39000000) && ((insn >>> 22) & 3) !== 0;
-      const isUnscaledLoad = maskEq(insn, 0x3f200c00, 0x38000000) && ((insn >>> 22) & 3) !== 0;
-      const isRegOffsetLoad = maskEq(insn, 0x3fe00c00, 0x38200800) && ((insn >>> 22) & 3) !== 0;
+      const isUnscaledLoad = maskEq(insn, 0x3f200000, 0x38000000) && ((insn >>> 22) & 3) !== 0;
+      const isRegOffsetLoad = maskEq(insn, 0x3f200c00, 0x38200800) && ((insn >>> 22) & 3) !== 0;
       if (isUnsignedImmLoad || isUnscaledLoad || isRegOffsetLoad) {
         return {
           ok: false,
@@ -205,13 +205,13 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
           hint: 'Inline hooks and QBDI rewrite x30/code flow and crash x30-indexed VMP dispatchers. Use root_watch(backend="ebpf_uprobe"|"perf", mode="x"), or pass allowVmpHazard:true to force.',
         };
       }
-      // ADD Xd, x30, Xm/Wm (extended or shifted) feeding BR Xd
+      // ADD Xd, x30, Xm/Wm (extended or shifted) feeding BR Xd or RET Xd
       const isAddExt = maskEq(insn, 0xffe00000, 0x8b200000);
       const isAddShift = maskEq(insn, 0xff200000, 0x8b000000);
       if (isAddExt || isAddShift) {
         const rd = insn & 0x1f;
         for (let k = i + 1; k <= Math.min(n - 1, i + 4); k++) {
-          if (maskEq(w[k], 0xfffffc1f, 0xd61f0000) && ((w[k] >>> 5) & 0x1f) === rd) {
+          if ((maskEq(w[k], 0xfffffc1f, 0xd61f0000) || maskEq(w[k], 0xfffffc1f, 0xd65f0000)) && ((w[k] >>> 5) & 0x1f) === rd) {
             return {
               ok: false,
               inspected: true,

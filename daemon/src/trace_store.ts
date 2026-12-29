@@ -1,6 +1,6 @@
 // Trace data belongs on the Host. Agent pages are drained before returning a small receipt.
 import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, createWriteStream, createReadStream, rmSync, openSync, fsyncSync, closeSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, relative, isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -156,7 +156,8 @@ export async function recordTrace(root: string, session: string, opts: Record<st
           page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: pageLimit, format: 'bin' }, Math.min(15000, remaining));
         } catch (binErr: any) {
           // Older device-runtime bulk gateways cap trace page limit at 1..128 JSON rows; degrade cleanly on first page.
-          if (offset === 0 && /INVALID_ARGUMENT|1\.\.128|UNSUPPORTED|format/i.test(String(binErr?.message ?? binErr))) {
+          const errText = `${String(binErr?.code ?? '')} ${String(binErr?.message ?? binErr)}`;
+          if (offset === 0 && /INVALID_ARGUMENT|1\.\.128|UNSUPPORTED|format/i.test(errText)) {
             useBinary = false;
             continue;
           }
@@ -601,12 +602,17 @@ export async function exportTraceDb(
     throw new Error('moduleEnd must be greater than moduleBase');
   }
   let targetDir: string;
+  const rootResolved = resolve(root);
   if (opts.outDir !== undefined && String(opts.outDir).trim() !== '') {
     const rawOut = String(opts.outDir).trim();
     if (rawOut.includes('\0')) throw new Error('invalid outDir');
-    targetDir = resolve(rawOut);
+    targetDir = isAbsolute(rawOut) ? resolve(rawOut) : resolve(join(rootResolved, 'tracedb', rawOut));
+    const rel = relative(rootResolved, targetDir);
+    if (rel === '..' || rel.startsWith('..') || isAbsolute(rel)) {
+      throw new Error('outDir must stay inside the Host data root (no path traversal)');
+    }
   } else {
-    targetDir = join(root, 'tracedb', id);
+    targetDir = join(rootResolved, 'tracedb', id);
   }
   return exportPersistedTraceDb({
     id,

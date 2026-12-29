@@ -26,6 +26,7 @@ struct QEdge {
     uint64_t from_pc;
     uint64_t to_pc;
 };
+_Static_assert(sizeof(struct QEdge) == 24, "QEdge must remain 24 bytes packed for binary trace paging");
 extern struct QInsn *adh_trace_paged_records;
 extern struct QRegs *adh_trace_paged_regs;
 extern uint64_t *adh_trace_paged_compact;

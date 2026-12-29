@@ -159,29 +159,33 @@ static int install_register_table_hook(uint64_t epoch, char *error, size_t error
         snprintf(error, error_size, "RegisterNatives hook already installed on another table");
         return 0;
     }
-    pthread_mutex_unlock(&g_jni_hook_lock);
 
     void *original = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (!original) {
+        pthread_mutex_unlock(&g_jni_hook_lock);
         snprintf(error, error_size, "JNIEnv->RegisterNatives is null");
         return 0;
     }
     if (original == wrapper) {
+        pthread_mutex_unlock(&g_jni_hook_lock);
         snprintf(error, error_size, "RegisterNatives table entry already points at hook wrapper");
         return 0;
     }
 
     // Publish the real implementation before swapping the table slot so any concurrent
     // RegisterNatives call landing in our wrapper immediately forwards safely.
+    void *prev_original = __atomic_load_n(&g_jni_hook_original_ptr, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_jni_observing, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_jni_hook_original_ptr, original, __ATOMIC_RELEASE);
     if (!adh_swap_pointer_in_ro_page(slot, wrapper)) {
-        __atomic_store_n(&g_jni_hook_original_ptr, NULL, __ATOMIC_RELEASE);
+        if (!prev_original) {
+            __atomic_store_n(&g_jni_hook_original_ptr, NULL, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_jni_hook_lock);
         snprintf(error, error_size, "RegisterNatives table page could not be made writable");
         return 0;
     }
 
-    pthread_mutex_lock(&g_jni_hook_lock);
     g_jni_hook_slot = slot;
     g_jni_hook_target = original;
     g_jni_hook_installed = 1;
@@ -204,22 +208,23 @@ static int uninstall_register_table_hook(uint64_t epoch, int notify_controller, 
     }
     void **slot = g_jni_hook_slot;
     void *original = g_jni_hook_original_ptr;
-    pthread_mutex_unlock(&g_jni_hook_lock);
 
     __atomic_store_n(&g_jni_observing, 0, __ATOMIC_RELEASE);
     int rc = adh_restore_pointer_if_owned(slot, (void *)register_natives_wrapper, original);
     if (rc < 0) {
         snprintf(error, error_size, "ownership-lost: current RegisterNatives table entry differs; left untouched");
         set_jni_error(error);
+        pthread_mutex_unlock(&g_jni_hook_lock);
         return -1;
     }
     if (rc == 0) {
+        __atomic_store_n(&g_jni_observing, 1, __ATOMIC_RELEASE);
         snprintf(error, error_size, "RegisterNatives table page could not be restored");
         set_jni_error(error);
+        pthread_mutex_unlock(&g_jni_hook_lock);
         return 0;
     }
 
-    pthread_mutex_lock(&g_jni_hook_lock);
     g_jni_hook_installed = 0;
     g_jni_hook_slot = NULL;
     set_jni_error("");
@@ -292,16 +297,21 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
         json_escape(id, idj, sizeof(idj));
         unsigned int total = __atomic_load_n(&g_jni_reg_seq, __ATOMIC_ACQUIRE);
         unsigned int count = total < ADH_JNI_REG_SLOTS ? total : ADH_JNI_REG_SLOTS;
-        size_t cap = (size_t)count * 720 + 512;
+        // Stay strictly within the 64 KiB controller_dispatch frame budget with guaranteed valid JSON closure.
+        const size_t cap = 60000;
+        const size_t reserve_tail = 64;
         char *out = (char *)malloc(cap);
         if (!out) { send_jni_hook_result(fd, id, action, 0, "out of memory"); return; }
         size_t len = 0;
-        len += snprintf(out + len, cap - len,
-                        "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_hook\",\"ok\":true,"
-                        "\"action\":\"list\",\"installed\":%s,\"total\":%u,\"count\":%u,"
-                        "\"registrations\":[",
-                        idj, g_jni_hook_installed ? "true" : "false", total, count);
+        int hn = snprintf(out, cap,
+                          "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_hook\",\"ok\":true,"
+                          "\"action\":\"list\",\"installed\":%s,\"total\":%u,\"count\":%u,"
+                          "\"registrations\":[",
+                          idj, g_jni_hook_installed ? "true" : "false", total, count);
+        if (hn > 0 && (size_t)hn < cap - reserve_tail) len = (size_t)hn;
         int written = 0;
+        int truncated = 0;
+        char item[1400];
         for (unsigned int i = 0; i < count; i++) {
             /* Oldest first: seq numbers run (total-count+1)..total. */
             unsigned int seq = total - count + 1 + i;
@@ -311,12 +321,18 @@ void adh_cmd_jni_hook(int fd, const char *id, const char *action) {
             json_escape(r->cls, cls_escaped, sizeof(cls_escaped));
             json_escape(r->method, method_escaped, sizeof(method_escaped));
             json_escape(r->signature, signature_escaped, sizeof(signature_escaped));
-            len += snprintf(out + len, cap > len ? cap - len : 0,
-                            "%s{\"seq\":%u,\"class\":\"%s\",\"method\":\"%s\",\"signature\":\"%s\",\"fnPtr\":\"0x%llx\"}",
-                            written ? "," : "", seq, cls_escaped, method_escaped, signature_escaped, r->fn);
+            int in = snprintf(item, sizeof(item),
+                              "%s{\"seq\":%u,\"class\":\"%s\",\"method\":\"%s\",\"signature\":\"%s\",\"fnPtr\":\"0x%llx\"}",
+                              written ? "," : "", seq, cls_escaped, method_escaped, signature_escaped, r->fn);
+            if (in <= 0 || (size_t)in >= sizeof(item) || len + (size_t)in + reserve_tail >= cap) {
+                truncated = 1;
+                break;
+            }
+            memcpy(out + len, item, (size_t)in);
+            len += (size_t)in;
             written++;
         }
-        len += snprintf(out + len, cap > len ? cap - len : 0, "]}\n");
+        snprintf(out + len, cap - len, "],\"emitted\":%d,\"truncated\":%s}\n", written, truncated ? "true" : "false");
         send_line(fd, out);
         free(out);
         return;

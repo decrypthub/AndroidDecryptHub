@@ -1259,7 +1259,7 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
             ctx.runaway ? ctx.runaway_pc : ctx.last_pc, budget, time_ms, n, ctx.seen,
             ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
             capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
-        return n;
+        return ctx.seen > 0 ? n : -1;
     }
     int o = snprintf(out, outsz,
                      "\"ok\":true,\"retval\":%llu,\"retvalValid\":%s,\"stopReason\":\"%s\","

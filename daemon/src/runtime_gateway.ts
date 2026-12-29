@@ -262,7 +262,17 @@ export interface SessionControlHealth {
 /** Zero-RPC read-only preflight inspection of Host control locks and cached Runtime controller state. */
 export function inspectSessionControlHealth(
   sid: string,
-  snapshotResource?: (resource: string) => { owner: 'ai' | 'operator'; revision: number; epoch: number; hostEpoch: number; unknown?: string },
+  snapshotResource?: (resource: string) => {
+    owner: 'ai' | 'operator';
+    revision: number;
+    epoch: number;
+    hostEpoch: number;
+    paused?: boolean;
+    uncertain?: string;
+    unknown?: string;
+    uncertainOperations?: string[];
+    uncertainResources?: Array<{ resource: string; operationId: string }>;
+  },
 ): SessionControlHealth {
   const s = sessions.get(sid);
   const current = controllers.get(sid);
@@ -276,36 +286,38 @@ export function inspectSessionControlHealth(
   if (snapshotResource) {
     const resources = ['host'];
     if (s?.route?.kind === 'device-runtime') {
-      const devId = s.route.target.deviceId;
+      const devId = s.route.target.deviceId.toLowerCase();
       resources.push(`device:${devId}`, `app:${devId}:${s.route.target.package}`);
     }
     resources.push(targetRes);
     for (const res of resources) {
       const snap = snapshotResource(res);
-      if (snap.unknown) {
+      const unknownOp = snap.uncertain ?? snap.unknown ?? snap.uncertainOperations?.[0] ?? snap.uncertainResources?.[0]?.operationId;
+      if (unknownOp) {
         return {
           ...base,
           state: 'unknown_execution',
           writableByAi: false,
           blockingResource: res,
-          blockingOperationId: snap.unknown,
-          hint: `Resource "${res}" is quarantined in UNKNOWN_EXECUTION (operation ${snap.unknown}); inspect the operation and resolve explicitly with operator credential before issuing new writes.`,
+          blockingOperationId: unknownOp,
+          hint: `Resource "${res}" is quarantined in UNKNOWN_EXECUTION (operation ${unknownOp}); inspect the operation and resolve explicitly with operator credential before issuing new writes.`,
           recoveryStep: {
-            goal: `Inspect quarantined operation ${snap.unknown} on ${res} before resolving`,
+            goal: `Inspect quarantined operation ${unknownOp} on ${res} before resolving`,
             tool: 'operations',
-            arguments: { action: 'get', id: snap.unknown, includeResult: true },
+            arguments: { action: 'get', id: unknownOp, includeResult: true },
           },
         };
       }
-      if (snap.owner === 'operator') {
+      if (snap.owner === 'operator' || snap.paused === true) {
+        const reason = snap.owner === 'operator' ? 'Operator holds control' : 'AI writes are paused';
         return {
           ...base,
           state: 'control_held',
           writableByAi: false,
           blockingResource: res,
-          hint: `Operator holds control on "${res}" (CONTROL_HELD); release operator hold via \`adh control release --resource "${res}"\` (or operations(action="release") with operator token) before AI writes.`,
+          hint: `${reason} on "${res}" (CONTROL_HELD); release/resume via \`adh control release --resource "${res}"\` (or operations(action="release"|"resume") with operator token) before AI writes.`,
           recoveryStep: {
-            goal: `Inspect operator-held control snapshot on ${res} (release via \`adh control release --resource "${res}"\`)`,
+            goal: `Inspect control snapshot on ${res} (release via \`adh control release --resource "${res}"\`)`,
             tool: 'operations',
             arguments: { action: 'snapshot', resource: res },
           },

@@ -532,7 +532,7 @@ static void send_env_result(int fd, const char *id, const char *action, const ch
                         "\"slotValue\":\"0x%llx\",\"original\":\"0x%llx\",\"override\":%s,\"last\":\"%s\"}",
                         first ? "" : ",", g_env_hooks[i].name,
                         g_env_hooks[i].installed ? "true" : "false",
-                        slot_active(i) ? "true" : "false",
+                        slot_active_raw(i) ? "true" : "false",
                         __atomic_load_n(&g_env_hooks[i].hits,__ATOMIC_RELAXED), __atomic_load_n(&g_env_hooks[i].dropped,__ATOMIC_RELAXED),
                         (unsigned long long)(uintptr_t)g_env_hooks[i].slot, slot_perms,
                         (unsigned long long)(uintptr_t)live,
