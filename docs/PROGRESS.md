@@ -1,5 +1,17 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-29 — `v3.7.0`（`versionCode 55`）/ CLI `0.10.0` 分支合并、全量验证与发版收口
+
+- **分支合并与统一 VMP 内核依赖**：
+  - 将发版前四层代码深度审计分支 `taisuii/检查工作和分支`（`5294367`）干净合入 `main`（`7f450a4`），所有 `vmp_core` 审计修复（含瞬态 AES-128/256 密钥捕获、DAG 指数爆炸根治、`UC_CPU_ARM64_MAX` / `UC_MEM_WRITE_UNMAPPED`、Mach-O 边界与路径穿越阻断等）已先期并入并发布独立包 `decrypthub-vmp-core 0.1.0`（GitHub + PyPI），`android-decrypt-hub 0.10.0` 保持单一依赖源 `decrypthub-vmp-core>=0.1.0`；
+  - 统一收敛版本号至 `v3.7.0`（`versionCode 55`）/ CLI `0.10.0`，新增 `docs/RELEASE_3.7.0.md` 并同步 `module.prop`、`update.json`、`device/{manager,daemon}/build.gradle.kts`、`agent_internal.h`、`daemon/package*.json`、`README*.md`、`cli/README*.md`、`docs/INDEX.md`、`docs/implementation/index.json`。
+- **发版验证结果（未触碰运行中 `:8088` Host 与日常机 `a22fecdd`）**：
+  - **文档与契约**：`check_release_versions.mjs`（`3.7.0 / code 55`）、`check_docs_index.mjs`（`15 entries / 20 docs / 133 links`）、`generate_mcp_docs.mjs --check`（`100 tools`）、`test_docs_index` + `test_module_scripts` + `test_host_release`（**27/27 PASS**）、`verify_v71_mcp_registry.sh`（100 tools, 0 problems）、`verify_v87_mcp_operability.sh`（43/43 ops）全绿；
+  - **Host Daemon**：`tsc --noEmit` 0 错误、`npm test` **1,135 passed / 0 failed / 0 skipped**；
+  - **CLI & VMP 门禁**：`pytest -p no:faulthandler` **107 passed / 0 failed**、`python -m build` + `twine check` + `build_component.py` 全绿、`run_blackbox_gate.py` **7/7 PASS（300/300 随机向量 + 131KB L4）**；
+  - **Device / Agent / Bundle**：Gradle `:core:test :daemon:testReleaseUnitTest :manager:testDebugUnitTest` **BUILD SUCCESSFUL**、`build_bundle.sh --release --allow-debug-sign --prune-dist` 全量编出 `libadh_agent.so`（含 `libQBDI.so`）、`adh-root-watch`、`manager.apk`、`daemon.apk`、`zygisk/arm64-v8a.so` 与 `adh-bundle-v3.7.0.zip`；
+  - **专用测试机 `aa165071` 真机 E2E**：`run_android_device_e2e.py --serial aa165071` 全绿（`com.adh.sandbox.vmpbench` 标准 L1–L4 & 131KB L4 + RegisterNatives + JNI Callback 100% 对齐 Oracle；真实 Linux 5.10 Mode-0 `ebpf_uprobe` `lost=0` + `ADHB` 1,368B + OOP `/proc/<pid>/mem` 快照 -> PC `vmp_verify_oracle` **20/20**）。
+
 ## 2026-12-29 — 发版前四层代码深度审计与 Blocker/High 缺陷集中修复（`cli/vmp_core` + `agent` + `device` + `daemon`；未升版 / 未触碰 `:8088` / 未刷机）
 
 - **CLI / `vmp_core`（18 模块拆分回归与仿真/反虚拟化加固，`cli/src/adh/vmp_core/*`、`vmp-benchmark/tools/*`）**：

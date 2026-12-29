@@ -2,9 +2,9 @@
 
 **中文** | [English](README.en.md)
 
-![Version](https://img.shields.io/badge/version-v3.6.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v3.7.0-1f6feb)
 ![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.9.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.10.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
@@ -23,7 +23,7 @@
 
 ### 1. 手机端安装模块（已 root、开启 Zygisk 的 arm64-v8a）
 
-1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.6.0.zip`，在 KernelSU / SukiSU / Magisk 中刷入并**重启手机**。
+1. 从 [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest) 下载 `adh-bundle-v3.7.0.zip`，在 KernelSU / SukiSU / Magisk 中刷入并**重启手机**。
 2. 打开 **ADH Manager**，勾选目标 App 并保存，然后**冷重启目标 App**。
 3. 切换到 **连接** 页，开启 **局域网调试**，记下手机显示的 IP 与端口（默认 `8762`）。
 
@@ -76,12 +76,12 @@ adh tasks get <OPERATION_ID> --include-result --json
 ## 说明与边界
 
 - **地址别混**：`adh connect` 连的是电脑 Host（默认 `127.0.0.1:8088`），手机 IP 通过 `devices` 工具连接。
-- **同版本配套**：当前 **v3.6.0**（`versionCode 54`）要求手机模块、Manager、Host 与 `adh 0.9.0` 配套升级；手机 OTA 不会更新电脑端。
+- **同版本配套**：当前 **v3.7.0**（`versionCode 55`）要求手机模块、Manager、Host 与 `adh 0.10.0` 配套升级；手机 OTA 不会更新电脑端。
 - **仅限授权与可信网络**：局域网调试开启后同一网段可直连，请用完即关，切勿暴露到公网；仅支持 `arm64-v8a`。
 
 ## 文档与开发
 
-- [文档总索引](docs/INDEX.md) · [100 项 MCP 工具清单](docs/mcp-tools.md) · [CLI 说明](cli/README.md) · [v3.6.0 更新说明](docs/RELEASE_3.6.0.md) · [安全说明](docs/SECURITY.md)
+- [文档总索引](docs/INDEX.md) · [100 项 MCP 工具清单](docs/mcp-tools.md) · [CLI 说明](cli/README.md) · [v3.7.0 更新说明](docs/RELEASE_3.7.0.md) · [安全说明](docs/SECURITY.md)
 - 从源码构建与测试：[docs/BUILDING.md](docs/BUILDING.md)（Host：`cd daemon && node --test test/*.test.ts`；CLI：`cd cli && python -m pytest`）。Windows 下运行 `tools/*.sh` 请使用 Git Bash。
 
 ## DecryptHub 生态
