@@ -92,7 +92,7 @@ def build_mcp_config(server_kind: str, adh_host: str | None = None) -> dict[str,
             "mcpServers": {
                 "adh-vmp": {
                     "command": py_exe,
-                    "args": ["-m", "adh.vmp_core.stdio_server"],
+                    "args": ["-m", "decrypthub_vmp_core.stdio_server"],
                     "env": {
                         "PYTHONPATH": str(ADH_ROOT / "cli" / "src"),
                         "PYTHONUTF8": "1",

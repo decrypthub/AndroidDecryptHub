@@ -25,7 +25,7 @@ ADH_CLI_SRC = ROOT.parent / "cli" / "src"
 sys.path.insert(0, str(ADH_CLI_SRC))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from adh.vmp_core.mcp_tools import dispatch_vmp_tool
+from decrypthub_vmp_core.mcp_tools import dispatch_vmp_tool
 import vmp_cc
 
 

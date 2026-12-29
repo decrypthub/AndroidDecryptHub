@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from adh.vmp_core.trace_analysis import (
+from decrypthub_vmp_core.trace_analysis import (
     analyze_vmp_rows,
     diff_trace_rows,
     export_tracedb,

@@ -13,7 +13,7 @@ import pytest
 
 from adh.endpoint import HostEndpoint
 from adh.stdio import TransparentProxy
-from adh.vmp_core import (
+from decrypthub_vmp_core import (
     Arm64EmuWorkbench,
     EmuBundle,
     scan_buffer_aes256_schedules,
@@ -26,7 +26,7 @@ BENCH_ORACLE = REPO_ROOT / "vmp-benchmark/tools/vmp_cc.py"
 
 
 def _make_aes256_schedule_le(key32: bytes) -> bytes:
-    from adh.vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
+    from decrypthub_vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
 
     words = list(struct.unpack(">8I", key32))
     for i in range(8, 60):
@@ -85,9 +85,9 @@ def mock_adh_host():
 
 
 def test_vmp_core_aes256_and_pac():
-    from adh.vmp_core.mcp_tools import vmp_tool_definitions
+    from decrypthub_vmp_core.mcp_tools import vmp_tool_definitions
 
-    defs = {t["name"]: t for t in vmp_tool_definitions()}
+    defs = {t["name"]: t for t in vmp_tool_definitions(platform="android")}
     snap_props = defs["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
     assert "session" in snap_props
     assert "bundleId" not in snap_props and "processGeneration" not in snap_props

@@ -20,15 +20,15 @@ BENCH_TOOLS = ROOT / "vmp-benchmark" / "tools"
 if str(BENCH_TOOLS) not in sys.path:
     sys.path.insert(0, str(BENCH_TOOLS))
 
-from adh.vmp_core.binary_vmp import analyze_binary_vmp
-from adh.vmp_core.emu_bundle import EmuBundle
-from adh.vmp_core.emu_workbench import (
+from decrypthub_vmp_core.binary_vmp import analyze_binary_vmp
+from decrypthub_vmp_core.emu_bundle import EmuBundle
+from decrypthub_vmp_core.emu_workbench import (
     Arm64EmuWorkbench,
     scan_buffer_aes128_schedules,
     scan_buffer_aes256_schedules,
 )
-from adh.vmp_core.mcp_tools import dispatch_vmp_tool
-from adh.vmp_core.trace_analysis import (
+from decrypthub_vmp_core.mcp_tools import dispatch_vmp_tool
+from decrypthub_vmp_core.trace_analysis import (
     analyze_vmp_rows,
     export_tracedb,
     lift_trace_slice,
@@ -547,7 +547,7 @@ def test_ssa_mba_lifter_and_fast_aes_schedule_scanner(tmp_path: Path) -> None:
     # Fast AES-128 + AES-256 scanner accuracy (LE & BE) + speed on 2 MiB buffer
     import os
     import struct
-    from adh.vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
+    from decrypthub_vmp_core.emu_workbench import _AES_RCON, _rotword, _subword
 
     key128 = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
     w128 = list(struct.unpack(">4I", key128))
@@ -590,7 +590,7 @@ def test_real_compiled_l1_mem_write_recording_and_rc4_delta_slice() -> None:
     """Regression for Unicorn UC_MEM_WRITE (17) vs UC_HOOK_MEM_WRITE (2048), Android stack-canary
     `mrs x8, tpidr_el0` non-barrier, and stepped-into `bl` slicing on real compiled stripped L1.
     """
-    from adh.vmp_core.trace_analysis import slice_trace_rows
+    from decrypthub_vmp_core.trace_analysis import slice_trace_rows
 
     emu = Arm64EmuWorkbench(BENCH_SO_STRIPPED)
     p = emu.alloc_bytes(b"test_l1_lift")
@@ -953,7 +953,7 @@ def test_stack_vm_vsp_lifting_and_complex_handler_ssa_temp_decomposition(tmp_pat
          local SSA temporaries (`uint64_t t0 = ...;`) with common-subexpression elimination.
     """
     import struct
-    from adh.vmp_core.ssa_expr import _bin_e, _const_e, _sym_e, factor_complex_expr_temps
+    from decrypthub_vmp_core.ssa_expr import _bin_e, _const_e, _sym_e, factor_complex_expr_temps
 
     def _enc_arm64_elf(code_va: int, insn_words: list[int]) -> bytes:
         code_bytes = b"".join(struct.pack("<I", w) for w in insn_words)

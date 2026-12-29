@@ -192,7 +192,7 @@ def test_focused_core_tools_parity_with_daemon_mcp_and_vmp_tools():
     from pathlib import Path
     import re
     from adh.stdio import TransparentProxy
-    from adh.vmp_core.mcp_tools import VMP_TOOL_NAMES
+    from decrypthub_vmp_core.mcp_tools import VMP_TOOL_NAMES
 
     mcp_ts = (Path(__file__).resolve().parents[2] / "daemon/src/mcp.ts").read_text(encoding="utf-8")
     daemon_tools = set(re.findall(r"name\s*:\s*'([a-z0-9_]+)'", mcp_ts))

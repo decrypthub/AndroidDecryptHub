@@ -12,7 +12,7 @@ from typing import Any, Callable, TextIO
 
 from .endpoint import HostEndpoint
 from .http_mcp import MCPHTTPClient, MCPTransportError
-from .vmp_core.mcp_tools import (
+from decrypthub_vmp_core.mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
     dispatch_vmp_tool,
@@ -153,13 +153,13 @@ class TransparentProxy:
             with self._tools_lock:
                 self._cached_tools = list(merged)
             return list(merged)
-        return list(vmp_tool_definitions())
+        return list(vmp_tool_definitions(platform="android"))
 
     @staticmethod
     def _merge_vmp_tools(host_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         existing = {t.get("name") for t in host_tools if isinstance(t, dict)}
         out = list(host_tools)
-        for vtool in vmp_tool_definitions():
+        for vtool in vmp_tool_definitions(platform="android"):
             if vtool["name"] not in existing:
                 out.append(vtool)
         return out
@@ -381,7 +381,7 @@ class TransparentProxy:
                         return {
                             "jsonrpc": "2.0",
                             "id": _request_id(message),
-                            "result": {"tools": vmp_tool_definitions()},
+                            "result": {"tools": vmp_tool_definitions(platform="android")},
                         }
                     if method == "notifications/initialized":
                         return None
