@@ -33,7 +33,7 @@ function classifyTableSpan(span: number): string {
   if (span >= 192 && span <= 320) return '~256B (S-box / byte-table candidate)';
   if (span >= 900 && span <= 1280) return '~1KB (single T-table / 256x32b LUT candidate)';
   if (span >= 3500 && span <= 4608) return '~4KB (4xT-table / AES lookup-table candidate)';
-  if (span > 4608 && span <= 65536) return `${span}B (large / white-box LUT candidate)`;
+  if (span > 4608 && span <= 524288) return `${span}B (large / white-box LUT candidate)`;
   return `${span}B (read-only lookup table candidate)`;
 }
 
@@ -164,19 +164,52 @@ function finalizeVmpAcc(state: VmpAccState) {
   const lookupTableCandidates: any[] = [];
   const vmStateRegionCandidates: any[] = [];
 
-  for (const p of state.pages.values()) {
-    const span = Number(p.maxAddr - p.minAddr + 1n);
-    if (p.writes === 0 && p.reads >= 16 && p.readOffsets.size >= 8 && span <= 65536) {
-      lookupTableCandidates.push({
-        base: `0x${p.minAddr.toString(16)}`,
-        end: `0x${(p.maxAddr + 1n).toString(16)}`,
-        spanBytes: span,
+  // Merge adjacent read-only 4KB pages up to 512 KiB so cross-page T-tables & white-box AES LUTs are detected intact.
+  const roPages = [...state.pages.values()]
+    .filter(p => p.writes === 0 && p.reads > 0)
+    .sort((a, b) => (a.pageBase < b.pageBase ? -1 : a.pageBase > b.pageBase ? 1 : 0));
+  const mergedRo: Array<{
+    minAddr: bigint; maxAddr: bigint; lastPageBase: bigint;
+    reads: number; uniqueOffsets: number; readerPcs: Map<string, number>;
+  }> = [];
+  for (const p of roPages) {
+    const prev = mergedRo[mergedRo.length - 1];
+    if (prev && p.pageBase === prev.lastPageBase + 0x1000n && Number(p.maxAddr - prev.minAddr + 1n) <= 524288) {
+      prev.lastPageBase = p.pageBase;
+      if (p.maxAddr > prev.maxAddr) prev.maxAddr = p.maxAddr;
+      prev.reads += p.reads;
+      prev.uniqueOffsets += p.readOffsets.size;
+      for (const [pc, cnt] of p.readerPcs.entries()) {
+        prev.readerPcs.set(pc, (prev.readerPcs.get(pc) ?? 0) + cnt);
+      }
+    } else {
+      mergedRo.push({
+        minAddr: p.minAddr,
+        maxAddr: p.maxAddr,
+        lastPageBase: p.pageBase,
         reads: p.reads,
         uniqueOffsets: p.readOffsets.size,
-        hint: classifyTableSpan(span),
-        topReaderPcs: topPcs(p.readerPcs),
+        readerPcs: new Map(p.readerPcs),
       });
-    } else if (p.reads >= 8 && p.writes >= 8 && p.readOffsets.size + p.writeOffsets.size <= 256) {
+    }
+  }
+  for (const r of mergedRo) {
+    const span = Number(r.maxAddr - r.minAddr + 1n);
+    if (r.reads >= 16 && r.uniqueOffsets >= 8 && span <= 524288) {
+      lookupTableCandidates.push({
+        base: `0x${r.minAddr.toString(16)}`,
+        end: `0x${(r.maxAddr + 1n).toString(16)}`,
+        spanBytes: span,
+        reads: r.reads,
+        uniqueOffsets: r.uniqueOffsets,
+        hint: classifyTableSpan(span),
+        topReaderPcs: topPcs(r.readerPcs),
+      });
+    }
+  }
+  for (const p of state.pages.values()) {
+    const span = Number(p.maxAddr - p.minAddr + 1n);
+    if (p.writes > 0 && p.reads >= 8 && p.writes >= 8 && p.readOffsets.size + p.writeOffsets.size <= 256) {
       vmStateRegionCandidates.push({
         base: `0x${p.minAddr.toString(16)}`,
         end: `0x${(p.maxAddr + 1n).toString(16)}`,
@@ -265,6 +298,8 @@ export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator
       const idx = state.totalRows++;
       const bi = Math.min(state.bucketCount - 1, Math.floor(idx / state.bucketSize));
       const win = state.windows[bi];
+      if (win.totalInsns === 0) win.startSeq = r.seq;
+      win.endSeq = r.seq;
       win.totalInsns++;
 
       if (state.pendingSparseRet) {

@@ -144,7 +144,8 @@ const deviceRuntimeParamSchemas:Record<string,unknown>={
   'agent.bulk.read':{oneOf:[
     runtimeParams({source:{const:'memory'},addr:{type:'string',pattern:'^(?:0[xX])?[a-fA-F0-9]{1,16}$'},size:{type:'integer',minimum:1,maximum:65536}},['target','source','addr','size']),
     runtimeParams({source:{const:'file'},dataTicket:deviceHandleSchema,transferId:deviceHandleSchema,offset:deviceUint64Schema,size:{type:'integer',minimum:1,maximum:65536}},['target','source','dataTicket','transferId','offset','size']),
-    runtimeParams({source:{const:'trace'},dataTicket:deviceHandleSchema,traceId:deviceUint64Schema,offset:deviceUint64Schema,limit:{type:'integer',minimum:1,maximum:128}},['target','source','dataTicket','traceId','offset','limit']),
+    runtimeParams({source:{const:'trace'},dataTicket:deviceHandleSchema,traceId:deviceUint64Schema,offset:deviceUint64Schema,limit:{type:'integer',minimum:1,maximum:128},format:{const:'json'}},['target','source','dataTicket','traceId','offset','limit']),
+    runtimeParams({source:{const:'trace'},dataTicket:deviceHandleSchema,traceId:deviceUint64Schema,offset:deviceUint64Schema,limit:{type:'integer',minimum:1,maximum:4096},format:{const:'bin'}},['target','source','dataTicket','traceId','offset','limit','format']),
   ]},
 };
 const deviceRuntimeConditions=Object.entries(deviceRuntimeParamSchemas).map(([method,params])=>({if:{properties:{method:{const:method}},required:['method']},then:{properties:{params},required:['params']}}));

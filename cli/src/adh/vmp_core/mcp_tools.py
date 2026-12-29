@@ -197,6 +197,7 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     "trace_out": {"type": "string", "description": "Optional local JSONL path to write recorded trace"},
                     "export_tracedb_dir": {"type": "string", "description": "Optional directory to directly export an xdec-compatible TraceDB (trace.row, flow.row, callgraph.row, manifest.json)"},
                     "lazy_live_fetch": {"type": "boolean", "description": "Fetch unmapped 4KB pages from connected live device on demand (default false)"},
+                    "session": {"type": "string", "description": "Optional ADH session ID for lazy_live_fetch when multiple Android sessions are active"},
                     "jni_callbacks": {"type": "object", "description": "Optional map of 'Class.method' / 'Class.field' / 'method' -> constant string/int/bytes return values for JNIEnv stub"},
                     "external_stubs": {
                         "type": "object",
@@ -334,7 +335,7 @@ def vmp_tool_definitions() -> list[dict[str, Any]]:
                     "track_simd": {"type": "boolean", "description": "Track ARMv8 crypto/NEON v0..v31/q0..q31 taint (default false)"},
                 },
             },
-            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         },
         {
             "name": "vmp_probe_crypto",
@@ -513,13 +514,13 @@ def dispatch_vmp_tool(
         use_lazy = bool(args.get("lazy_live_fetch", False))
         fetcher = bridge.read_mem if (use_lazy and bridge is not None) else None
         wb = Arm64EmuWorkbench(
-            binary,
+            None if bundle else binary,
             tracer_pid=int(args.get("tracer_pid", 0)),
             fixed_time_sec=int(args.get("fixed_time_sec", 1798300000)),
             page_fetcher=fetcher,
         )
         if bundle:
-            wb.load_snapshot_bundle(bundle)
+            wb.load_snapshot_bundle(bundle, binary_override=binary)
         if args.get("jni_callbacks"):
             wb.setup_jni_env(args["jni_callbacks"])
         if isinstance(args.get("external_stubs"), dict):
@@ -575,12 +576,13 @@ def dispatch_vmp_tool(
             res["tracePreview"] = trace_rows[:24]
             res["traceHint"] = "Pass trace_out='/path/to/trace.jsonl' to persist all rows for vmp_analyze_trace."
         if args.get("export_tracedb_dir") and trace_rows:
-            mod_lo = wb.image_base if wb.img is not None else 0
-            mod_hi = (
-                max((s.vaddr + s.memsz + wb.image_slide for s in wb.img.segments), default=0)
+            loadable_segs = (
+                [s for s in wb.img.segments if s.memsz > 0 and s.name != "__PAGEZERO" and (s.filesz > 0 or s.readable or s.writable or s.executable)]
                 if wb.img is not None
-                else 0
+                else []
             )
+            mod_lo = min((s.vaddr + wb.image_slide for s in loadable_segs), default=0)
+            mod_hi = max((s.vaddr + s.memsz + wb.image_slide for s in loadable_segs), default=0)
             res["traceDb"] = export_tracedb(
                 trace_rows,
                 args["export_tracedb_dir"],
@@ -595,9 +597,10 @@ def dispatch_vmp_tool(
         return {"ok": True, **res}
 
     if name == "vmp_emu_dispatch":
-        wb = Arm64EmuWorkbench(args["binary"])
-        if args.get("bundle"):
-            wb.load_snapshot_bundle(args["bundle"])
+        bundle = args.get("bundle")
+        wb = Arm64EmuWorkbench(None if bundle else args["binary"])
+        if bundle:
+            wb.load_snapshot_bundle(bundle, binary_override=args.get("binary"))
         call_vals, _ = _materialize_args(wb, args.get("args"))
         res = wb.trace_dispatch(
             args["symbol"],
@@ -607,7 +610,7 @@ def dispatch_vmp_tool(
             opcode_reg=args.get("opcode_reg"),
             probe_opcodes=bool(args.get("probe_opcodes", False)),
             probe_range=int(args.get("probe_range", 256)),
-            max_insns=int(args.get("max_insns", 25_000_000)),
+            max_insns=int(args.get("max_insns", 20_000_000)),
         )
         return {"ok": True, **res}
 
@@ -754,12 +757,14 @@ def dispatch_vmp_tool(
 
         def _emu_oracle(payload: bytes, ts: int, nonce: int, dev: str) -> bytes:
             call_args, reader = _standard_sign_call(wb, payload, ts, nonce, dev, out_sz)
-            wb.run_call(symbol, call_args, max_insns=5_000_000)
+            run_res = wb.run_call(symbol, call_args, max_insns=5_000_000, scan_aes_schedules=False)
             out = reader(wb)
             # Free temporary buffers to keep heap bounded across 100+ vectors
             wb.free(call_args[0])
             wb.free(call_args[4])
             wb.free(call_args[5])
+            if not run_res.get("completed"):
+                raise RuntimeError(f"Unicorn oracle did not complete ({run_res.get('stopReason')}, error={run_res.get('error')})")
             return out
 
         sec_oracle = bridge.live_oracle if (args.get("use_live_oracle") and bridge is not None) else None

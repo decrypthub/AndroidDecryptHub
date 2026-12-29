@@ -320,10 +320,12 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
                  ids_truncated ? ",\"hookIdsTruncated\":true" : "",
                  batch_partial ? ",\"partial\":true" : "");
     }
+    char actj[64];
+    json_escape(action ? action : "", actj, sizeof(actj));
     snprintf(out, out_len,
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"java_hook\",\"ok\":%s,\"action\":\"%s\","
              "\"hookId\":%d%s,\"error\":\"%s\",\"status\":%s}\n",
-             idj, ok ? "true" : "false", action, new_hook_id, ids_json, errj, status);
+             idj, ok ? "true" : "false", actj, new_hook_id, ids_json, errj, status);
     send_line(fd, out);
     free(status);
     free(out);
@@ -532,13 +534,16 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
     size_t out_len = strlen(status) + 1024;
     char *out = (char *)malloc(out_len);
     if (!out) {
+        free(status);
         send_oom(fd, idj, "native_hook");
         return;
     }
+    char actj[64];
+    json_escape(action ? action : "", actj, sizeof(actj));
     snprintf(out, out_len,
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"native_hook\",\"ok\":%s,\"action\":\"%s\","
              "\"hookId\":%d,\"error\":\"%s\",\"status\":%s}\n",
-             idj, ok ? "true" : "false", action, new_id, errj, status);
+             idj, ok ? "true" : "false", actj, new_id, errj, status);
     send_line(fd, out);
     free(out);
     free(status);

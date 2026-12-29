@@ -170,7 +170,10 @@ class EmuBundle:
         )
 
     def read_segment_bytes(self, seg: BundleSegment) -> bytes:
-        p = self.root / seg.file
+        root_resolved = self.root.resolve()
+        p = (root_resolved / seg.file).resolve()
+        if not p.is_relative_to(root_resolved):
+            raise ValueError(f"emu_bundle segment escapes bundle root: {seg.file}")
         blob = p.read_bytes()
         if seg.sha256 and _sha256_bytes(blob) != seg.sha256:
             raise ValueError(f"emu_bundle segment corrupted: {seg.file}")

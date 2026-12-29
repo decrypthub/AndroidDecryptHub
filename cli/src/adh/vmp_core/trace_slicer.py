@@ -111,7 +111,9 @@ def slice_trace_rows(
         if _FLAG_ONLY_SET_RE.match(mnem):
             if needed_flags:
                 selected.append({**row, "reason": "flags"})
-                needed_flags = False
+                # ccmp/ccmn also READ NZCV before updating flags; only cmp/cmn/tst kill prior flags.
+                if mnem not in {"ccmp", "ccmn"}:
+                    needed_flags = False
                 for tok in _REG_TOKEN_RE.findall(operands):
                     if not _is_zero_reg(tok):
                         reg = _canon_reg(tok)

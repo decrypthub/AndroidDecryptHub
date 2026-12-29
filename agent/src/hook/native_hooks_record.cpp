@@ -567,7 +567,7 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
         uint64_t tpc = hint;
         const int from_reg = __atomic_load_n(&ctx.trace_from_reg, __ATOMIC_RELAXED);
         if (from_reg >= 0 && from_reg < (int)(sizeof(saved_regs) / sizeof(saved_regs[0]))) {
-            tpc = saved_regs[from_reg];
+            tpc = adh_strip_pac_code_addr(saved_regs[from_reg]);
         } else if (ctx.mode == 1 && __atomic_load_n(&ctx.patched, __ATOMIC_RELAXED) && ctx.original) {
             // An inline hook's entry carries OUR branch. QBDI follows it into Dobby's trampoline and
             // never comes back to the emulator (measured on libjdg: the run ended at pc=0x2a and the

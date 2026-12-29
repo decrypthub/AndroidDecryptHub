@@ -8,13 +8,15 @@ import zlib
 from typing import TYPE_CHECKING, Any, Callable
 
 try:
-    from unicorn import UC_PROT_ALL, Uc, arm64_const as A
+    from unicorn import UC_PROT_ALL, Uc, UcError, arm64_const as A
     _XREGS = [getattr(A, f"UC_ARM64_REG_X{i}") for i in range(31)]
 except ImportError:  # pragma: no cover
     UC_PROT_ALL = 0
     Uc = A = None  # type: ignore[assignment]
+    UcError = Exception  # type: ignore[assignment,misc]
     _XREGS = []
 
+from .aes_scanner import scan_buffer_aes128_schedules, scan_buffer_aes256_schedules
 from .binary_loader import lookup_arm64_syscall_name
 from .emu_jni import _s32, _u32
 
@@ -535,14 +537,17 @@ class PosixStubsMixin:
 
         def s_free() -> None:
             p = int(uc.reg_read(A.UC_ARM64_REG_X0))
-            # Scan buffer right before free for ephemeral AES-128 key schedules (e.g. L3 st->mix_aes!)
+            # Scan buffer right before free for ephemeral AES-128/256 key schedules (e.g. L3 st->mix_aes!)
             cap = self._allocs.get(p)
             if cap and cap >= 64:
                 self._snapshot_ephemeral(p, cap, "free")
             if cap and cap >= 176:
                 try:
                     raw = bytes(uc.mem_read(p, min(cap, 65536)))
-                    for h in scan_buffer_aes128_schedules(raw, p):
+                    hits = list(scan_buffer_aes128_schedules(raw, p))
+                    if len(raw) >= 240:
+                        hits.extend(scan_buffer_aes256_schedules(raw, p))
+                    for h in hits:
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
                             self.aes_schedules_captured.append({
@@ -550,7 +555,7 @@ class PosixStubsMixin:
                                 "region": self._classify_addr_region(int(h["addr"], 16)),
                                 "source": "pre-free-scan",
                             })
-                except Exception:
+                except (UcError, ValueError):
                     pass
             self.free(p)
 
@@ -558,7 +563,7 @@ class PosixStubsMixin:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             src = int(uc.reg_read(A.UC_ARM64_REG_X1))
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if n > 0:
+            if 0 < n <= _HEAP_SIZE:
                 uc.mem_write(dst, bytes(uc.mem_read(src, n)))
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
@@ -566,11 +571,14 @@ class PosixStubsMixin:
             dst = int(uc.reg_read(A.UC_ARM64_REG_X0))
             val = int(uc.reg_read(A.UC_ARM64_REG_X1)) & 0xFF
             n = int(uc.reg_read(A.UC_ARM64_REG_X2))
-            if n >= 176 and val == 0:
-                # Capture any AES-128 key schedule right before it gets zeroized!
+            if 176 <= n <= _HEAP_SIZE and val == 0:
+                # Capture any AES-128/256 key schedule right before it gets zeroized!
                 try:
                     raw = bytes(uc.mem_read(dst, min(n, 65536)))
-                    for h in scan_buffer_aes128_schedules(raw, dst):
+                    hits = list(scan_buffer_aes128_schedules(raw, dst))
+                    if len(raw) >= 240:
+                        hits.extend(scan_buffer_aes256_schedules(raw, dst))
+                    for h in hits:
                         if h["keyHex"] not in self._seen_keys:
                             self._seen_keys.add(h["keyHex"])
                             self.aes_schedules_captured.append({
@@ -578,9 +586,9 @@ class PosixStubsMixin:
                                 "region": self._classify_addr_region(int(h["addr"], 16)),
                                 "source": "pre-zeroize-scan",
                             })
-                except Exception:
+                except (UcError, ValueError):
                     pass
-            if n > 0:
+            if 0 < n <= _HEAP_SIZE:
                 uc.mem_write(dst, bytes([val]) * n)
             uc.reg_write(A.UC_ARM64_REG_X0, dst)
 
@@ -629,19 +637,39 @@ class PosixStubsMixin:
                     elif conv in ("d", "i", "u"):
                         v = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
-                        if conv == "u" and "ll" not in spec:
-                            v &= 0xFFFFFFFF
+                        is_long = "ll" in spec or "l" in spec or "z" in spec
+                        if conv == "u":
+                            if not is_long:
+                                v &= 0xFFFFFFFF
+                        else:
+                            if is_long:
+                                v &= 0xFFFFFFFFFFFFFFFF
+                                if v >= (1 << 63):
+                                    v -= (1 << 64)
+                            else:
+                                v = _s32(v)
                         out.append(str(v))
                     elif conv in ("x", "X"):
                         v = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1
-                        if "ll" not in spec:
+                        if "ll" not in spec and "l" not in spec and "z" not in spec:
                             v &= 0xFFFFFFFF
-                        width_str = "".join(c for c in spec[:-1] if c.isdigit())
-                        pad_zero = spec.startswith("0")
-                        width = int(width_str) if width_str else 0
+                        body_spec = spec[:-1]
+                        width_part, _, prec_part = body_spec.partition(".")
+                        width_str = "".join(c for c in width_part if c.isdigit())
+                        prec_str = "".join(c for c in prec_part if c.isdigit())
+                        pad_zero = width_part.startswith("0") or bool(prec_str)
+                        width = int(prec_str) if prec_str else (int(width_str) if width_str else 0)
                         s_val = format(v, f"{'0' if pad_zero else ''}{width}{conv}")
                         out.append(s_val)
+                    elif conv == "p":
+                        v = var_regs[vi] if vi < len(var_regs) else 0
+                        vi += 1
+                        out.append(f"0x{v:x}")
+                    elif conv == "c":
+                        v = var_regs[vi] if vi < len(var_regs) else 0
+                        vi += 1
+                        out.append(chr(v & 0xFF))
                     elif conv == "s":
                         ptr = var_regs[vi] if vi < len(var_regs) else 0
                         vi += 1

@@ -42,7 +42,7 @@ internal class AgentCapabilities(
     private val packages: AgentPackageVerifier,
 ) {
     val methods = setOf("agent.routes", "agent.request.read", "agent.events.read", AgentCaptureSnapshot.METHOD) + AgentControl.METHODS + AgentBulk.READ_METHODS
-    private val controllers = AgentControllers(::controllerRequest)
+    private val controllers = AgentControllers.withBudget(::controllerRequest)
     private val bulkSlots = java.util.concurrent.Semaphore(2)
     init { operations.agents = this }
 
@@ -302,11 +302,11 @@ internal class AgentCapabilities(
         catch (_: Exception) { throw DeviceFault("AGENT_UNAVAILABLE", "Agent read could not be confirmed; no retry or fallback") }
     }
 
-    fun prepareWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String): PreparedAgentWrite {
+    fun prepareWrite(method: String, params: JSONObject, principal: DevicePrincipal, operationId: String, budgetMs: Int = AgentRuntime.REQUEST_BUDGET_MS): PreparedAgentWrite {
         AgentRequests.validate(method, params)
         verifyProcess(params.getJSONObject("target"))
         if (method in setOf("agent.controller.release", "agent.controller.recover")) operations.rootWatch?.assertNoActive(params.getJSONObject("target"))
-        return controllers.prepare(method, params, principal, operationId)
+        return controllers.prepare(method, params, principal, operationId, budgetMs)
     }
     fun renew(params: JSONObject, principal: DevicePrincipal, operationId: String): JSONObject {
         AgentRequests.validate("agent.controller.renew", params)
@@ -324,7 +324,7 @@ internal class AgentCapabilities(
         return controllers.requireOwner(params, principal)
     }
 
-    private fun controllerRequest(target: JSONObject, op: String, fields: JSONObject, principal: DevicePrincipal, effect: Boolean): JSONObject {
+    private fun controllerRequest(target: JSONObject, op: String, fields: JSONObject, principal: DevicePrincipal, effect: Boolean, budgetMs: Int = AgentRuntime.REQUEST_BUDGET_MS): JSONObject {
         val actual = verifyProcess(target)
         val permission = when (op) {
             "controller_acquire" -> "agent.controller.claim"
@@ -335,9 +335,10 @@ internal class AgentCapabilities(
             "operation_get" -> "agent.operations.get"
             else -> "agent.controller.status"
         }
+        val effectiveBudgetMs = budgetMs.coerceIn(1, AgentRuntime.MAX_REQUEST_BUDGET_MS)
         var sent = false
         try {
-            connector.connect(actual, AgentRuntime.REQUEST_BUDGET_MS).checkedUse { connection ->
+            connector.connect(actual, effectiveBudgetMs).checkedUse { connection ->
                 val route = hello(connection, actual, target.getString("agentInstanceId"))
                 if (!route.has("controller")) throw DeviceFault("UNSUPPORTED_AGENT_OPERATION", "Runtime controller protocol is not negotiated; no fallback")
                 principal.authorize(permission)

@@ -263,7 +263,10 @@ def build_virtual_disasm_and_pseudo_c(
             seen_v[v_addr_e] = (h_pc_e, v_hex_e, prev_cnt + 1)
         for v_addr_e in sorted(seen_v.keys())[:128]:
             h_pc_e, v_hex_e, h_cnt = seen_v[v_addr_e]
-            raw_w = bytes.fromhex(v_hex_e)[:stride_b]
+            try:
+                raw_w = bytes.fromhex(v_hex_e)[:stride_b]
+            except ValueError:
+                continue
             if len(raw_w) < stride_b:
                 continue
             off_f, wid_f = op_f["offset"], op_f["width"]

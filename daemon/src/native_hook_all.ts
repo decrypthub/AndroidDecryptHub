@@ -83,12 +83,15 @@ export async function installSymbolHooks(
         continue;
       }
     }
-    const r = await send(session, 'native_hook', nativeHookInstallPayload({
-      addr: runtimeHex, throttleMs: opts.throttleMs, backtrace: opts.backtrace,
-      skipOriginal: opts.skipOriginal, returnValue: opts.returnValue,
-      argIndex: opts.argIndex, argValue: opts.argValue,
+    const payload = {
+      ...nativeHookInstallPayload({
+        addr: runtimeHex, throttleMs: opts.throttleMs, backtrace: opts.backtrace,
+        skipOriginal: opts.skipOriginal, returnValue: opts.returnValue,
+        argIndex: opts.argIndex, argValue: opts.argValue,
+      }),
       ...observation,
-    }), 20_000).catch((e) => ({ ok: false, error: (e as Error).message }));
+    };
+    const r = await send(session, 'native_hook', payload, 20_000).catch((e) => ({ ok: false, error: (e as Error).message }));
     if (r?.ok && Number(r.hookId) > 0) hooks.push({ hookId: Number(r.hookId), symbol: sym.name, address: runtimeHex });
     else failures.push({ symbol: sym.name, error: String(r?.error ?? 'install failed') });
   }

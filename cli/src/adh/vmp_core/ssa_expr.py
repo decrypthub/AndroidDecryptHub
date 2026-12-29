@@ -25,15 +25,50 @@ def _sym_e(name: str) -> tuple[Any, ...]:
     return ("sym", name)
 
 
-def _expr_size(e: tuple[Any, ...]) -> int:
+def _expr_size(e: tuple[Any, ...], limit: int = 0) -> int:
+    """Count AST nodes with memoized DAG sharing and optional early cutoff to prevent exponential blowup."""
+    memo: dict[int, int] = {}
+
+    def _walk(node: tuple[Any, ...]) -> int:
+        nid = id(node)
+        cached = memo.get(nid)
+        if cached is not None:
+            return cached
+        tag = node[0]
+        if tag in {"const", "sym", "field", "vstack"}:
+            res = 1
+        elif tag == "vr":
+            res = 1 + _walk(node[1])
+        elif tag in {"un", "mem"}:
+            res = 1 + _walk(node[2])
+        else:
+            left = _walk(node[2])
+            if limit and left >= limit:
+                res = limit + 1
+            else:
+                res = 1 + left + _walk(node[3])
+        if limit and res > limit:
+            res = limit + 1
+        memo[nid] = res
+        return res
+
+    return _walk(e)
+
+
+def _expr_order_key(e: tuple[Any, ...], depth: int = 0) -> tuple[Any, ...]:
+    """Bounded deterministic ordering key for commutative normalization (never flattens shared DAGs via repr())."""
+    if depth >= 4:
+        return (str(e[0]), len(e))
     tag = e[0]
-    if tag in {"const", "sym", "field", "vstack"}:
-        return 1
+    if tag in {"const", "sym", "vstack"}:
+        return (tag, str(e[1]))
+    if tag == "field":
+        return (tag, e[1], e[2], e[3], -1 if e[4] is None else e[4])
     if tag == "vr":
-        return 1 + _expr_size(e[1])
+        return (tag, _expr_order_key(e[1], depth + 1))
     if tag in {"un", "mem"}:
-        return 1 + _expr_size(e[2])
-    return 1 + _expr_size(e[2]) + _expr_size(e[3])
+        return (tag, e[1], _expr_order_key(e[2], depth + 1))
+    return (tag, e[1], _expr_order_key(e[2], depth + 1), _expr_order_key(e[3], depth + 1))
 
 
 def factor_complex_expr_temps(
@@ -141,7 +176,12 @@ def _match_twice(e: tuple[Any, ...]) -> tuple[Any, ...] | None:
 
 
 def _pair_set(a: tuple[Any, ...], b: tuple[Any, ...]) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
-    return (a, b) if repr(a) <= repr(b) else (b, a)
+    return (a, b) if _expr_order_key(a) <= _expr_order_key(b) else (b, a)
+
+
+def _s64(v: int) -> int:
+    u = v & _MASK64
+    return u - (1 << 64) if (u & (1 << 63)) else u
 
 
 def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) -> tuple[Any, ...]:
@@ -156,6 +196,12 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return _const_e(av * bv)
         if op == "/" and bv != 0:
             return _const_e(av // bv)
+        if op == "sdiv" and bv != 0:
+            sa, sb = _s64(av), _s64(bv)
+            if sa == -(1 << 63) and sb == -1:
+                return _const_e(sa)
+            q = abs(sa) // abs(sb)
+            return _const_e(-q if (sa < 0) ^ (sb < 0) else q)
         if op == "^":
             return _const_e(av ^ bv)
         if op == "&":
@@ -166,6 +212,8 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
             return _const_e(av << (bv & 63))
         if op == ">>":
             return _const_e((av & _MASK64) >> (bv & 63))
+        if op == "asr":
+            return _const_e(_s64(av) >> (bv & 63))
         if op == "ror":
             sh = bv & 63
             return _const_e(((av >> sh) | (av << (64 - sh))) & _MASK64) if sh else _const_e(av)
@@ -185,7 +233,7 @@ def _bin_e(op: str, a: tuple[Any, ...], b: tuple[Any, ...], mba_cnt: list[int]) 
     if op in {"+", "*", "^", "&", "|"}:
         if a[0] == "const" and b[0] != "const":
             a, b = b, a
-        elif a[0] != "const" and b[0] != "const" and repr(a) > repr(b):
+        elif a[0] != "const" and b[0] != "const" and _expr_order_key(a) > _expr_order_key(b):
             a, b = b, a
 
     # Algebraic identities
@@ -312,6 +360,10 @@ def _fmt_expr(e: tuple[Any, ...], depth: int = 0) -> str:
     rs = _fmt_expr(r, depth + 1)
     if op in {"ror", "rol", "ror32", "rol32"}:
         return f"{op}({ls}, {rs})"
+    if op == "sdiv":
+        return f"((int64_t)({ls}) / (int64_t)({rs}))"
+    if op == "asr":
+        return f"((int64_t)({ls}) >> {rs})"
     lp = f"({ls})" if l[0] == "bin" else ls
     rp = f"({rs})" if r[0] == "bin" else rs
     return f"{lp} {op} {rp}"
@@ -336,9 +388,15 @@ def _parse_arm_operand(tok: str, reg_env: dict[str, tuple[Any, ...]]) -> tuple[A
     if s in {"xzr", "wzr"}:
         return _const_e(0)
     if s.startswith("#"):
-        return _const_e(int(s[1:], 0))
+        try:
+            return _const_e(int(s[1:], 0))
+        except ValueError:
+            return _sym_e(s)
     if re.match(r"^(?:0x[0-9a-f]+|-?\d+)$", s):
-        return _const_e(int(s, 0))
+        try:
+            return _const_e(int(s, 0))
+        except ValueError:
+            return _sym_e(s)
     creg = _canon_reg(s)
     if _CANON_REG_RE.match(creg):
         if creg not in reg_env:
@@ -352,7 +410,10 @@ def _apply_shift_mod(val: tuple[Any, ...], mod: str, mba_cnt: list[int]) -> tupl
     if not parts:
         return val
     op = parts[0]
-    amt = int(parts[1].lstrip("#"), 0) if len(parts) >= 2 else 0
+    try:
+        amt = int(parts[1].lstrip("#"), 0) if len(parts) >= 2 else 0
+    except ValueError:
+        return val
     if op == "lsl":
         return _bin_e("<<", val, _const_e(amt), mba_cnt)
     if op == "lsr":
@@ -478,7 +539,12 @@ def lift_trace_slice(
             if len(ops) >= 3 and "lsl" in ops[2]:
                 mm = re.search(r"#(0x[0-9a-f]+|\d+)", ops[2])
                 if mm:
-                    sh = int(mm.group(1), 0)
+                    try:
+                        cand_sh = int(mm.group(1), 0)
+                        if 0 <= cand_sh <= 48:
+                            sh = cand_sh
+                    except ValueError:
+                        pass
             cleared = _bin_e("&", base_v, _const_e(_MASK64 ^ (0xFFFF << sh)), mba_cnt)
             shifted = _bin_e("<<", imm_v, _const_e(sh), mba_cnt)
             expr = _bin_e("|", cleared, shifted, mba_cnt)
@@ -517,8 +583,10 @@ def lift_trace_slice(
                 expr = _bin_e("&", lhs, _un_e("~", rhs, mba_cnt), mba_cnt)
             elif mnem == "mul":
                 expr = _bin_e("*", lhs, rhs, mba_cnt)
-            elif mnem in {"udiv", "sdiv"}:
+            elif mnem == "udiv":
                 expr = _bin_e("/", lhs, rhs, mba_cnt)
+            elif mnem == "sdiv":
+                expr = _bin_e("sdiv", lhs, rhs, mba_cnt)
             elif mnem == "lsl":
                 expr = _bin_e("<<", lhs, rhs, mba_cnt)
             elif mnem == "lsr":
@@ -535,15 +603,18 @@ def lift_trace_slice(
             src = _parse_arm_operand(ops[1], reg_env)
             lsb = _parse_arm_operand(ops[2], reg_env)
             wid = _parse_arm_operand(ops[3], reg_env)
-            if lsb[0] == "const" and wid[0] == "const":
+            if lsb[0] == "const" and wid[0] == "const" and 0 <= lsb[1] < 64 and 0 < wid[1] <= 64:
                 mask = (1 << wid[1]) - 1
                 expr = _bin_e("&", _bin_e(">>", src, lsb, mba_cnt), _const_e(mask), mba_cnt)
         if expr is None:
             temp_idx += 1
             expr = _sym_e(f"op_{temp_idx}({text})")
+        elif expr[0] == "const" and ops[0].strip().lower().startswith("w"):
+            # AArch64 32-bit Wd destination writes always zero-extend to 64 bits.
+            expr = _const_e(expr[1] & _MASK32)
 
         # Bind oversized sub-expressions to an SSA temp name so DAG stays linear & readable
-        if _expr_size(expr) > 48:
+        if _expr_size(expr, limit=49) > 48:
             temp_idx += 1
             tname = f"t{temp_idx}"
             if len(ir_steps) < 64:

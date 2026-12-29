@@ -73,7 +73,10 @@ function mergeByteRanges(bytes: Set<bigint>): Array<{ addr: string; size: number
   return ranges;
 }
 
-const HARMLESS_MNEM = /^(nop|hint|ret|b|b\.[a-z]+|cbz|cbnz|tbz|tbnz|cmp|cmn|tst|dmb|dsb|isb|prfm)$/;
+const HARMLESS_MNEM = /^(nop|hint|ret|retaa|retab|b|b\.[a-z]+|br|braa|braaz|brab|brabz|bti|cbz|cbnz|tbz|tbnz|dmb|dsb|isb|prfm)$/;
+const FLAG_ONLY_SET_MNEM = /^(cmp|cmn|tst|ccmp|ccmn)$/;
+const FLAG_READ_ALU = /^(csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg|adc|adcs|sbc|sbcs)$/;
+const FLAG_SET_ALU = /^(adds|subs|ands|bics|negs|adcs|sbcs)$/;
 const STORE_MNEM = /^(str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh)$/;
 const LOAD_MNEM = /^(ldr|ldrb|ldrh|ldrsw|ldrsh|ldrsb|ldur|ldurb|ldurh|ldursw|ldursh|ldursb|ldp|ldnp|ldar|ldarb|ldarh)$/;
 const SUPPORTED_ALU = /^(mov|movz|movn|movk|add|adds|sub|subs|adc|adcs|sbc|sbcs|neg|negs|eor|eon|and|ands|orr|orn|bic|bics|mvn|lsl|lsr|asr|ror|extr|rev|rev16|rev32|rbit|uxtb|uxth|uxtw|sxtb|sxth|sxtw|ubfx|sbfx|bfi|bfxil|ubfm|sbfm|bfm|adr|adrp|mul|madd|msub|smull|umull|umulh|smulh|udiv|sdiv|csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg)$/;
@@ -112,8 +115,9 @@ export function sliceTraceRows(rows: TraceRow[], opts: SliceOptions) {
   const selected: any[] = [];
   let barrier: { seq: number; reason: string } | null = null;
   let memoryHops = 0;
+  let neededFlags = false;
 
-  for (let i = rows.length - 1; i >= 0 && (neededRegs.size > 0 || neededBytes.size > 0); i--) {
+  for (let i = rows.length - 1; i >= 0 && (neededRegs.size > 0 || neededBytes.size > 0 || neededFlags); i--) {
     const r = rows[i];
     const parts = r.text.trim().toLowerCase().split(/\s+/);
     const m = parts[0] ?? '';
@@ -126,6 +130,15 @@ export function sliceTraceRows(rows: TraceRow[], opts: SliceOptions) {
     const addrRegs = regTokens(inBracket).filter(t => !isZeroReg(t)).map(regName).filter(isCanonicalReg);
     const allRegs = regTokens(operands).filter(t => !isZeroReg(t)).map(regName).filter(isCanonicalReg);
     const hasWriteback = /\]!|\],/.test(operands);
+
+    if (FLAG_ONLY_SET_MNEM.test(m)) {
+      if (neededFlags) {
+        selected.push({ ...r, reason: 'flags' });
+        if (m !== 'ccmp' && m !== 'ccmn') neededFlags = false;
+        for (const reg of allRegs) neededRegs.add(reg);
+      }
+      continue;
+    }
 
     if (HARMLESS_MNEM.test(m) && !hasWriteback) continue;
 
@@ -169,11 +182,16 @@ export function sliceTraceRows(rows: TraceRow[], opts: SliceOptions) {
           for (const w of writes) {
             const base = parseHexAddr(w.addr);
             if (overlapsBytes(neededBytes, base, w.size)) {
+              if (!preRegs[0]) {
+                barrier = { seq: r.seq, reason: `non-GPR store provenance not tracked: ${m}` };
+                break;
+              }
               clearBytes(neededBytes, base, w.size);
-              if (preRegs[0] && !isZeroReg(preRegs[0])) neededRegs.add(regName(preRegs[0]));
+              if (!isZeroReg(preRegs[0])) neededRegs.add(regName(preRegs[0]));
               touchedMem.push(w); touched = true;
             }
           }
+          if (barrier) break;
         }
       }
       if (touched) {
@@ -275,16 +293,31 @@ export function sliceTraceRows(rows: TraceRow[], opts: SliceOptions) {
       continue;
     }
     const destination = (operands.split(',')[0] ?? '').trim();
-    if (isZeroReg(destination)) continue;
+    const writesFlags = FLAG_SET_ALU.test(m);
+    if (isZeroReg(destination)) {
+      if (writesFlags && neededFlags) {
+        selected.push({ ...r, reason: 'flags' });
+        neededFlags = false;
+        const restOps = operands.slice(operands.indexOf(',') + 1);
+        for (const src of regTokens(restOps).filter(t => !isZeroReg(t)).map(regName).filter(isCanonicalReg)) neededRegs.add(src);
+      }
+      continue;
+    }
     const dst = regName(destination);
     if (!isCanonicalReg(dst)) {
       barrier = { seq: r.seq, reason: 'unrecognized destination operand' };
       break;
     }
-    if (!neededRegs.has(dst)) continue;
-    selected.push(r);
-    neededRegs.delete(dst);
-    if (m === 'movk' || m === 'bfi' || m === 'bfxil') neededRegs.add(dst);
+    const matchesReg = neededRegs.has(dst);
+    const matchesFlags = writesFlags && neededFlags;
+    if (!matchesReg && !matchesFlags) continue;
+    selected.push(matchesReg ? r : { ...r, reason: 'flags' });
+    if (matchesReg) {
+      neededRegs.delete(dst);
+      if (m === 'movk' || m === 'bfi' || m === 'bfxil' || m === 'bfm') neededRegs.add(dst);
+    }
+    if (matchesFlags) neededFlags = false;
+    if (FLAG_READ_ALU.test(m)) neededFlags = true;
     const restOps = operands.slice(operands.indexOf(',') + 1);
     const srcRegs = operands.includes(',')
       ? regTokens(restOps).filter(t => !isZeroReg(t)).map(regName).filter(isCanonicalReg)
@@ -302,7 +335,7 @@ export function sliceTraceRows(rows: TraceRow[], opts: SliceOptions) {
     unresolved: unresolvedRegs,
     unresolvedMem,
     barrier,
-    complete: !barrier && unresolvedRegs.length === 0 && unresolvedMem.length === 0,
+    complete: !barrier && unresolvedRegs.length === 0 && unresolvedMem.length === 0 && !neededFlags,
   };
 }
 
@@ -319,14 +352,14 @@ export function diffTraceRows(rowsA: TraceRow[], rowsB: TraceRow[]) {
 
   for (let i = 0; i < minLen; i++) {
     const a = rowsA[i], b = rowsB[i];
-    if (a.addr !== b.addr) {
+    if (a.addr !== b.addr || a.from !== b.from || a.to !== b.to) {
       if (!firstPcDivergence) {
         firstPcDivergence = {
           index: i,
           seqA: a.seq,
           seqB: b.seq,
-          pcA: a.addr,
-          pcB: b.addr,
+          pcA: a.from && a.to ? `${a.from}->${a.to}` : a.addr,
+          pcB: b.from && b.to ? `${b.from}->${b.to}` : b.addr,
           textA: a.text,
           textB: b.text,
           contextBefore: rowsA.slice(Math.max(0, i - 3), i).map(x => ({ seq: x.seq, addr: x.addr, text: x.text })),

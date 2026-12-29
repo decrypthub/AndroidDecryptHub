@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import struct
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -673,12 +675,7 @@ class BinaryIndexCache:
 
     def save(self, img: LoadedImage, report: dict[str, Any]) -> None:
         size, mtime_ns, sha = _file_quick_fingerprint(self.binary_path)
-        tmp = self.cache_path.with_suffix(".sqlite.tmp")
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                return
+        tmp = self.cache_path.with_name(f"{self.cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         con: sqlite3.Connection | None = None
         try:
             con = sqlite3.connect(str(tmp))
