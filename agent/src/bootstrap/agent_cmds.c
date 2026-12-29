@@ -490,7 +490,8 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                             const char *trace_watch, int max_events, int sample_every,
                             int tid_filter, int exclude_main_thread, const char *return_address,
                             const char *return_address_range, const char *caller_module,
-                            const char *mem_filter) {
+                            const char *mem_filter, const char *thread_name,
+                            const char *exclude_thread_name) {
     char idj[64];
     json_escape(id, idj, sizeof(idj));
     char error[512] = "";
@@ -500,7 +501,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
         if (arg_index < -1 || arg_index > 7) {
             snprintf(error, sizeof(error), "argIndex must be -1 (off) or 0..7");
         } else {
-            ok = adh_native_hook_install(mode, module, symbol, addr, skip_original, return_value[0] ? 1 : 0,
+            ok = adh_native_hook_install_v2(mode, module, symbol, addr, skip_original, return_value[0] ? 1 : 0,
                                     (uint64_t)strtoull(return_value, NULL, 0), (int)arg_index,
                                     (uint64_t)strtoull(arg_value, NULL, 0), max_sites, sites_scope,
                                     allow_writable_slots, want_backtrace, throttle_ms, mem_spec,
@@ -508,6 +509,7 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
                                     trace_insns, trace_from, trace_watch,
                                     max_events, sample_every, tid_filter, exclude_main_thread, return_address,
                                     return_address_range, caller_module, mem_filter,
+                                    thread_name, exclude_thread_name,
                                     &new_id, error, sizeof(error));
         }
     } else if (strcmp(action, "unhook") == 0) {
@@ -833,10 +835,13 @@ static int dispatch_unlocked(int fd, const char *line) {
             int exclude_main_flag = (strcmp(nexmain, "true") == 0 || strcmp(nexmain, "1") == 0) ? 1 : 0;
             if (strstr(line, "\"excludeMainThread\":true") != NULL) exclude_main_flag = 1;
             char ncaller[32] = "", ncallerrange[64] = "", ncallermod[96] = "", nmemfilter[160] = "";
+            char nthreadname[64] = "", nexthreadname[64] = "";
             json_get_str(line, "returnAddress", ncaller, sizeof(ncaller));
             json_get_str(line, "returnAddressRange", ncallerrange, sizeof(ncallerrange));
             json_get_str(line, "callerModule", ncallermod, sizeof(ncallermod));
             json_get_str(line, "memFilter", nmemfilter, sizeof(nmemfilter));
+            json_get_str(line, "threadName", nthreadname, sizeof(nthreadname));
+            json_get_str(line, "excludeThreadName", nexthreadname, sizeof(nexthreadname));
             // Keep wide values invalid instead of wrapping them into a different valid
             // setting. Missing numeric keys answer -1; defaults preserve old callers.
             int max_events = nmaxevents == -1 ? 0 :
@@ -850,7 +855,8 @@ static int dispatch_unlocked(int fd, const char *line) {
                             nmem, (int)nwreg, (int)(nwoff > 0 ? nwoff : 0), nwritehex,
                             (int)(nerrno > 0 ? nerrno : 0), nafter, nfilter,
                             (int)(ntrinsns > 0 ? ntrinsns : 0), ntrfrom, ntrwatch,
-                            max_events, sample_every, tid_filter, exclude_main_flag, ncaller, ncallerrange, ncallermod, nmemfilter);
+                            max_events, sample_every, tid_filter, exclude_main_flag, ncaller, ncallerrange, ncallermod, nmemfilter,
+                            nthreadname, nexthreadname);
         } else if (strcmp(op, "native_call") == 0) {
             char cmodule[128] = "", csymbol[160] = "", caddr[32] = "", cargs[256] = "";
             json_get_str(line, "module", cmodule, sizeof(cmodule));
@@ -926,12 +932,13 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_file_probe(fd, id);
         } else if (strcmp(op, "qbdi_trace") == 0) {
             char sl[64] = "", sy[80] = "", targs[256] = "", taddr[40] = "";
-            char paged[8] = "", recmem[8] = "", recregs[8] = "", onlypcs[384] = "", pcranges[384] = "";
+            char paged[8] = "", recmem[8] = "", recregs[8] = "", onlypcs[384] = "", pcranges[384] = "", tmode[16] = "";
             json_get_str(line, "symLib", sl, sizeof(sl));
             json_get_str(line, "symbol", sy, sizeof(sy));
             json_get_str(line, "args", targs, sizeof(targs));
             json_get_str(line, "addr", taddr, sizeof(taddr));
             json_get_str(line, "paged", paged, sizeof(paged));
+            json_get_str(line, "mode", tmode, sizeof(tmode));
             json_get_str(line, "recordMem", recmem, sizeof(recmem));
             json_get_str(line, "recordRegs", recregs, sizeof(recregs));
             json_get_str(line, "onlyAtPcs", onlypcs, sizeof(onlypcs));
@@ -943,11 +950,13 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
                 strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
                 (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"),
-                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges);
+                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode);
         } else if (strcmp(op, "qbdi_read") == 0) {
-            char release[8] = ""; json_get_str(line, "release", release, sizeof(release));
+            char release[8] = "", fmt[16] = "";
+            json_get_str(line, "release", release, sizeof(release));
+            json_get_str(line, "format", fmt, sizeof(fmt));
             adh_cmd_qbdi_read(fd, id, (unsigned long long)json_get_num(line, "traceId"),
-                (int)json_get_num(line, "offset"), (int)json_get_num(line, "limit"), strcmp(release, "true") == 0);
+                (int)json_get_num(line, "offset"), (int)json_get_num(line, "limit"), strcmp(release, "true") == 0, fmt);
         } else if (strcmp(op, "compat_probe") == 0) {
             adh_cmd_compat_probe(fd, id);
         } else if (strcmp(op, "object_inspect") == 0) {

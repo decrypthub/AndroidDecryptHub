@@ -86,9 +86,13 @@ export async function assertCallableAddress(
   // 10_000_000_000 to this guard and 0x40000000 to strtoull). The normalized 0x form is
   // unambiguous for both sides, and it also drops the surrounding whitespace that used to send a
   // padded string into the agent's addr branch instead of the module+symbol path.
+  const normalized = normalizeAddressForAgent(trimmed);
+  if (BigInt(normalized) % 4n !== 0n) {
+    return { ok: false, error: `addr ${normalized} is not 4-byte aligned for AArch64 instructions` };
+  }
   return {
     ok: true,
-    addr: normalizeAddressForAgent(trimmed),
+    addr: normalized,
     ...(cls.path ? { module: cls.path.split('/').pop() || cls.path } : {}),
     ...(cls.moduleOffset ? { moduleOffset: cls.moduleOffset } : {}),
   };

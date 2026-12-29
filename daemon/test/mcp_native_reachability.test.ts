@@ -54,7 +54,7 @@ test('observation support is checked before installs in MCP, REST, look and batc
     const check = part.indexOf('ensureNativeObservationSupport(');
     assert.ok(check >= 0 && check < part.indexOf(install), `${path} installs before capability validation`);
   }
-  assert.match(readFileSync(new URL('../../agent/src/hook/native_hooks.cpp', import.meta.url), 'utf8'), /observationControlsVersion\\":1/);
+  assert.match(readFileSync(new URL('../../agent/src/hook/native_hooks.cpp', import.meta.url), 'utf8'), /observationControlsVersion\\":[12]/);
 });
 
 test('trace_session record closure reaches qbdi_read through its actual imported helper', () => {

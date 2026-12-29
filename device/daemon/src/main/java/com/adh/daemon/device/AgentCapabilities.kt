@@ -133,7 +133,10 @@ internal class AgentCapabilities(
                 else if (dataRead) {
                     command.put("source", source).put("offset", params.getString("offset"))
                     if (source == "file") command.put("transferId", params.getString("transferId")).put("size", params.getInt("size"))
-                    else command.put("traceId", params.getString("traceId")).put("limit", params.getInt("limit"))
+                    else {
+                        command.put("traceId", params.getString("traceId")).put("limit", params.getInt("limit"))
+                        if (params.has("format")) command.put("format", params.getString("format"))
+                    }
                     for (key in delegated!!.fields.keys()) command.put(key, delegated.fields.get(key))
                 }
                 else command.put("afterSeq", params.getString("afterSeq")).put("limit", params.getInt("limit"))
@@ -181,8 +184,25 @@ internal class AgentCapabilities(
                 require(value is Int || value is Long); java.math.BigInteger.valueOf((value as Number).toLong()).also { require(it.signum() >= 0) }
             }
             require(reply.getString("source") == "trace" && number(reply.get("traceId")) == AgentEvents.sequence(params.get("traceId")))
-            val offset = number(reply.get("offset")); val next = number(reply.get("nextOffset")); val total = number(reply.get("total")); val rows = reply.getJSONArray("insns")
-            require(offset == AgentEvents.sequence(params.get("offset")) && rows.length() <= params.getInt("limit") && next == offset + java.math.BigInteger.valueOf(rows.length().toLong()) && next <= total)
+            val offset = number(reply.get("offset")); val next = number(reply.get("nextOffset")); val total = number(reply.get("total"))
+            require(offset == AgentEvents.sequence(params.get("offset")) && next <= total)
+            if (params.optString("format") == "bin") {
+                require(reply.getString("format") == "bin")
+                val mode = reply.getString("mode")
+                require(mode == "compact" || mode == "edge")
+                val recBytes = reply.getInt("recordBytes")
+                require((mode == "compact" && recBytes == 8) || (mode == "edge" && recBytes == 24))
+                val cnt = next - offset
+                require(cnt > java.math.BigInteger.ZERO && cnt <= java.math.BigInteger.valueOf(params.getInt("limit").toLong()))
+                require(number(reply.get("count")) == cnt)
+                val b64 = reply.getString("dataB64")
+                val raw = java.util.Base64.getDecoder().decode(b64)
+                require(java.util.Base64.getEncoder().encodeToString(raw) == b64)
+                require(raw.size.toLong() == cnt.toLong() * recBytes.toLong() && raw.size <= AgentBulk.MAX_BYTES)
+                return
+            }
+            val rows = reply.getJSONArray("insns")
+            require(rows.length() <= params.getInt("limit") && next == offset + java.math.BigInteger.valueOf(rows.length().toLong()))
             for (n in 0 until rows.length()) { val row = rows.getJSONObject(n); require(number(row.get("seq")) == offset + java.math.BigInteger.valueOf(n.toLong())); require(row.get("addr") is String && row.get("text") is String) }
             require(reply.toString().toByteArray(Charsets.UTF_8).size <= 33280)
         } catch (_: Exception) { throw DeviceFault("AGENT_INVALID_REPLY", "trace bulk page violates source, cursor or byte budget") }

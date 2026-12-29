@@ -17,6 +17,9 @@
 // Backend selection is deliberately conservative: when /proc/self/mem can be opened, that is what
 // every read uses, byte-for-byte as before. The direct path only runs when the fd is refused, so
 // targets that were fine continue to behave identically.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "agent_internal.h"
 
 #include <errno.h>
@@ -25,6 +28,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 static int g_mem_fd = -1;                 // cached /proc/self/mem, -1 = not usable
 static int g_mem_open_errno = 0;          // why the last open failed (reported by compat_probe)
@@ -150,10 +154,21 @@ static __thread sigjmp_buf *t_guard;
 static __thread volatile sig_atomic_t t_guard_on;
 
 static void adh_mem_fault_handler(int sig, siginfo_t *info, void *uc) {
-    (void)info; (void)uc;                          // SA_SIGINFO signature; neither is needed here
     if (t_guard_on) { t_guard_on = 0; if (t_guard) siglongjmp(*t_guard, 1); }
-    // Not our read: restore the previous disposition and re-raise so the target sees its own crash.
+    // Not our read (e.g. a concurrent ART thread triggering an implicit null-check or GC
+    // checkpoint SIGSEGV): forward directly to the previous SA_SIGINFO handler with the ORIGINAL
+    // siginfo_t and ucontext_t intact. Calling raise(sig) would synthesize SI_TKILL with the wrong
+    // PC and break ART's FaultManager / libsigchain, killing the target process.
     struct sigaction *prev = (sig == SIGBUS) ? &g_prev_bus : &g_prev_segv;
+    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction != NULL) {
+        prev->sa_sigaction(sig, info, uc);
+        return;
+    }
+    if (!(prev->sa_flags & SA_SIGINFO) &&
+        prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
     sigaction(sig, prev, NULL);
     raise(sig);
 }
@@ -230,10 +245,19 @@ ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr) {
 // The direct route on its own, with no fd preference. Used as adh_mem_pread's fallback and by the
 // explicit `read ... via=direct` diagnostic, which lets a caller compare the two routes on a target
 // that answers /proc/self/mem with plausible garbage (some protectors hook it).
+// Prefers lock-free, signal-free process_vm_readv() so concurrent ART/worker threads never contend
+// on g_guard_lock or swap process-wide SIGSEGV handlers; falls back to /proc/self/maps + guarded
+// memcpy only when seccomp/kernel rejects process_vm_readv (ENOSYS/EPERM/EACCES).
 ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
     if (!dst || n == 0) return 0;
     addr = adh_untag(addr);
     if (addr < 0x1000) { errno = EFAULT; return -1; }          // page 0 is never mapped
+    if (addr > ~0ull - (unsigned long long)n) { errno = EFAULT; return -1; }
+    struct iovec local = { dst, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0) return got;
+    if (got < 0 && errno == EFAULT) return -1;
     unsigned long long end = 0;
     if (!adh_mem_region_end(addr, &end)) { errno = EFAULT; return -1; }
     if (end - addr < n) n = (size_t)(end - addr);

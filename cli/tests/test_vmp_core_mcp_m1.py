@@ -20,11 +20,9 @@ from adh.vmp_core import (
     strip_arm64_pac,
 )
 
-WORKSPACE = Path(__file__).resolve().parents[4]
-BENCH_SO = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/build/libadhvmp_bench.so"
-BENCH_ORACLE = WORKSPACE / "ADH/AndroidDecryptHub/vmp-benchmark/tools/vmp_cc.py"
-SYNC_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_vmp_core.py"
-IDH_VMP_DIR = WORKSPACE / "IDH/IOSDecryptHub/cli/src/idh/vmp_core"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCH_SO = REPO_ROOT / "vmp-benchmark/build/libadhvmp_bench.so"
+BENCH_ORACLE = REPO_ROOT / "vmp-benchmark/tools/vmp_cc.py"
 
 
 def _make_aes256_schedule_le(key32: bytes) -> bytes:
@@ -86,10 +84,13 @@ def mock_adh_host():
         th.join(3)
 
 
-def test_vmp_core_sync_parity_and_aes256_and_pac():
-    if SYNC_SCRIPT.is_file() and IDH_VMP_DIR.is_dir():
-        proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--check"], capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
+def test_vmp_core_aes256_and_pac():
+    from adh.vmp_core.mcp_tools import vmp_tool_definitions
+
+    defs = {t["name"]: t for t in vmp_tool_definitions()}
+    snap_props = defs["vmp_snapshot_for_emu"]["inputSchema"]["properties"]
+    assert "session" in snap_props
+    assert "bundleId" not in snap_props and "processGeneration" not in snap_props
 
     assert strip_arm64_pac(0x0082_0001_0002_3456) == 0x0000_0001_0002_3456
 

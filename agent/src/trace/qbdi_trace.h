@@ -20,10 +20,18 @@ int adh_qbdi_trace(void *func, const unsigned long long *args, int argc, char *o
 
 #define ADH_QTRACE_MAX_ONLY_PCS 16
 #define ADH_QTRACE_MAX_PC_RANGES 8
-#define ADH_QTRACE_BUDGET_MAX 5000000
-#define ADH_QTRACE_TIME_MAX_MS 30000
+#define ADH_QTRACE_MODE_FULL 0
+#define ADH_QTRACE_MODE_COMPACT 1
+#define ADH_QTRACE_MODE_EDGE 2
+#define ADH_QTRACE_BUDGET_MAX 50000000
+#define ADH_QTRACE_TIME_MAX_MS 60000
+#define ADH_QTRACE_FULL_MAX 262144
+#define ADH_QTRACE_FULL_REGS_MAX 65536
+#define ADH_QTRACE_COMPACT_MAX 2000000
+#define ADH_QTRACE_EDGE_MAX 1000000
 
 typedef struct {
+    int trace_mode;
     int record_mem;
     int record_regs;
     unsigned long long skip_insns;
@@ -34,7 +42,8 @@ typedef struct {
 } adh_trace_filter_t;
 
 // Explicit command-thread collection. One bounded recording is retained until released/replaced;
-// replies carry metadata only, and qbdi_read retrieves <=128 instructions per page.
+// replies carry metadata only, and qbdi_read retrieves JSON pages (<=128) or compact binary base64
+// pages (<=4096 compact PCs / <=1536 edge transitions) for million-scale VMP traces.
 int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
                          int budget, int time_ms, int capacity, char *out, int out_size);
 int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc,
@@ -42,6 +51,8 @@ int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc
                             const adh_trace_filter_t *filter, char *out, int out_size);
 int adh_qbdi_read(unsigned long long trace_id, int offset, int limit, int release,
                   char *out, int out_size);
+int adh_qbdi_read_ex(unsigned long long trace_id, int offset, int limit, int release,
+                     int binary_format, char *out, int out_size);
 
 // --- in-hook trace -------------------------------------------------------------------------------
 //
@@ -76,6 +87,10 @@ int adh_qbdi_read(unsigned long long trace_id, int offset, int limit, int releas
 #define ADH_QTRACE_INHOOK_MAX 65536
 // Wall clock per in-hook run. Short on purpose: this runs on a target thread at a function entry.
 #define ADH_QTRACE_INHOOK_TIME_MS 300
+// Concurrent resident per-thread QBDI VMs across a target's worker thread pools. One shared
+// libQBDI.so mapping serves all resident VMs; capping concurrent ThreadVMs prevents 32/64-thread
+// pools from allocating hundreds of MiB of separate QBDI JIT arenas.
+#define ADH_QTRACE_MAX_THREAD_VMS 8
 // How many writes a single watched range may report per hit. A range that is written in a loop is worth
 // seeing a few times; past this the count says so instead of the list growing without bound.
 #define ADH_QTRACE_WATCH_MAX 8

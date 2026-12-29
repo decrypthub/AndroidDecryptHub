@@ -133,7 +133,7 @@ void adh_cmd_bulk_release(int fd,const char *id,const char *request);
 void adh_cmd_bulk_file(int fd,const char *id,const char *transfer_id,
                        unsigned long long offset,size_t size);
 void adh_cmd_bulk_trace(int fd,const char *id,unsigned long long trace_id,
-                        unsigned long long offset,int limit);
+                        unsigned long long offset,int limit,const char *format);
 int adh_bulk_release_owned(const char *transfer_id,unsigned long long epoch);
 // Local-only filesystem policy. The legacy Host does not enter this TLS scope.
 // Cooperative checks bound work between syscalls, NOT uninterruptible kernel I/O.

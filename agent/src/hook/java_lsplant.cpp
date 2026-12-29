@@ -22,6 +22,7 @@
 #include <android/log.h>
 #include <cstdarg>
 #include <cerrno>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <cstdio>
 #include <cstring>
@@ -472,8 +473,15 @@ static void JNICALL adh_java_hook_native_report(JNIEnv *env, jclass, jint hook_i
     // capture ring, and only emit the field when there IS a chain (opt-in per hook).
     if (stack_raw.size() > 700) stack_raw = stack_raw.substr(0, 700) + "...";
     std::string stack_s = json_escape(stack_raw);
+    long tid = (long)syscall(SYS_gettid);
+    char tname[16] = {0};
+    if (prctl(PR_GET_NAME, (unsigned long)tname, 0, 0, 0) != 0) tname[0] = '\0';
+    tname[sizeof(tname) - 1] = '\0';
+    std::string thread_s = json_escape(tname);
     std::string json = "{\"hookId\":" + std::to_string((int)hook_id) +
+                       ",\"tid\":" + std::to_string(tid) +
                        ",\"target\":\"" + target_s + "\"";
+    if (!thread_s.empty()) json += ",\"thread\":\"" + thread_s + "\"";
     if (!self_s.empty()) json += ",\"this\":\"" + self_s + "\"";
     json += ",\"arg\":\"" + arg_s + "\"" +
             ",\"ret\":\"" + result_s + "\"" +

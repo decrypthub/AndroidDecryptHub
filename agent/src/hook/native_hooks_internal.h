@@ -90,6 +90,8 @@ struct NativeHookContext {
     int sample_every;        // 1 = every selected hit; N = first and every Nth matching hit
     int tid_filter;          // 0 = any thread; like register filter, unmatched calls run untouched
     int exclude_main_thread; // 1 = skip hits on main process thread (gettid() == getpid())
+    char thread_name[ADH_THREAD_NAME_MAX];         // case-insensitive pthread name substring filter
+    char exclude_thread_name[ADH_THREAD_NAME_MAX]; // case-insensitive pthread name exclusion filter
     uint64_t return_address; // 0 = any caller; otherwise exact entry x30
     uint64_t caller_lo;      // 0 = disabled; otherwise entry x30 must be in [caller_lo, caller_hi)
     uint64_t caller_hi;

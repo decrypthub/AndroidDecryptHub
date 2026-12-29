@@ -21,11 +21,20 @@ struct QRegs {
     uint64_t x[31];
     uint64_t sp;
 };
+struct QEdge {
+    uint64_t seq;
+    uint64_t from_pc;
+    uint64_t to_pc;
+};
 extern struct QInsn *adh_trace_paged_records;
 extern struct QRegs *adh_trace_paged_regs;
+extern uint64_t *adh_trace_paged_compact;
+extern struct QEdge *adh_trace_paged_edges;
+extern int adh_trace_paged_mode;
 extern int adh_trace_paged_count;
 extern unsigned long long adh_trace_paged_id;
 int adh_trace_paged_begin(int capacity,char *error,int error_size);
 int adh_trace_paged_begin_ex(int capacity,int record_regs,char *error,int error_size);
+int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *error,int error_size);
 void adh_trace_paged_end(int success);
 #endif

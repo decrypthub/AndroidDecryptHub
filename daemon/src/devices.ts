@@ -9,7 +9,7 @@ import {DeviceError,deviceFail,deviceMethodMode,uuid,validateRuntimeAgentParams,
 import {checkpoint,executionContext,detached} from './execution_context.ts';
 import {log} from './host_environment.ts';
 import {errorHint} from './error_codes.ts';
-import {unknownExecutionNextSteps} from './recovery_guide.ts';
+import {postResolveNextSteps,unknownExecutionNextSteps} from './recovery_guide.ts';
 
 interface DeviceRecord {deviceId:string;identityFingerprint:string;lastPeer:DevicePeer;lastSeen:number;lanEndpoint?:{address:string;port:number}}
 interface BaseHeartbeat {timer?:ReturnType<typeof setInterval>;inFlight:boolean;stopped:boolean}
@@ -274,8 +274,15 @@ export class Devices {
         ...(Number.isSafeInteger((result as any).currentStateRevision)?{currentStateRevision:(result as any).currentStateRevision}:{}),
         ...((uncertain||errCode==='UNKNOWN_EXECUTION')?{nextSteps:unknownExecutionNextSteps({operationId:ctx?.operationId??(typeof args.params?.operationId==='string'?args.params.operationId:undefined),deviceId:c.peer.deviceId,...(errCode==='UNKNOWN_EXECUTION'&&/unresolved side effects/i.test(errMsg)?{deviceUnresolved:true}:{})})}:{}),
       }:{};
+      const deviceResolveNote=!uncertain&&!failed&&args.method==='operations.resolve'
+        ?{
+          hint:`Device unknown operation resolved; because this ran with operator credential, Host control on device:${c.peer.deviceId} may now be operator-held — run \`adh control release --resource device:${c.peer.deviceId} --operator --json\` before resuming AI writes.`,
+          nextSteps:postResolveNextSteps('device:'+c.peer.deviceId,'operator'),
+        }
+        :{};
       return {ok:!uncertain&&!failed,deviceId:c.peer.deviceId,bootId:c.peer.bootId,connectionId:c.id,result,
         ...failureFields,
+        ...deviceResolveNote,
         ...(uncertain?{code:'UNKNOWN_EXECUTION',uncertain:true}:{})};
     }catch(error){if(mode==='write')ctx?.acknowledged((error as any).uncertain===true,effect,true);throw error;}
   }

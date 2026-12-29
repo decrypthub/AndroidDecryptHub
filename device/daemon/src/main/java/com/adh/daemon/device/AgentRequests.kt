@@ -62,13 +62,23 @@ internal object AgentRequests {
                         require(params.get("addr") is String && Regex("(?:0x)?[0-9a-fA-F]{1,16}").matches(params.getString("addr")))
                         require(integer(params.get("size"), 1, AgentBulk.MAX_BYTES.toLong()))
                     }
-                    "file", "trace" -> {
-                        val id = if (source == "file") "transferId" else "traceId"
-                        val count = if (source == "file") "size" else "limit"
-                        require(params.keys().asSequence().toSet() == setOf("target", "source", "dataTicket", id, "offset", count))
+                    "file" -> {
+                        require(params.keys().asSequence().toSet() == setOf("target", "source", "dataTicket", "transferId", "offset", "size"))
                         AgentControl.handle(params.get("dataTicket")); AgentControl.sequence(params.get("offset"))
-                        if (source == "file") AgentControl.handle(params.get(id)) else AgentControl.sequence(params.get(id))
-                        require(integer(params.get(count), 1, if (source == "file") AgentBulk.MAX_BYTES.toLong() else 128))
+                        AgentControl.handle(params.get("transferId"))
+                        require(integer(params.get("size"), 1, AgentBulk.MAX_BYTES.toLong()))
+                    }
+                    "trace" -> {
+                        val keys = params.keys().asSequence().toSet()
+                        val hasFormat = "format" in keys
+                        val expected = if (hasFormat) setOf("target", "source", "dataTicket", "traceId", "offset", "limit", "format")
+                        else setOf("target", "source", "dataTicket", "traceId", "offset", "limit")
+                        require(keys == expected)
+                        val fmt = if (hasFormat) (params.get("format") as? String ?: throw IllegalArgumentException()).also { require(it == "json" || it == "bin") } else "json"
+                        val maxLimit = if (fmt == "bin") AgentBulk.MAX_TRACE_BIN_LIMIT.toLong() else AgentBulk.MAX_TRACE_JSON_LIMIT.toLong()
+                        AgentControl.handle(params.get("dataTicket")); AgentControl.sequence(params.get("offset"))
+                        AgentControl.sequence(params.get("traceId"))
+                        require(integer(params.get("limit"), 1, maxLimit))
                     }
                     else -> throw DeviceFault("UNSUPPORTED_SOURCE", "bulk source is not implemented; no control/ADB fallback")
                 }

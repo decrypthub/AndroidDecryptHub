@@ -1,6 +1,7 @@
 // ---- native hooks (split from native_hooks.cpp) -------------------------
 #include "native_hooks_internal.h"
 #include "../bootstrap/runtime_control.h"
+#include <sys/prctl.h>
 
 static __thread uintptr_t t_stack_lo;
 static __thread uintptr_t t_stack_hi;
@@ -8,10 +9,12 @@ static __thread int t_stack_known;
 static thread_local int t_native_recorder_depth;
 // memAfter supports up to 128 bytes of stack-passed arguments. This outgoing
 // area is separate from the 352-byte regs bank and seq_out; SP stays 16-aligned.
+// Uses lock-free, signal-free hook_mem_copy (process_vm_readv) so hot worker-pool hits
+// never swap SIGSEGV handlers or contend on a global mutex.
 extern "C" void adh_native_hook_stack_copy(void *dst,uint64_t orig_sp) {
     NativeErrnoGuard guard;
     memset(dst,0,128);
-    adh_mem_read_direct(dst,128,orig_sp);
+    hook_mem_copy(orig_sp,(unsigned char *)dst,128);
 }
 struct NativeRecorderDepth {
     NativeRecorderDepth(){++t_native_recorder_depth;}
@@ -37,14 +40,63 @@ static void adh_stack_bounds_once(void) {
 // out[0] is the immediate caller (the value x30 held at the hit); the rest come from the frame
 // records. Returns the number of frames written (0 when the chain is unusable, which the host reports
 // as "only the immediate caller is known" instead of inventing frames).
-static int adh_walk_x29(uint64_t fp, uint64_t *out, int max) {
+// Strip ARM64 Pointer Authentication Code (PAC) bits from return addresses via HINT #7 (XPACLRI):
+// executes as a guaranteed architectural NOP on pre-ARMv8.3 CPUs and strips active PAC signature bits
+// on ARMv8.3+ / Android 15 devices where pac_enabled_keys != 0.
+static inline uint64_t adh_strip_pac_code_addr(uint64_t addr) {
+#if defined(__aarch64__)
+    if (!addr) return 0;
+    uint64_t out;
+    __asm__ volatile(
+        "mov x30, %1\n"
+        "hint #7\n"
+        "mov %0, x30\n"
+        : "=&r"(out)
+        : "r"(addr)
+        : "x30"
+    );
+    return out;
+#else
+    return addr;
+#endif
+}
+
+static inline char adh_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool adh_ci_contains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    if (!hay || !hay[0]) return false;
+    const size_t nlen = strlen(needle);
+    const size_t hlen = strlen(hay);
+    if (nlen > hlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && adh_ascii_lower(hay[i + j]) == adh_ascii_lower(needle[j])) j++;
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static void adh_current_thread_name(char *buf, size_t sz) {
+    if (!buf || sz < 16) { if (buf && sz) buf[0] = 0; return; }
+    buf[0] = 0;
+    if (prctl(PR_GET_NAME, (unsigned long)buf, 0UL, 0UL, 0UL) != 0) buf[0] = 0;
+    buf[sz - 1] = 0;
+}
+
+static int adh_walk_x29(uint64_t fp, uint64_t min_sp, uint64_t *out, int max) {
     adh_stack_bounds_once();
     if (!t_stack_hi) return 0;
+    // Live caller frames cannot reside below the thread's hit-time SP: when VMP handlers repurpose
+    // x29 or leave a popped stack pointer in x29, clamping lower_bound to min_sp rejects stale stack garbage.
+    const uintptr_t lower_bound = (min_sp >= t_stack_lo && min_sp < t_stack_hi) ? (uintptr_t)min_sp : t_stack_lo;
     int n = 0;
-    while (n < max && fp >= t_stack_lo && fp <= t_stack_hi && t_stack_hi-fp>=16 && !(fp&7)) {
+    while (n < max && fp >= lower_bound && fp <= t_stack_hi && t_stack_hi-fp>=16 && !(fp&7)) {
         uint64_t frame[2];
-        if(adh_mem_read_direct(frame,sizeof(frame),fp)!=sizeof(frame)) break;
-        uint64_t next=frame[0],ret=frame[1];
+        if(hook_mem_copy(fp,(unsigned char *)frame,(int)sizeof(frame))!=(int)sizeof(frame)) break;
+        uint64_t next=frame[0],ret=adh_strip_pac_code_addr(frame[1]);
         if (!ret) break;
         out[n++] = ret;
         if (next <= fp) break;
@@ -137,13 +189,25 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     const uint64_t caller_filter = __atomic_load_n(&ctx.return_address, __ATOMIC_RELAXED);
     const uint64_t caller_lo = __atomic_load_n(&ctx.caller_lo, __ATOMIC_RELAXED);
     const uint64_t caller_hi = __atomic_load_n(&ctx.caller_hi, __ATOMIC_RELAXED);
+    const uint64_t entry_lr = adh_strip_pac_code_addr(regs[11]);
     if ((filter_reg >= 0 && (filter_reg > 8 || regs[filter_reg] != ctx.filter_val)) ||
         (tid_filter > 0 && tid_filter != hit_tid) ||
         (exclude_main && hit_tid == main_pid) ||
-        (caller_filter && caller_filter != regs[11]) ||
-        (caller_lo && caller_hi && (regs[11] < caller_lo || regs[11] >= caller_hi))) {
+        (caller_filter && caller_filter != regs[11] && caller_filter != entry_lr) ||
+        (caller_lo && caller_hi && (entry_lr < caller_lo || entry_lr >= caller_hi))) {
         g_native_hook_budget[hook_id].filtered.fetch_add(1, std::memory_order_relaxed);
         return 0;
+    }
+    char hit_tname[32] = "";
+    int have_tname = 0;
+    if (ctx.thread_name[0] || ctx.exclude_thread_name[0]) {
+        adh_current_thread_name(hit_tname, sizeof(hit_tname));
+        have_tname = 1;
+        if ((ctx.thread_name[0] && !adh_ci_contains(hit_tname, ctx.thread_name)) ||
+            (ctx.exclude_thread_name[0] && adh_ci_contains(hit_tname, ctx.exclude_thread_name))) {
+            g_native_hook_budget[hook_id].filtered.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
     }
     const int mf_reg = __atomic_load_n(&ctx.mem_filter_reg, __ATOMIC_RELAXED);
     if (mf_reg >= 0) {
@@ -411,15 +475,18 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     }
     // The register object is bounded (~1 KB), the optional trace sub-object is the largest thing that
     // can follow it, and the two must fit in ONE record (see the trace block below).
+    if (!have_tname) adh_current_thread_name(hit_tname, sizeof(hit_tname));
+    char hit_tname_esc[64] = "";
+    if (hit_tname[0]) json_escape(hit_tname, hit_tname_esc, sizeof(hit_tname_esc));
     char json[3072 + ADH_TRACE_JSON_MAX];
     size_t joff = 0;
     joff = adh_json_append(json, sizeof(json), joff,
-                           "{\"hookId\":%d,\"kind\":\"%s\",\"tid\":%d,\"throttleMs\":%d,\"throttled\":%llu,"
+                           "{\"hookId\":%d,\"kind\":\"%s\",\"tid\":%d,\"thread\":\"%s\",\"throttleMs\":%d,\"throttled\":%llu,"
                            "\"x0\":\"0x%llx\",\"x1\":\"0x%llx\",\"x2\":\"0x%llx\","
                            "\"x3\":\"0x%llx\",\"x4\":\"0x%llx\",\"x5\":\"0x%llx\",\"x6\":\"0x%llx\","
                            "\"x7\":\"0x%llx\",\"x8\":\"0x%llx\",\"x18\":\"0x%llx\","
                            "\"x29\":\"0x%llx\",\"x30\":\"0x%llx\",",
-                           hook_uid, kind_name(hook_id), hit_tid, throttle_ms, throttled,
+                           hook_uid, kind_name(hook_id), hit_tid, hit_tname_esc, throttle_ms, throttled,
                            (unsigned long long)in0, (unsigned long long)in1,
                            (unsigned long long)in2, (unsigned long long)in3,
                            (unsigned long long)in4, (unsigned long long)in5,
@@ -427,13 +494,12 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
                            (unsigned long long)in8, (unsigned long long)in18,
                            (unsigned long long)in29, (unsigned long long)in30);
     if (__atomic_load_n(&ctx.want_backtrace, __ATOMIC_RELAXED)) {
-        // bt[0] is the immediate caller (what x30 held at the hit); the rest come from the x29
-        // chain STARTING AT THE FRAME POINTER - walking from x30 (a code address) finds nothing,
-        // which is exactly the bug the first deployment of this had.
+        // bt[0] is the immediate caller (what x30 held at the hit, PAC-stripped); the rest come from
+        // the x29 chain STARTING AT THE FRAME POINTER and bounded below by hit-time SP.
         uint64_t bt[ADH_NATIVE_BT_MAX];
         int n = 0;
-        bt[n++] = in30;
-        int walked = adh_walk_x29(in29, bt + n, ADH_NATIVE_BT_MAX - n);
+        bt[n++] = adh_strip_pac_code_addr(in30);
+        int walked = adh_walk_x29(in29, in_sp, bt + n, ADH_NATIVE_BT_MAX - n);
         n += walked;
         // Say so when WE stopped at the cap: without this the host cannot tell a complete chain from
         // a truncated one (both arrive as a full bt[] array).

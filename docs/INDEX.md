@@ -1,6 +1,6 @@
 # ADH 文档库：从这里开始
 
-> 当前导航，核对日期：2026-12-23。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
+> 当前导航，核对日期：2026-12-29。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
 > 本页描述 main，可能早于正式 Release；发布范围在专题中另标。本页是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
 
 ## 1. 先选任务，不先全仓搜索
@@ -9,7 +9,7 @@
 |---|---|---|
 | 理解架构、决定改哪层 | [实际架构](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
 | USB / LAN、直连、手机连接页、CLI 地址 | [连接与纯 LAN 直连](implementation/CONNECTIONS.md) | `Devices.connectLan`、`DeviceNetwork`、`ConnectionScreen`；`device_lan*.test.ts` |
-| 看采集状态、控制锁、续租、unknown、账本 | [状态与操作链](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`、`CaptureControls.status`、`executeManaged`、`DeviceOperations` |
+| 看采集状态、控制锁、续租、unknown、账本 | [状态与操作链](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`、`CaptureControls.status`、`executeManaged`、`TOOL_POLICIES`、`inspectSessionControlHealth` |
 | SHA / HMAC / AES 输入链、Hook 安装、采集详情 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → MCP/CLI/API |
 | 脱壳 / SO / maps、结果查询 | [采集与 Host/API 投影](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`、`reconstructSo`、`queryMaps`、MCP/CLI/API |
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |

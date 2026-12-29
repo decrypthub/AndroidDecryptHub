@@ -8,13 +8,21 @@
 //
 // Rules kept from recipes.ts: every phase is reported with ok/detail, a failed phase does not throw
 // away the others, and each phase returns a small summary instead of a multi-megabyte agent reply.
+import { withDeviceScope } from './agent_scope.ts';
 import { coldStartPackage, mayLaunchPackage, waitForFreshSessions } from './app_launch.ts';
+import { getDevices } from './device_host.ts';
 import { preferMainProcess } from './dump_inventory.ts';
 import { runRecipe } from './recipes.ts';
 import { mergeScope, packageInstalled, readScopeFile, writeScopePackages } from './scope_list.ts';
 import {onlineSessionsForPackage, runUnpackBundle} from "./unpack_service.ts";
 
 export interface AnalyzeOptions {
+  /** Target a specific authenticated deviceId (fail-closed if offline/ambiguous). */
+  deviceId?: string;
+  /** Target a specific authenticated connectionId (fail-closed if offline). */
+  connectionId?: string;
+  /** Target a specific ADB serial among connected authenticated devices (fail-closed if offline). */
+  serial?: string;
   /** Add the package to the phone's injection allowlist when it is missing. Default: true. */
   autoScope?: boolean;
   /** Cold-start the app if it has no online agent yet. Default: true. Pass false to require an already-running session. */
@@ -43,6 +51,38 @@ export function pickAnalysisSession<T extends { process: string; package: string
 }
 
 export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
+  const deviceId = typeof opts.deviceId === 'string' && opts.deviceId.trim() ? opts.deviceId.trim() : undefined;
+  const connectionId = typeof opts.connectionId === 'string' && opts.connectionId.trim() ? opts.connectionId.trim() : undefined;
+  const serial = typeof opts.serial === 'string' && opts.serial.trim() ? opts.serial.trim() : undefined;
+  if (deviceId || connectionId || serial) {
+    // Fail-closed device resolution BEFORE touching scope.json or restarting any app so multi-device hosts
+    // never cold-restart the wrong phone.
+    const conn = getDevices().connectionFor({
+      ...(deviceId ? { deviceId } : {}),
+      ...(connectionId ? { connectionId } : {}),
+      ...(serial ? { serial } : {}),
+    });
+    return withDeviceScope(
+      {
+        deviceId: conn.peer.deviceId,
+        connectionId: conn.id,
+        ...(conn.serial ? { serial: conn.serial } : {}),
+      },
+      () => runAnalyzePackage(pkg, opts, {
+        deviceId: conn.peer.deviceId,
+        connectionId: conn.id,
+        serial: conn.serial,
+      }),
+    );
+  }
+  return runAnalyzePackage(pkg, opts);
+}
+
+async function runAnalyzePackage(
+  pkg: string,
+  opts: AnalyzeOptions,
+  pinnedDevice?: { deviceId?: string; connectionId?: string; serial?: string },
+) {
   const name = String(pkg ?? '').trim();
   const started = Date.now();
   const phases: Record<string, Phase> = {};
@@ -180,10 +220,18 @@ export async function analyzePackage(pkg: string, opts: AnalyzeOptions = {}) {
       return `${phaseName}: failed`;
     });
 
+  const route: any = (main as any).route;
+  const resolvedDeviceId = pinnedDevice?.deviceId ?? (route?.kind === 'device-runtime' ? route.target?.deviceId : undefined);
+  const resolvedConnectionId = pinnedDevice?.connectionId ?? (route?.kind === 'device-runtime' ? route.connectionId : undefined);
+  const resolvedSerial = pinnedDevice?.serial ?? (route?.kind === 'device-runtime' ? route.serial : undefined);
+
   return {
     ok: allOk,
     ...(allOk ? {} : { error: failedSummaries.join('; ') }),
     package: name,
+    ...(resolvedDeviceId ? { deviceId: resolvedDeviceId } : {}),
+    ...(resolvedConnectionId ? { connectionId: resolvedConnectionId } : {}),
+    ...(resolvedSerial ? { serial: resolvedSerial } : {}),
     session: sid,
     process: main.process,
     pid: main.pid,

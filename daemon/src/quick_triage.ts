@@ -7,6 +7,8 @@ import { getDevices } from './device_host.ts';
 import { sessions } from './session_store.ts';
 import { captures, capturePackage, capStats, storeLossNote } from './capture_store.ts';
 import { dumps } from './artifact_store.ts';
+import { getOperations } from './operation_host.ts';
+import { inspectSessionControlHealth } from './runtime_gateway.ts';
 
 export interface QuickTriageArgs {
   package?: string;
@@ -79,6 +81,14 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
       ? onlineSessions[0]
       : undefined;
   const effectivePkg = pkgFilter ?? selectedSession?.package;
+  const snapFn = (res: string) => getOperations().snapshot(res);
+  const controlHealthBySid = new Map(
+    onlineSessions.map((s) => [s.sessionId, inspectSessionControlHealth(s.sessionId, snapFn)]),
+  );
+  const selectedControlHealth = selectedSession ? controlHealthBySid.get(selectedSession.sessionId) ?? null : null;
+  const blockedControls = onlineSessions
+    .map((s) => ({ sessionId: s.sessionId, package: s.package, pid: s.pid, ...(controlHealthBySid.get(s.sessionId)!) }))
+    .filter((h) => !h.writableByAi);
 
   const relevantCaptures = captures.filter((c) => {
     if (selectedSession && c.sessionId === selectedSession.sessionId) return true;
@@ -164,7 +174,13 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
   }
 
   const update = cachedHostUpdate();
-  const warnings = versionMismatches.map((m) => m.hint);
+  if (selectedControlHealth && !selectedControlHealth.writableByAi && selectedControlHealth.recoveryStep) {
+    recommendedNextSteps.unshift(selectedControlHealth.recoveryStep);
+  }
+  const warnings = [...new Set([
+    ...versionMismatches.map((m) => m.hint),
+    ...blockedControls.map((b) => b.hint).filter((h): h is string => Boolean(h)),
+  ])];
   return {
     ok: true,
     readOnly: true,
@@ -183,8 +199,10 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
     sessions: {
       total: sessionRows.length,
       online: onlineSessions.length,
-      selected: selectedSession ?? null,
+      selected: selectedSession ? { ...selectedSession, ...(selectedControlHealth ? { controlHealth: selectedControlHealth } : {}) } : null,
       rows: sessionRows,
+      ...(selectedControlHealth ? { controlHealth: selectedControlHealth } : {}),
+      ...(blockedControls.length ? { blockedControls } : {}),
       ...(versionMismatches.length ? { versionMismatches } : {}),
     },
     captures: {

@@ -3,33 +3,167 @@ import {deviceMethodMode} from './device_protocol.ts';
 import {OperationError} from './execution_context.ts';
 import {sessions} from "./session_store.ts";
 import {selectAgentSession} from './agent_scope.ts';
+
 export type Mode = 'read' | 'analysis' | 'write';
-export interface OperationSpec { name: string; mode: Mode; session?: string; global?: boolean; deviceId?: string; package?:string; connectionOnly?:boolean; securityOnly?:boolean; readonlyProbe?:boolean }
-const readTools = new Set([
-  'quick_triage','analysis_guide','process_list','backends','capabilities','dumps_list','artifact_read','runtime_diagnostics','agent_ping',
-  'memory_maps','maps_query','memory_read','memory_read_chain','memory_disasm','memory_search','memory_scan_magic','got_enum',
-  'java_enum','java_call_result','art_dexfiles','object_inspect','live_captures','capture_detail','http_exchanges','file_probe',
-  'flow_correlate','crypto_identify','detect_summary','detect_modules','scope_list','fs_list','fs_read',
-]);
-const analysisTools = new Set([
-  'native_symbols','native_xref','native_disasm','native_analyze','native_crypto_const','crypto_variant_scan','native_syscall_scan',
-  'dex_search','dex_index','dex_index_search','dex_reflections','dex_xref','dex_crypto_scan','dex_method_code','dex_repair',
-  'dex_coverage','dex_recover','memory_dump','dump_all_dex',
-]);
-// Read intent is tool-specific: oracle diff/stability actively invoke the target;
-// native_hook_all and syscall_watch ignore arbitrary action fields and install hooks.
-const readActions: Record<string, readonly string[]> = {
-  jni_onload:['list','status'],jni_hook:['status'],jni_env_hook:['status'],java_hook:['status','list'],
-  native_hook:['status','list'],hw_watch:['status'],native_look:['read'],java_trace:['digest'],syscall_trace:['digest'],
-  module_watch:['status','list'],root_watch:['status','read'],trace_session:['query','stats','slice','list'],
-  oracle:['list'],stealth:['status'],
-};
-export const runtimeEffectTools=new Set(['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','detect_java','mem_backend','dump_all_dex','trace_digest','jni_field_digest']);
-/** Pure read-only probes that run through the Runtime controller without mutating target state or bumping Host revision. */
-export const readonlyRuntimeProbes=new Set(['memory_search','memory_scan_magic','got_enum','java_enum','art_dexfiles','object_inspect','file_probe','detect_modules','trace_digest','jni_field_digest']);
-function bindTarget(args:Record<string,any>){
-  if(!args.session){const target=selectAgentSession([...sessions.values()],{package:args.package});if(target)args.session=target.sessionId;}
+export interface OperationSpec {
+  name: string;
+  mode: Mode;
+  session?: string;
+  global?: boolean;
+  deviceId?: string;
+  package?: string;
+  connectionOnly?: boolean;
+  securityOnly?: boolean;
+  readonlyProbe?: boolean;
 }
+
+export interface ToolPolicy {
+  /** Default mode before action-specific overrides or device-runtime promotion. */
+  mode: Mode;
+  /** Actions on a write/mixed tool that are purely read-only. */
+  readActions?: readonly string[];
+  /** Executes inside the target process / runtime controller (promoted to controlled execution on device-runtime). */
+  runtimeEffect?: boolean;
+  /** Pure read-only runtime probe that never mutates target state or bumps Host revision. */
+  readonlyProbe?: boolean;
+  /** Accepts explicit deviceId/connectionId routing without a pre-existing session id. */
+  deviceScoped?: boolean;
+  /** Acquires global Host scope by default (unless narrowed to a specific deviceId). */
+  globalByDefault?: boolean;
+}
+
+/**
+ * Single declarative source of truth for all 100 MCP tools' operation modes, read-only action
+ * subsets, runtime-controller probe flags, and multi-device routing capabilities.
+ * Verified against MCP_TOOLS by unit tests so new tools can never silently miss classification.
+ */
+export const TOOL_POLICIES: Readonly<Record<string, ToolPolicy>> = {
+  // ---- Read-only triage, discovery & inspection ----
+  quick_triage:        { mode: 'read', deviceScoped: true },
+  analysis_guide:      { mode: 'read' },
+  process_list:        { mode: 'read', deviceScoped: true },
+  backends:            { mode: 'read' },
+  capabilities:        { mode: 'read' },
+  dumps_list:          { mode: 'read' },
+  artifact_read:       { mode: 'read' },
+  runtime_diagnostics: { mode: 'read' }, // action === 'thaw' promoted to write below
+  agent_ping:          { mode: 'read' },
+  memory_maps:         { mode: 'read' },
+  maps_query:          { mode: 'read' },
+  memory_read:         { mode: 'read' },
+  memory_read_chain:   { mode: 'read' },
+  memory_disasm:       { mode: 'read' },
+  memory_search:       { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  memory_scan_magic:   { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  got_enum:            { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  java_enum:           { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  java_call_result:    { mode: 'read' },
+  art_dexfiles:        { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  object_inspect:      { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  live_captures:       { mode: 'read' },
+  capture_detail:      { mode: 'read' },
+  http_exchanges:      { mode: 'read' },
+  file_probe:          { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  flow_correlate:      { mode: 'read' },
+  crypto_identify:     { mode: 'read' },
+  detect_summary:      { mode: 'read' },
+  detect_modules:      { mode: 'read', runtimeEffect: true, readonlyProbe: true },
+  scope_list:          { mode: 'read' },
+  fs_list:             { mode: 'read' },
+  fs_read:             { mode: 'read' }, // mode === 'artifact' promoted to write
+  native_backtrace:    { mode: 'read' },
+  syscall_digest:      { mode: 'read' },
+  crypto_evidence:     { mode: 'read' }, // action in ['save','drop'] -> analysis
+
+  // ---- Offline / artifact analysis & bounded dumps ----
+  native_symbols:      { mode: 'analysis' },
+  native_xref:         { mode: 'analysis' },
+  native_disasm:       { mode: 'analysis' },
+  native_analyze:      { mode: 'analysis' },
+  native_crypto_const: { mode: 'analysis' },
+  crypto_variant_scan: { mode: 'analysis' },
+  native_syscall_scan: { mode: 'analysis' },
+  dex_search:          { mode: 'analysis' },
+  dex_index:           { mode: 'analysis' },
+  dex_index_search:    { mode: 'analysis' },
+  dex_reflections:     { mode: 'analysis' },
+  dex_xref:            { mode: 'analysis' },
+  dex_crypto_scan:     { mode: 'analysis' },
+  dex_method_code:     { mode: 'analysis' },
+  dex_repair:          { mode: 'analysis' },
+  dex_coverage:        { mode: 'analysis' },
+  dex_recover:         { mode: 'analysis' },
+  memory_dump:         { mode: 'analysis' },
+  dump_all_dex:        { mode: 'analysis', runtimeEffect: true },
+
+  // ---- Controlled runtime probes & digests ----
+  trace_digest:        { mode: 'write', runtimeEffect: true, readonlyProbe: true },
+  jni_field_digest:    { mode: 'write', runtimeEffect: true, readonlyProbe: true },
+  detect_java:         { mode: 'write', runtimeEffect: true }, // confirm !== true -> read
+  mem_backend:         { mode: 'write', runtimeEffect: true }, // !backend || status -> read
+
+  // ---- Mixed read/write tools with explicit readActions ----
+  jni_onload:          { mode: 'write', readActions: ['list', 'status'] },
+  jni_hook:            { mode: 'write', readActions: ['status', 'list'] },
+  jni_env_hook:        { mode: 'write', readActions: ['status'] },
+  java_hook:           { mode: 'write', readActions: ['status', 'list'] },
+  native_hook:         { mode: 'write', readActions: ['status', 'list'] },
+  hw_watch:            { mode: 'write', readActions: ['status'] },
+  native_look:         { mode: 'write', readActions: ['read'] },
+  java_trace:          { mode: 'write', readActions: ['digest'] },
+  syscall_trace:       { mode: 'write', readActions: ['digest'] },
+  module_watch:        { mode: 'write', readActions: ['status', 'list'] },
+  root_watch:          { mode: 'write', readActions: ['status', 'read'] },
+  trace_session:       { mode: 'write', readActions: ['query', 'stats', 'slice', 'diff', 'vmp', 'list'] },
+  oracle:              { mode: 'write', readActions: ['list'] }, // action === 'drop' -> analysis
+  stealth:             { mode: 'write', readActions: ['status'] },
+
+  // ---- Pure write / mutation / orchestration tools ----
+  compat_probe:        { mode: 'write' },
+  javahook_probe:      { mode: 'write' },
+  java_call:           { mode: 'write' },
+  recipe:              { mode: 'write' },
+  memory_write:        { mode: 'write' },
+  memory_restore:      { mode: 'write' },
+  settings:            { mode: 'write', globalByDefault: true },
+  native_hook_all:     { mode: 'write' },
+  native_call:         { mode: 'write' },
+  syscall_watch:       { mode: 'write' },
+  script_eval:         { mode: 'write' },
+  batch_ops:           { mode: 'write' },
+  capture_start:       { mode: 'write' },
+  capture_stop:        { mode: 'write' },
+  object_set:          { mode: 'write' },
+  object_invoke:       { mode: 'write' },
+  unpack_package:      { mode: 'write', globalByDefault: true },
+  trigger:             { mode: 'write' },
+  qbdi_trace:          { mode: 'write' },
+  engine_selftest:     { mode: 'write' },
+  protocol_selftest:   { mode: 'write' },
+  load_library:        { mode: 'write' },
+  analyze_app:         { mode: 'write', deviceScoped: true, globalByDefault: true },
+  scope_set:           { mode: 'write', globalByDefault: true },
+  operations:          { mode: 'write' },
+  devices:             { mode: 'write', deviceScoped: true },
+  hook_plans:          { mode: 'write', deviceScoped: true },
+  capture_controls:    { mode: 'write', deviceScoped: true },
+};
+
+export const runtimeEffectTools = new Set(
+  Object.entries(TOOL_POLICIES).filter(([, p]) => p.runtimeEffect).map(([k]) => k),
+);
+/** Pure read-only probes that run through the Runtime controller without mutating target state or bumping Host revision. */
+export const readonlyRuntimeProbes = new Set(
+  Object.entries(TOOL_POLICIES).filter(([, p]) => p.readonlyProbe).map(([k]) => k),
+);
+
+function bindTarget(args: Record<string, any>) {
+  if (!args.session) {
+    const target = selectAgentSession([...sessions.values()], { package: args.package });
+    if (target) args.session = target.sessionId;
+  }
+}
+
 export function describeTool(name: string, args: Record<string, any> = {}): OperationSpec {
   if (name === 'batch_ops') {
     const steps = Array.isArray(args.steps) ? args.steps : [];
@@ -50,49 +184,63 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
     }
     return { name, mode, session, global };
   }
+  const policy = Object.hasOwn(TOOL_POLICIES, name) ? TOOL_POLICIES[name] : undefined;
   // Resolve exactly as the command handler would before assigning its execution class.
-  if(runtimeEffectTools.has(name))bindTarget(args);
-  if(name==='fs_read'&&args.mode==='artifact')return{name,mode:'write',session:args.session};
-  if(name==='capture_controls'){
-    const mode:Mode=['get','observe'].includes(args.action??'get')?'read':'write';
-    const deviceId=args.deviceId??(args.session?sessions.get(args.session)?.route?.target.deviceId:undefined);
-    if(args.action==='save'&&deviceId)return {name,mode,deviceId,package:args.package};
-    return {name,mode,session:args.session,global:args.action==='save'||!args.session};
+  if (policy?.runtimeEffect) bindTarget(args);
+  if (name === 'fs_read' && args.mode === 'artifact') return { name, mode: 'write', session: args.session };
+  if (name === 'capture_controls') {
+    const mode: Mode = ['get', 'observe'].includes(args.action ?? 'get') ? 'read' : 'write';
+    const deviceId = args.deviceId ?? (args.session ? sessions.get(args.session)?.route?.target.deviceId : undefined);
+    if (args.action === 'save' && deviceId) return { name, mode, deviceId, package: args.package };
+    return { name, mode, session: args.session, global: args.action === 'save' || !args.session };
   }
-  if(name==='hook_plans'){
-    const action=args.action||'list',device=action.startsWith('early-')||action.startsWith('migration-');
-    const read=['list','get','validate','preflight','run','observe','early-prepare','early-status','migration-preview'].includes(action);
-    return {name,mode:read?'read':'write',deviceId:device?args.deviceId:undefined,session:device?undefined:args.session,global:!device&&!['apply','undo'].includes(action),securityOnly:action==='early-revoke'};
+  if (name === 'hook_plans') {
+    const action = args.action || 'list', device = action.startsWith('early-') || action.startsWith('migration-');
+    const read = ['list', 'get', 'validate', 'preflight', 'run', 'observe', 'early-prepare', 'early-status', 'migration-preview'].includes(action);
+    return { name, mode: read ? 'read' : 'write', deviceId: device ? args.deviceId : undefined, session: device ? undefined : args.session, global: !device && !['apply', 'undo'].includes(action), securityOnly: action === 'early-revoke' };
   }
-  if(name==='devices'){
-    const action=args.action||'list';
-    const mode:Mode=['list','discover','info','capabilities'].includes(action)?'read':['connect','disconnect','reconcile'].includes(action)?'analysis':action==='call'?deviceMethodMode(args.method):'write';
-    return {name,mode,package:action==='call'?deviceOperationPackage(args.method,args.params):undefined,deviceId:['list','discover'].includes(action)||action==='connect'&&args.transport!=='lan'?undefined:args.deviceId,global:action==='connect'&&args.transport!=='lan'||!args.deviceId,connectionOnly:['connect','disconnect'].includes(action),securityOnly:action==='call'&&(args.method==='early.revoke'||args.method==='lan.configure'&&args.params?.enabled===false||args.method==='rootWatch.stop'&&typeof args.params?.id==='string'&&args.params.id.length>0)};
+  if (name === 'devices') {
+    const action = args.action || 'list';
+    const mode: Mode = ['list', 'discover', 'info', 'capabilities'].includes(action) ? 'read' : ['connect', 'disconnect', 'reconcile'].includes(action) ? 'analysis' : action === 'call' ? deviceMethodMode(args.method) : 'write';
+    return { name, mode, package: action === 'call' ? deviceOperationPackage(args.method, args.params) : undefined, deviceId: ['list', 'discover'].includes(action) || action === 'connect' && args.transport !== 'lan' ? undefined : args.deviceId, global: action === 'connect' && args.transport !== 'lan' || !args.deviceId, connectionOnly: ['connect', 'disconnect'].includes(action), securityOnly: action === 'call' && (args.method === 'early.revoke' || args.method === 'lan.configure' && args.params?.enabled === false || args.method === 'rootWatch.stop' && typeof args.params?.id === 'string' && args.params.id.length > 0) };
   }
-  if(name!=='operations'&&(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan')){
-    const target=args.session?sessions.get(args.session):undefined,r=target?.route;
-    if(name!=='process_list'&&(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId))throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','explicit device routing requires a matching authenticated Runtime session');
+  if (name !== 'operations' && (Object.hasOwn(args, 'deviceId') || Object.hasOwn(args, 'connectionId') || args.transport === 'lan')) {
+    const target = args.session ? sessions.get(args.session) : undefined, r = target?.route;
+    const deviceScopedTool = policy?.deviceScoped === true && args.transport !== 'lan';
+    if (!deviceScopedTool && (r?.kind !== 'device-runtime' || args.deviceId && args.deviceId !== r.target.deviceId || args.connectionId && args.connectionId !== r.connectionId)) {
+      throw new OperationError('UNSUPPORTED_DEVICE_ROUTING', 'explicit device routing requires a matching authenticated Runtime session');
+    }
   }
-  let mode: Mode = readTools.has(name) ? 'read' : analysisTools.has(name) ? 'analysis' : 'write';
+  let mode: Mode = policy?.mode ?? 'write';
   if (name === 'runtime_diagnostics' && args.action === 'thaw') mode = 'write';
-  if (Object.hasOwn(readActions,name) && readActions[name].includes(args.action)) mode = 'read';
+  if (policy?.readActions && policy.readActions.includes(args.action)) mode = 'read';
   if (name === 'settings') mode = args.action === 'get' || args.action === 'maintenance' && args.dryRun !== false ? 'read' : 'write';
   if (name === 'recipe' && (!args.action || args.action === 'list') && !args.name) mode = 'read';
   if (name === 'detect_java' && args.confirm !== true) mode = 'read';
   if (name === 'mem_backend' && (!args.backend || args.backend === 'status')) mode = 'read';
   if (name === 'memory_restore' && !args.addr) mode = 'read';
-  if (name === 'oracle' && args.action==='drop') mode = 'analysis';
-  if (name === 'crypto_evidence') mode = ['save','drop'].includes(args.action) ? 'analysis' : 'read';
-  // These old "queries" execute target VM/scan engines. New Runtime conservatively treats
-  // them as controller effects; do not let the old read/analysis label bypass Host P1 fencing.
-  const runtime=args.session?sessions.get(args.session)?.route?.kind==='device-runtime':false;
-  const readonlyProbe=runtime&&readonlyRuntimeProbes.has(name);
-  if(runtime&&runtimeEffectTools.has(name))mode='write';
-  return { name, mode, session: args.session,
-    global: ['settings','scope_set','analyze_app','unpack_package'].includes(name) || name === 'trace_session' && args.action==='drop' || name === 'root_watch' && ['prepare','stop'].includes(args.action) && !args.session,
-    securityOnly:name==='root_watch'&&args.action==='stop'&&typeof args.id==='string'&&args.id.length>0,
-    ...(readonlyProbe?{readonlyProbe:true}:{}) };
+  if (name === 'oracle' && args.action === 'drop') mode = 'analysis';
+  if (name === 'trace_session' && args.action === 'export_tracedb') mode = 'analysis';
+  if (name === 'crypto_evidence') mode = ['save', 'drop'].includes(args.action) ? 'analysis' : 'read';
+  // Runtime probes/scans execute inside the target process; device-runtime routes them through Host P1 fencing.
+  const runtime = args.session ? sessions.get(args.session)?.route?.kind === 'device-runtime' : false;
+  const readonlyProbe = runtime && Boolean(policy?.readonlyProbe);
+  if (runtime && policy?.runtimeEffect) mode = 'write';
+  const analyzeDeviceId = name === 'analyze_app' && typeof args.deviceId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(args.deviceId.trim())
+    ? args.deviceId.trim()
+    : undefined;
+  const defaultGlobal = Boolean(policy?.globalByDefault) && !(name === 'analyze_app' && analyzeDeviceId);
+  return {
+    name,
+    mode,
+    session: args.session,
+    ...(analyzeDeviceId ? { deviceId: analyzeDeviceId } : {}),
+    global: defaultGlobal || (name === 'trace_session' && ['drop', 'export_tracedb'].includes(args.action)) || (name === 'root_watch' && ['prepare', 'stop'].includes(args.action) && !args.session),
+    securityOnly: name === 'root_watch' && args.action === 'stop' && typeof args.id === 'string' && args.id.length > 0,
+    ...(readonlyProbe ? { readonlyProbe: true } : {}),
+  };
 }
+
 const routeTools: Record<string, string> = {
   '/api/scope':'scope_set','/api/analyze-app':'analyze_app','/api/config':'settings','/api/settings/import':'settings',
   '/api/java/call':'java_call','/api/native/hook':'native_hook','/api/native/call':'native_call','/api/native/stealth':'stealth',
@@ -119,7 +267,8 @@ export function describeHttp(path: string, method: string, args: Record<string, 
   if(path==='/api/hook-plans')return describeTool('hook_plans',args);
   if(Object.hasOwn(args,'deviceId')||Object.hasOwn(args,'connectionId')||args.transport==='lan'){
     const r=args.session?sessions.get(args.session)?.route:undefined;
-    if(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId)throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','device/LAN route requires an explicitly matching authenticated runtime session');
+    const deviceScopedHttp=path==='/api/analyze-app'&&args.transport!=='lan';
+    if(!deviceScopedHttp&&(r?.kind!=='device-runtime'||args.deviceId&&args.deviceId!==r.target.deviceId||args.connectionId&&args.connectionId!==r.connectionId))throw new OperationError('UNSUPPORTED_DEVICE_ROUTING','device/LAN route requires an explicitly matching authenticated runtime session');
   }
   const alias = routeTools[path];
   if (path === '/api/config' || path === '/api/capture/families') {

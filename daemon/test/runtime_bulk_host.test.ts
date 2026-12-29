@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync,readdirSync} from 'node:fs';
@@ -122,5 +122,69 @@ test('production memory/file/trace workflows stream independent bulk to verified
     assert.equal(readdirSync(join(memory.meta.path,'..')).some(name=>name.endsWith('.partial')),false);
     assert.equal(adb,0);assert.equal(connections,2);assert.equal(devices.connectionFor({deviceId:target.deviceId}),base);
     await assert.rejects(()=>readRuntimeOwnedBulk(sid,'trace','7',{offset:'0',limit:129}),(e:any)=>e.code==='INVALID_ARGUMENT');
-  }finally{forgetRuntimeController(sid);sessions.delete(sid);dumps.delete(expectedHash);await devices.closeAll();devices.close();getOperations().close();rmSync(root,{recursive:true,force:true});}
+  }finally{forgetRuntimeController(sid);sessions.delete(sid);dumps.delete(expectedHash);await devices.closeAll();devices.close();rmSync(root,{recursive:true,force:true});}
 });
+
+test('device-runtime trace bulk natively streams format:"bin" edge/compact pages at high page limits',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'adh-bulk-trace-bin-')),dataFrames:any[]=[];
+  const totalEdges=2000;
+  const methods={'agent.routes':'read','device.state':'read','agent.request.read':'read','agent.controller.status':'read','agent.controller.claim':'write','agent.controller.renew':'write','agent.request.write':'write','agent.bulk.authorize':'read','agent.bulk.read':'read'};
+  const controller={protocol:'adh.controller/1',controlledOps:['qbdi_trace','qbdi_read'],controlledReadPredicates:{qbdi_read:{release:false}}};
+  let revision=0,connections=0;
+  const response=(value:any)=>({target,response:{t:'cmdResult',id:'runtime-bin-fixture',ok:true,...value}});
+  function makeConnection(data:boolean):AdbConnection{
+    let stream:Duplex;
+    stream=new Duplex({read(){},write(buffer,_encoding,done){
+      const f=JSON.parse(buffer.subarray(4).toString());if(data)dataFrames.push(f);done();
+      const reply=(result:any)=>queueMicrotask(()=>stream.push(deviceFrame({protocol:DEVICE_PROTOCOL,id:f.id,ok:true,result})));
+      if(!data){
+        if(f.method==='agent.routes')reply({routes:[{target,readOps:['ping'],controller,bulk:{protocol:'adh.bulk/1',sources:['memory','file','trace']},limits:{maxRequestBytes:65536}}]});
+        else if(f.method==='device.state')reply({stateRevision:revision});
+        else if(f.method==='agent.controller.status')reply(response({controller:{controllerVersion:'0',resourceVersion:'0',state:'unowned'}}));
+        else if(f.method==='agent.controller.claim')reply({state:'succeeded',stateRevision:++revision,result:response({controller:{handle:'a'.repeat(64),epoch:'1',controllerVersion:'1',renewalVersion:'0',expiresInMs:60000}})});
+        else if(f.method==='agent.bulk.authorize')reply({target,dataTicket:'c'.repeat(64),expiresInMs:30000,maxBytes:16777216});
+        else if(f.method==='agent.request.write'){
+          const op=f.params.op;
+          const result=op==='qbdi_trace'
+            ? {op:'qbdi_trace',traceId:11,mode:'edge',binaryRead:true,count:totalEdges,complete:true}
+            : {op:'qbdi_read',released:true};
+          reply({state:'succeeded',stateRevision:++revision,result:response({operation:{state:'succeeded',response:{ok:true,...result}}})});
+        }else throw Error('unexpected CONTROL '+f.method);
+      }else{
+        const p=f.params;assert.equal(p.source,'trace');assert.equal(p.format,'bin');assert.equal(p.limit,1536);
+        const off=Number(p.offset),cnt=Math.min(p.limit,totalEdges-off);
+        const raw=Buffer.alloc(cnt*24);
+        for(let i=0;i<cnt;i++){
+          const idx=off+i;
+          raw.writeBigUInt64LE(BigInt(idx*10),i*24);
+          raw.writeBigUInt64LE(0x700029b44n,i*24+8);
+          raw.writeBigUInt64LE(0x700029c40n+BigInt((idx%4)*0x40),i*24+16);
+        }
+        reply(response({op:'bulk_read',source:'trace',traceId:'11',mode:'edge',format:'bin',recordBytes:24,offset:String(off),nextOffset:String(off+cnt),total:String(totalEdges),count:cnt,dataB64:raw.toString('base64')}));
+      }
+    }});
+    const rpc=new DeviceRpcClient(stream);
+    return{id:data?'bin-data':'bin-control',transport:'adb',serial:'fixture-bin-phone',port:0,peer:{protocol:DEVICE_PROTOCOL,...target,daemonInstanceId:'00000000-0000-4000-8000-000000000004',identityFingerprint:'f'.repeat(64),info:{},capabilities:{methods}},rpc,close:async()=>{rpc.close();return{removed:true,confirmed:true};}};
+  }
+  const base=makeConnection(false),adapter=new AdbDeviceTransport(async()=>{throw Error('no adb fallback');});
+  adapter.connect=async()=>++connections===1?base:makeConnection(true);
+  const devices=new Devices(join(root,'devices.json'),adapter);await devices.connect(base.serial);setDevicesForTests(devices);
+  let sid='';
+  try{
+    const [session]=await refreshRuntimeSessions(target.package,base);sid=session.sessionId;
+    const s=getOperations().snapshot(targetResource(sid));
+    const receipt=await executeManaged({name:'trace_session',mode:'write',session:sid},{session:sid,_operation:{expectedRevision:s.revision,controlEpoch:s.epoch,hostEpoch:s.hostEpoch}},{role:'ai',id:'bin-fixture-ai',source:'test'},()=>recordRuntimeTrace(sid,{addr:'0x1000',mode:'edge',capacity:5000,timeMs:1000}));
+    assert.equal(receipt.binaryDrained,true);
+    assert.equal(receipt.complete,true);
+    assert.equal(receipt.recorded,totalEdges);
+    assert.equal(dataFrames.length,2,'2000 edges drain in just 2 binary bulk RPCs (1536 + 464)');
+    const q=await queryTrace(DATA_DIR,receipt.id,{afterSeq:19980,limit:5});
+    assert.equal(q.rows.length,1);
+    assert.equal(q.rows[0].from,'0x700029b44');
+    assert.equal(q.rows[0].to,'0x700029d00');
+    await assert.rejects(()=>readRuntimeOwnedBulk(sid,'trace','11',{offset:'0',limit:4097,format:'bin'}),(e:any)=>e.code==='INVALID_ARGUMENT');
+    await assert.rejects(()=>readRuntimeOwnedBulk(sid,'trace','11',{offset:'0',limit:16,format:'xml'}),(e:any)=>e.code==='INVALID_ARGUMENT');
+  }finally{forgetRuntimeController(sid);sessions.delete(sid);await devices.closeAll();devices.close();rmSync(root,{recursive:true,force:true});}
+});
+
+after(()=>{getOperations().close();});

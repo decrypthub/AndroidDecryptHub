@@ -1,5 +1,42 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-29 — 架构去债与 VMP / 线程池 / Android 15 兼容性系统加固（声明式 `TOOL_POLICIES` 单一真源 + 控制面预检 + QBDI 共享库与 8-VM 池上限 + ARM64 PAC `XPACLRI` + VMP 16B 补丁守卫 + 线程池过滤/聚合；未触碰 `:8088` / 未刷机）
+
+- **线程池稳定性、防 OOM 与池级可观测性（`agent/src/trace/qbdi_trace.{h,c}`、`agent/src/hook/native_hooks*`、`agent/src/runtime/jni_env_hooks.c`、`daemon/src/native_hook_args.ts`、`daemon/src/mcp.ts`）**：
+  - **根治 QBDI 工作线程池 OOM 与重复 `dlopen` 缺陷（`qbdi_trace.c`）**：修复 `thread_vm()` 原本在每个命中线程都独立创建 `memfd_create` 并拷贝/`dlopen` 一份 6.5 MB `libQBDI.so`、且驻留 `VMInstanceRef` 无并发上限导致 32/64 线程池峰值数百万 KB OOM 的隐患；现改为进程级单次加载并共享 `g_shared_tv_api`（`tv_destroy` 仅释放当前线程虚拟栈与 VM，绝不 `dlclose` 共享句柄），并通过原子槽位将并发驻留 `ThreadVM` 上限封顶为 `ADH_QTRACE_MAX_THREAD_VMS = 8`（超限返回 `stopReason:"did-not-run"` 与明确 `vm-pool-limit` 提示）。
+  - **全 API 级别兼容的零分配线程名标注与命中级过滤（`observationControlsVersion: 2`）**：在 `native_hooks_record.cpp`（`NATIVE_HOOK`）与 `jni_env_hooks.c`（`JNI_ENV`）中改用 Linux/Android API 1 起即存在的 `prctl(PR_GET_NAME)`（避免引入 Android API 26 `pthread_getname_np` 符号依赖导致旧 ROM `dlopen` 失败）按需采集当前动态线程名；`native_hook` / `native_look` / `native_hook_all` 新增命中级 `threadName` 与 `excludeThreadName`（在改参/配额/事件环前过滤并计入 `filtered`）；Host 侧严格校验 Linux `TASK_COMM_LEN` 15 字节上限（超 15 字节直接报错并给出 15 字节前缀建议，杜绝静默 0 命中）并要求 `observationControlsVersion >= 2`（v1 旧选项仍兼容手机上旧版 v1 Agent）。
+  - **`live_captures` 线程池视角（`mcp.ts`、`native_hook_args.ts`）**：`live_captures` 新增 `threadName` 子串过滤（自动兼容 15 字节内核 `TASK_COMM_LEN` 前缀）与 `groupByThread:true`，输出 `threadPoolSummary`（自动归一 `pool-N-thread-*`、`OkHttp *`、`binder:*` 及末尾数字编号工作线程，统计捕获数与独立 TID 数）。
+- **Android 15 ARM64 PAC 兼容与 VMP 16 字节补丁 / 栈回溯防崩守卫（`agent/src/hook/native_hooks_record.cpp`、`daemon/src/vmp_patch_guard.ts`、`daemon/src/backtrace.ts`、`daemon/src/memory.ts`）**：
+  - **ARM64 PAC 剥离与 VMP 栈界钳制**：Agent 侧通过架构级 `HINT #7`（`XPACLRI`，在 ARMv8.3+/Android 15 上剥离硬件 PAC 签名位，在 ARMv8.0–8.2 旧 CPU 上为架构保证的 `NOP`）净化 `bt[]` 与调用方范围匹配（同时保留寄存器快照 `"x30"` 原始真值），并将 `adh_walk_x29` 下界钳制为命中时刻 `in_sp` 以阻断 VMP 篡改 `x29` 指向已弹出栈帧的脏回溯；Host 侧 `backtrace.ts` 与 `resolveAddressInMaps` 同步增加 `stripArm64PacCandidates()`（覆盖 56/48/40/39-bit 用户态 VA），使手机上尚未升级的旧版 `3.4.1` Agent 产出的 PAC 签名返回地址也能在 Host 侧正常符号化。
+  - **Host 侧零膨胀 VMP / 短函数 16B 补丁风险预检（`daemon/src/vmp_patch_guard.ts`）**：`assertCallableAddress` 强制 AArch64 4 字节对齐；在 `native_hook(mode="inline")`、`native_look(action="arm")`、`trace_session(action="record")` 与 `qbdi_trace` 前读取目标入口 48 字节识别并拦截 5 类致崩风险：PLT 导入跳板、`<16B` 微小函数覆写相邻函数序言（排除局部前向分支多返回块误报）、16B 窗口内 `UDF`/内联数据字、目标落入 `[addr, addr+16)` 的 PC-relative `LDR` 字面量池，以及 `x30`（LR）内联跳转表/`BL+UDF` 分发器；遇到 Android 10–15 `--x` Execute-Only Memory（XOM）不可读代码段时优雅跳过预检不误拦，并支持 `allowVmpHazard:true` 显式覆写。
+- **架构去债：声明式单一真源与控制面预检（`daemon/src/operation_registry.ts`、`daemon/src/runtime_gateway.ts`、`daemon/src/quick_triage.ts`、`cli/src/adh/stdio.py`）**：
+  - 将 `operation_registry.ts` 原本散落的 `readTools`、`analysisTools`、`readActions`、`runtimeEffectTools`、`readonlyRuntimeProbes` 与硬编码 `deviceScopedTool` 收敛为单一导出的声明式 `TOOL_POLICIES` 表，并配套 100 工具 1:1 契约单测，彻底消灭新增/修改工具漏配注册表的技术债。
+  - `runtime_gateway.ts` 新增零 RPC 只读 `inspectSessionControlHealth()` 并在 `quick_triage` 中直接透出 `controlHealth` / `blockedControls`（提前诊断 `control_held`、`unknown_execution`、`stale_controller`、`controller_expired` 并把精确恢复调用置顶到 `recommendedNextSteps[0]`）；`cli/src/adh/stdio.py` `FOCUSED_CORE_TOOLS` 补齐 `capture_controls`、`runtime_diagnostics`、`capture_detail`、`native_backtrace`、`java_call_result` 并增加跨层一致性单测。
+
+## 2026-12-29 — Claude Code 实战日志缺陷集中修复（2 轮深度审计：`jni_hook` SIGILL 根治 + 多机防误重启 + `responseForOperation` / `host stop` / 只读误拦 / 控制权指引 / 缺口透出；未触碰 `:8088` / 未刷机）
+
+- **Android 15 `jni_hook` `SIGILL` 崩溃根治与 `list` 动作透出（`agent/src/runtime/jni_hooks.c`、`daemon/src/mcp.ts`、`daemon/src/operation_registry.ts`）**：
+  - 根因定位：淘宝 Android 15 实机 `tombstone_23` 在 `libProtoDB2.so JNI_OnLoad+288` 调 `RegisterNatives` 时于 Dobby near-branch 匿名页发生 `SIGILL (ILL_ILLOPC)`，因 `jni_hooks.c` 对 `libart.so` 仍使用开启 near-branch 的 `adh_inline_hook()`。
+  - 修复：将 `jni_hooks.c` 改为与 `jni_env_hooks.c` 全部 228 项一致的 `struct JNINativeInterface` 函数表槽原子替换（`adh_swap_pointer_in_ro_page` / `adh_restore_pointer_if_owned`），加编译期 `offsetof == 215*sizeof(void*)` 与签名 `_Static_assert`、以 `adh_jni_ours_enter/leave` 隔离内部类解析、支持干净卸载与重装；零警告经本机 Android NDK `ninja` 编过 `libadh_agent.so`。同时在 MCP `jni_hook` 工具 Schema 与 `readActions` 中透出 Agent 已实现的 `action:"list"`。
+- **多机防误重启与设备路由一致性（`daemon/src/app_analyze.ts`、`daemon/src/operation_registry.ts`、`daemon/src/mcp.ts`、`cli/src/adh/cli.py`）**：
+  - `analyze_app` 与 `adh host restart-target` 新增显式设备锚定参数 `deviceId` / `connectionId` / `serial`（CLI `--device-id` / `--connection-id` / `--serial`）：执行前通过 `getDevices().connectionFor(...)` 严格 fail-closed 绑定目标设备并包裹 `withDeviceScope(...)`，绝不静默回退到其他已连手机；传入合法 `deviceId` 时写锁收敛至 `device:<deviceId>`，且 `adh host restart-target --operator --release` 改为按实际快照资源释放并透出 `staleControllers` 警告。
+  - 修复 `operation_registry.ts` 遗漏 `quick_triage` 与 `analyze_app` 导致带 `deviceId`/`connectionId` 调用 `quick_triage` 必报 `UNSUPPORTED_DEVICE_ROUTING`（非豁免工具与 `transport:"lan"` 仍严格拦截）。
+- **`responseForOperation` 恢复指引与错误提示修复（`daemon/src/operation_host.ts`、`daemon/src/error_codes.ts`、`daemon/src/recovery_guide.ts`、`daemon/src/devices.ts`、`daemon/src/quick_triage.ts`）**：
+  - 修复 `responseForOperation` 对因前序未决操作被拒的重试（`state:"failed"`, `code:"UNKNOWN_EXECUTION"`）错误将**被拒重试自身 `op.id`** 写入 `nextSteps[0]` 的缺陷；现在仅在 `op.state==="unknown"` 时用自身 ID，否则优先查真实未决 Host 操作或回退 `operations(action="list")`，同时从 `sessions` / `declaredResourceScope` 补全 `deviceId` 与 `deviceUnresolved:true` 并统一透出 `errorHint()`（涵盖 `STALE_CONTROL` 旧句柄提示、`CONTROL_HELD` 精确 `[held: ...]` 释放命令、`AMBIGUOUS_DEVICE`、`CLASS_NOT_FOUND` 未初始化提示与 `hw_watch` `perf_event_open` 引导至 `root_watch`）。
+  - `buildUnknownExecutionPlan()` / `unknownExecutionHint()` 在包含设备侧 `operations.resolve` 步骤时补充释放 `device:<deviceId>` 控制权步骤，并在 `devices.ts` `operations.resolve` 成功返回时附带释放指引（`hint` + `nextSteps`）；`quick_triage` 对多会话重复的 `Agent != Host` 版本告警去重。
+- **只读工具控制权误拦与 `adh host stop` 托管端口管理修复（`daemon/src/operation_registry.ts`、`cli/src/adh/host_manager.py`、`cli/src/adh/cli.py`）**：
+  - 将 `native_backtrace` 与 `syscall_digest` 补入 `readTools`（与 HTTP `readPaths` 对齐），修复无写入却误报 `CONTROL_REQUIRED`。
+  - 修复 `adh host stop` / `host status` 缺省 `--port` 硬编码 `8088` 导致忽略 `host-state.json` 自定义端口托管进程并与运行中未托管 `:8088` 冲突的缺陷（未传 `--port` 时优先按 `host-state.json` 活体托管进程处理，显式传 `--port` 时严格按指定端口匹配）。
+- **`root_watch` 分页报错清晰化与 `live_captures` Agent 缺口可见化（`daemon/src/root_watch_device.ts`、`daemon/src/mcp.ts`）**：
+  - `readDeviceRootWatch()` 的 `collector page outside budget` 报错补充确切合法区间 `afterSeq 0..8192`、`limit 1..32` 与实参值，并同步更新 `root_watch` 工具描述与 `docs/mcp-tools.md`。
+  - `live_captures` 响应 `ring` 中透出 `runtimeEventGaps`、`runtimeComplete`、`gappedSessions` 与 `lossWarning`，当高频 Hook 刷爆 Agent 128 条事件环产生缺口时不再仅显示 `evicted: 0` 掩盖丢事件。
+- **验证状态与边界（未触碰运行中 `:8088` Host、未刷机、未动真机）**：
+  - Android NDK `ninja -C agent/build` 零警告编过 `jni_hooks.c.o` 与 `libadh_agent.so`（含 `RegisterNatives` 槽位 215 与签名 `_Static_assert`）；
+  - Daemon `tsc -p tsconfig.json`（0 错误）、`node --test` 定向回归（含 `daemon/test/audit_fixes_20261229.test.ts` 全绿）、`verify_v71_mcp_registry.sh`（100 tools, 0 problems）与 `verify_v87_mcp_operability.sh`（43/43 ops, 0 red-line hits）全绿；
+  - CLI **全量** `pytest`（无需跳过 `test_host_manager.py`，在 `:8088` 运行中仍全量通过！）；
+  - `generate_mcp_docs.mjs --check`、`check_docs_index.mjs`、`test_docs_index.mjs`、`sync_vmp_core.py --check` 全绿；
+  - **未执行范围**：未重启运行中 `:8088` Host Daemon、未向真机重新打包/刷入 Device APK 或新编 `libadh_agent.so`。
+
 ## 2026-12-27 — Claude Code / ACP 黑盒闭环自测体系与 `vmp_core` 工具链实测迭代（Trial 1 → 9 工具升级 → Trial 2 全绿 + ACP 真跑通）
 
 - **自动化 AI Agent 黑盒行为审计闭环（`vmp-benchmark/tools/run_claude_dogfood.py`、`cli/src/adh/vmp_core/stdio_server.py`、`cli/src/adh/stdio.py`）**：
