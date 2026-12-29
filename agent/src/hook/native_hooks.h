@@ -58,6 +58,8 @@ extern "C" {
 #define ADH_HOOK_WRITE_MAX 256
 // Hit-time memory content filter pattern ceiling (bytes): [@]x<0-8>[+-off]:(prefix|contains|hex|hexcontains)=<pat>.
 #define ADH_MEM_FILTER_MAX 64
+// Linux kernel TASK_COMM_LEN (15 UTF-8 bytes + NUL) for pthread_getname_np / thread-pool filters.
+#define ADH_THREAD_NAME_MAX 16
 
 // after_spec is an optional POST-CALL memory window, same syntax as mem_spec ("x0:256" or
 // "x0+16:32"), at most ONE window of 1..512 bytes. It is copied after the original returns, which is
@@ -111,6 +113,20 @@ int adh_native_hook_install(const char *mode, const char *module, const char *sy
                             const char *return_address_range, const char *caller_module,
                             const char *mem_filter,
                             int *hook_id_out, char *error, size_t error_size);
+int adh_native_hook_install_v2(const char *mode, const char *module, const char *symbol,
+                               const char *addr, int skip_original, int return_set,
+                               uint64_t return_value, int arg_index, uint64_t arg_value,
+                               int max_sites, const char *sites_scope, int allow_writable_slots,
+                               int want_backtrace, int throttle_ms, const char *mem_spec,
+                               int write_reg, int write_off, const char *write_hex,
+                               int set_errno, const char *after_spec, const char *filter_spec,
+                               int trace_insns, const char *trace_from, const char *trace_watch,
+                               int max_events, int sample_every, int tid_filter, int exclude_main_thread,
+                               const char *return_address,
+                               const char *return_address_range, const char *caller_module,
+                               const char *mem_filter,
+                               const char *thread_name, const char *exclude_thread_name,
+                               int *hook_id_out, char *error, size_t error_size);
 // hard=1 restores original bytes and permanently retires the exposed slot/backend;
 // hard=0 keeps same-target soft-inline reactivation. GOT/sites/vtable always restore+retire.
 // No exposed physical context is ever reused for a different target before process exit.

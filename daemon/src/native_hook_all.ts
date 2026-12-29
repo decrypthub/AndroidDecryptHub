@@ -3,29 +3,43 @@
 //
 // The symbol list comes from the module dump (module_symbols keeps working on memory
 // reconstructions), the runtime address is base + st_value, and the install loop is bounded by the
-// agent's 16 physical native slots, reporting matched vs installed so truncation is visible.
+// agent's 64 physical native slots, reporting matched vs installed so truncation is visible.
 import {sendCmd} from "./runtime_commands.ts";
 import { nativeHookInstallPayload, normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, type NativeObservationOptions } from './native_hook_args.ts';
 import { loadModuleTable, parseHex, hex } from './module_symbols.ts';
 import { parseDynSymbols, type DynSymbol } from './backtrace.ts';
 import {reconstructSo} from "./dump_service.ts";
+import { checkLiveVmpHazard, type VmpHazardVerdict } from './vmp_patch_guard.ts';
+
+/** Physical native hook slot ceiling matching ADH_NATIVE_MAX_HOOKS in agent/src/hook/native_hooks.h. */
+export const NATIVE_HOOK_SLOT_CEILING = 64;
 
 export interface SymbolChoice { name: string; address: string; offset: string; size: number }
 
 /**
  * How many hooks the agent can ACTUALLY take right now: min(requested, free slots it reports).
- * Without this the 17th install just fails symbol by symbol; with it the batch is truncated to what
- * fits and says why. freeSlots=null means an older payload that does not report a budget.
+ * Without this the install beyond budget just fails symbol by symbol; with it the batch is
+ * truncated to what fits and says why. freeSlots=null means an older payload that does not report
+ * a budget. When maxSlots is reported (16 on legacy agents, 64 on modern agents), freeSlots must
+ * not exceed it.
  */
-export function effectiveBatchLimit(requested: number, freeSlots: number | null): { limit: number; reason: string; blocked: boolean } {
-  const want = Math.max(1, Math.min(16, Math.trunc(Number(requested) || 8)));
+export function effectiveBatchLimit(
+  requested: number,
+  freeSlots: number | null,
+  maxSlots?: number | null,
+): { limit: number; reason: string; blocked: boolean } {
+  const ceiling = (maxSlots != null && Number.isFinite(Number(maxSlots)) && Number.isInteger(Number(maxSlots))
+    && Number(maxSlots) >= 1 && Number(maxSlots) <= NATIVE_HOOK_SLOT_CEILING)
+    ? Number(maxSlots)
+    : NATIVE_HOOK_SLOT_CEILING;
+  const want = Math.max(1, Math.min(ceiling, Math.trunc(Number(requested) || 8)));
   if (freeSlots == null) {
     return { limit: want, reason: `the agent did not report a slot budget (older payload): assuming the requested ${want}`, blocked: false };
   }
   const raw = Number(freeSlots);
-  if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > 16) {
-    // A negative budget is a corrupt/overflowed report: saying "0 free" would put words in the
-    // agent mouth, so refuse and say what was actually received.
+  if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > ceiling) {
+    // A negative or out-of-range budget is a corrupt/overflowed report: saying "0 free" would put
+    // words in the agent mouth, so refuse and say what was actually received.
     return { limit: 0, reason: `the agent reported a corrupt slot budget (free=${raw})`, blocked: true };
   }
   const free = raw;
@@ -47,8 +61,9 @@ export async function installSymbolHooks(
   session: string,
   base: bigint,
   selected: SymbolChoice[],
-  opts: NativeObservationOptions & { throttleMs?: number; backtrace?: boolean; skipOriginal?: boolean; returnValue?: string; argIndex?: number; argValue?: string },
+  opts: NativeObservationOptions & { throttleMs?: number; backtrace?: boolean; skipOriginal?: boolean; returnValue?: string; argIndex?: number; argValue?: string; allowVmpHazard?: boolean },
   send: typeof sendCmd = sendCmd,
+  checkHazard?: (addr: string) => Promise<VmpHazardVerdict>,
 ): Promise<{ hooks: InstalledHook[]; failures: HookFailure[] }> {
   const observation = await ensureNativeObservationSupport(session, opts, send);
   const hooks: InstalledHook[] = [];
@@ -57,13 +72,27 @@ export async function installSymbolHooks(
     const off = parseHex(sym.address);
     if (off == null) { failures.push({ symbol: sym.name, error: 'bad offset' }); continue; }
     const runtime = base + off;
-    const r = await send(session, 'native_hook', nativeHookInstallPayload({
-      addr: hex(runtime), throttleMs: opts.throttleMs, backtrace: opts.backtrace,
-      skipOriginal: opts.skipOriginal, returnValue: opts.returnValue,
-      argIndex: opts.argIndex, argValue: opts.argValue,
+    const runtimeHex = hex(runtime);
+    if (checkHazard) {
+      const vmp = await checkHazard(runtimeHex);
+      if (!vmp.ok) {
+        failures.push({
+          symbol: sym.name,
+          error: `${vmp.code ? `[${vmp.code}] ` : ''}${vmp.error ?? 'VMP inline patch hazard'}${vmp.hint ? ` (${vmp.hint})` : ''}`,
+        });
+        continue;
+      }
+    }
+    const payload = {
+      ...nativeHookInstallPayload({
+        addr: runtimeHex, throttleMs: opts.throttleMs, backtrace: opts.backtrace,
+        skipOriginal: opts.skipOriginal, returnValue: opts.returnValue,
+        argIndex: opts.argIndex, argValue: opts.argValue,
+      }),
       ...observation,
-    }), 20_000).catch((e) => ({ ok: false, error: (e as Error).message }));
-    if (r?.ok && Number(r.hookId) > 0) hooks.push({ hookId: Number(r.hookId), symbol: sym.name, address: hex(runtime) });
+    };
+    const r = await send(session, 'native_hook', payload, 20_000).catch((e) => ({ ok: false, error: (e as Error).message }));
+    if (r?.ok && Number(r.hookId) > 0) hooks.push({ hookId: Number(r.hookId), symbol: sym.name, address: runtimeHex });
     else failures.push({ symbol: sym.name, error: String(r?.error ?? 'install failed') });
   }
   return { hooks, failures };
@@ -80,7 +109,7 @@ export interface SelectOptions {
 
 /** Pure selection over an already-parsed export table. */
 export function selectExportSymbols(symbols: DynSymbol[], opts: SelectOptions): { selected: SymbolChoice[]; matched: number } {
-  const limit = Math.max(1, Math.min(16, Math.trunc(Number(opts.limit ?? 8))));
+  const limit = Math.max(1, Math.min(NATIVE_HOOK_SLOT_CEILING, Math.trunc(Number(opts.limit ?? 8))));
   const exclude = (opts.exclude ?? []).filter((e) => e && e.length);
   const matches = symbols.filter((s) => {
     if (s.kind !== 'func' || !s.name) return false;
@@ -142,6 +171,7 @@ export async function nativeHookAll(session: string, opts: NativeObservationOpti
   returnValue?: string;
   argIndex?: number;
   argValue?: string;
+  allowVmpHazard?: boolean;
 }): Promise<NativeHookAllResult> {
   if (!opts.module) throw new Error('need module');
   const table = await loadModuleTable(session);
@@ -157,14 +187,22 @@ export async function nativeHookAll(session: string, opts: NativeObservationOpti
   const status = await sendCmd(session, 'native_hook', { action: 'status' }, 15_000).catch(() => null);
   const slotsRaw = status?.status?.slots ?? null;
   const freeSlots = slotsRaw && 'free' in slotsRaw ? Number(slotsRaw.free) : null;
-  const budget = effectiveBatchLimit(opts.limit ?? 8, freeSlots);
+  const maxSlots = slotsRaw && 'max' in slotsRaw ? Number(slotsRaw.max) : null;
+  const budget = effectiveBatchLimit(opts.limit ?? 8, freeSlots, maxSlots);
   if (budget.blocked) throw new Error(`native_hook_all: ${budget.reason}`);
   const { selected, matched } = selectExportSymbols(symbols, { ...opts, limit: budget.limit });
   if (!matched) throw new Error(`no exported function in ${mod.name} matched the filter (prefix/contains/exact)`);
 
   const base = parseHex(mod.base);
   if (base == null) throw new Error('module base is not a valid address');
-  const { hooks, failures } = await installSymbolHooks(session, base, selected, opts);
+  const { hooks, failures } = await installSymbolHooks(
+    session,
+    base,
+    selected,
+    opts,
+    sendCmd,
+    (addr) => checkLiveVmpHazard(session, { addr, kind: 'inline_hook', allowVmpHazard: opts.allowVmpHazard === true }),
+  );
   const throttleMs = normalizeThrottleMs(opts.throttleMs);
   return {
     module: mod.name,
@@ -184,7 +222,7 @@ export async function nativeHookAll(session: string, opts: NativeObservationOpti
       : null,
     limitReason: budget.reason,
     effectiveLimit: budget.limit,
-    requestedLimit: Math.max(1, Math.min(16, Math.trunc(Number(opts.limit ?? 8) || 8))),
+    requestedLimit: Math.max(1, Math.min(NATIVE_HOOK_SLOT_CEILING, Math.trunc(Number(opts.limit ?? 8) || 8))),
     slotLimited: matched > selected.length,
     hooks,
     failures,

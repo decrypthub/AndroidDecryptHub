@@ -247,6 +247,137 @@ export async function recoverRuntimeController(sid:string,disposition:'retain'|'
     return{ok:true,session:sid,recovered:true,disposition,method:needRecover?'agent.controller.recover':'agent.controller.claim',controller:{epoch:next.epoch,expiresAt:next.expiresAt,leaseMs:next.leaseMs,hostEpoch:next.hostEpoch,controlEpoch:next.controlEpoch,heldByThisHost:true}};
   }).catch(async error=>{if(isTargetGone((error as {code?:string}).code))await runtimeTargetOffline(sid,(error as {code?:string}).code);throw error;});
 }
+export interface SessionControlHealth {
+  state: 'ready' | 'control_held' | 'unknown_execution' | 'stale_controller' | 'controller_expired';
+  writableByAi: boolean;
+  blockingResource?: string;
+  blockingOperationId?: string;
+  controllerHeldByHost: boolean;
+  controllerEpoch?: string;
+  expiresInMs?: number;
+  hint?: string;
+  recoveryStep?: { goal: string; tool: string; arguments: Record<string, unknown> };
+}
+
+/** Zero-RPC read-only preflight inspection of Host control locks and cached Runtime controller state. */
+export function inspectSessionControlHealth(
+  sid: string,
+  snapshotResource?: (resource: string) => {
+    owner: 'ai' | 'operator';
+    revision: number;
+    epoch: number;
+    hostEpoch: number;
+    paused?: boolean;
+    uncertain?: string;
+    unknown?: string;
+    uncertainOperations?: string[];
+    uncertainResources?: Array<{ resource: string; operationId: string }>;
+  },
+): SessionControlHealth {
+  const s = sessions.get(sid);
+  const current = controllers.get(sid);
+  const now = Date.now();
+  const base = {
+    controllerHeldByHost: !!current,
+    ...(current?.epoch ? { controllerEpoch: current.epoch } : {}),
+    ...(current ? { expiresInMs: Math.max(0, current.expiresAt - now) } : {}),
+  };
+  const targetRes = s ? `target:${sid}:${s.pid}:${s.uid}:${s.starttimeTicks || 'legacy'}` : `target:${sid}`;
+  if (snapshotResource) {
+    const resources = ['host'];
+    if (s?.route?.kind === 'device-runtime') {
+      const devId = s.route.target.deviceId.toLowerCase();
+      resources.push(`device:${devId}`, `app:${devId}:${s.route.target.package}`);
+    }
+    resources.push(targetRes);
+    for (const res of resources) {
+      const snap = snapshotResource(res);
+      const unknownOp = snap.uncertain ?? snap.unknown ?? snap.uncertainOperations?.[0] ?? snap.uncertainResources?.[0]?.operationId;
+      if (unknownOp) {
+        return {
+          ...base,
+          state: 'unknown_execution',
+          writableByAi: false,
+          blockingResource: res,
+          blockingOperationId: unknownOp,
+          hint: `Resource "${res}" is quarantined in UNKNOWN_EXECUTION (operation ${unknownOp}); inspect the operation and resolve explicitly with operator credential before issuing new writes.`,
+          recoveryStep: {
+            goal: `Inspect quarantined operation ${unknownOp} on ${res} before resolving`,
+            tool: 'operations',
+            arguments: { action: 'get', id: unknownOp, includeResult: true },
+          },
+        };
+      }
+      if (snap.owner === 'operator' || snap.paused === true) {
+        const reason = snap.owner === 'operator' ? 'Operator holds control' : 'AI writes are paused';
+        return {
+          ...base,
+          state: 'control_held',
+          writableByAi: false,
+          blockingResource: res,
+          hint: `${reason} on "${res}" (CONTROL_HELD); release/resume via \`adh control release --resource "${res}"\` (or operations(action="release"|"resume") with operator token) before AI writes.`,
+          recoveryStep: {
+            goal: `Inspect control snapshot on ${res} (release via \`adh control release --resource "${res}"\`)`,
+            tool: 'operations',
+            arguments: { action: 'snapshot', resource: res },
+          },
+        };
+      }
+    }
+    if (current?.unknown) {
+      return {
+        ...base,
+        state: 'unknown_execution',
+        writableByAi: false,
+        blockingResource: targetRes,
+        hint: `Cached runtime controller for ${sid} has unconfirmed effects (UNKNOWN_EXECUTION); resolve "${targetRes}" with operator credential, then run capture_controls(action="recover", session="${sid}").`,
+        recoveryStep: {
+          goal: `Snapshot ${targetRes} before operator resolve + capture_controls(action="recover")`,
+          tool: 'operations',
+          arguments: { action: 'snapshot', resource: targetRes },
+        },
+      };
+    }
+    const tSnap = snapshotResource(targetRes);
+    if (current && (current.hostEpoch !== tSnap.hostEpoch || current.controlEpoch !== tSnap.epoch)) {
+      return {
+        ...base,
+        state: 'stale_controller',
+        writableByAi: false,
+        blockingResource: targetRes,
+        hint: `Cached runtime controller handle on ${sid} predates a Host control epoch change (STALE_CONTROL); call capture_controls(action="recover", session="${sid}", disposition="retain") before the next write.`,
+        recoveryStep: {
+          goal: 'Re-synchronize stale runtime controller handle without restarting target',
+          tool: 'capture_controls',
+          arguments: { action: 'recover', session: sid, ...(s?.package ? { package: s.package } : {}), disposition: 'retain' },
+        },
+      };
+    }
+  } else if (current?.unknown) {
+    return {
+      ...base,
+      state: 'unknown_execution',
+      writableByAi: false,
+      blockingResource: targetRes,
+      hint: `Cached runtime controller for ${sid} is in UNKNOWN_EXECUTION.`,
+    };
+  }
+  if (current && current.expiresAt <= now) {
+    return {
+      ...base,
+      state: 'controller_expired',
+      writableByAi: false,
+      blockingResource: targetRes,
+      hint: `Runtime controller lease on ${sid} expired (CONTROLLER_EXPIRED); call capture_controls(action="recover", session="${sid}", disposition="retain") to resume without restarting the target.`,
+      recoveryStep: {
+        goal: 'Recover expired runtime controller lease without restarting target',
+        tool: 'capture_controls',
+        arguments: { action: 'recover', session: sid, ...(s?.package ? { package: s.package } : {}), disposition: 'retain' },
+      },
+    };
+  }
+  return { ...base, state: 'ready', writableByAi: true };
+}
 export function runtimeControllerView(sid:string){const c=controllers.get(sid);return{heldByThisHost:!!c,expiresAt:c?.expiresAt,epoch:c?.epoch,unknown:c?.unknown===true,...(c?.maintenanceError?{maintenanceError:c.maintenanceError}:{})};}
 export function forgetRuntimeController(sid:string){const c=controllers.get(sid);if(c?.timer)clearInterval(c.timer);controllers.delete(sid);for(const key of dataTickets.keys())if(JSON.parse(key)[0]===sid)dataTickets.delete(key);}
 function controllerMatchesResource(sid:string,resource:string):boolean{
@@ -374,8 +505,11 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
     await verifyAgentBinding(session);checkpoint(session.sessionId);const budget=Math.max(1,Math.min(60000,timeoutMs,executionContext.getStore()?.remainingMs?.()??60000));
     if(op==='qbdi_read'&&args.release===false){
       const traceId=String(args.traceId??''),offset=String(args.offset??0),limit=Number(args.limit??128);
-      if(!canonicalUint64(traceId)||!canonicalUint64(offset)||!Number.isInteger(limit)||limit<1||limit>128)throw new DeviceError('INVALID_ARGUMENT','trace bulk requires an explicit trace id, offset and limit 1..128');
-      const reply=await readRuntimeOwnedBulk(session.sessionId,'trace',traceId,{offset,limit},budget);
+      const format=args.format===undefined?undefined:String(args.format);
+      if(format!==undefined&&format!=='json'&&format!=='bin')throw new DeviceError('INVALID_ARGUMENT','trace bulk format must be json or bin');
+      const maxLimit=format==='bin'?4096:128;
+      if(!canonicalUint64(traceId)||!canonicalUint64(offset)||!Number.isInteger(limit)||limit<1||limit>maxLimit)throw new DeviceError('INVALID_ARGUMENT',`trace bulk requires an explicit trace id, offset and limit 1..${maxLimit}`);
+      const reply=await readRuntimeOwnedBulk(session.sessionId,'trace',traceId,{offset,limit,...(format?{format}:{})},budget);
       const numeric=(v:unknown)=>{const n=Number(v);if(!Number.isSafeInteger(n)||n<0)throw new DeviceError('AGENT_INVALID_REPLY','legacy trace adapter cannot round a uint64 value');return n;};
       return {...reply,op:'qbdi_read',sourceOp:'bulk_read',traceId:numeric(reply.traceId),offset:numeric(reply.offset),total:numeric(reply.total),nextOffset:numeric(reply.nextOffset)};
     }

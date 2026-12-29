@@ -20,7 +20,7 @@
 // .so, so "which agent is flashed?" and "which module is flashed?" must not be two different
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
-#define AGENT_VER   "3.6.0"
+#define AGENT_VER   "3.7.0"
 #define TAG         "rt.agent"
 #ifdef __cplusplus
 extern "C" {
@@ -133,7 +133,7 @@ void adh_cmd_bulk_release(int fd,const char *id,const char *request);
 void adh_cmd_bulk_file(int fd,const char *id,const char *transfer_id,
                        unsigned long long offset,size_t size);
 void adh_cmd_bulk_trace(int fd,const char *id,unsigned long long trace_id,
-                        unsigned long long offset,int limit);
+                        unsigned long long offset,int limit,const char *format);
 int adh_bulk_release_owned(const char *transfer_id,unsigned long long epoch);
 // Local-only filesystem policy. The legacy Host does not enter this TLS scope.
 // Cooperative checks bound work between syscalls, NOT uninterruptible kernel I/O.

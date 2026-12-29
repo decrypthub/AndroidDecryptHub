@@ -1,8 +1,8 @@
 # AndroidDecryptHub (ADH)
 
-![Version](https://img.shields.io/badge/version-v3.6.0-1f6feb)
+![Version](https://img.shields.io/badge/version-v3.7.0-1f6feb)
 ![Platform](https://img.shields.io/badge/Android-arm64--v8a-3ddc84)
-![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.9.0-8a5cf6)
+![CLI](https://img.shields.io/badge/CLI-android--decrypt--hub%200.10.0-8a5cf6)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 [![Telegram](https://img.shields.io/badge/Telegram-%40decrypthubteam-26A5E4?logo=telegram&logoColor=white)](https://t.me/decrypthubteam)
 
@@ -14,14 +14,14 @@ An **AI-Agent-first** Android runtime analysis platform. A lightweight Zygisk ag
 - **Java / JNI / Native hooks**: Java methods (optional LSPlant), `RegisterNatives`, `JNI_OnLoad`, `JNIEnv`, and native `got` / `inline` / `sites` / `vtable` hooks.
 - **Memory, unpacking & static analysis**: ASLR-safe pointer chains, reversible memory writes, DEX unpacking and indexing, SO reconstruction, Capstone disassembly, and modified-crypto scanning.
 - **Hardware watchpoints & tracing**: `root_watch` (perf / eBPF uprobe V2 with 32KB/64KB reads, range filters, and in-collector AES schedule filters) watches reads/writes/exec without `ptrace`, paired with Mode-0 agentless observation and optional QBDI tracing.
-- **PC-side VMP analysis & Unicorn workbench**: `adh mcp` includes 9 shared `vmp_*` tools (`x30`/white-box/relocation static analysis & disassembler, Unicorn ARM64 emulation with `hook_pcs`, trace folding, and automated Stage-4 Oracle verification).
+- **PC-side VMP analysis & Unicorn workbench**: `adh mcp` includes 9 shared `vmp_*` tools (from the standalone `decrypthub-vmp-core` package) (`x30`/white-box/relocation static analysis & disassembler, Unicorn ARM64 emulation with `hook_pcs`, trace folding, and automated Stage-4 Oracle verification).
 - **Stealth & scripting**: `memfd` injection keeps paths out of `/proc/self/maps`, and embedded `quickjs-ng` (`script_eval`) supports bounded in-process inspection.
 
 ## Quick start
 
 ### 1. Install the phone module (rooted `arm64-v8a` with Zygisk)
 
-1. Download `adh-bundle-v3.6.0.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest), flash it in KernelSU / SukiSU / Magisk, and **reboot**.
+1. Download `adh-bundle-v3.7.0.zip` from [GitHub Releases](https://github.com/decrypthub/AndroidDecryptHub/releases/latest), flash it in KernelSU / SukiSU / Magisk, and **reboot**.
 2. Open **ADH Manager**, check your target apps, save, and **cold-restart the target app**.
 3. Open **Connections**, enable **LAN debugging**, and note the IP and port shown (default `8762`).
 
@@ -74,12 +74,12 @@ Use `"args": ["mcp"]` to expose all 100 Host tools and the 9 shared `vmp_*` tool
 ## Notes & limits
 
 - **Two different addresses**: `adh connect` targets the PC Host (`127.0.0.1:8088`); connect the phone via the `devices` tool.
-- **Matched versions**: Keep the phone module, Manager, Host (**v3.6.0** / `versionCode 54`), and `adh 0.9.0` updated together; phone OTA does not update desktop components.
+- **Matched versions**: Keep the phone module, Manager, Host (**v3.7.0** / `versionCode 55`), and `adh 0.10.0` updated together; phone OTA does not update desktop components.
 - **Authorized use & trusted LAN**: LAN debugging allows any reachable host on that network to debug the phone—turn it off when done. Supported ABI is `arm64-v8a` only.
 
 ## Docs & development
 
-- [Docs Index](docs/INDEX.md) · [100 MCP Tools](docs/mcp-tools.md) · [CLI Reference](cli/README.md) · [v3.6.0 Release Notes](docs/RELEASE_3.6.0.md) · [Security](docs/SECURITY.md)
+- [Docs Index](docs/INDEX.md) · [100 MCP Tools](docs/mcp-tools.md) · [CLI Reference](cli/README.md) · [v3.7.0 Release Notes](docs/RELEASE_3.7.0.md) · [Security](docs/SECURITY.md)
 - Building & tests: [docs/BUILDING.md](docs/BUILDING.md) (Host: `cd daemon && node --test test/*.test.ts`; CLI: `cd cli && python -m pytest`). On Windows, run `tools/*.sh` with Git Bash.
 
 ## DecryptHub Ecosystem

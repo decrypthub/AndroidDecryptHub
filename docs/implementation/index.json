@@ -26,7 +26,8 @@
     "docs/RELEASE_3.4.0.md",
     "docs/RELEASE_3.4.1.md",
     "docs/RELEASE_3.5.0.md",
-    "docs/RELEASE_3.6.0.md"
+    "docs/RELEASE_3.6.0.md",
+    "docs/RELEASE_3.7.0.md"
   ],
   "entries": [
     {
@@ -178,8 +179,16 @@
           "symbol": "targetResource"
         },
         {
+          "path": "daemon/src/operation_registry.ts",
+          "symbol": "TOOL_POLICIES"
+        },
+        {
           "path": "daemon/src/runtime_gateway.ts",
           "symbol": "maintainRuntimeController"
+        },
+        {
+          "path": "daemon/src/runtime_gateway.ts",
+          "symbol": "inspectSessionControlHealth"
         },
         {
           "path": "daemon/src/runtime_gateway.ts",
@@ -424,6 +433,94 @@
         "daemon/test/runtime_gateway.test.ts"
       ],
       "testMeaning": "Shipping decoder counterexamples and offline public gateway fixture; not live Android acceptance."
+    },
+    {
+      "id": "vmp-patch-guard-and-threadpool",
+      "status": "current",
+      "summary": "Host-side ARM64 16B VMP/PLT/short-function patch guard, 64-slot batch hook ceiling, shared QBDI handle with 8-VM thread cap, PAC-aware backtrace symbolication, and thread-pool capture filtering.",
+      "doc": "docs/implementation/CAPTURE_AND_UI.md",
+      "sources": [
+        {
+          "path": "daemon/src/vmp_patch_guard.ts",
+          "symbol": "inspectArm64PatchWindow"
+        },
+        {
+          "path": "daemon/src/vmp_patch_guard.ts",
+          "symbol": "checkLiveVmpHazard"
+        },
+        {
+          "path": "daemon/src/native_hook_all.ts",
+          "symbol": "NATIVE_HOOK_SLOT_CEILING"
+        },
+        {
+          "path": "daemon/src/backtrace.ts",
+          "symbol": "stripArm64PacCandidates"
+        },
+        {
+          "path": "daemon/src/native_hook_args.ts",
+          "symbol": "summarizeCapturesByThreadPool"
+        },
+        {
+          "path": "agent/src/trace/qbdi_trace.h",
+          "symbol": "ADH_QTRACE_MAX_THREAD_VMS"
+        },
+        {
+          "path": "agent/src/hook/native_hooks.h",
+          "symbol": "ADH_NATIVE_MAX_HOOKS"
+        }
+      ],
+      "tests": [
+        "daemon/test/arch_vmp_threadpool_20261229.test.ts",
+        "daemon/test/audit_fixes_20261229.test.ts",
+        "daemon/test/native_hook_all.test.ts"
+      ],
+      "testMeaning": "Deterministic ARM64 patch-hazard decoding, XOM graceful skip, 64-slot batch limits, PAC candidate stripping, and thread-pool grouping; NDK agent build checked separately; live device acceptance separately required."
+    },
+    {
+      "id": "vmp-million-scale-trace",
+      "status": "current",
+      "summary": "Million-scale QBDI full/compact/edge tracing with binary base64 paging, modular Host TS + shared standalone 18-module decrypthub-vmp-core Register-VM/Stack-VM symbolic lifting with SSA CSE decomposition, xdec-compatible TraceDB export, and TS-Python Golden Contract parity.",
+      "doc": "docs/implementation/CAPTURE_AND_UI.md",
+      "sources": [
+        {
+          "path": "agent/src/trace/qbdi_trace.h",
+          "symbol": "ADH_QTRACE_COMPACT_MAX"
+        },
+        {
+          "path": "agent/src/trace/paged_store.c",
+          "symbol": "adh_qbdi_read_ex"
+        },
+        {
+          "path": "daemon/src/trace_store.ts",
+          "symbol": "exportTraceDb"
+        },
+        {
+          "path": "daemon/src/tracedb_exporter.ts",
+          "symbol": "exportPersistedTraceDb"
+        },
+        {
+          "path": "daemon/src/vmp_trace_analyzer.ts",
+          "symbol": "createVmpTraceAccumulator"
+        },
+        {
+          "path": "daemon/src/trace_slicer.ts",
+          "symbol": "sliceTraceRows"
+        },
+        {
+          "path": "cli/src/adh/stdio.py",
+          "symbol": "_merge_vmp_tools"
+        },
+        {
+          "path": "cli/src/adh/trace_analysis.py",
+          "symbol": "decrypthub_vmp_core"
+        }
+      ],
+      "tests": [
+        "daemon/test/trace_vmp_million_20261229.test.ts",
+        "cli/tests/test_vmp_million_scale_20261229.py",
+        "cli/tests/test_cross_lang_trace_parity.py"
+      ],
+      "testMeaning": "Host binary drain stress tests (250k compact / 100k edge + TraceDB), compiled ARM64 L1-L4 Unicorn VMP benchmarks, Register-VM (VRF) + Stack-VM (VSP) symbolic lifting with SSA temp decomposition, and Node 24 <-> Python Golden Contract parity; on-device live QBDI trace acceptance separately required."
     },
     {
       "id": "sandbox-critical-and-ff",

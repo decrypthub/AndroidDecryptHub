@@ -2,7 +2,7 @@
 
 `adh` is the local connection and MCP gateway for AndroidDecryptHub. It stores the Host ADH Daemon address and bridges `POST /mcp` to stdio MCP for Cursor and Claude Desktop, and it exposes 9 shared PC-side VMP analysis/disassembly/Unicorn emulation/Oracle verification tools.
 
-Runtime dependencies are the Python standard library only. Python 3.10 or newer is required.
+Python 3.10 or newer is required. VMP analysis and emulation tools come from the `decrypthub-vmp-core` package (with `capstone`, `unicorn`, and `pyelftools`).
 
 ```bash
 pip install android-decrypt-hub
@@ -10,13 +10,13 @@ adh connect 127.0.0.1:8088
 adh devices
 ```
 
-Source: [AndroidDecryptHub/cli](https://github.com/decrypthub/AndroidDecryptHub/tree/main/cli) (consolidated from `decrypthub/adh-cli`). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.9.0**.
+Source: [AndroidDecryptHub/cli](https://github.com/decrypthub/AndroidDecryptHub/tree/main/cli) (consolidated from `decrypthub/adh-cli`). PyPI project: [android-decrypt-hub](https://pypi.org/project/android-decrypt-hub/). Product repository: [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub). Current version: **0.10.0**.
 
 The Host HTTP/WS/MCP surface binds `0.0.0.0:8088` with no read authentication; writes go through the Host operation layer, and control changes or operator-owned work require the operator credential (`ADH_OPERATOR_TOKEN`). Phone LAN debugging is opt-in per phone: TLS encrypts traffic, but first contact is not independently authenticated, and any reachable client can debug the phone while the switch is on. Use both only on a trusted network, never expose either endpoint to the public internet, and do not point an MCP client at the HTTP `/mcp` endpoint directly — use `adh mcp`.
 
 ## P1 durable operations and control
 
-This branch pairs with AndroidDecryptHub 3.6.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.9.0. It adds 9 shared PC-side VMP analysis/disassembly/Unicorn emulation/Oracle verification MCP tools (`vmp_analyze_binary`, `vmp_disasm`, `vmp_snapshot_for_emu`, `vmp_emu_run`, `vmp_emu_dispatch`, `vmp_emu_diff`, `vmp_analyze_trace`, `vmp_probe_crypto`, `vmp_verify_oracle`, with offline fallback) and `adh analyze-binary`/`adh analyze-trace`/`adh emu-run`, alongside `adh call --unwrap/-u`, `adh host restart-target --release`, `adh tasks get` automatic `taskId` fallback, `adh control recover --session <sid> [--disposition retain|cleanup]`, `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's [../docs/P1_OPERATIONS.md](../docs/P1_OPERATIONS.md) for the shared execution contract.
+This branch pairs with AndroidDecryptHub 3.7.0 (Agent-first architecture; browser workbench removed) and is published to PyPI as 0.10.0. It pulls the 9 shared PC-side VMP analysis/disassembly/Unicorn emulation/symbolic devirtualization/Oracle verification MCP tools from `decrypthub-vmp-core` (`vmp_analyze_binary`, `vmp_disasm`, `vmp_snapshot_for_emu`, `vmp_emu_run`, `vmp_emu_dispatch`, `vmp_emu_diff`, `vmp_analyze_trace`, `vmp_probe_crypto`, `vmp_verify_oracle`, with offline fallback) and `adh analyze-binary`/`adh analyze-trace`/`adh emu-run`, alongside `adh call --unwrap/-u`, `adh host restart-target --release`, `adh tasks get` automatic `taskId` fallback, `adh control recover --session <sid> [--disposition retain|cleanup]`, `adh host start|stop|status|logs`, `adh doctor`, and `adh mcp --auto-start`. When Host `/health` reports a newer release, `adh connect`, `adh doctor`, and `adh mcp` (via stderr, never stdout JSON-RPC) print the upgrade notice. P1 writes require expectedRevision/controlEpoch/hostEpoch in `_operation`; unversioned writes return CONTROL_REQUIRED. Ordinary reads and stdio passthrough remain compatible. See the product repository's [../docs/P1_OPERATIONS.md](../docs/P1_OPERATIONS.md) for the shared execution contract.
 
 ```bash
 adh tasks create --title "Request analysis" --endpoint 127.0.0.1:8088 --json

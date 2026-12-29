@@ -115,4 +115,87 @@ class AgentBulkTest {
         val escapedDevice = DeviceRpc.response("aosp", result).toString().replace("/", "\\/").toByteArray()
         assertTrue(escapedDevice.size < DeviceRpc.MAX_FRAME)
     }
+
+    @Test fun binaryTraceBulkSupportsCompactAndEdgePagesWithStrictValidation() {
+        val dir = Files.createTempDirectory("adh-bulk-trace-bin-").toFile()
+        val files = DeviceFiles(dir); val identity = DeviceIdentity(files, "00000000-0000-4000-8000-000000000001")
+        val operations = DeviceOperations(identity, files, DeviceBackend { _, _ -> JSONObject().put("ok", true) })
+        val principal = DevicePrincipal.usb(identity.fingerprint, TEST_LOCAL_PEER)
+        val proc = File(dir, "proc"); val p = File(proc, "42002").apply { mkdirs() }
+        val scopes = ScopeDocuments(File(dir, "scope.json"), files)
+        val token = "e".repeat(64)
+        var traceMode = "edge"
+        var mutateTrace: (JSONObject) -> Unit = {}
+        File(p, "cmdline").writeText("com.adh.fixture\u0000")
+        File(p, "status").writeText("Uid:\t10101\t10101\t10101\t10101\n")
+        File(p, "stat").writeText("42002 (fixture) S 1 42002 42002 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n")
+        File(dir, "scope.json").writeText("""{"version":2,"packages":["com.adh.fixture"]}""")
+        AgentCapabilities(operations, scopes, ProcessCatalog(proc), object : AgentConnector {
+            override fun connect(process: JSONObject, timeoutMs: Int): AgentConnection = conn(process, false)
+            override fun connectBulk(process: JSONObject, timeoutMs: Int): AgentConnection = conn(process, true)
+            private fun conn(process: JSONObject, bulk: Boolean) = object : AgentConnection {
+                override val hello = JSONObject(process.toString()).put("t", if (bulk) "bulkHello" else "runtimeHello").put("protocol", if (bulk) AgentBulk.PROTOCOL else AgentRuntime.PROTOCOL)
+                    .put("agentInstanceId", "a".repeat(32)).put("readOps", JSONArray(AgentRuntime.READ_OPS.toList()))
+                    .put("limits", JSONObject().put("maxRequestBytes", AgentFrame.MAX_REQUEST_BYTES).put("maxResponseBytes", AgentFrame.MAX_RESPONSE_BYTES))
+                    .put("controller", JSONObject().put("protocol", AgentControl.PROTOCOL).put("controlledOps", JSONArray(listOf("qbdi_trace", "qbdi_read"))).put("maxLeaseMs", AgentControl.MAX_LEASE_MS))
+                override fun close() {}
+                override fun request(command: JSONObject): JSONObject {
+                    val op = command.getString("op")
+                    val id = command.getString("id")
+                    if (!bulk) {
+                        val c = JSONObject().put("controllerId", "ctrl-1").put("epoch", "1").put("controllerVersion", "1").put("state", "active").put("expiresInMs", 60000)
+                        if (op == "controller_acquire") c.put("leaseToken", token)
+                        return JSONObject().put("t", "cmdResult").put("id", id).put("op", op).put("ok", true).put("controller", c)
+                    }
+                    assertEquals("bulk_read", op); assertEquals("trace", command.getString("source"))
+                    val off = command.getString("offset").toInt()
+                    val lim = command.getInt("limit")
+                    val total = 5000
+                    val cnt = minOf(lim, total - off)
+                    if (command.optString("format") == "bin") {
+                        val recBytes = if (traceMode == "compact") 8 else 24
+                        val raw = ByteArray(cnt * recBytes) { (it and 0xff).toByte() }
+                        return JSONObject().put("t", "cmdResult").put("id", id).put("op", "bulk_read").put("ok", true)
+                            .put("source", "trace").put("traceId", 7).put("mode", traceMode).put("format", "bin")
+                            .put("recordBytes", recBytes).put("offset", off).put("nextOffset", off + cnt)
+                            .put("total", total).put("count", cnt)
+                            .put("dataB64", java.util.Base64.getEncoder().encodeToString(raw)).also { mutateTrace(it) }
+                    }
+                    val arr = JSONArray()
+                    for (i in 0 until cnt) arr.put(JSONObject().put("seq", off + i).put("addr", "0x1000").put("text", ""))
+                    return JSONObject().put("t", "cmdResult").put("id", id).put("op", "bulk_read").put("ok", true)
+                        .put("source", "trace").put("traceId", 7).put("offset", off).put("nextOffset", off + cnt)
+                        .put("total", total).put("insns", arr).also { mutateTrace(it) }
+                }
+            }
+        }, AgentPackageVerifier { _, _ -> })
+
+        val target = operations.read("agent.routes", JSONObject().put("package", "com.adh.fixture"), principal = principal)
+            .getJSONArray("routes").getJSONObject(0).getJSONObject("target")
+        val claim = operations.write("agent.controller.claim", JSONObject().put("target", target).put("leaseMs", 60000).put("expectedControllerVersion", "0"), "claim-trace", 0, principal, 2000)
+        val handle = claim.getJSONObject("result").getJSONObject("response").getJSONObject("controller").getString("handle")
+        val auth = operations.read("agent.bulk.authorize", JSONObject().put("target", target).put("handle", handle).put("source", "trace").put("traceId", "7"), principal = principal)
+        val ticket = auth.getString("dataTicket")
+
+        // 1. Binary edge page (limit=1536, 24B/rec = 36864 raw bytes)
+        val edgeRes = operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 1536).put("format", "bin"), principal = principal)
+        val edgeBody = edgeRes.getJSONObject("response")
+        assertEquals("bin", edgeBody.getString("format"))
+        assertEquals(24, edgeBody.getInt("recordBytes"))
+        assertEquals(1536, edgeBody.getInt("count"))
+        assertEquals(1536 * 24, java.util.Base64.getDecoder().decode(edgeBody.getString("dataB64")).size)
+
+        // 2. Binary compact page (limit=4096, 8B/rec = 32768 raw bytes)
+        traceMode = "compact"
+        val cmpRes = operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 4096).put("format", "bin"), principal = principal)
+        val cmpBody = cmpRes.getJSONObject("response")
+        assertEquals(8, cmpBody.getInt("recordBytes"))
+        assertEquals(4096 * 8, java.util.Base64.getDecoder().decode(cmpBody.getString("dataB64")).size)
+
+        // 3. Reject limit>128 without format="bin", invalid format, or tampered recordBytes/length
+        assertEquals("INVALID_ARGUMENT", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 129), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+        assertEquals("INVALID_ARGUMENT", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 64).put("format", "xml"), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+        mutateTrace = { it.put("recordBytes", 16) }
+        assertEquals("AGENT_INVALID_REPLY", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 64).put("format", "bin"), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+    }
 }

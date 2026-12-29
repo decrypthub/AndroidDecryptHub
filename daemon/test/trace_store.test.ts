@@ -55,7 +55,12 @@ test('bad trace options and absent confirmation do not invoke the target',async(
   try {
     await assert.rejects(recordTrace(root,'s',{...options,confirm:false},cmd),/confirm/);
     await assert.rejects(recordTrace(root,'s',{...options,args:[Number.MAX_SAFE_INTEGER+1]},cmd),/large/);
-    await assert.rejects(recordTrace(root,'s',{...options,capacity:65537},cmd),/capacity/); assert.equal(called,false);
+    await assert.rejects(recordTrace(root,'s',{...options,capacity:262145},cmd),/capacity/);
+    await assert.rejects(recordTrace(root,'s',{...options,recordRegs:true,capacity:65537},cmd),/capacity/);
+    await assert.rejects(recordTrace(root,'s',{...options,mode:'compact',capacity:2000001},cmd),/capacity/);
+    await assert.rejects(recordTrace(root,'s',{...options,mode:'edge',capacity:1000001},cmd),/capacity/);
+    await assert.rejects(recordTrace(root,'s',{...options,mode:'edge',recordMem:true},cmd),/mode="full"/);
+    assert.equal(called,false);
     await assert.rejects(queryTrace(root,'../outside'),/invalid trace/);
   } finally {rmSync(root,{recursive:true,force:true});}
 });

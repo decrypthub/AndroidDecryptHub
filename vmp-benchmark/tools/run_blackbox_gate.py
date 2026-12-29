@@ -25,7 +25,7 @@ ADH_CLI_SRC = ROOT.parent / "cli" / "src"
 sys.path.insert(0, str(ADH_CLI_SRC))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from adh.vmp_core.mcp_tools import dispatch_vmp_tool
+from decrypthub_vmp_core.mcp_tools import dispatch_vmp_tool
 import vmp_cc
 
 
@@ -95,7 +95,7 @@ def main() -> int:
         tr_res = dispatch_vmp_tool("vmp_analyze_trace", {"path": str(trace_path), "mode": "vmp"})
         assert tr_res["ok"] is True
         vm_stream = tr_res.get("vmStream") or []
-        total_disp = sum(int(s.get("repeat", 1)) for s in vm_stream)
+        total_disp = sum(int(s.get("repeatCount", s.get("repeat", 1))) for s in vm_stream)
         assert total_disp >= 50, f"Expected >=50 VM dispatch hits in vmStream: {vm_stream[:5]}"
         assert 10 <= len(vm_stream) <= 200, f"Unexpected folded vmStream step count: {len(vm_stream)}"
         print(f"  [3/7 PASS] vmp_analyze_trace: folded {run_res['traceRowCount']} insns -> {total_disp} dispatch hits / {len(vm_stream)} logical VM steps")

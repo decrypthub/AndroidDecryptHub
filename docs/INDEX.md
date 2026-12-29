@@ -1,6 +1,6 @@
 # ADH Documentation Library: Start Here
 
-> Current navigation, checked 2026-12-27. **Read this page first, then read only the relevant topic and code for the task; update that same topic when done.**
+> Current navigation, checked 2026-12-29. **Read this page first, then read only the relevant topic and code for the task; update that same topic when done.**
 > This page describes main and may be ahead of a formal Release; release scope is marked separately in each topic. This page is the documentation entry point, not another roadmap. Requirements, implementation, and acceptance are labeled separately; plans or old pass counts are not current capability.
 
 ## 1. Pick the task first; do not search the whole repository
@@ -9,13 +9,13 @@
 |---|---|---|
 | Understand the architecture, decide which layer to change | [As-built architecture](architecture.md) | [Agent MAP](../agent/src/MAP.md) · [Host MAP](../daemon/src/MAP.md) · [Device MAP](../device/MAP.md) |
 | USB / LAN, direct connection, phone Connections page, CLI addresses | [Connections and pure-LAN direct connect](implementation/CONNECTIONS.md) | `Devices.connectLan`, `DeviceNetwork`, `ConnectionScreen`; `device_lan*.test.ts` |
-| Capture state, control locks, renewal, unknown, ledger | [State and operation chain](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`, `CaptureControls.status`, `executeManaged`, `DeviceOperations` |
+| Capture state, control locks, renewal, unknown, ledger | [State and operation chain](implementation/STATE_AND_OPERATIONS.md) | `CaptureObserver`, `CaptureControls.status`, `executeManaged`, `TOOL_POLICIES`, `inspectSessionControlHealth` |
 | SHA / HMAC / AES input chain, hook installation, capture details | [Capture and Host/API projection](implementation/CAPTURE_AND_UI.md) | `CryptoInputCapture` → `AdhJavaHookBridge` → Host → shared → MCP/CLI/API |
 | Unpacking / SO / maps, querying results | [Capture and Host/API projection](implementation/CAPTURE_AND_UI.md) | `runUnpackBundle`, `reconstructSo`, `queryMaps`, MCP/CLI/API |
 | Other capabilities: Java / native hooks, trace, DEX, files | [As-built architecture](architecture.md) + the matching MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md); do not re-excavate the whole repo |
 | Change Manager, Binder, injection and module delivery | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [Capability contract](capability-platform/CONTRACT.md); verify Manager and Daemon as a pair |
 | Change the `adh` CLI / stdio MCP gateway and desktop component packaging | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`, `cli/scripts/build_component.py`; `pytest` in `cli/` |
-| Choose tests, package a release, hand off, update docs | [Development and documentation maintenance](implementation/DEVELOPMENT.md) | [Tools MAP](../tools/MAP.md) · [v3.6.0 release notes](RELEASE_3.6.0.md) |
+| Choose tests, package a release, hand off, update docs | [Development and documentation maintenance](implementation/DEVELOPMENT.md) | [Tools MAP](../tools/MAP.md) · [v3.7.0 release notes](RELEASE_3.7.0.md) |
 
 The exact **topic → file → literal symbol → test** mapping is in the [machine-checkable index](implementation/index.json).
 It only locates entry points; it does not scan dependencies, data, build directories. If you cannot find an entry point for a task, add a small entry first, then look at the code directly.
@@ -37,7 +37,7 @@ Architecture review and over-design judgment: [2026-11-30 review](ARCHITECTURE_R
 
 ## 3. Known gaps: do not hide them with documentation
 
-- **Current version is v3.6.0 (Agent-First)**: provides 100 Host MCP tools + 9 shared PC-side VMP static analysis / disassembly / Unicorn emulation / Oracle verification tools (`vmp_core/`), adds `root_watch` eBPF V2 (32KB/64KB chunked reads, range filters, cross-probe gating, `post_filter` key filtering, `"ADHB"` binary frames and `fallback_perf=1`), Mode-0 out-of-process read-only observation and Android 15 parent-UID `cgroup.freeze` thawing, full-stack audit stability fixes and the L1–L4 compiled-VMP benchmark loop, with the in-repo `cli/` (`android-decrypt-hub 0.9.0`); see the [v3.6.0 notes](RELEASE_3.6.0.md) for release and upgrade instructions.
+- **Current version is v3.7.0 (Agent-First)**: provides 100 Host MCP tools + 9 PC-side VMP tools from the standalone shared package `decrypthub-vmp-core`; adds million-scale QBDI binary paged tracing (`compact`/`edge` + `format:"bin"` 4096 records/page + 60s long-trace budget forwarding), Register-VM / Stack-VM symbolic devirtualization and TraceDB export/merge, thread-pool `observationControlsVersion=2` filtering + shared `libQBDI.so` / 8-VM pool ceiling, Android 15 `jni_hook` function-table atomic replacement + ARM64 PAC `XPACLRI` + 16B VMP patch guard, declarative `TOOL_POLICIES` single source of truth, and four-layer pre-release audit hardening; paired with in-repo `cli/` (`android-decrypt-hub 0.10.0`); see the [v3.7.0 notes](RELEASE_3.7.0.md) for release and upgrade instructions.
 - Phone pure-LAN direct connect is off by default; once enabled it accepts IP + port only, with no pairing code, computer approval, USB, or ADB; see the [connections topic](implementation/CONNECTIONS.md) for the full path and risk boundary.
 - Passing our own sandbox does not mean every App, ROM, or JCA Provider passes; simulated injection is not the same as real Zygisk injection.
 - Historical cache, current state, and a particular write result are separate; unknown operations are not replayed, and matching state is not used to reclassify them as success.

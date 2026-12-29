@@ -10,7 +10,7 @@ import { traceDigest } from '../trace_digest.ts';
 import { syscallDigest } from '../syscall_digest.ts';
 import { javaTraceStart, javaTraceDigest, javaTraceStop } from '../java_trace.ts';
 import { nativeHookAll, nativeUnhookAll } from '../native_hook_all.ts';
-import { normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, parseMemWindows, validateNativeHookUnhookArgs } from '../native_hook_args.ts';
+import { normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, parseMemWindows, validateNativeHookUnhookArgs, validateNativeHookDangerGuard } from '../native_hook_args.ts';
 import { normalizeJavaHookAction, normalizeNativeHookAction, validateJavaHookUnhookArgs, enrichHookStatusReply, activeHookIdsFromStatus, unhookAllActiveNativeHooks } from '../hook_observation.ts';
 import { validateJavaCallArgs } from '../java_call_args.ts';
 import { agentPing, hookEngineSelftest, protocolSelfTest } from '../agent_probe.ts';
@@ -19,6 +19,7 @@ import { listDevicePath, listSandboxDir, pathInSandbox, readDevicePath, readSand
 import { jniFieldDigest } from '../jni_field_digest.ts';
 import { syscallTraceStart, syscallTraceDigest, syscallTraceStop } from '../syscall_trace.ts';
 import { liveDisasm , assertCallableAddress } from '../memory.ts';
+import { checkLiveVmpHazard } from '../vmp_patch_guard.ts';
 import { mapsView } from '../maps_view.ts';
 import { listRecipes, runRecipe } from '../recipes.ts';
 import {readBody, MAX_BODY_BYTES} from "../http_body.ts";
@@ -135,10 +136,14 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
     } },
     { method: 'POST', path: '/api/native/hook', handler: async () => {
       const body = await readBody(req);
-      const { session, action, hookId, all, mode, module, symbol, addr, skipOriginal, returnValue, argIndex, argValue, confirm, hard, sites, scope, slotsWritable, backtrace, throttleMs, mem, maxEvents, sampleEvery, tid, returnAddress } = JSON.parse(body || '{}');
+      const { session, action, hookId, all, mode, module, symbol, addr, skipOriginal, returnValue, argIndex, argValue, confirm, allowVmpHazard, hard, sites, scope, slotsWritable, backtrace, throttleMs, mem, maxEvents, sampleEvery, tid, excludeMainThread, threadName, excludeThreadName, returnAddress } = JSON.parse(body || '{}');
       const sid = pickSid(session);
       const wireAction = normalizeNativeHookAction(action);
       if (!sid || !action) return send(400, { error: 'need session, action' });
+      if (action === 'hook') {
+        const danger = validateNativeHookDangerGuard({ action, mode, symbol, skipOriginal, confirm, tid, excludeMainThread, threadName, excludeThreadName, returnAddress });
+        if (!danger.ok) return send(400, danger);
+      }
       if (mode === 'inline' && addr && confirm !== true) return send(400, { error: 'native_hook inline addr requires confirm:true' });
       // v4.99: same coverage and normalization as the MCP tool - every raw-address hook mode
       // (inline/sites/vtable) is checked, the agent receives the address that was checked, and
@@ -148,6 +153,10 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         const guard = await assertCallableAddress(sid, addr);
         if (!guard.ok) return send(400, { error: guard.error });
         hookAddr = guard.addr;
+        if (mode === 'inline') {
+          const vmp = await checkLiveVmpHazard(sid, { addr: hookAddr, kind: 'inline_hook', allowVmpHazard: allowVmpHazard === true });
+          if (!vmp.ok) return send(400, { ok: false, code: vmp.code, error: vmp.error, ...(vmp.hint ? { hint: vmp.hint } : {}), hazardKind: vmp.hazardKind });
+        }
       }
       const throttle = parseThrottleMs(throttleMs);
       if ('error' in throttle) return send(400, { error: throttle.error });
@@ -157,7 +166,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         const parsed = parseMemSpec(mem);
         if ('error' in parsed) return send(400, { error: parsed.error });
         memSpec = parsed.spec;
-        try { observation = await ensureNativeObservationSupport(sid, { maxEvents, sampleEvery, tid, returnAddress }, sendCmd); }
+        try { observation = await ensureNativeObservationSupport(sid, { maxEvents, sampleEvery, tid, excludeMainThread, threadName, excludeThreadName, returnAddress }, sendCmd); }
         catch (e) { return send(400, { error: (e as Error).message }); }
       }
       if (wireAction === 'unhook' && all === true) {
@@ -246,7 +255,7 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
     } },
     { method: 'POST', path: '/api/native/hook_all', handler: async () => {
       const body = await readBody(req);
-      const { session, action, module, prefix, contains, exact, exclude, limit, backtrace, skipOriginal, returnValue, argIndex, argValue, hookIds, confirm, throttleMs, maxEvents, sampleEvery, tid, returnAddress } = JSON.parse(body || '{}');
+      const { session, action, module, prefix, contains, exact, exclude, limit, backtrace, skipOriginal, returnValue, argIndex, argValue, hookIds, confirm, allowVmpHazard, throttleMs, maxEvents, sampleEvery, tid, excludeMainThread, threadName, excludeThreadName, returnAddress } = JSON.parse(body || '{}');
       const sid = pickSid(session);
       if (!sid || !action) return send(400, { error: 'need session, action' });
       try {
@@ -255,9 +264,9 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
         if (confirm !== true) return send(400, { error: 'native_hook_all requires confirm:true (it installs inline hooks in the target)' });
         const throttle = parseThrottleMs(throttleMs);
         if ('error' in throttle) return send(400, { error: throttle.error });
-        try { nativeObservationPayload({ maxEvents, sampleEvery, tid, returnAddress }); }
+        try { nativeObservationPayload({ maxEvents, sampleEvery, tid, excludeMainThread, threadName, excludeThreadName, returnAddress }); }
         catch (e) { return send(400, { error: (e as Error).message }); }
-        return send(200, await nativeHookAll(sid, { module, prefix, contains, exact, exclude, limit, backtrace, throttleMs: throttle.ms, skipOriginal, returnValue, argIndex, argValue, maxEvents, sampleEvery, tid, returnAddress }));
+        return send(200, await nativeHookAll(sid, { module, prefix, contains, exact, exclude, limit, backtrace, throttleMs: throttle.ms, skipOriginal, returnValue, argIndex, argValue, maxEvents, sampleEvery, tid, excludeMainThread, threadName, excludeThreadName, returnAddress, allowVmpHazard: allowVmpHazard === true }));
       } catch (e) { return send(502, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/java/trace', handler: async () => {
@@ -291,11 +300,19 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
     } },
     { method: 'POST', path: '/api/trace/digest', handler: async () => {
       const body = await readBody(req);
-      const { session, symLib, symbol, args } = JSON.parse(body || '{}');
+      const { session, symLib, symbol, addr, args, allowVmpHazard } = JSON.parse(body || '{}');
       const sid = pickSid(session);
-      if (!sid || !symbol) return send(400, { error: 'need session, symbol' });
+      if (!sid || (!symbol && !addr)) return send(400, { error: 'need session and symbol or addr' });
+      let traceAddr = typeof addr === 'string' ? addr : '';
+      if (traceAddr) {
+        const guard = await assertCallableAddress(sid, traceAddr);
+        if (!guard.ok) return send(400, { error: guard.error });
+        traceAddr = guard.addr;
+        const vmp = await checkLiveVmpHazard(sid, { addr: traceAddr, kind: 'qbdi_trace', allowVmpHazard: allowVmpHazard === true });
+        if (!vmp.ok) return send(400, { ok: false, code: vmp.code, error: vmp.error, ...(vmp.hint ? { hint: vmp.hint } : {}), hazardKind: vmp.hazardKind });
+      }
       try {
-        return send(200, await traceDigest(sid, { symLib, symbol, args }));
+        return send(200, await traceDigest(sid, { symLib, symbol, addr: traceAddr, args }));
       } catch (e) { return send(502, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/native/backtrace', handler: async () => {

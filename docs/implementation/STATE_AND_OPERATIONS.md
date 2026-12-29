@@ -1,6 +1,6 @@
 # State, control, and operation results: cross-layer implementation navigation
 
-> Current implementation; checked against source 2026-12-27. Entry: [Documentation index](../INDEX.md). Wire protocol: [protocol status](../../proto/PROTOCOL.md); the business contract is governed by the current three-party source and capability catalogue; the old M1 CONTRACT is a historical freeze.
+> Current implementation; checked against source 2026-12-29. Entry: [Documentation index](../INDEX.md). Wire protocol: [protocol status](../../proto/PROTOCOL.md); the business contract is governed by the current three-party source and capability catalogue; the old M1 CONTRACT is a historical freeze.
 
 ## 1. Observation and writes take separate paths
 
@@ -26,9 +26,9 @@ MCP / CLI / explicit API callers
 
 | Layer / entry | Ownership | Must not |
 |---|---|---|
-| [operation_host](../../daemon/src/operation_host.ts): `executeManaged` / `targetResource` | Host intent, device/APP ownership, coordination and result projection | Block the current APP with another APP's control lock |
+| [operation_host](../../daemon/src/operation_host.ts): `executeManaged` / `targetResource`; [operation_registry](../../daemon/src/operation_registry.ts): `TOOL_POLICIES` | Host intent, single source of truth for all 100 MCP tool policies, device/APP ownership, coordination and result projection | Block the current APP with another APP's control lock, or maintain tool classification across multiple tables |
 | [operation_scope](../../daemon/src/operation_scope.ts) | Explicit device and package-name conflict relationships | Widen the conflict domain by arbitrary string prefixes |
-| [runtime_gateway](../../daemon/src/runtime_gateway.ts): `maintainRuntimeController` | Current lease / generation, bounded renewal and command orchestration | Turn renewal into a claim, auto-takeover after expiry, or auto-resend of unknown |
+| [runtime_gateway](../../daemon/src/runtime_gateway.ts): `maintainRuntimeController` / `inspectSessionControlHealth` | Current lease / generation, bounded renewal, command orchestration, and read-only control-lock health diagnosis (exposed by `quick_triage` with recovery suggestions) | Turn renewal into a claim, auto-takeover after expiry, or auto-resend of unknown |
 | [DeviceOperations](../../device/daemon/src/main/java/com/adh/daemon/device/DeviceOperations.kt) | Device revision, operation dedup / receipts, pre-dispatch capacity checks | Treat an executed write whose receipt was lost as not executed |
 | [AgentControl](../../device/core/src/main/java/com/adh/core/AgentControl.kt) + Agent Runtime | Full target generation, control epoch, fenching at resource-mutation sites | Check only the entry point, not the place that takes effect after queueing |
 | shared / client projections | Display data and pure projections | Send control requests to "confirm" read-only state on their own |

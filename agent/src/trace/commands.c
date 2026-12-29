@@ -72,7 +72,8 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
                         const char *symbol, const char *args_csv, const char *addr_hex,
                         int paged, int budget, int time_ms, int capacity,
                         int record_mem, int record_regs, unsigned long long skip_insns,
-                        const char *only_pcs_csv, const char *pc_ranges_csv) {
+                        const char *only_pcs_csv, const char *pc_ranges_csv,
+                        const char *trace_mode) {
     // The caller names either a library+symbol, or an absolute ADDRESS. A fixture name must never
     // be baked in here: the agent runs in arbitrary targets, so a hardcoded module/symbol is a
     // coupling bug AND a signature the target can read straight out of our own memory. The address
@@ -138,6 +139,20 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
 
     adh_trace_filter_t filter;
     memset(&filter, 0, sizeof(filter));
+    if (!trace_mode || !trace_mode[0] || strcmp(trace_mode, "full") == 0) {
+        filter.trace_mode = ADH_QTRACE_MODE_FULL;
+    } else if (strcmp(trace_mode, "compact") == 0) {
+        filter.trace_mode = ADH_QTRACE_MODE_COMPACT;
+    } else if (strcmp(trace_mode, "edge") == 0) {
+        filter.trace_mode = ADH_QTRACE_MODE_EDGE;
+    } else {
+        char errline[256];
+        snprintf(errline, sizeof(errline),
+                 "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",\"ok\":false,"
+                 "\"error\":\"mode must be full|compact|edge\"}\n", idj);
+        send_line(fd, errline);
+        return;
+    }
     filter.record_mem = record_mem ? 1 : 0;
     filter.record_regs = record_regs ? 1 : 0;
     filter.skip_insns = skip_insns;
@@ -178,11 +193,13 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
     LOGI("qbdi_trace %s -> done", target_symbol);
 }
 
-void adh_cmd_qbdi_read(int fd, const char *id, unsigned long long trace_id, int offset, int limit, int release) {
+void adh_cmd_qbdi_read(int fd, const char *id, unsigned long long trace_id, int offset, int limit, int release,
+                       const char *format) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
+    int bin = (format && strcmp(format, "bin") == 0) ? 1 : 0;
     char *body = malloc(60000), *message = malloc(60512);
     if (!body || !message) { free(body); free(message); send_oom(fd, idj, "qbdi_read"); return; }
-    adh_qbdi_read(trace_id, offset, limit, release, body, 60000);
+    adh_qbdi_read_ex(trace_id, offset, limit, release, bin, body, 60000);
     snprintf(message, 60512, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_read\",%s}\n", idj, body);
     send_line(fd, message); free(message); free(body);
 }

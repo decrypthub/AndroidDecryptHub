@@ -25,6 +25,11 @@ jobs:
           cache: npm
           cache-dependency-path: |
             daemon/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python CLI dependencies (for CLI-to-Host integration tests)
+        run: python -m pip install -e ./cli
       - name: Documentation router and negative controls
         run: |
           node tools/check_docs_index.mjs

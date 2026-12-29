@@ -173,6 +173,9 @@ static void reset_context(NativeHookContext &ctx) {
     ctx.max_events = 0;
     ctx.sample_every = 1;
     ctx.tid_filter = 0;
+    ctx.exclude_main_thread = 0;
+    ctx.thread_name[0] = 0;
+    ctx.exclude_thread_name[0] = 0;
     ctx.return_address = 0;
     ctx.caller_lo = 0;
     ctx.caller_hi = 0;
@@ -231,6 +234,30 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
                                         const char *return_address_range, const char *caller_module,
                                         const char *mem_filter,
                                         int *hook_id_out, char *error, size_t error_size) {
+    return adh_native_hook_install_v2(mode, module, symbol, addr, skip_original, return_set,
+                                      return_value, arg_index, arg_value, max_sites, sites_scope,
+                                      allow_writable_slots, want_backtrace, throttle_ms, mem_spec,
+                                      write_reg, write_off, write_hex, set_errno, after_spec, filter_spec,
+                                      trace_insns, trace_from, trace_watch, max_events, sample_every,
+                                      tid_filter, exclude_main_thread, return_address, return_address_range,
+                                      caller_module, mem_filter, "", "", hook_id_out, error, error_size);
+}
+
+extern "C" int adh_native_hook_install_v2(const char *mode, const char *module, const char *symbol,
+                                           const char *addr, int skip_original, int return_set,
+                                           uint64_t return_value, int arg_index, uint64_t arg_value,
+                                           int max_sites, const char *sites_scope, int allow_writable_slots,
+                                           int want_backtrace, int throttle_ms, const char *mem_spec,
+                                           int write_reg, int write_off, const char *write_hex,
+                                           int set_errno, const char *after_spec,
+                                           const char *filter_spec,
+                                           int trace_insns, const char *trace_from, const char *trace_watch,
+                                           int max_events, int sample_every, int tid_filter, int exclude_main_thread,
+                                           const char *return_address,
+                                           const char *return_address_range, const char *caller_module,
+                                           const char *mem_filter,
+                                           const char *thread_name, const char *exclude_thread_name,
+                                           int *hook_id_out, char *error, size_t error_size) {
     if (hook_id_out) *hook_id_out = 0;
     uint64_t owner_epoch=adh_controller_current_epoch();
     if(!adh_controller_install_permitted(owner_epoch)) {
@@ -255,6 +282,32 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
     }
     if (exclude_main_thread && tid_filter > 0) {
         set_error(error, error_size, "excludeMainThread cannot be combined with an explicit tid");
+        return 0;
+    }
+    char thread_name_canon[ADH_THREAD_NAME_MAX] = "";
+    char exclude_thread_canon[ADH_THREAD_NAME_MAX] = "";
+    if (thread_name && thread_name[0]) {
+        size_t tlen = strlen(thread_name);
+        if (tlen >= ADH_THREAD_NAME_MAX || strpbrk(thread_name, "\r\n") != nullptr) {
+            set_error(error, error_size,
+                      "threadName must be 1..%d bytes without CR/LF (Linux TASK_COMM_LEN truncates pthread names to 15 bytes)",
+                      ADH_THREAD_NAME_MAX - 1);
+            return 0;
+        }
+        copy_cstr(thread_name_canon, sizeof(thread_name_canon), thread_name);
+    }
+    if (exclude_thread_name && exclude_thread_name[0]) {
+        size_t elen = strlen(exclude_thread_name);
+        if (elen >= ADH_THREAD_NAME_MAX || strpbrk(exclude_thread_name, "\r\n") != nullptr) {
+            set_error(error, error_size,
+                      "excludeThreadName must be 1..%d bytes without CR/LF (Linux TASK_COMM_LEN truncates pthread names to 15 bytes)",
+                      ADH_THREAD_NAME_MAX - 1);
+            return 0;
+        }
+        copy_cstr(exclude_thread_canon, sizeof(exclude_thread_canon), exclude_thread_name);
+    }
+    if (thread_name_canon[0] && tid_filter > 0) {
+        set_error(error, error_size, "threadName cannot be combined with an explicit tid");
         return 0;
     }
     uint64_t caller_filter = 0;
@@ -700,6 +753,8 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
             old.sample_every = sample_every;
             old.tid_filter = tid_filter;
             old.exclude_main_thread = exclude_main_thread ? 1 : 0;
+            copy_cstr(old.thread_name, sizeof(old.thread_name), thread_name_canon);
+            copy_cstr(old.exclude_thread_name, sizeof(old.exclude_thread_name), exclude_thread_canon);
             old.return_address = caller_filter;
             old.caller_lo = caller_lo;
             old.caller_hi = caller_hi;
@@ -905,6 +960,8 @@ extern "C" int adh_native_hook_install(const char *mode, const char *module, con
     ctx.sample_every = sample_every;
     ctx.tid_filter = tid_filter;
     ctx.exclude_main_thread = exclude_main_thread ? 1 : 0;
+    copy_cstr(ctx.thread_name, sizeof(ctx.thread_name), thread_name_canon);
+    copy_cstr(ctx.exclude_thread_name, sizeof(ctx.exclude_thread_name), exclude_thread_canon);
     ctx.return_address = caller_filter;
     ctx.caller_lo = caller_lo;
     ctx.caller_hi = caller_hi;
@@ -1282,7 +1339,22 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
             char mfj[256];
             json_escape(ctx.mem_filter_spec, mfj, sizeof(mfj));
             int mw = snprintf(caller_extra + cextra, sizeof(caller_extra) - cextra, ",\"memFilter\":\"%s\"", mfj);
-            if (mw < 0 || (size_t)mw >= sizeof(caller_extra) - cextra) caller_extra[cextra] = 0;
+            if (mw > 0 && (size_t)mw < sizeof(caller_extra) - cextra) cextra += (size_t)mw;
+            else caller_extra[cextra] = 0;
+        }
+        if (ctx.thread_name[0] && cextra + 32 < sizeof(caller_extra)) {
+            char tnj[64];
+            json_escape(ctx.thread_name, tnj, sizeof(tnj));
+            int tw = snprintf(caller_extra + cextra, sizeof(caller_extra) - cextra, ",\"threadName\":\"%s\"", tnj);
+            if (tw > 0 && (size_t)tw < sizeof(caller_extra) - cextra) cextra += (size_t)tw;
+            else caller_extra[cextra] = 0;
+        }
+        if (ctx.exclude_thread_name[0] && cextra + 36 < sizeof(caller_extra)) {
+            char enj[64];
+            json_escape(ctx.exclude_thread_name, enj, sizeof(enj));
+            int ew = snprintf(caller_extra + cextra, sizeof(caller_extra) - cextra, ",\"excludeThreadName\":\"%s\"", enj);
+            if (ew > 0 && (size_t)ew < sizeof(caller_extra) - cextra) cextra += (size_t)ew;
+            else caller_extra[cextra] = 0;
         }
         char budgetbuf[1024];
         snprintf(budgetbuf, sizeof(budgetbuf),
@@ -1375,7 +1447,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
              "\"retiredPages\":%d,\"retiredBytes\":%d,\"retirementPolicy\":\"process-lifetime-no-slot-reuse\",",
              ADH_NATIVE_MAX_HOOKS, used_slots, count, ADH_NATIVE_MAX_HOOKS - used_slots, retired_slots,
              by_mode[0], by_mode[1], by_mode[2], by_mode[3], retired_pages, retired_pages*4096);
-    std::string json = "{\"observationControlsVersion\":1," + std::string(slots) +
+    std::string json = "{\"observationControlsVersion\":2," + std::string(slots) +
                        "\"count\":" + std::to_string(count) + ",\"patched\":" + std::to_string(patched_count) + "," +
                        "\"inactiveCount\":" + std::to_string(dormant_count) + "," +
                        (status_truncated ? "\"statusTruncated\":true," : "") + kept +

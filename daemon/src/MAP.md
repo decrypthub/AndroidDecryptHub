@@ -34,7 +34,7 @@ the target and unknown fences remain unchanged. `runtime_receipts.test.ts` is a 
 | dump_service.ts | DEX/SO inventory, full read, rebuild, export |
 | unpack_service.ts | Unpacking orchestration, bundles, historical run summaries |
 | root_watch_model.ts / root_watch_device.ts / root_watch.ts | Pure normalized projection / Device adapter / workflow, with no circular dependencies (supports `mode=profile` zero-instrumentation CPU sampling, `allThreads:true` automatic attachment to the whole process including new threads, two-stage `dynamicWatch` hardware observation points, and eBPF uprobe V2 filtering/output frames) |
-| trace_store.ts / vmp_trace_analyzer.ts | Host-side QBDI trace persistence (supports `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`) and offline VMP analysis (memory-aware backward taint slicing `str->ldr`, `diff` trace localization, VMP dispatcher/handler folding, read-only lookup-table LUT / VM state-area / high crypto-density hotspot detection) |
+| trace_store.ts / tracedb_exporter.ts / vmp_trace_analyzer.ts / trace_slicer.ts | Host-side QBDI trace persistence (supports `full`/`compact`/`edge`, high-speed paged `format:"bin"`, and `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`), streaming `xdec`-compatible `TraceDB` export (with IDA/Ghidra XREF scripts), VMP streaming dispatcher/LUT/state-region analysis, and acyclic leaf-level memory-aware backward taint slicing `str->ldr` / `diff` |
 
 service.ts has been deleted; do not restore a catch-all entry through re-export or a generic proxy. The old hello auto pre-arm, startup configuration, and sandbox-specific auto hooks are deleted; automation uses explicit current Hook plans.
 

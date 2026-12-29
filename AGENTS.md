@@ -195,6 +195,12 @@ M1's read-only/experimental switch was a historical phase, not current compatibi
 - Normal source startup uses `daemon/`'s `npm start`; tests use `npm test`; only `npm ci` in `daemon/` is needed the first time. The browser workbench is removed and there is no panel build prerequisite.
 - The local data root is selected via private `daemon/.env.local` `ADH_DATA_DIR` / `ADH_CAPTURES_DIR`, shared by normal startup and Host watch; explicit external environment variables take precedence. Do not add operator credentials to that example file or to Git. Switching source runtime does not migrate, clear, or rewrite historical ownership.
 
+## Dedicated single-repo Agent maintenance boundary (established by user 2026-12-29)
+
+- **Single-repo autonomy**: Agents responsible for this repo develop and verify only within `ADH/AndroidDecryptHub`. The shared 18-module PC-side VMP core has moved to its own repository/package `decrypthub-vmp-core` (`decrypthub_vmp_core`, imported as a dependency by this repo's `cli/pyproject.toml`); do not copy `vmp_core/` back into this repo, and **never** read or write across directories into `IDH/`.
+- **Host port and device isolation**: Host `127.0.0.1:8088` belongs to this repo's `Host ADH Daemon` (`adhd`). Before acting, check `/health` for an existing online session, and never blindly kill or restart an active daemon. Every `adb` command must specify `-s <serial>` explicitly (the daily device `a22fecdd` must not be flashed, have packages installed, or have apps force-stopped); never touch iOS devices connected to the same machine.
+- **Memory isolation**: only read/write `memory/repos/android/MEMORY.md`, `memory/module-memory/adh.md`, and the `ADH` section of `memory/FACTS.md`; do not modify other products' ledgers.
+
 ## Repo memory (read before starting)
 
 When developing in this workspace (the aggregate workspace root), first read the workspace-root `MEMORY.md` (a local pointer to the workspace memory repository `memory/repos/android/MEMORY.md`); reusable conclusions for this repo are written back to that ledger, not into this file. See workspace `.cursor/rules/agent-learning.mdc` for memory read/write rules.

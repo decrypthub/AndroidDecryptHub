@@ -90,8 +90,30 @@ export function buildUnknownExecutionPlan(opts: UnknownNextStepsOptions = {}): {
         params: { operationId: '<deviceOperationId from unresolvedOperations>', acknowledge: true },
       },
       sourceOfParams: 'stateRevision / bootId / daemonInstanceId must come from a fresh devices(action="info") taken AFTER any previous resolve (each device write advances stateRevision; reusing an old value yields STALE_DEVICE_STATE).',
-      note: 'Operator credential required (ADH_OPERATOR_TOKEN via --operator or operator MCP principal). Using CLI `adh call devices --arguments ... --auto-control --operator` (or MCP stdio) fills the Host `_operation` CAS automatically; raw HTTP tools/call must also pass fresh Host `_operation:{expectedRevision,controlEpoch,hostEpoch}` from operations(action="snapshot") for device:' + (opts.deviceId ?? '<deviceId>') + '.',
+      note: 'Operator credential required (ADH_OPERATOR_TOKEN via --operator or operator MCP principal). Using CLI `adh call devices --arguments ... --auto-control --operator` (or MCP stdio) fills the Host `_operation` CAS automatically; raw HTTP tools/call must also pass fresh Host `_operation:{expectedRevision,controlEpoch,hostEpoch}` from operations(action="snapshot") for device:' + (opts.deviceId ?? '<deviceId>') + '. Note: executing this write as operator takes operator control on device:' + (opts.deviceId ?? '<deviceId>') + ', so release device:' + (opts.deviceId ?? '<deviceId>') + ' back to AI afterward.',
     });
+    const deviceResource = `device:${deviceId}`;
+    if (resource !== deviceResource) {
+      push({
+        id: 'device_release_operator_hold',
+        title: `Release operator hold on ${deviceResource} taken during device operations.resolve (otherwise AI writes on this device fail with CONTROL_HELD)`,
+        tool: 'operations',
+        readOnly: false,
+        requiresOperator: true,
+        arguments: {
+          action: 'release',
+          resource: deviceResource,
+          _operation: {
+            expectedRevision: `<revision from fresh operations(snapshot, resource="${deviceResource}") AFTER device resolve>`,
+            controlEpoch: `<epoch from fresh operations(snapshot, resource="${deviceResource}") AFTER device resolve>`,
+            hostEpoch: `<hostEpoch from fresh operations(snapshot, resource="${deviceResource}") AFTER device resolve>`,
+          },
+        },
+        cli: `adh control release --resource ${deviceResource} --operator --json`,
+        sourceOfParams: `Fresh operations(action="snapshot", resource="${deviceResource}") taken AFTER the last device operations.resolve. Skip if no device operations.resolve was run.`,
+        note: 'Running device-level operations.resolve as operator automatically takes operator control on device:<deviceId>; releasing only target:<sid> leaves device:<deviceId> held.',
+      });
+    }
   }
 
   push({
@@ -190,7 +212,7 @@ export function unknownExecutionHint(message = ''): string {
     .join(' ; ');
   const stepsText =
     '(1) inspect original op via operations(action="get", id=<opId>, includeResult=true) (never replay); ' +
-    (isDevice ? '(1b) device unresolved: read LIVE devices(action="info", deviceId=...) stateRevision/bootId/daemonInstanceId (NOT devices list lastStateRevision) and for each unresolvedOperations entry run devices(action="call", method="operations.resolve", ..., params={operationId, acknowledge:true}) with operator credential, refreshing info before each; ' : '') +
+    (isDevice ? '(1b) device unresolved: read LIVE devices(action="info", deviceId=...) stateRevision/bootId/daemonInstanceId (NOT devices list lastStateRevision) and for each unresolvedOperations entry run devices(action="call", method="operations.resolve", ..., params={operationId, acknowledge:true}) with operator credential, refreshing info before each, then release operator hold on device:<deviceId> (`adh control release --resource device:<deviceId> --operator`); ' : '') +
     '(2) operations(action="snapshot", resource=...) -> operator operations(action="resolve", resource=..., acknowledge=true, _operation={expectedRevision:revision, controlEpoch:epoch, hostEpoch:hostEpoch from that snapshot}) (clears controller unknown too; requires operator credential); ' +
     '(3) NEW snapshot AFTER resolve -> operator operations(action="release", ...) so AI is not left CONTROL_HELD (resolve keeps owner="operator"); ' +
     '(4) as AI run capture_controls(action="recover", session=..., disposition="retain"|"cleanup") (or adh call capture_controls --auto-control) to bind a fresh runtime lease.';

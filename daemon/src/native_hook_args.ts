@@ -160,6 +160,8 @@ export interface NativeObservationOptions {
   sampleEvery?: number;
   tid?: number;
   excludeMainThread?: boolean;
+  threadName?: string;
+  excludeThreadName?: string;
   returnAddress?: string;
   returnAddressRange?: string;
   callerModule?: string;
@@ -167,6 +169,23 @@ export interface NativeObservationOptions {
 }
 
 export const NATIVE_EVENT_LIMIT_MAX = 1_000_000;
+export const NATIVE_THREAD_NAME_MAX_BYTES = 15; // Linux kernel TASK_COMM_LEN (16) - 1 NUL byte
+
+function validateNativeThreadName(value: unknown, fieldName: 'threadName' | 'excludeThreadName'): string {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new Error(`${fieldName} must be a string`);
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/[\r\n\0]/.test(trimmed)) throw new Error(`${fieldName} must not contain CR/LF/NUL`);
+  const byteLen = Buffer.byteLength(trimmed, 'utf8');
+  if (byteLen > NATIVE_THREAD_NAME_MAX_BYTES) {
+    const suggested = Buffer.from(trimmed, 'utf8').subarray(0, NATIVE_THREAD_NAME_MAX_BYTES).toString('utf8');
+    throw new Error(
+      `${fieldName} ${JSON.stringify(trimmed)} is ${byteLen} UTF-8 bytes, exceeding Android/Linux 15-byte pthread TASK_COMM_LEN limit; pass <=15 bytes (e.g. ${JSON.stringify(suggested)})`,
+    );
+  }
+  return trimmed;
+}
 
 function boundedWhole(value: unknown, name: string, fallback: number, min: number, max: number): number {
   if (value === undefined || value === null || value === '') return fallback;
@@ -188,6 +207,11 @@ export function nativeObservationPayload(opts: NativeObservationOptions): Record
   const excludeMainThread = opts.excludeMainThread === true;
   if (excludeMainThread && tid > 0) {
     throw new Error('excludeMainThread cannot be combined with an explicit tid');
+  }
+  const threadName = validateNativeThreadName(opts.threadName, 'threadName');
+  const excludeThreadName = validateNativeThreadName(opts.excludeThreadName, 'excludeThreadName');
+  if (threadName && tid > 0) {
+    throw new Error('threadName cannot be combined with an explicit tid');
   }
   let returnAddress = String(opts.returnAddress ?? '').trim();
   if (returnAddress) {
@@ -236,6 +260,8 @@ export function nativeObservationPayload(opts: NativeObservationOptions): Record
     tid,
     returnAddress,
     ...(excludeMainThread ? { excludeMainThread: 'true' } : {}),
+    ...(threadName ? { threadName } : {}),
+    ...(excludeThreadName ? { excludeThreadName } : {}),
     ...(returnAddressRange ? { returnAddressRange } : {}),
     ...(callerModule ? { callerModule } : {}),
     ...(memFilter ? { memFilter } : {}),
@@ -250,14 +276,18 @@ export async function ensureNativeObservationSupport(
   session: string, opts: NativeObservationOptions, send: NativeObservationSender,
 ): Promise<Record<string, string | number>> {
   const payload = nativeObservationPayload(opts);
-  if (payload.maxEvents === 0 && payload.sampleEvery === 1 && payload.tid === 0 && payload.returnAddress === '' &&
-      !payload.excludeMainThread && !payload.returnAddressRange && !payload.callerModule && !payload.memFilter) return payload;
+  const needsV2 = Boolean(payload.threadName || payload.excludeThreadName);
+  const needsV1 = needsV2 || payload.maxEvents !== 0 || payload.sampleEvery !== 1 || payload.tid !== 0 || payload.returnAddress !== '' ||
+    Boolean(payload.excludeMainThread || payload.returnAddressRange || payload.callerModule || payload.memFilter);
+  if (!needsV1) return payload;
+  const requiredVersion = needsV2 ? 2 : 1;
   let reply;
   try { reply = await send(session, 'native_hook', { action: 'status' }, 10_000); }
   catch (e) { throw new Error(`cannot verify native observation controls: ${(e as Error).message}; no hook installed`); }
   const version = reply?.status?.observationControlsVersion;
-  if (reply?.ok !== true || typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
-    throw new Error(`target agent does not support native observation controls version 1; deploy current agent before installing${reply?.error ? ` (${reply.error})` : ''}`);
+  if (reply?.ok !== true || typeof version !== 'number' || !Number.isSafeInteger(version) || version < requiredVersion) {
+    const detail = requiredVersion >= 2 ? ' (threadName/excludeThreadName require version >= 2)' : '';
+    throw new Error(`target agent does not support native observation controls version ${requiredVersion}${detail}; deploy current agent before installing${reply?.error ? ` (${reply.error})` : ''}`);
   }
   return payload;
 }
@@ -416,22 +446,44 @@ export interface SimpleMapRegion {
   path?: string;
 }
 
-/** Resolve a hex address against normalized /proc/<pid>/maps regions into "basename+0xoffset". */
+/** Candidate untagged/PAC-stripped ARM64 user-space code addresses (raw first, then TBI-stripped 56b, 48b, 40b, and Android 39b VA masks). */
+export function stripArm64PacCandidates(addr: bigint): bigint[] {
+  if (addr <= 0n) return [];
+  if (addr <= 0x0000_007f_ffff_ffffn) return [addr];
+  const masks = [
+    0xffff_ffff_ffff_ffffn,
+    0x00ff_ffff_ffff_ffffn,
+    0x0000_ffff_ffff_ffffn,
+    0x0000_00ff_ffff_ffffn,
+    0x0000_007f_ffff_ffffn,
+  ];
+  const out: bigint[] = [];
+  for (const m of masks) {
+    const c = addr & m;
+    if (c > 0n && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+/** Resolve a hex address (including ARM64 PAC/TBI-signed return addresses on Android 15) against /proc/<pid>/maps regions into "basename+0xoffset". */
 export function resolveAddressInMaps(addrHex: unknown, regions: readonly SimpleMapRegion[]): string | null {
   if (typeof addrHex !== 'string' || !/^0x[0-9a-f]+$/i.test(addrHex.trim())) return null;
-  let value: bigint;
-  try { value = BigInt(addrHex.trim()); } catch { return null; }
-  if (value === 0n) return null;
-  // Compute lowest mapping base per file-backed module path so offset matches static Ghidra/IDA base.
+  let rawValue: bigint;
+  try { rawValue = BigInt(addrHex.trim()); } catch { return null; }
+  if (rawValue === 0n) return null;
   let matched: SimpleMapRegion | null = null;
   let matchedStart = 0n;
-  for (const r of regions) {
-    let s: bigint, e: bigint;
-    try {
-      s = BigInt(r.start.startsWith('0x') ? r.start : `0x${r.start}`);
-      e = BigInt(r.end.startsWith('0x') ? r.end : `0x${r.end}`);
-    } catch { continue; }
-    if (value >= s && value < e) { matched = r; matchedStart = s; break; }
+  let value = rawValue;
+  for (const cand of stripArm64PacCandidates(rawValue)) {
+    for (const r of regions) {
+      let s: bigint, e: bigint;
+      try {
+        s = BigInt(r.start.startsWith('0x') ? r.start : `0x${r.start}`);
+        e = BigInt(r.end.startsWith('0x') ? r.end : `0x${r.end}`);
+      } catch { continue; }
+      if (cand >= s && cand < e) { matched = r; matchedStart = s; value = cand; break; }
+    }
+    if (matched) break;
   }
   if (!matched) return null;
   const rawPath = String(matched.path ?? '').trim();
@@ -525,6 +577,8 @@ export function validateNativeHookDangerGuard(args: {
   confirm?: unknown;
   tid?: unknown;
   excludeMainThread?: unknown;
+  threadName?: unknown;
+  excludeThreadName?: unknown;
   callerModule?: unknown;
   returnAddress?: unknown;
   returnAddressRange?: unknown;
@@ -538,6 +592,7 @@ export function validateNativeHookDangerGuard(args: {
   const hasScope =
     (Number(args?.tid) > 0) ||
     args?.excludeMainThread === true ||
+    Boolean(String(args?.threadName ?? '').trim()) ||
     Boolean(String(args?.callerModule ?? '').trim()) ||
     Boolean(String(args?.returnAddress ?? '').trim()) ||
     Boolean(String(args?.returnAddressRange ?? '').trim()) ||
@@ -556,4 +611,67 @@ export function nextJavaCallPollDelayMs(attempt: number): number {
   if (attempt <= 0) return 50;
   if (attempt === 1) return 100;
   return 250;
+}
+
+export function extractCaptureThreadName(c: { thread?: unknown; func?: string; hex?: string }): string {
+  if (typeof c.thread === 'string' && c.thread.trim()) return c.thread.trim();
+  if (typeof c.hex !== 'string' || c.hex.length < 20) return '';
+  if (c.func !== 'NATIVE_HOOK' && c.func !== 'JNI_ENV' && c.func !== 'JAVA_HOOK') return '';
+  try {
+    const head = Buffer.from(c.hex.slice(0, 512), 'hex').toString('utf8');
+    const m = /"(?:thread|threadName)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/.exec(head);
+    return m ? m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function normalizeThreadPoolFamily(threadName: string, tid?: number): string {
+  const t = threadName.trim();
+  if (!t) return tid && tid > 0 ? `unnamed(tid:${tid})` : 'unnamed';
+  if (/^binder:\d+_/i.test(t)) return 'binder:*';
+  if (/^pool-\d+-thread-\d+$/i.test(t)) return t.replace(/thread-\d+$/i, 'thread-*');
+  if (/^OkHttp\s+/i.test(t)) return 'OkHttp *';
+  const stripped = t.replace(/([-_#:/])\d+$/, '$1*');
+  if (stripped !== t) return stripped;
+  return t;
+}
+
+export interface ThreadPoolGroup {
+  pool: string;
+  captures: number;
+  uniqueTids: number;
+  tids: number[];
+  sampleThreads: string[];
+  funcs: string[];
+}
+
+export function summarizeCapturesByThreadPool(
+  rows: ReadonlyArray<{ tid?: number; thread?: unknown; func?: string; hex?: string }>,
+): ThreadPoolGroup[] {
+  const groups = new Map<string, { captures: number; tids: Set<number>; threads: Set<string>; funcs: Set<string> }>();
+  for (const r of rows) {
+    const tname = extractCaptureThreadName(r);
+    const tid = typeof r.tid === 'number' && r.tid > 0 ? r.tid : 0;
+    const pool = normalizeThreadPoolFamily(tname, tid);
+    let g = groups.get(pool);
+    if (!g) {
+      g = { captures: 0, tids: new Set(), threads: new Set(), funcs: new Set() };
+      groups.set(pool, g);
+    }
+    g.captures++;
+    if (tid > 0) g.tids.add(tid);
+    if (tname) g.threads.add(tname);
+    if (r.func) g.funcs.add(r.func);
+  }
+  return [...groups.entries()]
+    .map(([pool, g]) => ({
+      pool,
+      captures: g.captures,
+      uniqueTids: g.tids.size,
+      tids: [...g.tids].slice(0, 16),
+      sampleThreads: [...g.threads].slice(0, 8),
+      funcs: [...g.funcs],
+    }))
+    .sort((a, b) => b.captures - a.captures || a.pool.localeCompare(b.pool));
 }
