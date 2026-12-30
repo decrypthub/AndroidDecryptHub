@@ -34,7 +34,7 @@ Install the CLI (Python 3.10+) and start the Host (Node.js 24+):
 ```bash
 pip install -U android-decrypt-hub
 
-# Start Host from a repo checkout (defaults to 127.0.0.1:8088)
+# Start Host from a repo checkout (listens on 0.0.0.0:8088 for LAN debugging; connect locally via 127.0.0.1:8088)
 cd daemon
 npm ci
 npm start
@@ -75,9 +75,9 @@ Use `"args": ["mcp"]` to expose all 100 tools up front. Example prompt:
 
 ## Notes & limits
 
-- **Two different addresses**: `adh connect` targets the PC Host (`127.0.0.1:8088`); connect the phone via the `devices` tool.
+- **Two different addresses**: `adh connect` targets the PC Host (listens on `0.0.0.0:8088`, connect locally via `127.0.0.1:8088`); connect the phone via the `devices` tool.
 - **Matched versions**: Keep the phone module, Manager, Host (**v3.8.0** / `versionCode 56`), and `adh 0.11.0` updated together; phone OTA does not update desktop components.
-- **Authorized use & trusted LAN**: LAN debugging allows any reachable host on that network to debug the phone—turn it off when done. Supported ABI is `arm64-v8a` only.
+- **Authorized use & trusted LAN**: Both the Host (`0.0.0.0:8088`) and phone LAN debugging (when enabled) are reachable on the same LAN—use only on a trusted network, turn off when done, and never expose to the internet. Supported ABI is `arm64-v8a` only.
 
 ## Docs & development
 
