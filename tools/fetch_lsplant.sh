@@ -16,6 +16,8 @@
 #   5. JitCodeCache::GarbageCollectCache is RENAMED on this ROM; add the new name as a
 #      second candidate so JIT movement tracking actually initializes (see patch 5).
 #   7. API 31+ class-init backup uses kInitialized (14). 15 is kVisiblyInitialized.
+#   8. ClassLinker::FixupStaticTrampolines may be inlined on Android 17+ (API 37);
+#      treat it as optional (matching upstream LSPlant commit 9e7f95f) instead of failing Init.
 #
 # The script is idempotent and fail-loud. Dobby is fetched through the existing script.
 set -euo pipefail
@@ -177,6 +179,15 @@ if ! grep -q 'skip ClassLinker::RegisterNative hook' "$LINKER_HPP"; then
   perl -0777 -pi -e 's/if \(!HookSyms\(handler, RegisterNativeClassLinker, RegisterNative, RegisterNativeFast,\s*\n\s*RegisterNativeThread\) \|\|\s*\n\s*!HookSyms\(handler, UnregisterNativeClassLinker, UnregisterNative, UnregisterNativeFast,\s*\n\s*UnregisterNativeThread\)\) \{\s*\n\s*return false;\s*\n\s*\}/if (sdk_int < __ANDROID_API_S__) {\n            if (!HookSyms(handler, RegisterNativeClassLinker, RegisterNative, RegisterNativeFast,\n                          RegisterNativeThread) ||\n                !HookSyms(handler, UnregisterNativeClassLinker, UnregisterNative, UnregisterNativeFast,\n                          UnregisterNativeThread)) {\n                return false;\n            }\n        } else {\n            LOGW("skip ClassLinker::RegisterNative hook on API %d", sdk_int);\n        }/s' "$LINKER_HPP"
 fi
 grep -q 'skip ClassLinker::RegisterNative hook on API' "$LINKER_HPP" || { echo "!! LSPlant RegisterNative skip patch did not apply"; exit 1; }
+
+# ---- patch 8: FixupStaticTrampolines may be inlined on Android 17+ ----------------
+# Upstream LSPlant commit 9e7f95f treats FixupStaticTrampolines* as optional because ART
+# may inline it into its callers (absent from both .dynsym and .gnu_debugdata on
+# Android 17 / API 37). Log a warning instead of aborting ClassLinker::Init().
+if ! grep -q 'FixupStaticTrampolines absent' "$LINKER_HPP"; then
+  perl -0777 -pi -e 's/if \(!HookSyms\(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,\s*\n\s*FixupStaticTrampolinesRaw\)\) \{\s*\n\s*return false;\s*\n\s*\}/if (!HookSyms(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,\n                      FixupStaticTrampolinesRaw)) {\n            LOGW("ClassLinker::FixupStaticTrampolines absent (inlined on API %d) - continuing", sdk_int);\n        }/s' "$LINKER_HPP"
+fi
+grep -q 'FixupStaticTrampolines absent' "$LINKER_HPP" || { echo "!! LSPlant FixupStaticTrampolines optional patch did not apply"; exit 1; }
 
 # ---- Dobby: the statically linked inline-hook backend LSPlant uses -----------------
 bash "$ROOT/tools/fetch_dobby.sh"
