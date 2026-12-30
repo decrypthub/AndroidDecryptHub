@@ -1,5 +1,17 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
+
+- **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
+  - **CLI & VMP 混合仿真（`ADH-01` / `ADH-18`）**：修复 `cli/src/adh/stdio.py` `_read_mem` `b64` 解码恢复 `vmp_snapshot_for_emu` 真机快照，接入基于 `script_eval`（`adh.call` + IIFE + `_try_auto_control`）的实机 `live_oracle`；扩展 `--focused` 核心工具集（补入 `memory_maps`/`trace_session`/`jni_hook`/`jni_env_hook`/`dumps_list`/`artifact_read`）且 `>4096B` 响应自动紧凑 JSON。
+  - **QBDI 热触发、`QFL1` 二进制全量追踪与栈重定位（`ADH-03` / `ADH-04` / `ADH-07` / `ADH-08` / `ADH-14`）**：新增 `trigger="next_hit"` Hook 入口一次性武装、虚拟栈 `x0..x28` 指针重定位、`instrumentRanges` 跨模块插桩、满容立即 `QBDI_STOP`（免 LLVM 反汇编尾延迟）及 `mode="full"` `QFL1` 二进制分页（4 访存/条、128-bit `valHex`、`nzcv`）；`trace_slicer.ts` 新增 PC 分叉后 `divergentMemoryWrites` 对齐。
+  - **VMP 分析、ELF XREF 与补丁守卫（`ADH-05` / `ADH-06` / `ADH-09`）**：仅过滤单态 `br x16/x17` PLT、新增 `dynamic-rw` LUT 识别；`elf_xref.ts` 切换 `BigInt` 解码 `ADRP`/`BL`/`B`/`ADR`/`LDR-lit` 并精确支持 `windowBytes=0`；`vmp_patch_guard.ts` 追踪 `LR` 别名寄存器并支持符号名实时解析预检。
+  - **全栈分页、脱壳、事件环、`root_watch`、JNI 与 `script_eval`（`ADH-02` / `ADH-10` / `ADH-11` / `ADH-12` / `ADH-13` / `ADH-15` / `ADH-16` / `ADH-17`）**：全链路切至 `fetchAllMaps`（2s TTL 缓存 + `exec`/`anon` 过滤）与 `process_vm_readv` 快路径；`art_dexfiles` 补 ClassLinker 种子与 48 KiB 分页，`reconstructSo` 修正非零 `minVaddr`，`readDynSymbolsLiveCached` 64 项 LRU；256 槽无锁预读事件环 + `root_watch` 50ms/32 页极速排空；`jni_hooks` 1024 槽 / `jni_env_hooks` 2048 事件 + `[B`/返回值格式化；`memAfter` 支持 `ret`/`@xN` 1–2 窗口；控制帧上限提至 160 KiB（`script_eval` 144 KiB），`adh.mod.findExport` 优先 `adh_resolve_sym` 并新增 `adh.mem.scan` / `adh.call`。
+- **真机 `aa165071` & 全量验证结果（未触碰 `:8088` 与日常机 `a22fecdd`，测试后已还原原始 7 包 `scope.json` 与 `qbdi.enabled`）**：
+  - **文档与契约**：`check_release_versions.mjs`（`3.8.0 / code 56`）、`check_docs_index.mjs`（`15 entries / 21 docs / 133 links`）、`generate_mcp_docs.mjs --check`（`100 tools`）、`test_docs_index` + `test_module_scripts` + `test_host_release`（**27/27 PASS**）、`verify_v71`（100 tools, 0 problems）、`verify_v87`（43/43 ops）全绿；
+  - **Host Daemon / CLI / Device / Bundle**：`tsc --noEmit` 0 错误、`npm test` **1,140 passed / 0 failed / 0 skipped**（含新增 `audit_v380.test.ts` 5/5）、CLI `pytest` **110 passed / 0 failed**（含 `test_adh_v011.py` 3/3）、Gradle `:core:test :daemon:testDebugUnitTest` BUILD SUCCESSFUL、`build_bundle.sh --release --allow-debug-sign --prune-dist` 编出 `adh-bundle-v3.8.0.zip`（5,878,736 B）；
+  - **专用测试机 `aa165071` 刷机实测**：刷入 `adh-bundle-v3.8.0.zip` 重启核验 `libadh_agent.so` SHA-256 一致；`run_android_device_e2e.py --serial aa165071` 全绿；隔离 `:18088` 真机实测 `agentVer=3.8.0`、`fetchAllMaps` 2,582 段、`findExport`（`libart.so` + `libadhvmp_bench.so`）+ `adh.mem.scan` + `adh.call` + 50 KiB `script_eval`、`vmp_snapshot_for_emu` 4096B + `live_oracle` 逐字节对齐、`vmp_patch_guard` 符号模式拦截 `vmp_l3_tamper_status` + 裸地址拦截 `vmp_x30_dispatch`、QBDI `mode="full"` `QFL1` `binaryDrained=True` + `trigger="next_hit"` 捕获真实广播调用 256 条、`memAfter` 挂卸与 `art_dexfiles` 全部 PASS。
+
 ## 2026-12-29 — `v3.7.0`（`versionCode 55`）/ CLI `0.10.0` 分支合并、全量验证与发版收口
 
 - **分支合并与统一 VMP 内核依赖**：

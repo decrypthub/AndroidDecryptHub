@@ -105,8 +105,7 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
         if (prevRow && prevPcVal !== null) {
           const prevParts = (prevRow.text ?? '').trim().split(/\s+/);
           const prevMnem = (prevParts[0] ?? '').toLowerCase();
-          const prevIsPlt = prevMnem === 'br' && (prevParts[1]?.toLowerCase() === 'x16' || prevParts[1]?.toLowerCase() === 'x17');
-          const prevRegTgt = (!prevIsPlt && prevRow.text) ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
+          const prevRegTgt = prevRow.text ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
           // Sparse onlyAtPcs + recordRegs trace: prevRow was an indirect branch whose PREINST target
           // was NOT curBi (next row in trace is the next checkpoint hit, not the handler body).
           if (prevRegTgt !== null && BigInt(prevRegTgt) !== curBi) {
@@ -151,10 +150,9 @@ export async function exportPersistedTraceDb(input: ExportTraceDbInput) {
     if (prevRow && prevPcVal !== null) {
       const prevParts = (prevRow.text ?? '').trim().split(/\s+/);
       const prevMnem = (prevParts[0] ?? '').toLowerCase();
-      const prevIsPlt = prevMnem === 'br' && (prevParts[1]?.toLowerCase() === 'x16' || prevParts[1]?.toLowerCase() === 'x17');
       const isIndBr = /^(?:br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)$/.test(prevMnem);
       const isKnownSparseRet = /^(?:ret|retaa|retab)$/.test(prevMnem) && dispSources.has(prevRow.addr);
-      const tailRegTgt = (!prevIsPlt && (isIndBr || isKnownSparseRet) && prevRow.text) ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
+      const tailRegTgt = ((isIndBr || isKnownSparseRet) && prevRow.text) ? resolveIndirectTargetFromRegs(prevRow.text, prevRow.regs) : null;
       if (tailRegTgt !== null) {
         const tgtBi = BigInt(tailRegTgt);
         const fromOut = formatRebased(prevPcVal);

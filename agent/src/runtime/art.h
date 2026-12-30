@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 void adh_cmd_art_dexfiles(int fd, const char *id);
+void adh_cmd_art_dexfiles_paged(int fd, const char *id, int offset, int limit);
 
 #ifdef __cplusplus
 }

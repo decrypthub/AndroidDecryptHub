@@ -23,8 +23,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ENV_EVENT_LIMIT 256
-#define ENV_HEX_PREVIEW 24     // bytes of array payload echoed in one event
+#define ENV_EVENT_LIMIT 2048
+#define ENV_HEX_PREVIEW 64     // bytes of array payload echoed in one event
 #define ENV_ARG_PARAMS 6       // arguments rendered per call
 #define ENV_ARG_CHARS 64       // characters per rendered argument
 
@@ -230,6 +230,10 @@ extern struct EnvHookSlot g_env_hooks[];
 extern __thread int g_env_hook_in_ours;
 void call_detail_a(JNIEnv *env, int slot, jobject target, int kind, jmethodID mid, const jvalue *args, struct AdhCallDetail *d);
 void call_detail_va(JNIEnv *env, int slot, jobject target, int kind, jmethodID mid, va_list ap, struct AdhCallDetail *d);
+void call_append_ret_obj(JNIEnv *env, jobject obj, struct AdhCallDetail *d);
+void call_append_ret_long(long long v, struct AdhCallDetail *d);
+void call_append_ret_double(double v, struct AdhCallDetail *d);
+void call_append_ret_bool(int v, struct AdhCallDetail *d);
 void call_emit(int slot, struct AdhCallDetail *d);
 void detail_field(JNIEnv *env, jclass clazz, const char *name, const char *sig, char *out, size_t out_size);
 void detail_field_plain(const char *name, const char *sig, char *out, size_t out_size);

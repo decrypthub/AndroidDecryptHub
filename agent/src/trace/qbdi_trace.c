@@ -446,9 +446,9 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         if (c->compact_out) {
             if (c->n_insns >= c->max_insns) {
                 c->capped = 1;
-            } else {
-                c->compact_out[c->n_insns++] = (uint64_t)pc;
+                return QBDI_STOP;
             }
+            c->compact_out[c->n_insns++] = (uint64_t)pc;
             return QBDI_CONTINUE;
         }
         if (c->edges_out) {
@@ -456,14 +456,19 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
             if (had_prev_exec_pc && pc != prev_exec_pc + 4ULL) {
                 if (c->n_insns >= c->max_insns) {
                     c->capped = 1;
-                } else {
-                    struct QEdge *e = &c->edges_out[c->n_insns++];
-                    e->seq = (uint64_t)(c->seen - 1ULL);
-                    e->from_pc = (uint64_t)prev_exec_pc;
-                    e->to_pc = (uint64_t)pc;
+                    return QBDI_STOP;
                 }
+                struct QEdge *e = &c->edges_out[c->n_insns++];
+                e->seq = (uint64_t)(c->seen - 1ULL);
+                e->from_pc = (uint64_t)prev_exec_pc;
+                e->to_pc = (uint64_t)pc;
             }
             return QBDI_CONTINUE;
+        }
+        // ADH-08: stop immediately once mode=full buffer is full BEFORE calling LLVM disassembly!
+        if (c->insns && c->n_insns >= c->max_insns) {
+            c->capped = 1;
+            return QBDI_STOP;
         }
     }
     if (!a && c->api && c->api->getInstAnalysis) {
@@ -510,6 +515,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
                 struct QRegs *rg = &c->regs_out[idx];
                 memcpy(rg->x, &gpr->x0, sizeof(rg->x));
                 rg->sp = (uint64_t)gpr->sp;
+                rg->nzcv = (uint64_t)gpr->nzcv;
                 r->has_regs = 1;
             }
             c->last_rec_idx = idx;
@@ -539,8 +545,15 @@ static VMAction qbdi_post_mem_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr,
         if (ma[i].type & QBDI_MEMORY_WRITE) op |= 2;
         r->mem[out_n].addr = (uint64_t)ma[i].accessAddress;
         r->mem[out_n].val = (uint64_t)ma[i].value;
+        r->mem[out_n].val_hi = 0;
         r->mem[out_n].op = op ? op : 1;
         r->mem[out_n].size = ma[i].size > 255 ? 255 : (uint8_t)ma[i].size;
+        if (ma[i].size > 8 && ma[i].accessAddress >= 0x10000ULL) {
+            uint64_t hi_v = 0;
+            if (adh_mem_read_direct(&hi_v, 8, (unsigned long long)ma[i].accessAddress + 8ULL) == 8) {
+                r->mem[out_n].val_hi = hi_v;
+            }
+        }
         out_n++;
     }
     r->mem_n = out_n;
@@ -813,6 +826,38 @@ int adh_qbdi_run_from_ex(uint64_t pc, const uint64_t *gpr, int budget, int time_
     return adh_qbdi_run_from_watch(pc, gpr, budget, time_ms, instrument_hint, 0, 0, out, NULL);
 }
 
+// Shared helper (ADH-07): instrument by module when file-backed, else fall back to the full
+// executable VMA range in `map` so anonymous/memfd/unpacked VMP code pages are always covered.
+static int instrument_addr_or_range(const struct QbdiApi *api, VMInstanceRef vm,
+                                    const struct ExecMap *map, uint64_t addr) {
+    if (!api || !vm || !addr) return 0;
+    if (api->addInstrumentedModuleFromAddr(vm, (rword)addr)) return 1;
+    uint64_t lo = addr & ~(uint64_t)0xfff, hi = lo + 0x1000;
+    if (map && map->n > 0) {
+        for (int i = 0; i < map->n; i++) {
+            if (addr < map->r[i].lo || addr >= map->r[i].hi) continue;
+            lo = map->r[i].lo & ~(uint64_t)0xfff;
+            hi = (map->r[i].hi + 0xfff) & ~(uint64_t)0xfff;
+            break;
+        }
+    }
+    api->addInstrumentedRange(vm, (rword)lo, (rword)hi);
+    return 1;
+}
+
+static void relocate_stack_gprs(GPRState *st, uint64_t source_sp, size_t copied, uintptr_t guest_sp) {
+    // ADH-04: relocate ALL x0..x28 pointers landing in the copied stack frame onto the shadow stack
+    // so stack-allocated buffers are caught by traceWatch and replay never clobbers the live stack.
+    rword *regs = &st->x0;
+    const uint64_t hi = source_sp + (uint64_t)copied;
+    for (int i = 0; i <= 28; i++) {
+        uint64_t v = (uint64_t)regs[i];
+        if (v >= source_sp && v < hi) {
+            regs[i] = (rword)(guest_sp + (uintptr_t)(v - source_sp));
+        }
+    }
+}
+
 int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int time_ms,
                             uint64_t instrument_hint, uint64_t watch_lo, uint64_t watch_hi,
                             qbdi_summary_t *out, qbdi_watch_t *watch) {
@@ -875,20 +920,10 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
     // instrumenting one page leaves the branch target uninstrumented, and the run then either stops at
     // the edge of the page or takes the target down with it. The mapping is bounded, so adding all of
     // it is cheap and is the only way an indirect dispatch survives instrumentation.
-    if (!api->addInstrumentedModuleFromAddr(tv->vm, (rword)pc)) {
-        uint64_t lo = pc & ~(uint64_t)0xfff, hi = lo + 0x1000;
-        if (map && map->n > 0) {
-            for (int i = 0; i < map->n; i++) {
-                if (pc < map->r[i].lo || pc >= map->r[i].hi) continue;
-                lo = map->r[i].lo & ~(uint64_t)0xfff;
-                hi = (map->r[i].hi + 0xfff) & ~(uint64_t)0xfff;
-                break;
-            }
-        }
-        api->addInstrumentedRange(tv->vm, (rword)lo, (rword)hi);
+    instrument_addr_or_range(api, tv->vm, map, pc);
+    if (instrument_hint && instrument_hint != pc) {
+        instrument_addr_or_range(api, tv->vm, map, instrument_hint);
     }
-    if (instrument_hint && instrument_hint != pc)
-        (void)api->addInstrumentedModuleFromAddr(tv->vm, (rword)instrument_hint);
 
     // Seed the hit's registers from the real values the caller captured.
     //
@@ -949,6 +984,7 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
             }
             st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
         }
+        relocate_stack_gprs(st, source_sp, copied, guest_sp);
     } else {
         st->sp = (rword)(((uintptr_t)tv->stack + ADH_QTRACE_VSTACK - 64) & ~(uintptr_t)15);
         st->x29 = st->sp;
@@ -1189,9 +1225,17 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_allocateVirtualStack failed\"");
         api->terminateVM(vm); return -1;
     }
-    if (!api->addInstrumentedModuleFromAddr(vm, (rword)(uintptr_t)func)) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addInstrumentedModuleFromAddr failed (module not instrumentable?)\"");
+    if (!instrument_addr_or_range(api, vm, map, (uint64_t)(uintptr_t)func)) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi instrument setup failed\"");
         api->alignedFree(stack); api->terminateVM(vm); return -1;
+    }
+    if (filter && filter->instrument_range_count > 0) {
+        int rc_n = filter->instrument_range_count > ADH_QTRACE_MAX_PC_RANGES ? ADH_QTRACE_MAX_PC_RANGES : filter->instrument_range_count;
+        for (int i = 0; i < rc_n; i++) {
+            if (filter->instrument_ranges[i].hi > filter->instrument_ranges[i].lo) {
+                api->addInstrumentedRange(vm, (rword)filter->instrument_ranges[i].lo, (rword)filter->instrument_ranges[i].hi);
+            }
+        }
     }
     // QBDI event IDs are opaque; zero is a valid ID (and commonly the first callback registered on a
     // fresh VM). Only the documented sentinel means registration failed.
@@ -1335,4 +1379,209 @@ int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc
 int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
                          int budget, int time_ms, int capacity, char *out, int outsz) {
     return adh_qbdi_trace_paged_ex(func, args, argc, budget, time_ms, capacity, NULL, out, outsz);
+}
+
+// ---- ADH-03: One-shot armed hook-triggered paged trace -----------------------------------
+// Captures real JNI/TLS/callee-saved live thread state directly into paged_store on the next
+// hit of `target_addr` so million-scale VMP traces work on stateful functions without synthetic calls.
+struct ArmedPagedTrace {
+    int state; // 0=idle, 1=armed, 2=running, 3=done
+    uint64_t target_addr;
+    int budget;
+    int time_ms;
+    int capacity;
+    adh_trace_filter_t filter;
+    int ok;
+    int count;
+    char receipt[1024];
+};
+static struct ArmedPagedTrace g_armed_paged;
+
+int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
+                                 const uint64_t gpr[24]) {
+    if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) != 1) return 0;
+    if (g_armed_paged.target_addr != 0 && g_armed_paged.target_addr != hook_target && g_armed_paged.target_addr != pc) {
+        return 0;
+    }
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+    if (t_qbdi_depth || !gpr || !pc) {
+        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+                 "\"ok\":false,\"error\":\"armed paged trace skipped (reentrant or invalid context)\"");
+        g_armed_paged.ok = 0;
+        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        return 1;
+    }
+    char apierr[128] = "";
+    const struct QbdiApi *api = shared_tv_api(apierr, sizeof(apierr));
+    struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for((unsigned long long)pc);
+    if (!api || !map || map->n == 0) {
+        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+                 "\"ok\":false,\"error\":\"%s\"", apierr[0] ? apierr : "exec map unavailable");
+        g_armed_paged.ok = 0;
+        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        return 1;
+    }
+    VMInstanceRef vm = NULL;
+    api->initVM(&vm, NULL, NULL, (Options)0);
+    GPRState *st = vm ? api->getGPRState(vm) : NULL;
+    uint8_t *stack = NULL;
+    if (!vm || !st || !api->allocateVirtualStack(st, 0x100000, &stack) || !stack) {
+        if (stack) api->alignedFree(stack);
+        if (vm) api->terminateVM(vm);
+        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+                 "\"ok\":false,\"error\":\"armed paged trace VM init failed\"");
+        g_armed_paged.ok = 0;
+        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        return 1;
+    }
+    instrument_addr_or_range(api, vm, map, pc);
+    if (instrument_hint && instrument_hint != pc) instrument_addr_or_range(api, vm, map, instrument_hint);
+    for (int i = 0; i < g_armed_paged.filter.instrument_range_count && i < ADH_QTRACE_MAX_PC_RANGES; i++) {
+        if (g_armed_paged.filter.instrument_ranges[i].hi > g_armed_paged.filter.instrument_ranges[i].lo) {
+            api->addInstrumentedRange(vm, (rword)g_armed_paged.filter.instrument_ranges[i].lo,
+                                      (rword)g_armed_paged.filter.instrument_ranges[i].hi);
+        }
+    }
+    // Seed live GPRs and copy bounded stack frame with full x0..x28 stack-pointer relocation (ADH-04)
+    st->x0 = (rword)gpr[0]; st->x1 = (rword)gpr[1]; st->x2 = (rword)gpr[2]; st->x3 = (rword)gpr[3];
+    st->x4 = (rword)gpr[4]; st->x5 = (rword)gpr[5]; st->x6 = (rword)gpr[6]; st->x7 = (rword)gpr[7];
+    st->x8 = (rword)gpr[8]; st->x18 = (rword)gpr[11];
+    st->x19 = (rword)gpr[12]; st->x20 = (rword)gpr[13]; st->x21 = (rword)gpr[14]; st->x22 = (rword)gpr[15];
+    st->x23 = (rword)gpr[16]; st->x24 = (rword)gpr[17]; st->x25 = (rword)gpr[18]; st->x26 = (rword)gpr[19];
+    st->x27 = (rword)gpr[20]; st->x28 = (rword)gpr[21]; st->x9 = (rword)gpr[22];
+    st->x29 = (rword)gpr[9]; st->lr = (rword)gpr[10]; st->nzcv = 0; st->pc = (rword)pc;
+    if (gpr[23] != ADH_QTRACE_GPR_UNKNOWN) {
+        const uint64_t source_sp = gpr[23];
+        unsigned long long source_end = 0;
+        const size_t cap_s = 0x40000;
+        const uintptr_t guest_sp = ((uintptr_t)stack + 0x80000) & ~(uintptr_t)15;
+        if (!(source_sp & 15) && adh_mem_region_end(source_sp, &source_end) && source_end > source_sp) {
+            size_t avail = (size_t)(source_end - source_sp);
+            size_t copied = avail < cap_s ? avail : cap_s;
+            if (adh_mem_pread((void *)guest_sp, copied, source_sp) == (ssize_t)copied) {
+                st->sp = (rword)guest_sp;
+                if (gpr[9] >= source_sp && gpr[9] < source_sp + copied) {
+                    st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
+                }
+                relocate_stack_gprs(st, source_sp, copied, guest_sp);
+            }
+        }
+    }
+
+    struct RunCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.api = api;
+    ctx.map = map;
+    ctx.budget = g_armed_paged.budget;
+    ctx.stop_pc = (unsigned long long)gpr[10];
+    ctx.deadline_ms = monotonic_ms() + (unsigned long long)g_armed_paged.time_ms;
+    ctx.trace_mode = g_armed_paged.filter.trace_mode;
+    ctx.insns = g_paged;
+    ctx.regs_out = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_regs) ? adh_trace_paged_regs : NULL;
+    ctx.compact_out = (ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? adh_trace_paged_compact : NULL;
+    ctx.edges_out = (ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? adh_trace_paged_edges : NULL;
+    ctx.max_insns = g_armed_paged.capacity;
+    ctx.last_rec_idx = -1;
+    ctx.record_mem = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_mem) ? 1 : 0;
+    ctx.record_regs = (ctx.regs_out != NULL) ? 1 : 0;
+    ctx.skip_insns = g_armed_paged.filter.skip_insns;
+    ctx.only_pc_count = g_armed_paged.filter.only_pc_count;
+    if (ctx.only_pc_count > 0) memcpy(ctx.only_pcs, g_armed_paged.filter.only_pcs, (size_t)ctx.only_pc_count * sizeof(ctx.only_pcs[0]));
+    ctx.pc_range_count = g_armed_paged.filter.pc_range_count;
+    if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, g_armed_paged.filter.pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
+
+    int cb_ok = (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+    if (cb_ok && ctx.record_mem && api->recordMemoryAccess && api->getInstMemoryAccess) {
+        cb_ok = api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) &&
+                (api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+    }
+    bool ran = false;
+    if (cb_ok) {
+        t_qbdi_depth++;
+        ran = api->run(vm, (rword)pc, 0);
+        t_qbdi_depth--;
+    }
+    uint64_t ret = (uint64_t)st->x0;
+    api->alignedFree(stack);
+    api->terminateVM(vm);
+
+    int n = ctx.n_insns;
+    g_paged_count = n;
+    const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
+                         : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge" : "full";
+    const char *stop_reason = ctx.runaway ? "ran-away"
+                             : ctx.time_hit ? "time-budget"
+                             : ctx.budget_hit ? "instruction-budget"
+                             : !ran || ctx.seen == 0 ? "did-not-run" : "completed";
+    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit;
+    snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+        "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"next-hit-hook\",\"virtualStack\":true,"
+        "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
+        "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
+        "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
+        "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
+        ctx.seen ? "true" : "false", g_paged_id, mode_str, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
+        (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
+        ctx.runaway ? ctx.runaway_pc : ctx.last_pc, g_armed_paged.budget, g_armed_paged.time_ms, n, ctx.seen,
+        ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
+        g_armed_paged.capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
+    g_armed_paged.count = n;
+    g_armed_paged.ok = ctx.seen > 0 ? 1 : 0;
+    __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+    return 1;
+}
+
+int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int capacity,
+                                  const adh_trace_filter_t *filter, char *out, int outsz) {
+    if (!target_addr) { snprintf(out, outsz, "\"ok\":false,\"error\":\"trigger=next_hit requires resolved target address\""); return -1; }
+    if (!budget) budget = ADH_QTRACE_BUDGET;
+    if (!time_ms) time_ms = 5000;
+    int mode = filter ? filter->trace_mode : ADH_QTRACE_MODE_FULL;
+    int rec_regs = filter && filter->record_regs ? 1 : 0;
+    int max_cap = mode == ADH_QTRACE_MODE_COMPACT ? ADH_QTRACE_COMPACT_MAX
+                : mode == ADH_QTRACE_MODE_EDGE ? ADH_QTRACE_EDGE_MAX
+                : (rec_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX);
+    if (!capacity) capacity = max_cap;
+    if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
+        capacity < 1 || capacity > max_cap) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"budget/timeMs/capacity out of bounds\"");
+        return -1;
+    }
+    if (adh_trace_paged_begin_mode(mode, capacity, rec_regs, out, outsz)) return -1;
+    memset(&g_armed_paged, 0, sizeof(g_armed_paged));
+    g_armed_paged.target_addr = target_addr;
+    g_armed_paged.budget = budget;
+    g_armed_paged.time_ms = time_ms < ADH_QTRACE_INHOOK_TIME_MS ? time_ms : ADH_QTRACE_INHOOK_TIME_MS;
+    g_armed_paged.capacity = capacity;
+    if (filter) g_armed_paged.filter = *filter;
+    __atomic_store_n(&g_armed_paged.state, 1, __ATOMIC_RELEASE);
+
+    // Wait up to `time_ms` for an already-installed native hook on `target_addr` (or any hook hit) to fire once.
+    unsigned long long deadline = monotonic_ms() + (unsigned long long)time_ms;
+    while (monotonic_ms() < deadline) {
+        if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 3) break;
+        struct timespec ts = { 0, 5000000 }; // 5ms poll
+        nanosleep(&ts, NULL);
+    }
+    // Disarm safely: if still armed (1), transition to 0; if currently running (2), wait briefly to finish!
+    int expected = 1;
+    if (__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        adh_trace_paged_end(0);
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"trigger=next_hit timed out after %dms waiting for hook hit at 0x%llx (install native_hook on target first and trigger it)\"",
+                 time_ms, (unsigned long long)target_addr);
+        return -1;
+    }
+    while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2) {
+        struct timespec ts = { 0, 5000000 };
+        nanosleep(&ts, NULL);
+    }
+    int ok = g_armed_paged.ok;
+    int cnt = g_armed_paged.count;
+    snprintf(out, outsz, "%s", g_armed_paged.receipt);
+    __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+    adh_trace_paged_end(ok ? 1 : 0);
+    return ok ? cnt : -1;
 }

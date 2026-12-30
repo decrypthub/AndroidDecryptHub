@@ -237,3 +237,71 @@ export function summarizeMaps(raw: RawRegion[], q: MapsQuery = {}): MapsSummaryR
     ...(all.resolved ? { resolved: all.resolved } : {}),
   };
 }
+
+// ---- Paginated full-maps fetcher with short per-session TTL cache (ADH-02) ------------------
+const _mapsCache = new Map<string, { at: number; regions: RawRegion[] }>();
+const MAPS_CACHE_TTL_MS = 2000;
+
+export function invalidateMapsCache(sid?: string): void {
+  if (!sid) { _mapsCache.clear(); return; }
+  for (const k of _mapsCache.keys()) {
+    if (k === sid || k.startsWith(`${sid}|`)) _mapsCache.delete(k);
+  }
+}
+
+export async function fetchAllMaps(
+  sid: string,
+  opts: {
+    path?: string;
+    perm?: string;
+    addr?: string;
+    exec?: boolean;
+    anon?: boolean;
+    noCache?: boolean;
+    timeoutMs?: number;
+  } = {},
+  cmdFn?: (op: string, args?: Record<string, unknown>, timeoutMs?: number) => Promise<any>,
+): Promise<RawRegion[]> {
+  const baseArgs: Record<string, unknown> = {};
+  if (opts.path) baseArgs.path = String(opts.path);
+  if (opts.perm) baseArgs.perm = String(opts.perm);
+  if (opts.addr) baseArgs.addr = String(opts.addr);
+  if (opts.exec === true) baseArgs.exec = '1';
+  if (opts.anon === true) baseArgs.anon = '1';
+  const cacheKey = `${sid}|${JSON.stringify(baseArgs)}`;
+  if (!opts.noCache && !cmdFn) {
+    const hit = _mapsCache.get(cacheKey);
+    if (hit && Date.now() - hit.at <= MAPS_CACHE_TTL_MS) {
+      return hit.regions;
+    }
+  }
+  const runCmd = cmdFn ?? (async (op: string, args?: Record<string, unknown>, timeoutMs?: number) => {
+    const { sendCmd } = await import('./runtime_commands.ts');
+    return sendCmd(sid, op, args ?? {}, timeoutMs ?? 30_000);
+  });
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const all: RawRegion[] = [];
+  let offset = 0;
+  const MAX_PAGES = 32;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const reqArgs = offset > 0 ? { ...baseArgs, offset } : baseArgs;
+    const reply = await runCmd('maps', reqArgs, timeoutMs);
+    if (!reply || reply.ok === false) {
+      throw new Error(String(reply?.error ?? 'maps command failed'));
+    }
+    const batch = Array.isArray(reply.regions) ? (reply.regions as RawRegion[]) : (Array.isArray(reply) ? (reply as RawRegion[]) : []);
+    for (const r of batch) all.push(r);
+    if (reply.hasMore !== true) break;
+    const nextOff = Number(reply.nextOffset);
+    if (!Number.isSafeInteger(nextOff) || nextOff <= offset || batch.length === 0) break;
+    offset = nextOff;
+  }
+  if (!opts.noCache && !cmdFn) {
+    if (_mapsCache.size > 64) {
+      const oldest = _mapsCache.keys().next().value;
+      if (oldest !== undefined) _mapsCache.delete(oldest);
+    }
+    _mapsCache.set(cacheKey, { at: Date.now(), regions: all });
+  }
+  return all;
+}

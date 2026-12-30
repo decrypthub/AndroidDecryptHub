@@ -188,6 +188,9 @@ static void reset_context(NativeHookContext &ctx) {
     ctx.after_arg = -1;       // ...nor its post-call window
     ctx.after_off = 0;
     ctx.after_len = 0;
+    ctx.after_deref = 0;
+    ctx.after_nwin = 0;
+    memset(ctx.after_win, 0, sizeof(ctx.after_win));
     ctx.after_spec[0] = 0;
     ctx.filter_reg = -1;      // ...nor its hit-time register filter
     ctx.filter_val = 0;
@@ -501,39 +504,88 @@ extern "C" int adh_native_hook_install_v2(const char *mode, const char *module, 
         return 0;
     // Post-call window: exactly one, same syntax, no "auto" (after the call the "pointer-like"
     // guess is meaningless - the caller names the buffer the function wrote into).
-    int after_reg = -1, after_off = 0, after_len = 0;
-    char after_canon[64] = "";
+    int after_reg = -1, after_off = 0, after_len = 0, after_deref = 0, after_nwin = 0;
+    struct { int reg; int off; int len; int deref; } after_wins[2] = {};
+    char after_canon[96] = "";
     if (after_spec && after_spec[0]) {
-        // Same grammar as `mem`, with two differences that are the caller's to choose: there is
-        // exactly ONE window (the buffer the function wrote into), and its ceiling is
-        // ADH_MEM_AFTER_MAX rather than ADH_MEM_WIN_LEN - an output buffer can be a whole payload,
-        // while a per-hit `mem` window is copied on every call. `auto` is refused here: after the
-        // call the "pointer-like" guess is meaningless.
+        // ADH-16: supports 1..2 comma-separated post-call windows: x0..x8, ret (retval), and @xN / @ret.
         const char *p = after_spec;
-        while (*p == ' ') p++;
-        if (!strncmp(p, "auto", 4)) {
-            set_error(error, error_size, "memAfter must be exactly one window, e.g. x0:256");
-            return 0;
+        size_t cpos = 0;
+        while (*p) {
+            while (*p == ' ' || *p == ',') p++;
+            if (!*p) break;
+            if (after_nwin >= 2) {
+                set_error(error, error_size, "memAfter supports at most 2 windows");
+                return 0;
+            }
+            if (!strncmp(p, "auto", 4)) {
+                set_error(error, error_size, "memAfter does not accept auto; use e.g. ret:64, x0:256, or @x1:64");
+                return 0;
+            }
+            int deref = 0;
+            if (*p == '@') { deref = 1; p++; }
+            int reg = -1;
+            if (!strncmp(p, "ret", 3) && (p[3] == ':' || p[3] == '+' || p[3] == '-')) {
+                reg = 9;
+                p += 3;
+            } else if (*p == 'x' && p[1] >= '0' && p[1] <= '8') {
+                reg = p[1] - '0';
+                p += 2;
+            } else {
+                set_error(error, error_size, "memAfter window must start with x0..x8, ret, @x0..@x8, or @ret");
+                return 0;
+            }
+            int off = 0;
+            if (*p == '+' || *p == '-') {
+                char *end = NULL;
+                long v = strtol(p, &end, 10);
+                if (!end || end == p || v < -65535 || v > 65535) {
+                    set_error(error, error_size, "memAfter offset must be -65535..65535");
+                    return 0;
+                }
+                off = (int)v;
+                p = end;
+            }
+            if (*p != ':') {
+                set_error(error, error_size, "memAfter window missing :len");
+                return 0;
+            }
+            p++;
+            char *lend = NULL;
+            long lv = strtol(p, &lend, 10);
+            if (!lend || lend == p || lv < 1 || lv > ADH_MEM_AFTER_MAX) {
+                set_error(error, error_size, "memAfter length must be 1..512");
+                return 0;
+            }
+            p = lend;
+            while (*p == ' ') p++;
+            if (*p && *p != ',') {
+                set_error(error, error_size, "memAfter unexpected trailing characters");
+                return 0;
+            }
+            after_wins[after_nwin].reg = reg;
+            after_wins[after_nwin].off = off;
+            after_wins[after_nwin].len = (int)lv;
+            after_wins[after_nwin].deref = deref;
+            if (after_nwin == 0) {
+                after_reg = reg;
+                after_off = off;
+                after_len = (int)lv;
+                after_deref = deref;
+            }
+            char one[32];
+            if (reg == 9) {
+                if (off > 0) snprintf(one, sizeof(one), "%sret+%d:%ld", deref ? "@" : "", off, lv);
+                else if (off < 0) snprintf(one, sizeof(one), "%sret%d:%ld", deref ? "@" : "", off, lv);
+                else snprintf(one, sizeof(one), "%sret:%ld", deref ? "@" : "", lv);
+            } else {
+                if (off > 0) snprintf(one, sizeof(one), "%sx%d+%d:%ld", deref ? "@" : "", reg, off, lv);
+                else if (off < 0) snprintf(one, sizeof(one), "%sx%d%d:%ld", deref ? "@" : "", reg, off, lv);
+                else snprintf(one, sizeof(one), "%sx%d:%ld", deref ? "@" : "", reg, lv);
+            }
+            cpos += (size_t)snprintf(after_canon + cpos, sizeof(after_canon) - cpos, "%s%s", after_nwin ? "," : "", one);
+            after_nwin++;
         }
-        WinSpec w;
-        if (!parse_window(&p, ADH_MEM_AFTER_MAX, "memAfter", &w, error, error_size)) return 0;
-        if (w.absolute) {
-            set_error(error, error_size, "memAfter starts at a register (x0:256); an absolute address is only accepted by traceWatch");
-            return 0;
-        }
-        if (w.deref != 0) {
-            set_error(error, error_size, "memAfter does not support @ pointer dereference or @#n window references; pass a direct register window like x0:256");
-            return 0;
-        }
-        while (*p == ' ') p++;
-        if (*p != 0) {
-            set_error(error, error_size, "memAfter must be exactly one window, e.g. x0:256");
-            return 0;
-        }
-        after_reg = w.reg;
-        after_off = w.off;
-        after_len = w.len;
-        format_window(after_canon, sizeof(after_canon), &w);
     }
     if (!mode) return (set_error(error, error_size, "need mode got|inline"), 0);
     pthread_mutex_lock(&g_native_hooks_lock);
@@ -774,6 +826,14 @@ extern "C" int adh_native_hook_install_v2(const char *mode, const char *module, 
             old.after_arg = after_reg;
             old.after_off = after_off;
             old.after_len = after_len;
+            old.after_deref = after_deref;
+            old.after_nwin = after_nwin;
+            for (int aw = 0; aw < after_nwin; aw++) {
+                old.after_win[aw].reg = after_wins[aw].reg;
+                old.after_win[aw].off = after_wins[aw].off;
+                old.after_win[aw].len = after_wins[aw].len;
+                old.after_win[aw].deref = after_wins[aw].deref;
+            }
             copy_cstr(old.after_spec, sizeof(old.after_spec), after_canon);
             old.filter_reg = filter_reg;
             old.filter_val = filter_val;
@@ -1002,6 +1062,14 @@ extern "C" int adh_native_hook_install_v2(const char *mode, const char *module, 
     ctx.after_arg = after_reg;
     ctx.after_off = after_off;
     ctx.after_len = after_len;
+    ctx.after_deref = after_deref;
+    ctx.after_nwin = after_nwin;
+    for (int aw = 0; aw < after_nwin; aw++) {
+        ctx.after_win[aw].reg = after_wins[aw].reg;
+        ctx.after_win[aw].off = after_wins[aw].off;
+        ctx.after_win[aw].len = after_wins[aw].len;
+        ctx.after_win[aw].deref = after_wins[aw].deref;
+    }
     copy_cstr(ctx.after_spec, sizeof(ctx.after_spec), after_canon);
     ctx.mode = hook_mode;
     ctx.controller_epoch=owner_epoch;

@@ -230,6 +230,25 @@ static void render_signature_args(JNIEnv *env, const char *sig, char *out, size_
         if (type == 'L' && strcmp(desc, "Ljava/lang/String;") == 0) {
             jobject o = from_va ? va_arg(ap, jobject) : jargs[index].l;
             append_quoted_string(env, o, one, sizeof(one));
+        } else if (strcmp(desc, "[B") == 0) {
+            jbyteArray arr = (jbyteArray)(from_va ? va_arg(ap, jobject) : jargs[index].l);
+            if (!arr) {
+                snprintf(one, sizeof(one), "byte[]=null");
+            } else {
+                jsize blen = (*env)->GetArrayLength(env, arr);
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); snprintf(one, sizeof(one), "@0x%llx", (unsigned long long)(uintptr_t)arr); }
+                else {
+                    jbyte tmp[ENV_HEX_PREVIEW];
+                    jsize take = blen > ENV_HEX_PREVIEW ? ENV_HEX_PREVIEW : blen;
+                    if (take > 0) (*env)->GetByteArrayRegion(env, arr, 0, take, tmp);
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); snprintf(one, sizeof(one), "byte[%d]", (int)blen); }
+                    else {
+                        char hexbuf[ENV_HEX_PREVIEW * 2 + 8];
+                        hex_preview(tmp, take, hexbuf, sizeof(hexbuf));
+                        snprintf(one, sizeof(one), "byte[%d]=%s%s", (int)blen, hexbuf, blen > take ? "..." : "");
+                    }
+                }
+            }
         } else if (type == 'L' || type == '[') {
             jobject o = from_va ? va_arg(ap, jobject) : jargs[index].l;
             snprintf(one, sizeof(one), "@0x%llx", (unsigned long long)(uintptr_t)o);
@@ -309,6 +328,72 @@ static void call_detail_common(JNIEnv *env, int slot, jobject target, int kind, 
     va_list empty;
     memset(&empty, 0, sizeof(empty));
     call_detail_common(env, slot, target, kind, mid, d, 0, args, empty);
+}
+
+static void call_append_str(struct AdhCallDetail *d, const char *suffix) {
+    if (!d || !suffix || !suffix[0] || !d->text[0]) return;
+    size_t cur = strlen(d->text);
+    if (cur + 1 >= sizeof(d->text)) return;
+    snprintf(d->text + cur, sizeof(d->text) - cur, "%s", suffix);
+}
+
+void call_append_ret_bool(int v, struct AdhCallDetail *d) {
+    call_append_str(d, v ? " -> true" : " -> false");
+}
+
+void call_append_ret_long(long long v, struct AdhCallDetail *d) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), " -> %lld", v);
+    call_append_str(d, buf);
+}
+
+void call_append_ret_double(double v, struct AdhCallDetail *d) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), " -> %g", v);
+    call_append_str(d, buf);
+}
+
+void call_append_ret_obj(JNIEnv *env, jobject obj, struct AdhCallDetail *d) {
+    if (!d || !d->text[0]) return;
+    if (!obj) { call_append_str(d, " -> null"); return; }
+    if (!env || (*env)->ExceptionCheck(env)) {
+        char buf[40]; snprintf(buf, sizeof(buf), " -> @0x%llx", (unsigned long long)(uintptr_t)obj);
+        call_append_str(d, buf); return;
+    }
+    char buf[ENV_HEX_PREVIEW * 2 + 48];
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); str_cls = NULL; }
+    if (str_cls && (*env)->IsInstanceOf(env, obj, str_cls)) {
+        char q[ENV_ARG_CHARS + 8] = "";
+        append_quoted_string(env, obj, q, sizeof(q));
+        snprintf(buf, sizeof(buf), " -> %s", q);
+        (*env)->DeleteLocalRef(env, str_cls);
+        call_append_str(d, buf);
+        return;
+    }
+    if (str_cls) (*env)->DeleteLocalRef(env, str_cls);
+    jclass ba_cls = (*env)->FindClass(env, "[B");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ba_cls = NULL; }
+    if (ba_cls && (*env)->IsInstanceOf(env, obj, ba_cls)) {
+        jsize blen = (*env)->GetArrayLength(env, (jbyteArray)obj);
+        if (!(*env)->ExceptionCheck(env)) {
+            jbyte tmp[ENV_HEX_PREVIEW];
+            jsize take = blen > ENV_HEX_PREVIEW ? ENV_HEX_PREVIEW : blen;
+            if (take > 0) (*env)->GetByteArrayRegion(env, (jbyteArray)obj, 0, take, tmp);
+            if (!(*env)->ExceptionCheck(env)) {
+                char hexbuf[ENV_HEX_PREVIEW * 2 + 8];
+                hex_preview(tmp, take, hexbuf, sizeof(hexbuf));
+                snprintf(buf, sizeof(buf), " -> byte[%d]=%s%s", (int)blen, hexbuf, blen > take ? "..." : "");
+                (*env)->DeleteLocalRef(env, ba_cls);
+                call_append_str(d, buf);
+                return;
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (ba_cls) (*env)->DeleteLocalRef(env, ba_cls);
+    snprintf(buf, sizeof(buf), " -> @0x%llx", (unsigned long long)(uintptr_t)obj);
+    call_append_str(d, buf);
 }
 
  void call_emit(int slot, struct AdhCallDetail *d) {

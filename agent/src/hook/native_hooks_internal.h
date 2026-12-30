@@ -117,12 +117,20 @@ struct NativeHookContext {
     int mem_nwin;
     char mem_spec[96];
     // Post-call memory window (optional): copied AFTER the original returns, so the caller sees what
-    // the function wrote. after_arg == -1 means off. A non-empty spec makes the install pick the
-    // after-stub, which calls the original instead of tail-jumping to it.
-    int after_arg;
+    // Post-call memory window(s) (ADH-16): copied AFTER the original returns, supporting
+    // x0..x8, ret (arg==9 -> retval), and single-hop @xN / @ret (up to 2 windows).
+    int after_arg;       // primary window reg (-1=off, 0..8=xN, 9=ret)
     int after_off;
     int after_len;
-    char after_spec[64];
+    int after_deref;     // 0=direct, 1=@single-hop pointer dereference
+    struct {
+        int reg;         // 0..8=xN, 9=ret
+        int off;
+        int len;
+        int deref;
+    } after_win[2];
+    int after_nwin;
+    char after_spec[96];
     // Hit-time register filter (optional). filter_reg < 0 means off; otherwise the hit is recorded
     // ONLY when regs[filter_reg] == filter_val. Needed because one shared dispatch site serves
     // hundreds of calls per signing (measured: 422 through the host-call thunk) while the capture

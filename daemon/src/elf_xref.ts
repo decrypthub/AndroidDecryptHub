@@ -24,21 +24,58 @@ export interface ElfSegment {
 export interface ElfReference {
   /** Virtual address of the referencing instruction. */
   site: number;
-  /** How the address was formed: exact add, shifted add, or a load from the page. */
-  form: 'add' | 'add-lsl12' | 'ldr' | 'ldr32' | 'ldr128' | 'adrp-only';
-  /** The address the instruction pair actually materializes. */
+  /** How the address was formed: exact add, shifted add, load from page, direct branch, ADR, or PC-relative literal load. */
+  form: 'add' | 'add-lsl12' | 'ldr' | 'ldr32' | 'ldr128' | 'adrp-only' | 'bl' | 'b' | 'adr' | 'ldr-lit';
+  /** The address the instruction / pair actually materializes or targets. */
   value: number;
 }
 
-/** ADRP: `1 op immlo[2] 10000 immhi[19] Rd[5]`. Returns the target page or null. */
+/** ADRP: `1 op immlo[2] 10000 immhi[19] Rd[5]`. Returns the target page or null (64-bit safe, no Int32 << 12 truncation). */
 export function decodeAdrp(word: number, pc: number): number | null {
   if (((word & 0x9f000000) >>> 0) !== 0x90000000) return null;
   const immlo = (word >>> 29) & 0x3;
   const immhi = (word >>> 5) & 0x7ffff;
-  const imm = ((immhi << 2) | immlo) << 12;
-  // Sign-extend the 33-bit byte offset (21 bits << 12).
-  const signed = imm & 0x100000000 ? imm - 0x200000000 : imm;
-  return ((pc & ~0xfff) + signed) >>> 0;
+  const imm21 = (immhi << 2) | immlo;
+  const signed21 = (imm21 & 0x100000) ? (imm21 - 0x200000) : imm21;
+  const basePage = BigInt(pc) & ~0xfffn;
+  const target = basePage + BigInt(signed21) * 4096n;
+  if (target < 0n) return null;
+  return Number(target);
+}
+
+/** ADR: `0 immlo[2] 10000 immhi[19] Rd[5]`. Returns target VA or null. */
+export function decodeAdr(word: number, pc: number): number | null {
+  if (((word & 0x9f000000) >>> 0) !== 0x10000000) return null;
+  const immlo = (word >>> 29) & 0x3;
+  const immhi = (word >>> 5) & 0x7ffff;
+  const imm21 = (immhi << 2) | immlo;
+  const signed21 = (imm21 & 0x100000) ? (imm21 - 0x200000) : imm21;
+  const target = pc + signed21;
+  return target >= 0 ? target : null;
+}
+
+/** BL / B (unconditional PC-relative branch, imm26 * 4). Returns { form, target } or null. */
+export function decodeBranchImm(word: number, pc: number): { form: 'bl' | 'b'; target: number } | null {
+  const top = (word & 0xfc000000) >>> 0;
+  if (top !== 0x94000000 && top !== 0x14000000) return null;
+  const imm26 = word & 0x03ffffff;
+  const signed26 = (imm26 & 0x02000000) ? (imm26 - 0x04000000) : imm26;
+  const target = pc + signed26 * 4;
+  if (target < 0) return null;
+  return { form: top === 0x94000000 ? 'bl' : 'b', target };
+}
+
+/** LDR (literal, PC-relative imm19 * 4: 32/64-bit GPR or 32/64/128-bit SIMD). Returns target VA or null. */
+export function decodeLdrLiteral(word: number, pc: number): number | null {
+  // 00 011 0 00 (32b), 01 011 0 00 (64b), 10 011 0 00 (LDRSW), 00/01/10 011 1 00 (SIMD S/D/Q)
+  const op = (word & 0x3b000000) >>> 0;
+  if (op !== 0x18000000) return null;
+  const opc = (word >>> 30) & 0x3;
+  if (opc === 3) return null; // PRFM literal
+  const imm19 = (word >>> 5) & 0x7ffff;
+  const signed19 = (imm19 & 0x40000) ? (imm19 - 0x80000) : imm19;
+  const target = pc + signed19 * 4;
+  return target >= 0 ? target : null;
 }
 
 /** ADD (immediate), 32/64-bit. Returns { rd, rn, value, shift } or null. */
@@ -68,66 +105,88 @@ export function decodeLdrImm(word: number): { rt: number; rn: number; offset: nu
 }
 
 /**
- * Find instructions that materialize `targetVa`.
+ * Find instructions that materialize or branch to `targetVa` (ADRP+ADD, ADRP+LDR, BL, B, ADR, LDR-literal).
  *
- * Two passes over each executable segment: an ADRP+ADD pair that sums exactly to the target (the
- * textbook form), and an ADRP whose page matches followed by a load that lands in the same 4 KiB page
- * (the "base + offset" form). The second pass reports the page-relative landing address, so a caller
- * can tell "this is the table" from "this is near the table" instead of getting no answer at all.
+ * When `windowBytes === 0` (exact match default), `value === targetVa` is matched accurately for both
+ * `ADD` and `LDR` forms, and an `ADRP` whose register is explicitly consumed to a DIFFERENT offset on
+ * the same page is suppressed rather than emitted as a noisy false-positive `adrp-only`.
  */
 export function findReferences(
   readU32: (offset: number) => number,
   segments: readonly ElfSegment[],
   targetVa: number,
-  // EXACT by default. A non-zero window makes "near the table" look like "the table": with the old
-  // 512-byte default, a load of the `free` GOT slot at 0x1564a0 was reported as a read of the SHA-256
-  // K table at 0x1562a4, and the function it pointed at (libjdg+0x8c840) turned out to be a
-  // destructor. Callers that really do index past the first element pass a window explicitly.
   windowBytes = 0,
   scanAhead = 4,
 ): ElfReference[] {
   const out: ElfReference[] = [];
-  const page = targetVa & ~0xfff;
+  const page = Math.floor(targetVa / 4096) * 4096;
+  const matchesTarget = (val: number) => (windowBytes <= 0 ? val === targetVa : (val >= targetVa && val < targetVa + windowBytes));
+
   for (const seg of segments) {
     if (!seg.executable) continue;
     const end = seg.fileOffset + seg.fileSize;
-    for (let off = seg.fileOffset; off + 8 <= end; off += 4) {
+    for (let off = seg.fileOffset; off + 4 <= end; off += 4) {
       const word = readU32(off);
-      const pc = (seg.vaddr + (off - seg.fileOffset)) >>> 0;
+      const pc = seg.vaddr + (off - seg.fileOffset);
+
+      // Direct call / tail-call branch (`BL` / `B`)
+      const br = decodeBranchImm(word, pc);
+      if (br !== null) {
+        if (matchesTarget(br.target)) out.push({ site: pc, form: br.form, value: br.target });
+        continue;
+      }
+      // Short-range PC-relative `ADR`
+      const adrTarget = decodeAdr(word, pc);
+      if (adrTarget !== null) {
+        if (matchesTarget(adrTarget)) out.push({ site: pc, form: 'adr', value: adrTarget });
+        continue;
+      }
+      // PC-relative `LDR (literal)`
+      const litTarget = decodeLdrLiteral(word, pc);
+      if (litTarget !== null) {
+        if (matchesTarget(litTarget)) out.push({ site: pc, form: 'ldr-lit', value: litTarget });
+        continue;
+      }
+
+      // Page-relative `ADRP` + lookahead `ADD`/`LDR`
       const adrpPage = decodeAdrp(word, pc);
       if (adrpPage === null || adrpPage !== page) continue;
       const adrpRd = word & 0x1f;
-      // Look ahead a few instructions, not just one: obfuscated code often interleaves unrelated work
-      // between `adrp page` and the `add`/`ldr` that consumes it (measured on a VMP-flattened module,
-      // where an immediate-next-insn matcher reported every reference as bare ADRP).
       let consumed: ElfReference | null = null;
+      let consumedOther = false;
       for (let step = 1; step <= scanAhead; step++) {
         const off2 = off + step * 4;
         if (off2 + 4 > end) break;
         const w2 = readU32(off2);
         const add = decodeAddImm(w2);
         if (add && add.rn === adrpRd) {
-          const value = (adrpPage + add.imm) >>> 0;
-          if (value === targetVa) {
+          const value = adrpPage + add.imm;
+          if (matchesTarget(value)) {
             consumed = { site: pc, form: add.shift ? 'add-lsl12' : 'add', value };
             break;
           }
-          // A different offset from the same page: not the target, but the page IS in use here.
+          consumedOther = true;
+          if (add.rd === adrpRd) break;
           continue;
         }
         const ldr = decodeLdrImm(w2);
         if (ldr && ldr.rn === adrpRd) {
-          const value = (adrpPage + ldr.offset) >>> 0;
-          if (value >= targetVa && value < targetVa + windowBytes) {
+          const value = adrpPage + ldr.offset;
+          if (matchesTarget(value)) {
             const form = ldr.bytes === 8 ? 'ldr' : ldr.bytes === 4 ? 'ldr32' : 'ldr128';
             consumed = { site: pc, form, value };
+          } else {
+            consumedOther = true;
           }
           break;
         }
       }
-      // The page is loaded but nothing in the lookahead consumes it for this target: still worth
-      // reporting, because "the page is referenced from here" is what a caller needs to look at.
-      out.push(consumed ?? { site: pc, form: 'adrp-only', value: adrpPage });
+      if (consumed) {
+        out.push(consumed);
+      } else if (!consumedOther) {
+        // Page is loaded but not directly consumed in lookahead (e.g. shuffled to another register / indirect use).
+        out.push({ site: pc, form: 'adrp-only', value: adrpPage });
+      }
     }
   }
   return out;

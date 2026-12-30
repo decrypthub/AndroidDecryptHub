@@ -16,7 +16,8 @@ class AgentFrameFault(message: String, cause: Throwable? = null) : IllegalArgume
 /** The existing Agent JSON frame, not an adh.device/1 frame. No events are drained here. */
 object AgentFrame {
     const val JSON = 1
-    const val MAX_REQUEST_BYTES = 64 * 1024
+    // Aligned with script_eval (64 KiB code + 32 KiB args base64 ~131 KiB + envelope, ADH-17).
+    const val MAX_REQUEST_BYTES = 160 * 1024
     // A device RPC reply must still fit the outer 1 MiB frame after wrapping.
     const val MAX_RESPONSE_BYTES = 768 * 1024
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import math
@@ -62,10 +63,16 @@ class TransparentProxy:
         "native_look",
         "native_backtrace",
         "native_call",
+        "memory_maps",
         "memory_read",
         "memory_read_chain",
         "memory_search",
         "memory_disasm",
+        "trace_session",
+        "jni_hook",
+        "jni_env_hook",
+        "dumps_list",
+        "artifact_read",
         "script_eval",
         "root_watch",
         "live_captures",
@@ -184,6 +191,12 @@ class TransparentProxy:
             payload = self._parse_tool_payload(resp)
             if not payload or payload.get("ok") is False:
                 return None
+            b64_str = payload.get("b64")
+            if isinstance(b64_str, str) and b64_str:
+                try:
+                    return base64.b64decode(b64_str)
+                except ValueError:
+                    return None
             hex_str = payload.get("hex") or payload.get("dataHex") or (payload.get("data") if isinstance(payload.get("data"), str) else None)
             if isinstance(hex_str, str) and hex_str:
                 try:
@@ -192,7 +205,72 @@ class TransparentProxy:
                     return None
             return None
 
-        return LiveBridge(platform="android", read_mem=_read_mem)
+        live_oracle_fn: Callable[[bytes, int, int, str], bytes] | None = None
+        if tool_args.get("use_live_oracle") is True:
+            oracle_symbol = str(tool_args.get("symbol") or "").strip()
+            oracle_module = str(tool_args.get("module") or "").strip()
+            if not oracle_module and isinstance(tool_args.get("binary"), str):
+                oracle_module = str(tool_args["binary"]).replace("\\", "/").rsplit("/", 1)[-1]
+            out_size = int(tool_args.get("out_size", 32))
+
+            def _live_oracle(payload_bytes: bytes, ts: int, nonce: int, dev: str) -> bytes:
+                js = (
+                    "(() => {"
+                    "const sym = adh.mod.findExport(adh.args.module, adh.args.symbol);"
+                    "if (!sym) throw new Error('export not found: ' + adh.args.module + '!' + adh.args.symbol);"
+                    "const res = adh.call(sym, ["
+                    "{type:'bytes', hex: adh.args.payloadHex}, adh.args.payloadLen,"
+                    "adh.args.ts, adh.args.nonce,"
+                    "{type:'cstr', value: adh.args.dev},"
+                    "{type:'outbuf', size: adh.args.outSize}"
+                    "]);"
+                    "return { outHex: (res.outBufs && res.outBufs[0]) ? res.outBufs[0].hex : '' };"
+                    "})()"
+                )
+                call_args: dict[str, Any] = {
+                    "code": js,
+                    "args": {
+                        "module": oracle_module,
+                        "symbol": oracle_symbol,
+                        "payloadHex": payload_bytes.hex(),
+                        "payloadLen": len(payload_bytes),
+                        "ts": int(ts),
+                        "nonce": int(nonce),
+                        "dev": str(dev),
+                        "outSize": out_size,
+                    },
+                    "allowCall": True,
+                    "confirm": True,
+                    "timeoutMs": 5000,
+                }
+                if isinstance(session_id, str) and session_id:
+                    call_args["session"] = session_id
+                req_msg = {
+                    "jsonrpc": "2.0",
+                    "id": f"adh-vmp-oracle-{nonce:x}",
+                    "method": "tools/call",
+                    "params": {"name": "script_eval", "arguments": call_args},
+                }
+                resp = self._client.send(req_msg)
+                resp = self._try_auto_control(req_msg, resp)
+                data = self._parse_tool_payload(resp)
+                if not data or data.get("ok") is False:
+                    raise RuntimeError(f"live oracle failed: {data.get('error') if isinstance(data, dict) else resp}")
+                val = data.get("result")
+                if isinstance(val, str):
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        val = {}
+                out_hex = val.get("outHex") if isinstance(val, dict) else None
+                if not isinstance(out_hex, str) or not out_hex:
+                    raise RuntimeError("live oracle returned empty output buffer")
+                return bytes.fromhex(out_hex)
+
+            if oracle_symbol and oracle_module:
+                live_oracle_fn = _live_oracle
+
+        return LiveBridge(platform="android", read_mem=_read_mem, live_oracle=live_oracle_fn)
 
     def _handle_vmp_tool(self, message: dict[str, Any], name: str) -> dict[str, Any]:
         args = message.get("params", {}).get("arguments") or {}
@@ -205,11 +283,13 @@ class TransparentProxy:
         try:
             payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
             is_err = payload.get("ok") is False
+            compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            text = compact if len(compact) > 4096 else json.dumps(payload, ensure_ascii=False, indent=2)
             return {
                 "jsonrpc": "2.0",
                 "id": _request_id(message),
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                    "content": [{"type": "text", "text": text}],
                     "structuredContent": payload,
                     "isError": is_err,
                 },

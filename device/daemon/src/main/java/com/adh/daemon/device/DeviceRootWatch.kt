@@ -211,7 +211,8 @@ internal class DeviceRootWatch(
         if (runs.size >= MAX_RETAINED_RUNS) {
             val old = runs.values.firstOrNull { !it.running && it.outputClosed } ?: throw DeviceFault("RESOURCE_LIMIT", "collector scratch full")
             synchronized(scratchLock) {
-                for (file in listOf(old.file, old.stop)) if (java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
+                val binSidecar = File(directory, "${old.id}.bin")
+                for (file in listOf(old.file, old.stop, binSidecar)) if (java.nio.file.Files.exists(file.toPath(), NOFOLLOW_LINKS)) deleteOrdinaryGenerated(ScratchFile(file, java.nio.file.Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)))
                 runs.remove(old.id); currentGeneration.remove(old.id)
             }
         }

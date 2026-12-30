@@ -123,7 +123,9 @@ function finalizeVmpAcc(state: VmpAccState) {
     }
   }
 
-  const allIndirect = [...merged.entries()].map(([pc, d]) => ({
+  const allIndirect = [...merged.entries()]
+    .filter(([, d]) => !(d.targets.size <= 1 && /^br\s+x1[67]\b/i.test(d.insn)))
+    .map(([pc, d]) => ({
     pc,
     insn: d.insn,
     hits: d.hits,
@@ -164,20 +166,23 @@ function finalizeVmpAcc(state: VmpAccState) {
   const lookupTableCandidates: any[] = [];
   const vmStateRegionCandidates: any[] = [];
 
-  // Merge adjacent read-only 4KB pages up to 512 KiB so cross-page T-tables & white-box AES LUTs are detected intact.
-  const roPages = [...state.pages.values()]
-    .filter(p => p.writes === 0 && p.reads > 0)
+  // Merge adjacent LUT 4KB pages up to 512 KiB (both static read-only tables and dynamically
+  // decrypted/initialized heap/stack LUTs where reads dominate writes >= 4x).
+  const lutPages = [...state.pages.values()]
+    .filter(p => p.reads > 0 && (p.writes === 0 || (p.reads >= 16 && p.reads >= p.writes * 4 && p.readOffsets.size >= 8)))
     .sort((a, b) => (a.pageBase < b.pageBase ? -1 : a.pageBase > b.pageBase ? 1 : 0));
   const mergedRo: Array<{
-    minAddr: bigint; maxAddr: bigint; lastPageBase: bigint;
-    reads: number; uniqueOffsets: number; readerPcs: Map<string, number>;
+    minAddr: bigint; maxAddr: bigint; lastPageBase: bigint; dynamic: boolean;
+    reads: number; writes: number; uniqueOffsets: number; readerPcs: Map<string, number>;
   }> = [];
-  for (const p of roPages) {
+  for (const p of lutPages) {
+    const isDyn = p.writes > 0;
     const prev = mergedRo[mergedRo.length - 1];
-    if (prev && p.pageBase === prev.lastPageBase + 0x1000n && Number(p.maxAddr - prev.minAddr + 1n) <= 524288) {
+    if (prev && prev.dynamic === isDyn && p.pageBase === prev.lastPageBase + 0x1000n && Number(p.maxAddr - prev.minAddr + 1n) <= 524288) {
       prev.lastPageBase = p.pageBase;
       if (p.maxAddr > prev.maxAddr) prev.maxAddr = p.maxAddr;
       prev.reads += p.reads;
+      prev.writes += p.writes;
       prev.uniqueOffsets += p.readOffsets.size;
       for (const [pc, cnt] of p.readerPcs.entries()) {
         prev.readerPcs.set(pc, (prev.readerPcs.get(pc) ?? 0) + cnt);
@@ -187,7 +192,9 @@ function finalizeVmpAcc(state: VmpAccState) {
         minAddr: p.minAddr,
         maxAddr: p.maxAddr,
         lastPageBase: p.pageBase,
+        dynamic: isDyn,
         reads: p.reads,
+        writes: p.writes,
         uniqueOffsets: p.readOffsets.size,
         readerPcs: new Map(p.readerPcs),
       });
@@ -201,6 +208,8 @@ function finalizeVmpAcc(state: VmpAccState) {
         end: `0x${(r.maxAddr + 1n).toString(16)}`,
         spanBytes: span,
         reads: r.reads,
+        ...(r.writes > 0 ? { writes: r.writes } : {}),
+        kind: r.dynamic ? 'dynamic-rw' : 'static-ro',
         uniqueOffsets: r.uniqueOffsets,
         hint: classifyTableSpan(span),
         topReaderPcs: topPcs(r.readerPcs),
@@ -359,8 +368,9 @@ export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator
         win.cryptoOps++;
       }
       const isX30Ret = RET_BRANCH.test(m) && state.recentTexts.some(t => LR_COMPUTE_RE.test(t) && !/\[\s*(?:sp|x29|fp)\b/.test(t));
-      const isPlt = !isX30Ret && m === 'br' && (parts[1]?.toLowerCase() === 'x16' || parts[1]?.toLowerCase() === 'x17');
-      const isIndirect = (INDIRECT_BRANCH.test(m) || isX30Ret) && !isPlt;
+      // Do NOT blindly drop `br x16`/`br x17`: OLLVM & commercial VMP frequently dispatch through x16/x17.
+      // Monomorphic PLT veneers (uniqueTargets <= 1) are filtered out in finalizeVmpTrace().
+      const isIndirect = INDIRECT_BRANCH.test(m) || isX30Ret;
       const isCandidateSparseRet = RET_BRANCH.test(m) && !isX30Ret && Array.isArray(r.regs) && r.regs.length >= 31;
       const regTgt = (isIndirect || isCandidateSparseRet) ? resolveIndirectTargetFromRegs(trimmed, r.regs) : null;
       if (regTgt !== null && isIndirect) {

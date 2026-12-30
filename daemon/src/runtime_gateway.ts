@@ -500,7 +500,7 @@ export async function sendRuntimeCommand(session:AgentSession,op:string,args:Rec
   // descriptor, never an unbounded instruction array. Existing Host workflows drain bulk.
   if(op==='qbdi_trace')args={...args,paged:'true'};
   const requestBytes=Buffer.byteLength(JSON.stringify({target:route.target,op,args}));
-  if(requestBytes>Math.min(Number(session.caps?.limits?.maxRequestBytes)||65536,65536))throw new DeviceError('FRAME_LIMIT','runtime command exceeds negotiated request budget');
+  if(requestBytes>Math.min(Number(session.caps?.limits?.maxRequestBytes)||65536,163840))throw new DeviceError('FRAME_LIMIT','runtime command exceeds negotiated request budget');
   const run=async()=>withDeviceScope({deviceId:route.target.deviceId,connectionId:route.connectionId,package:route.target.package,session:session.sessionId,...(route.serial?{serial:route.serial}:{})},async()=>{
     await verifyAgentBinding(session);checkpoint(session.sessionId);const budget=Math.max(1,Math.min(60000,timeoutMs,executionContext.getStore()?.remainingMs?.()??60000));
     if(op==='qbdi_read'&&args.release===false){

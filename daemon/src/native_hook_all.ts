@@ -8,7 +8,7 @@ import {sendCmd} from "./runtime_commands.ts";
 import { nativeHookInstallPayload, normalizeThrottleMs, nativeObservationPayload, ensureNativeObservationSupport, type NativeObservationOptions } from './native_hook_args.ts';
 import { loadModuleTable, parseHex, hex } from './module_symbols.ts';
 import { parseDynSymbols, type DynSymbol } from './backtrace.ts';
-import {reconstructSo} from "./dump_service.ts";
+import {readDynSymbolsLiveCached, reconstructSo} from "./dump_service.ts";
 import { checkLiveVmpHazard, type VmpHazardVerdict } from './vmp_patch_guard.ts';
 
 /** Physical native hook slot ceiling matching ADH_NATIVE_MAX_HOOKS in agent/src/hook/native_hooks.h. */
@@ -113,11 +113,10 @@ export function selectExportSymbols(symbols: DynSymbol[], opts: SelectOptions): 
   const exclude = (opts.exclude ?? []).filter((e) => e && e.length);
   const matches = symbols.filter((s) => {
     if (s.kind !== 'func' || !s.name) return false;
+    for (const e of exclude) if (s.name.includes(e)) return false;
     if (opts.exact && s.name !== opts.exact) return false;
     if (opts.prefix && !s.name.startsWith(opts.prefix)) return false;
     if (opts.contains && !s.name.includes(opts.contains)) return false;
-    if (!opts.exact && !opts.prefix && !opts.contains) return true;   // no filter = every exported function
-    for (const e of exclude) if (s.name.includes(e)) return false;
     return true;
   });
   // Deterministic order: address ascending, so two runs pick the same subset.
@@ -179,8 +178,8 @@ export async function nativeHookAll(session: string, opts: NativeObservationOpti
     ?? table.modules.find((m) => String(m.path ?? '').endsWith(`/${opts.module}`))
     ?? table.modules.find((m) => String(m.path ?? '').includes(opts.module));
   if (!mod) throw new Error(`module not found: ${opts.module}`);
-  const buf = await reconstructSo(session, String(mod.base));
-  const symbols = parseDynSymbols(buf);
+  const liveSyms = await readDynSymbolsLiveCached(session, String(mod.base));
+  const symbols = liveSyms ?? parseDynSymbols(await reconstructSo(session, String(mod.base)));
   if (!symbols.length) throw new Error(`no dynamic symbols could be read from ${mod.name} (dump failed or the module is stripped)`);
   // Ask the agent for its slot budget first: a batch that does not fit should be truncated with a
   // reason, not rejected symbol by symbol.

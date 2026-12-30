@@ -3,6 +3,7 @@
 import { CAPSTONE_VERSION, disasmBytes } from './capstone.ts';
 import {modulesFromMaps} from "./dump_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
+import {fetchAllMaps} from "./maps_query.ts";
 import {type MapsRegion} from "./host_types.ts";
 
 export interface LiveDisasmOptions {
@@ -75,9 +76,8 @@ export async function assertCallableAddress(
   const given = addr === undefined || addr === null || addr === '' || addr === 0;
   const trimmed = given ? '' : String(addr).trim();
   if (!trimmed) return { ok: true, addr: '' };            // module+symbol path; the agent resolves it
-  const maps = await sendCmd(sid, 'maps');
-  if (!maps.ok) throw new Error(maps.error ?? 'maps command failed');
-  const cls = classifyAddress(maps.regions ?? [], trimmed);
+  const regions = await fetchAllMaps(sid);
+  const cls = classifyAddress(regions as any, trimmed);
   if (!cls.mapped) return { ok: false, error: `addr ${trimmed} is not in any mapped region of the target (stale or wrong)` };
   if (!cls.executable) return { ok: false, error: `addr ${trimmed} is mapped${cls.path ? ' (' + cls.path + ')' : ''} but not executable - refusing to use it as a call or hook target` };
   // Hand back the address that was actually checked (v4.99). The agent parses with strtoull(...,0),
@@ -166,9 +166,8 @@ export async function liveDisasm(sid: string, opts: LiveDisasmOptions): Promise<
   if (opts.addr !== undefined && opts.addr !== null && String(opts.addr).trim() !== '') {
     address = parseAddress(opts.addr, true);
   } else if (opts.module && opts.offset !== undefined && opts.offset !== null) {
-    const maps = await sendCmd(sid, 'maps');
-    if (!maps.ok) throw new Error(maps.error ?? 'maps command failed');
-    const mod = findModule(modulesFromMaps(maps.regions ?? []), String(opts.module));
+    const regions = await fetchAllMaps(sid);
+    const mod = findModule(modulesFromMaps(regions as any), String(opts.module));
     if (!mod) throw new Error(`module not found: ${opts.module}`);
     const moduleOffset = parseAddress(opts.offset);
     if (!(Number(mod.size) > 0) || moduleOffset >= BigInt(mod.size)) {
@@ -273,9 +272,8 @@ export async function readMemoryChain(
   if (plusMatch || (opts.module && opts.offset !== undefined && opts.offset !== null)) {
     const modName = plusMatch ? plusMatch[1] : String(opts.module);
     const relOff = parseSignedOffset(plusMatch ? plusMatch[2] : opts.offset!, 'offset');
-    const maps = await cmd('maps', {}, 15_000);
-    if (!maps?.ok) throw new Error(maps?.error ?? 'maps command failed');
-    const mod = findModule(modulesFromMaps(maps.regions ?? []), modName);
+    const regions = await fetchAllMaps(sid, { timeoutMs: 15_000 }, cmd);
+    const mod = findModule(modulesFromMaps(regions as any), modName);
     if (!mod) throw new Error(`module not found: ${modName}`);
     const base = BigInt(`0x${String(mod.base).replace(/^0x/i, '')}`);
     const resolved = base + relOff;

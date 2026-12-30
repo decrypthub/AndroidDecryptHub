@@ -343,13 +343,14 @@ export function diffTraceRows(rowsA: TraceRow[], rowsB: TraceRow[]) {
   const minLen = Math.min(rowsA.length, rowsB.length);
   let firstPcDivergence: any = null;
   let firstDataDivergence: any = null;
-  const divergentWritesMap = new Map<string, { addr: string; pc: string; seq: number; valA: string; valB: string; count: number }>();
+  const divergentWritesMap = new Map<string, { addr: string; pc: string; seq: number; valA: string; valB: string; count: number; postPcDivergence?: boolean }>();
   const pcsA = new Map<string, number>();
   const pcsB = new Map<string, number>();
 
   for (const r of rowsA) pcsA.set(r.addr, (pcsA.get(r.addr) ?? 0) + 1);
   for (const r of rowsB) pcsB.set(r.addr, (pcsB.get(r.addr) ?? 0) + 1);
 
+  let divergeIdx = minLen;
   for (let i = 0; i < minLen; i++) {
     const a = rowsA[i], b = rowsB[i];
     if (a.addr !== b.addr || a.from !== b.from || a.to !== b.to) {
@@ -365,6 +366,7 @@ export function diffTraceRows(rowsA: TraceRow[], rowsB: TraceRow[]) {
           contextBefore: rowsA.slice(Math.max(0, i - 3), i).map(x => ({ seq: x.seq, addr: x.addr, text: x.text })),
         };
       }
+      divergeIdx = i;
       break;
     }
     const memA = a.mem ?? [], memB = b.mem ?? [];
@@ -402,6 +404,41 @@ export function diffTraceRows(rowsA: TraceRow[], rowsB: TraceRow[]) {
         memDiffs: memDiffs.slice(0, 4),
         regDiffs: regDiffs.slice(0, 12),
       };
+    }
+  }
+
+  // Post-PC-divergence memory-write reconciliation: collect divergent final writes across
+  // remaining rows so control-flow-dependent (e.g. OLLVM/VMP) data differences are never lost.
+  if (divergeIdx < rowsA.length || divergeIdx < rowsB.length) {
+    const writesA = new Map<string, { pc: string; seq: number; val: string; count: number }>();
+    const writesB = new Map<string, { pc: string; seq: number; val: string; count: number }>();
+    for (let i = divergeIdx; i < rowsA.length; i++) {
+      const r = rowsA[i];
+      for (const m of r.mem ?? []) {
+        if (m.op === 'w' || m.op === 'rw') {
+          const prev = writesA.get(m.addr);
+          writesA.set(m.addr, { pc: r.addr, seq: r.seq, val: m.val, count: (prev?.count ?? 0) + 1 });
+        }
+      }
+    }
+    for (let i = divergeIdx; i < rowsB.length; i++) {
+      const r = rowsB[i];
+      for (const m of r.mem ?? []) {
+        if (m.op === 'w' || m.op === 'rw') {
+          const prev = writesB.get(m.addr);
+          writesB.set(m.addr, { pc: r.addr, seq: r.seq, val: m.val, count: (prev?.count ?? 0) + 1 });
+        }
+      }
+    }
+    for (const [addr, wa] of writesA) {
+      if (divergentWritesMap.size >= 64) break;
+      const wb = writesB.get(addr);
+      if (wb && wb.val !== wa.val && !divergentWritesMap.has(addr)) {
+        divergentWritesMap.set(addr, {
+          addr, pc: wa.pc, seq: wa.seq, valA: wa.val, valB: wb.val,
+          count: Math.max(wa.count, wb.count), postPcDivergence: true,
+        });
+      }
     }
   }
 

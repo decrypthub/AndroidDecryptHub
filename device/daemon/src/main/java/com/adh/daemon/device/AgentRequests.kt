@@ -158,7 +158,8 @@ internal object AgentRequests {
             val args = params.getJSONObject("args")
             val reserved = setOf("t", "id", "op", "target", "principalId", "controllerId", "epoch", "leaseToken", "operationId", "operationSeq", "intentFingerprint", "command", "expectedControllerVersion", "expectedResourceVersion", "leaseMs")
             require(args.keys().asSequence().none { it in reserved })
-            require(params.toString().toByteArray(Charsets.UTF_8).size <= 60 * 1024)
+            val maxBytes = if (op == "script_eval") 144 * 1024 else 60 * 1024
+            require(params.toString().toByteArray(Charsets.UTF_8).size <= maxBytes)
         }
     }
 }

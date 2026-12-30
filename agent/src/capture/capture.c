@@ -233,6 +233,14 @@ static void events_native(const char *func, const unsigned char *in, int inl,
                           unsigned long long conn, const char *path, long long ts,
                           const struct CapturePermit *permit) {
     if (!capture_permit_valid(permit)) return;
+    // ADH-13: pre-read target buffer into thread-local storage BEFORE taking g_events_lock so
+    // process_vm_readv never stalls concurrent worker threads into trylock drop (g_events_busy)!
+    int want = inl < CAP_BYTES ? inl : CAP_BYTES;
+    if (want <= 0 || !in) return;
+    static __thread unsigned char t_read_buf[CAP_BYTES];
+    ssize_t copied = adh_mem_read_direct(t_read_buf, (size_t)want, (unsigned long long)(uintptr_t)in);
+    if (copied <= 0) return;
+
     if (pthread_mutex_trylock(&g_events_lock)) {
         if (capture_permit_valid(permit) && events_next_seq()) __atomic_add_fetch(&g_events_busy,1,__ATOMIC_RELAXED);
         return;
@@ -240,22 +248,19 @@ static void events_native(const char *func, const unsigned char *in, int inl,
     if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
     struct LocalEventsArena *arena = events_arena_ensure_locked();
     if (!arena) { pthread_mutex_unlock(&g_events_lock); return; }
-    struct CapRec *r=&arena->native_pending;
+    unsigned long long seq=events_next_seq();
+    if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
+    struct LocalEvent *event=&arena->slots[g_events_write];
+    event->seq=seq; event->kind=0;
+    struct CapRec *r=&event->record.native;
     r->func_len=adh_capture_text_copy(r->func,sizeof(r->func),func,0,&r->func_truncated,&r->func_invalid);
-    r->inl=inl; r->n=inl<CAP_BYTES?inl:CAP_BYTES; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
+    r->inl=inl; r->n=(int)copied; r->tid=(int)gettid(); r->ts_ns=ts; r->conn=conn;
     r->path_len=adh_capture_text_copy(r->path,sizeof(r->path),path,0,&r->path_truncated,&r->path_invalid);
     r->nkey=key&&nkey>0?(nkey<CAP_KEY?nkey:CAP_KEY):0;
     r->niv=iv&&niv>0?(niv<CAP_IV?niv:CAP_IV):0;
     if (r->nkey) memcpy(r->key,key,(size_t)r->nkey);
     if (r->niv) memcpy(r->iv,iv,(size_t)r->niv);
-    ssize_t copied=adh_mem_read_direct(r->data,(size_t)r->n,(unsigned long long)(uintptr_t)in);
-    if (copied <= 0) { pthread_mutex_unlock(&g_events_lock); return; }
-    r->n=(int)copied;
-    if (!capture_permit_valid(permit)) { pthread_mutex_unlock(&g_events_lock); return; }
-    unsigned long long seq=events_next_seq();
-    if (!seq) { pthread_mutex_unlock(&g_events_lock); return; }
-    struct LocalEvent *event=&arena->slots[g_events_write]; event->seq=seq; event->kind=0;
-    memcpy(&event->record.native,r,offsetof(struct CapRec,data)+(size_t)r->n);
+    memcpy(r->data,t_read_buf,(size_t)copied);
     events_publish();
 }
 static void events_java(const struct JCapRec *r, const JavaReportPermit *permit) {

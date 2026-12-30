@@ -97,10 +97,17 @@ static int resolve_dexfile(unsigned long long dexfile_ptr, struct DexView *view)
     return 0;
 }
 
-// Walk live thread context ClassLoaders and their parent chains, then resolve each
-// DexFile cookie structurally. This is the SDK 35/36 path; it does not magic-scan RAM.
-void adh_cmd_art_dexfiles(int fd, const char *id) {
+// ART ClassLinker live ClassLoader enumerator (art_classloaders.cpp) — catches dynamic
+// InMemoryDexClassLoader / DexClassLoader shells never bound to Thread.contextClassLoader (ADH-10).
+extern int adh_art_visit_class_loaders(JNIEnv *env, jobject *out, int cap);
+
+// Walk BOTH ART ClassLinker live ClassLoaders AND thread context ClassLoaders + parent chains,
+// then resolve each DexFile cookie structurally with bounded 48 KiB JSON pagination (ADH-10).
+void adh_cmd_art_dexfiles_paged(int fd, const char *id, int offset, int limit) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
+    if (offset < 0) offset = 0;
+    if (limit <= 0 || limit > 512) limit = 256;
+    const size_t MAX_PAGE_BYTES = 48u * 1024u;
     int did = 0;
     JNIEnv *env = adh_jni_attach(&did);
     if (!env) { char e[160]; snprintf(e, sizeof(e), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"art_dexfiles\",\"ok\":false,\"error\":\"no JavaVM\"}\n", idj); send_line(fd, e); return; }
@@ -134,12 +141,21 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
 
     size_t capacity = 1 << 14, length = 0; char *records = (char *)malloc(capacity); if (records) records[0] = 0;
-    int record_count = 0, loader_count = 0;
+    int total_found = 0, emitted_count = 0, truncated = 0, loader_count = 0;
     jobject *seen_loaders = NULL; size_t seen_loader_count = 0, seen_loader_capacity = 0;
-    unsigned long long seen[512]; int seen_count = 0;
+    unsigned long long seen[2048]; int seen_count = 0;
 
-    if (get_all && key_set && iterator && path_list_field && dex_elements_field &&
-        dexfile_field && cookie_field && long_array_class && get_parent && has_next && next && get_context_loader && records) {
+    // Collect seed ClassLoaders: first from ART ClassLinker::VisitClassLoaders, then thread context ClassLoaders.
+    jobject seed_loaders[128];
+    int seed_count = 0;
+    if (classloader_class) {
+        jobject cl_buf[64];
+        int art_n = adh_art_visit_class_loaders(env, cl_buf, 64);
+        for (int i = 0; i < art_n && seed_count < 128; i++) {
+            if (cl_buf[i]) seed_loaders[seed_count++] = cl_buf[i];
+        }
+    }
+    if (get_all && key_set && iterator && has_next && next && get_context_loader) {
         jobject map = (*env)->CallStaticObjectMethod(env, thread_class, get_all);
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); map = NULL; }
         jobject set = map ? (*env)->CallObjectMethod(env, map, key_set) : NULL;
@@ -151,14 +167,23 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
             jobject thread = (*env)->CallObjectMethod(env, iterator_obj, next);
             if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); break; }
             jobject loader = thread ? (*env)->CallObjectMethod(env, thread, get_context_loader) : NULL;
-            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); if (loader) (*env)->DeleteLocalRef(env, loader); if (thread) (*env)->DeleteLocalRef(env, thread); continue; }
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); if (loader) (*env)->DeleteLocalRef(env, loader); }
+            else if (loader && seed_count < 128) seed_loaders[seed_count++] = loader;
+            else if (loader) (*env)->DeleteLocalRef(env, loader);
+            if (thread) (*env)->DeleteLocalRef(env, thread);
+        }
+    }
+
+    if (path_list_field && dex_elements_field && dexfile_field && cookie_field && long_array_class && get_parent && records) {
+        for (int si = 0; si < seed_count; si++) {
+            jobject loader = seed_loaders[si];
+            seed_loaders[si] = NULL;
             int depth = 0;
             while (loader && depth++ < 16) {
                 int duplicate_loader = 0;
                 for (size_t i = 0; i < seen_loader_count; ++i) {
                     if ((*env)->IsSameObject(env, loader, seen_loaders[i])) { duplicate_loader = 1; break; }
                 }
-                // Its parents were already walked as well: stop BEFORE reading cookies.
                 if (duplicate_loader) break;
                 if (seen_loader_count == seen_loader_capacity) {
                     size_t next_capacity = seen_loader_capacity ? seen_loader_capacity * 2 : 32;
@@ -197,27 +222,34 @@ void adh_cmd_art_dexfiles(int fd, const char *id) {
                             jlongArray array = (jlongArray)cookie;
                             jsize cookie_count = (*env)->GetArrayLength(env, array);
                             jlong *values = (*env)->GetLongArrayElements(env, array, NULL);
-                            for (jsize cookie_index = 0; values && cookie_index < cookie_count && record_count < 256; cookie_index++) {
+                            for (jsize cookie_index = 0; values && cookie_index < cookie_count && seen_count < 2048; cookie_index++) {
                                 unsigned long long pointer = (unsigned long long)values[cookie_index];
                                 if (pointer < 0x10000) continue;
                                 struct DexView view;
                                 if (resolve_dexfile(pointer, &view)) {
                                     int duplicate = 0; for (int i = 0; i < seen_count; i++) if (seen[i] == view.begin) { duplicate = 1; break; }
                                     if (duplicate) continue;
-                                    if (seen_count < 512) seen[seen_count++] = view.begin;
+                                    seen[seen_count++] = view.begin;
+                                    int idx = total_found++;
+                                    if (idx < offset) continue;
+                                    if (emitted_count >= limit || truncated) { truncated = 1; continue; }
                                     char loaderj[160]; json_escape(loader_name, loaderj, sizeof(loaderj));
                                     char record[520];
                                     int written = snprintf(record, sizeof(record),
                                         "%s{\"dexFilePtr\":\"%llx\",\"begin\":\"%llx\",\"size\":%u,\"magic\":\"%s\",\"format\":\"%s\",\"version\":%u,\"logical\":\"%llx\",\"dataBegin\":\"%llx\",\"dataSize\":%u,\"confidence\":%d,\"loader\":\"%s\"}",
-                                        record_count ? "," : "", pointer, view.begin, view.size, view.format, view.format, view.version, view.logical, view.data_begin, view.data_size, view.confidence, loaderj);
+                                        emitted_count ? "," : "", pointer, view.begin, view.size, view.format, view.format, view.version, view.logical, view.data_begin, view.data_size, view.confidence, loaderj);
                                     if (written > 0) {
+                                        if (emitted_count > 0 && length + (size_t)written >= MAX_PAGE_BYTES) {
+                                            truncated = 1;
+                                            continue;
+                                        }
                                         if (length + (size_t)written + 1 >= capacity) {
                                             size_t new_capacity = capacity; while (length + (size_t)written + 1 >= new_capacity) new_capacity *= 2;
                                             char *new_records = realloc(records, new_capacity);
-                                            if (!new_records) continue;
+                                            if (!new_records) { truncated = 1; continue; }
                                             records = new_records; capacity = new_capacity;
                                         }
-                                        memcpy(records + length, record, (size_t)written); length += (size_t)written; records[length] = 0; record_count++;
+                                        memcpy(records + length, record, (size_t)written); length += (size_t)written; records[length] = 0; emitted_count++;
                                     }
                                 }
                             }
@@ -237,9 +269,9 @@ next_loader:
                 loader = (*env)->PopLocalFrame(env, parent);
             }
             if (loader) (*env)->DeleteLocalRef(env, loader);
-            if (thread) (*env)->DeleteLocalRef(env, thread);
         }
     }
+    for (int si = 0; si < seed_count; si++) if (seed_loaders[si]) (*env)->DeleteLocalRef(env, seed_loaders[si]);
     if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
     for (size_t i = 0; i < seen_loader_count; ++i) (*env)->DeleteGlobalRef(env, seen_loaders[i]);
     free(seen_loaders);
@@ -247,9 +279,24 @@ next_loader:
     (*env)->PopLocalFrame(env, NULL);
     adh_jni_detach(did);
 
-    size_t output_size = (records ? strlen(records) : 0) + 200;
+    char next_buf[32];
+    if (truncated) snprintf(next_buf, sizeof(next_buf), "%d", offset + emitted_count);
+    else snprintf(next_buf, sizeof(next_buf), "null");
+    size_t output_size = (records ? strlen(records) : 0) + 320;
     char *out = (char *)malloc(output_size);
-    if (out) { snprintf(out, output_size, "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"art_dexfiles\",\"ok\":true,\"loaders\":%d,\"count\":%d,\"dexfiles\":[%s]}\n", idj, loader_count, record_count, records ? records : ""); send_line(fd, out); free(out); }
+    if (out) {
+        snprintf(out, output_size,
+            "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"art_dexfiles\",\"ok\":true,\"loaders\":%d,\"classLoaderCount\":%d,"
+            "\"count\":%d,\"total\":%d,\"offset\":%d,\"nextOffset\":%s,\"truncated\":%s,\"hasMore\":%s,\"dexfiles\":[%s]}\n",
+            idj, loader_count, loader_count, emitted_count, total_found, offset, next_buf,
+            truncated ? "true" : "false", truncated ? "true" : "false", records ? records : "");
+        send_line(fd, out);
+        free(out);
+    }
     free(records);
-    LOGI("art_dexfiles: loaders=%d dexfiles=%d", loader_count, record_count);
+    LOGI("art_dexfiles: loaders=%d total=%d emitted=%d offset=%d truncated=%d", loader_count, total_found, emitted_count, offset, truncated);
+}
+
+void adh_cmd_art_dexfiles(int fd, const char *id) {
+    adh_cmd_art_dexfiles_paged(fd, id, 0, 256);
 }

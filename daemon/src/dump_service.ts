@@ -4,6 +4,7 @@ import {type MapsRegion, type DumpMeta} from "./host_types.ts";
 import {readMem, readMemEx} from "./memory_service.ts";
 import {sessions} from "./session_store.ts";
 import {sendCmd} from "./runtime_commands.ts";
+import {fetchAllMaps} from "./maps_query.ts";
 import {contiguousReadable, packageSoDirs} from "./dump_inventory.ts";
 import {dumps, rememberDump} from "./artifact_store.ts";
 import {appOwnedSoModules} from "./so_select.ts";
@@ -67,8 +68,9 @@ export async function reconstructSo(sid: string, baseHex: string): Promise<Buffe
   if (phnum === 0 || phentsize < 56) throw new Error('bad program headers');
   const phBuf = await readMem(sid, base + phoff, phnum * phentsize);
 
-  // pass 1: image size = max(p_vaddr + p_memsz) over PT_LOAD
-  let imgSize = 0n;
+  // pass 1: find minVaddr & maxEnd over PT_LOAD so non-zero minVaddr ELFs align properly (ADH-12).
+  let minVaddr: bigint | null = null;
+  let maxEnd = 0n;
   const loads: { vaddr: bigint; filesz: bigint; memsz: bigint }[] = [];
   for (let i = 0; i < phnum; i++) {
     const p = phBuf.subarray(i * phentsize);
@@ -78,39 +80,74 @@ export async function reconstructSo(sid: string, baseHex: string): Promise<Buffe
     const memsz = p.readBigUInt64LE(40);
     if (filesz > memsz) throw new Error(`PT_LOAD at +0x${vaddr.toString(16)} filesz exceeds memsz`);
     loads.push({ vaddr, filesz, memsz });
-    if (vaddr + memsz > imgSize) imgSize = vaddr + memsz;
+    if (minVaddr === null || vaddr < minVaddr) minVaddr = vaddr;
+    if (vaddr + memsz > maxEnd) maxEnd = vaddr + memsz;
   }
-  if (imgSize === 0n || imgSize > 512n * 1024n * 1024n) throw new Error('implausible image size');
+  if (minVaddr === null) throw new Error('no PT_LOAD segments');
+  const imgSize = maxEnd - minVaddr;
+  if (imgSize <= 0n || imgSize > 512n * 1024n * 1024n) throw new Error('implausible image size');
+  const loadBias = base - minVaddr;
   const image = Buffer.alloc(Number(imgSize));
 
-  // pass 2: copy each PT_LOAD's file bytes to file offset == vaddr. p_memsz past p_filesz is BSS
-  // and stays the zeros Buffer.alloc already wrote. Reading memsz used to fail the whole module:
-  // the mapping ends on a page boundary, so the BSS tail comes back as a short read. A short read
-  // of the file bytes themselves is still an error — those zeros would look like real code.
+  // pass 2: copy each PT_LOAD's file bytes to file offset == (vaddr - minVaddr).
   for (const { vaddr, filesz } of loads) {
     if (filesz === 0n) continue;
-    const seg = await readMemEx(sid, base + vaddr, Number(filesz));
+    const seg = await readMemEx(sid, loadBias + vaddr, Number(filesz));
     if (!seg.complete) {
       throw new Error(`PT_LOAD file bytes at +0x${vaddr.toString(16)} short read: ${seg.read}/${seg.requested} bytes`
         + (seg.error ? ` (${seg.error})` : ''));
     }
-    seg.buf.copy(image, Number(vaddr));
+    seg.buf.copy(image, Number(vaddr - minVaddr));
   }
   // rewrite ehdr in image: drop section headers
   ehdr.copy(image, 0, 0, 64);
   image.writeBigUInt64LE(0n, 40);   // e_shoff = 0
   image.writeUInt16LE(0, 60);       // e_shnum = 0
   image.writeUInt16LE(0, 62);       // e_shstrndx = 0
-  // rewrite each phdr: p_offset = p_vaddr, p_filesz = p_memsz
+  // rewrite each phdr: p_offset = p_vaddr - minVaddr, p_filesz = p_memsz
   for (let i = 0; i < phnum; i++) {
     const off = Number(phoff) + i * phentsize;
     if (off + 56 > image.length) break;
     const vaddr = image.readBigUInt64LE(off + 16);
     const memsz = image.readBigUInt64LE(off + 40);
-    image.writeBigUInt64LE(vaddr, off + 8);   // p_offset = p_vaddr
-    image.writeBigUInt64LE(memsz, off + 32);  // p_filesz = p_memsz
+    image.writeBigUInt64LE(vaddr >= minVaddr ? vaddr - minVaddr : 0n, off + 8);
+    image.writeBigUInt64LE(memsz, off + 32);
   }
   return image;
+}
+
+// Per-session LRU cache for live dynamic symbol tables (ADH-12: avoids re-dumping 20-80 MiB .so).
+const _dynSymCache = new Map<string, { addr: bigint; size: bigint; name: string; kind: 'func' | 'object' }[]>();
+const DYN_SYM_CACHE_MAX = 64;
+
+export function invalidateDynSymCache(sid?: string): void {
+  if (!sid) { _dynSymCache.clear(); return; }
+  for (const k of _dynSymCache.keys()) {
+    if (k.startsWith(`${sid}:`)) _dynSymCache.delete(k);
+  }
+}
+
+export async function readDynSymbolsLiveCached(
+  sid: string,
+  baseHex: string,
+): Promise<{ addr: bigint; size: bigint; name: string; kind: 'func' | 'object' }[] | null> {
+  const norm = baseHex.replace(/^0x/i, '').toLowerCase();
+  const key = `${sid}:${norm}`;
+  const hit = _dynSymCache.get(key);
+  if (hit) {
+    _dynSymCache.delete(key);
+    _dynSymCache.set(key, hit);
+    return hit;
+  }
+  const syms = await readDynSymbolsLive(sid, norm);
+  if (syms && syms.length > 0) {
+    if (_dynSymCache.size >= DYN_SYM_CACHE_MAX) {
+      const oldest = _dynSymCache.keys().next().value;
+      if (oldest !== undefined) _dynSymCache.delete(oldest);
+    }
+    _dynSymCache.set(key, syms);
+  }
+  return syms;
 }
 
 /**
@@ -265,9 +302,39 @@ export function sessionPackage(sid: string): string {
 
 
 async function loadMaps(sid: string): Promise<MapsRegion[]> {
-  const maps = await sendCmd(sid, 'maps', {}, 30_000);
-  if (!maps.ok) throw new Error(String(maps.error ?? 'maps failed'));
-  return Array.isArray(maps.regions) ? maps.regions : [];
+  return (await fetchAllMaps(sid, { timeoutMs: 30_000 })) as MapsRegion[];
+}
+
+/** Page through agent `art_dexfiles` (48 KiB per frame) so 200+ DEX apps never overflow MAX_RESULT (ADH-10). */
+export async function fetchAllArtDexFiles(sid: string): Promise<{ ok: boolean; count: number; total: number; dexfiles: any[]; classLoaderCount?: number }> {
+  const all: any[] = [];
+  let offset = 0;
+  let total = 0;
+  let classLoaderCount: number | undefined;
+  const MAX_PAGES = 32;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const args = offset > 0 ? { offset, limit: 256 } : {};
+    const reply = await sendCmd(sid, 'art_dexfiles', args, 30_000);
+    if (!reply || reply.ok === false) {
+      if (page === 0) return { ok: false, count: 0, total: 0, dexfiles: [] };
+      break;
+    }
+    const batch = Array.isArray(reply.dexfiles) ? reply.dexfiles : [];
+    for (const d of batch) all.push(d);
+    total = Number(reply.total ?? all.length);
+    if (reply.classLoaderCount !== undefined) classLoaderCount = Number(reply.classLoaderCount);
+    if (reply.truncated !== true && reply.hasMore !== true) break;
+    const nextOff = Number(reply.nextOffset);
+    if (!Number.isSafeInteger(nextOff) || nextOff <= offset || batch.length === 0) break;
+    offset = nextOff;
+  }
+  return {
+    ok: true,
+    count: all.length,
+    total: Math.max(total, all.length),
+    dexfiles: all,
+    ...(classLoaderCount !== undefined ? { classLoaderCount } : {}),
+  };
 }
 
 
@@ -289,7 +356,7 @@ export async function inventoryUnpack(sid: string,options:{probeDex?:boolean}={}
   // Runtime VM enumeration is controller-only. A normal SO/maps GET must not acquire an
   // owner or invoke ART just because it shares this inventory with an explicit DEX workflow.
   const probeDex=sessions.get(sid)?.route?.kind!=='device-runtime'||options.probeDex===true;
-  const art = probeDex?await sendCmd(sid, 'art_dexfiles', {}, 30_000):null;
+  const art = probeDex ? await fetchAllArtDexFiles(sid) : null;
   const listed = Array.isArray(art?.dexfiles) ? art.dexfiles : [];
   const dexes = listed.map((dex: any) => {
     const begin = String(dex.begin ?? '');
@@ -453,9 +520,8 @@ export async function dumpAppSo(sid: string) {
   const session = sessions.get(sid);
   const pkg = session?.package ?? '';
   if (!pkg || pkg === '?') throw new Error('session has no package');
-  const maps = await sendCmd(sid, 'maps', {}, 30_000);
-  if (!maps.ok) throw new Error(String(maps.error ?? 'maps failed'));
-  const mods = appOwnedSoModules(modulesFromMaps(maps.regions ?? []), pkg);
+  const regions = await loadMaps(sid);
+  const mods = appOwnedSoModules(modulesFromMaps(regions), pkg);
   const modules: { name: string; path: string; sha256?: string; size?: number; dedup?: boolean; error?: string }[] = [];
   let dumped = 0, deduped = 0, failed = 0;
   for (const mod of mods) {
@@ -532,7 +598,7 @@ export async function dumpAllDex(sid: string, opts?: {
   onSaved?: (entry: Record<string, unknown>) => void | Promise<void>;
 }) {
   // sid is the session already bound/classified by the shared operation layer.
-  const r = await sendCmd(sid, 'art_dexfiles', {}, 30_000);
+  const r = await fetchAllArtDexFiles(sid);
   const list = Array.isArray(r.dexfiles) ? r.dexfiles : [];
   if (!list.length) throw new Error('no loaded DexFile found (target may not have Java dex loaded yet)');
   const regions = await loadMaps(sid);

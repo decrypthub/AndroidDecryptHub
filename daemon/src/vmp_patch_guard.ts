@@ -168,7 +168,11 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
   }
 
   // 5. x30 (LR) inline jump-table / VMP metadata dispatcher (applies to BOTH inline_hook and qbdi_trace).
-  let lrLive = true;
+  // Track entry x30 AND any register it is copied into (e.g. `mov x16, x30; ldrsw x17, [x16]; add x16, x16, x17; br x16`).
+  let lrAliases = (1 << 30) >>> 0;
+  const hasLrAlias = (reg: number) => reg >= 0 && reg <= 30 && (((lrAliases >>> reg) & 1) !== 0);
+  const clearLrAlias = (reg: number) => { if (reg >= 0 && reg <= 30) lrAliases = (lrAliases & ~(1 << reg)) >>> 0; };
+  const setLrAlias = (reg: number) => { if (reg >= 0 && reg <= 30) lrAliases = (lrAliases | (1 << reg)) >>> 0; };
   for (let i = 0; i < n; i++) {
     const insn = w[i] >>> 0;
     // BL followed immediately by inline UDF/data word: callee reads metadata via caller LR!
@@ -184,13 +188,24 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
           hint: 'Use zero-patch root_watch(backend="ebpf_uprobe"|"perf", mode="x") so x30 and code bytes stay untouched, or pass allowVmpHazard:true to force.',
         };
       }
-      lrLive = false;
+      clearLrAlias(30);
       continue;
     }
-    if (!lrLive) continue;
+    if (lrAliases === 0) continue;
+    const rd0 = insn & 0x1f;
     const rn = (insn >>> 5) & 0x1f;
-    if (rn === 30) {
-      // Unsigned-immediate load, unscaled/pre/post-index LDUR/LDR, or register-offset LDR/LDRSW using x30 as base pointer.
+    const rm = (insn >>> 16) & 0x1f;
+    // Propagate LR alias across `mov Xd, Xm` (`orr Xd, xzr, Xm`: 0xaa0003e0) or `add Xd, Xn, #0` (0x91000000, imm12=0).
+    if (maskEq(insn, 0xffe0ffe0, 0xaa0003e0)) {
+      if (hasLrAlias(rm)) setLrAlias(rd0); else clearLrAlias(rd0);
+      continue;
+    }
+    if (maskEq(insn, 0xfffffc00, 0x91000000)) {
+      if (hasLrAlias(rn)) setLrAlias(rd0); else clearLrAlias(rd0);
+      continue;
+    }
+    if (hasLrAlias(rn)) {
+      // Unsigned-immediate load, unscaled/pre/post-index LDUR/LDR, or register-offset LDR/LDRSW using x30 (or an alias) as base pointer.
       const isUnsignedImmLoad = maskEq(insn, 0x3f000000, 0x39000000) && ((insn >>> 22) & 3) !== 0;
       const isUnscaledLoad = maskEq(insn, 0x3f200000, 0x38000000) && ((insn >>> 22) & 3) !== 0;
       const isRegOffsetLoad = maskEq(insn, 0x3f200c00, 0x38200800) && ((insn >>> 22) & 3) !== 0;
@@ -199,37 +214,37 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
           ok: false,
           inspected: true,
           code: 'VMP_LR_DISPATCH_HAZARD',
-          hazardKind: 'x30-dereference',
+          hazardKind: rn === 30 ? 'x30-dereference' : 'copied-lr-dereference',
           offsetBytes: i * 4,
-          error: `refusing ${kind}: instruction at +0x${(i * 4).toString(16)} dereferences entry x30 (LR) as a VMP table/metadata pointer`,
+          error: `refusing ${kind}: instruction at +0x${(i * 4).toString(16)} dereferences entry x30 (LR${rn === 30 ? '' : ` via x${rn}`}) as a VMP table/metadata pointer`,
           hint: 'Inline hooks and QBDI rewrite x30/code flow and crash x30-indexed VMP dispatchers. Use root_watch(backend="ebpf_uprobe"|"perf", mode="x"), or pass allowVmpHazard:true to force.',
         };
       }
-      // ADD Xd, x30, Xm/Wm (extended or shifted) feeding BR Xd or RET Xd
+      // ADD Xd, x30/alias, Xm/Wm (extended or shifted) feeding BR Xd or RET Xd
       const isAddExt = maskEq(insn, 0xffe00000, 0x8b200000);
       const isAddShift = maskEq(insn, 0xff200000, 0x8b000000);
       if (isAddExt || isAddShift) {
-        const rd = insn & 0x1f;
         for (let k = i + 1; k <= Math.min(n - 1, i + 4); k++) {
-          if ((maskEq(w[k], 0xfffffc1f, 0xd61f0000) || maskEq(w[k], 0xfffffc1f, 0xd65f0000)) && ((w[k] >>> 5) & 0x1f) === rd) {
+          if ((maskEq(w[k], 0xfffffc1f, 0xd61f0000) || maskEq(w[k], 0xfffffc1f, 0xd65f0000)) && ((w[k] >>> 5) & 0x1f) === rd0) {
             return {
               ok: false,
               inspected: true,
               code: 'VMP_LR_DISPATCH_HAZARD',
-              hazardKind: 'x30-computed-jump',
+              hazardKind: rn === 30 ? 'x30-computed-jump' : 'copied-lr-computed-jump',
               offsetBytes: i * 4,
-              error: `refusing ${kind}: ADD+BR sequence at +0x${(i * 4).toString(16)} uses entry x30 (LR) for computed VMP jump dispatch`,
+              error: `refusing ${kind}: ADD+BR sequence at +0x${(i * 4).toString(16)} uses entry x30 (LR${rn === 30 ? '' : ` via x${rn}`}) for computed VMP jump dispatch`,
               hint: 'Use zero-patch root_watch(backend="ebpf_uprobe"|"perf", mode="x"), or pass allowVmpHazard:true to force.',
             };
           }
         }
       }
     }
-    // Stop tracking entry x30 once overwritten or returned.
+    // Stop tracking entry x30 / alias once overwritten or returned.
     if (maskEq(insn, 0xfffffc1f, 0xd63f0000) || maskEq(insn, 0xfffffc1f, 0xd65f0000)) {
-      lrLive = false;
-    } else if (maskEq(insn, 0x7e400000, 0x28400000) && (((insn >>> 10) & 0x1f) === 30 || (insn & 0x1f) === 30)) {
-      lrLive = false; // LDP writing x30
+      clearLrAlias(30);
+    } else if (maskEq(insn, 0x7e400000, 0x28400000)) {
+      clearLrAlias((insn >>> 10) & 0x1f);
+      clearLrAlias(rd0); // LDP writing rt/rt2
     }
   }
 
@@ -238,10 +253,19 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
 
 export async function checkLiveVmpHazard(
   sid: string,
-  opts: { addr?: string; kind?: VmpPatchKind; allowVmpHazard?: boolean },
+  opts: { addr?: string; module?: string; symbol?: string; kind?: VmpPatchKind; allowVmpHazard?: boolean },
   readFn: (session: string, op: string, args: Record<string, unknown>, timeout?: number) => Promise<any> = sendCmd,
 ): Promise<VmpHazardVerdict> {
-  const addr = typeof opts.addr === 'string' ? opts.addr.trim() : '';
+  let addr = typeof opts.addr === 'string' ? opts.addr.trim() : '';
+  if (!addr && opts.module && opts.symbol) {
+    try {
+      const { resolveLiveSymbolAddress } = await import('./module_symbols.ts');
+      const resolved = await resolveLiveSymbolAddress(sid, opts.module, opts.symbol);
+      if (resolved) addr = resolved;
+    } catch {
+      /* best-effort symbol resolution; never break hooking on transient read errors */
+    }
+  }
   if (!addr) return { ok: true, inspected: false, skippedReason: 'no-raw-address' };
   let reply: any;
   try {

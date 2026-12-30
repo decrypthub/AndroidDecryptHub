@@ -32,13 +32,13 @@ static void bulk_setup(void) {
     snprintf(bulk_name,sizeof(bulk_name),"adh.bulk.%d.%s",getpid(),ticks);
 }
 static void bulk_events(void) {
-    for(int i=0;i<200;i++){char value[64];snprintf(value,sizeof(value),"event-%d",i);adh_capture_push_text("BULK",value);}
+    for(int i=0;i<300;i++){char value[64];snprintf(value,sizeof(value),"event-%d",i);adh_capture_push_text("BULK",value);}
     int a=bulk_open(),b=bulk_open();char *first=events_response(a,"0",8),*second=events_response(b,"0",8);
-    assert(!strcmp(first,second));seq_equal(first,"headSeq","200");seq_equal(first,"oldestSeq","73");seq_equal(first,"nextSeq","80");assert(strstr(first,"\"capacity\":128")&&strstr(first,"\"streamId\":"));persist_json(first);
+    assert(!strcmp(first,second));seq_equal(first,"headSeq","300");seq_equal(first,"oldestSeq","45");seq_equal(first,"nextSeq","52");assert(strstr(first,"\"capacity\":256")&&strstr(first,"\"streamId\":"));persist_json(first);
     free(second);second=events_response(b,"0",8);assert(!strcmp(first,second));free(second);
-    int c=session();second=events_response(c,"0",8);seq_equal(second,"oldestSeq","185");persist_json(second);free(second);close(c);
+    int c=session();second=events_response(c,"0",8);seq_equal(second,"oldestSeq","285");persist_json(second);free(second);close(c);
     close(a);a=bulk_open();second=events_response(a,"0",8);assert(!strcmp(first,second));free(first);free(second);close(a);close(b);
-    puts("PASS production 128-slot bulk journal/two independent cursors/legacy POP isolation/M1 last16 projection/reconnect exact same page");
+    puts("PASS production 256-slot bulk journal/two independent cursors/legacy POP isolation/M1 last16 projection/reconnect exact same page");
 }
 static void bulk_memory(void) {
     unsigned char *bytes=malloc(65536);assert(bytes);memset(bytes,'A',65536);int fd=bulk_open();
@@ -84,7 +84,7 @@ static void bulk_trace(void) {
 }
 static void bulk_default(void) {
     for(int i=0;i<1000;i++){adh_capture_push_text("DEFAULT","journal-only");java_event();}
-    int fd=bulk_open();char *page=events_response(fd,"0",8);assert(strstr(page,"\"headSeq\":\"2000\"")&&strstr(page,"\"capacity\":128"));persist_json(page);free(page);close(fd);
+    int fd=bulk_open();char *page=events_response(fd,"0",8);assert(strstr(page,"\"headSeq\":\"2000\"")&&strstr(page,"\"capacity\":256"));persist_json(page);free(page);close(fd);
     puts("PASS production default retained-journal-only source; no legacy POP copies/backlog/drop and independent bulk remains live");
 }
 int main(int argc,char**argv) {

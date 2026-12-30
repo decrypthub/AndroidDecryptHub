@@ -35,34 +35,37 @@ static int parse_pc_list(const char *csv, unsigned long long *out, int cap, int 
     return 1;
 }
 
-static int parse_pc_ranges(const char *csv, adh_trace_filter_t *f, char *err, size_t err_sz) {
-    f->pc_range_count = 0;
+static int parse_range_list(const char *csv, const char *label,
+                            void *ranges_void, int *count_out,
+                            char *err, size_t err_sz) {
+    struct { unsigned long long lo, hi; } *ranges = ranges_void;
+    *count_out = 0;
     if (!csv || !csv[0]) return 1;
     const char *p = csv;
     while (*p) {
         while (*p == ' ' || *p == ',') p++;
         if (!*p) break;
-        if (f->pc_range_count >= ADH_QTRACE_MAX_PC_RANGES) {
-            snprintf(err, err_sz, "pcRanges exceeds %d entries", ADH_QTRACE_MAX_PC_RANGES);
+        if (*count_out >= ADH_QTRACE_MAX_PC_RANGES) {
+            snprintf(err, err_sz, "%s exceeds %d entries", label, ADH_QTRACE_MAX_PC_RANGES);
             return 0;
         }
         char *dash = NULL;
         errno = 0;
         unsigned long long lo = strtoull(p, &dash, 16);
         if (errno || dash == p || *dash != '-' || !lo) {
-            snprintf(err, err_sz, "pcRanges requires comma-separated 0xlo-0xhi hex ranges");
+            snprintf(err, err_sz, "%s requires comma-separated 0xlo-0xhi hex ranges", label);
             return 0;
         }
         char *end = NULL;
         errno = 0;
         unsigned long long hi = strtoull(dash + 1, &end, 16);
         if (errno || end == dash + 1 || hi <= lo || (*end && *end != ',' && *end != ' ')) {
-            snprintf(err, err_sz, "pcRanges requires valid lo < hi hex ranges");
+            snprintf(err, err_sz, "%s requires valid lo < hi hex ranges", label);
             return 0;
         }
-        f->pc_ranges[f->pc_range_count].lo = lo;
-        f->pc_ranges[f->pc_range_count].hi = hi;
-        f->pc_range_count++;
+        ranges[*count_out].lo = lo;
+        ranges[*count_out].hi = hi;
+        (*count_out)++;
         p = end;
     }
     return 1;
@@ -73,7 +76,8 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
                         int paged, int budget, int time_ms, int capacity,
                         int record_mem, int record_regs, unsigned long long skip_insns,
                         const char *only_pcs_csv, const char *pc_ranges_csv,
-                        const char *trace_mode) {
+                        const char *trace_mode, const char *instrument_ranges_csv,
+                        const char *trigger_mode) {
     // The caller names either a library+symbol, or an absolute ADDRESS. A fixture name must never
     // be baked in here: the agent runs in arbitrary targets, so a hardcoded module/symbol is a
     // coupling bug AND a signature the target can read straight out of our own memory. The address
@@ -159,7 +163,10 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
     char filter_err[256] = "";
     if (!parse_pc_list(only_pcs_csv, filter.only_pcs, ADH_QTRACE_MAX_ONLY_PCS, &filter.only_pc_count,
                        filter_err, sizeof(filter_err)) ||
-        !parse_pc_ranges(pc_ranges_csv, &filter, filter_err, sizeof(filter_err))) {
+        !parse_range_list(pc_ranges_csv, "pcRanges", filter.pc_ranges, &filter.pc_range_count,
+                          filter_err, sizeof(filter_err)) ||
+        !parse_range_list(instrument_ranges_csv, "instrumentRanges", filter.instrument_ranges,
+                          &filter.instrument_range_count, filter_err, sizeof(filter_err))) {
         char errorj[320];
         json_escape(filter_err, errorj, sizeof(errorj));
         char errline[512];
@@ -182,8 +189,13 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
         return;
     }
     trace[0] = 0;
-    if (paged) adh_qbdi_trace_paged_ex(function, args, argc, budget, time_ms, capacity, &filter, trace, (1 << 18) - 64);
-    else adh_qbdi_trace(function, args, argc, trace, (1 << 18) - 64);
+    if (paged && trigger_mode && strcmp(trigger_mode, "next_hit") == 0) {
+        adh_qbdi_trace_next_hit_paged((uint64_t)(uintptr_t)function, budget, time_ms, capacity, &filter, trace, (1 << 18) - 64);
+    } else if (paged) {
+        adh_qbdi_trace_paged_ex(function, args, argc, budget, time_ms, capacity, &filter, trace, (1 << 18) - 64);
+    } else {
+        adh_qbdi_trace(function, args, argc, trace, (1 << 18) - 64);
+    }
     snprintf(message, (1 << 18) + 128,
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",%s}\n",
              idj, trace);

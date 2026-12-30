@@ -560,6 +560,22 @@ extern "C" uint64_t adh_native_hook_record(uint64_t *regs, int hook_id, uint64_t
     // qbdi_trace.c (instruction budget / wall clock / exec range) are what keep a pathological
     // function from taking the target down. traceInsns == 0 is the default and adds nothing at all -
     // not even an empty key, so "not traced" is distinguishable from "traced, nothing seen".
+    // ADH-03: if trace_session(record, trigger="next_hit") is armed on this target, capture this
+    // real live JNI/TLS/callee-saved invocation straight into paged_store (one-shot, lock-free fast path).
+    {
+        const uint64_t armed_hint = (uint64_t)(uintptr_t)ctx.target;
+        const uint64_t armed_pc = (ctx.mode == 1 && __atomic_load_n(&ctx.patched, __ATOMIC_RELAXED) && ctx.original)
+            ? (uint64_t)(uintptr_t)ctx.original : armed_hint;
+        const uint64_t armed_gpr[ADH_QTRACE_GPR_LEN] = {
+            in0, in1, in2, in3, in4, in5, in6, in7, in8,
+            in29, in30, in18,
+            in19, in20, in21, in22, in23, in24, in25, in26, in27, in28,
+            in9,
+            in_sp,
+        };
+        (void)adh_qbdi_try_run_armed_paged((uint64_t)(uintptr_t)ctx.target, armed_pc, armed_hint, armed_gpr);
+    }
+
     const int trace_insns = __atomic_load_n(&ctx.trace_insns, __ATOMIC_RELAXED);
     if (trace_insns > 0) {
         char trace_json[ADH_TRACE_JSON_MAX];
@@ -763,43 +779,77 @@ extern "C" uint64_t adh_native_hook_after(uint64_t retval, uint64_t *regs, int h
     NativeHookContext &ctx = g_native_hooks[hook_id];
     if (__atomic_load_n(&ctx.active, __ATOMIC_ACQUIRE) != 1) return retval;
     if(!adh_controller_epoch_active(ctx.controller_epoch))return retval;
-    const int arg = __atomic_load_n(&ctx.after_arg, __ATOMIC_RELAXED);
-    const int len = __atomic_load_n(&ctx.after_len, __ATOMIC_RELAXED);
-    const int off = __atomic_load_n(&ctx.after_off, __ATOMIC_RELAXED);
-    if (arg < 0 || arg > 8 || len <= 0 || len > ADH_MEM_AFTER_MAX) return retval;
+    const int nwin = __atomic_load_n(&ctx.after_nwin, __ATOMIC_RELAXED);
+    const int fallback_arg = __atomic_load_n(&ctx.after_arg, __ATOMIC_RELAXED);
+    const int fallback_len = __atomic_load_n(&ctx.after_len, __ATOMIC_RELAXED);
+    const int fallback_off = __atomic_load_n(&ctx.after_off, __ATOMIC_RELAXED);
+    const int fallback_deref = __atomic_load_n(&ctx.after_deref, __ATOMIC_RELAXED);
+    int count = nwin > 0 ? (nwin > 2 ? 2 : nwin) : ((fallback_arg >= 0 && fallback_len > 0) ? 1 : 0);
+    if (count <= 0) return retval;
     int hook_uid = g_native_hook_slot_ids[hook_id].load(std::memory_order_relaxed);
     if (hook_uid <= 0 || (uint64_t)hook_uid != expected_id) return retval;
 
-    const uint64_t base = regs[arg];
-    const uint64_t addr = base + (uint64_t)off;
-    unsigned char buf[ADH_MEM_AFTER_MAX];
-    int got = hook_mem_copy(addr, buf, len);
-    if (got < 0) got = 0;
-    // Same SHAPE as the pre-call record: mem:[{reg,offset,requested,got,short[,hex|error]}], plus
-    // phase/ret at the top. The old flat shape ({reg,offset,got,hex} at the top level) had two costs
-    // that looked like something else: the host preview reads obj.mem, so a post-call copy showed as
-    // an EMPTY preview, and a reader written against the pre-call shape had to special-case it.
+    // ADH-16: support ret (retval), x0..x8, and single-hop @xN / @ret across 1..2 post-call windows.
     char hex[ADH_MEM_AFTER_MAX * 2 + 1];
-    char json[ADH_MEM_AFTER_MAX * 2 + 640];
+    char json[ADH_MEM_AFTER_MAX * 4 + 1024];
     size_t joff = 0;
-    const int short_read = (got > 0 && got < len) ? 1 : 0;
     joff = adh_json_append(json, sizeof(json), joff,
-                           "{\"hookId\":%d,\"seq\":%llu,\"phase\":\"after\",\"ret\":\"0x%llx\",\"mem\":["
-                           "{\"reg\":\"x%d\",\"offset\":%d,\"requested\":%d,\"got\":%d,\"short\":%s",
-                           hook_uid, (unsigned long long)seq, (unsigned long long)retval, arg, off, len, got,
-                           short_read ? "true" : "false");
-    if (got > 0) {
-        hex_encode(buf, got, hex);
-        joff = adh_json_append(json, sizeof(json), joff, ",\"hex\":\"%s\"}]}", hex);
-    } else {
-        joff = adh_json_append(json, sizeof(json), joff, ",\"error\":\"unreadable\"}]}");
+                           "{\"hookId\":%d,\"seq\":%llu,\"phase\":\"after\",\"ret\":\"0x%llx\",\"mem\":[",
+                           hook_uid, (unsigned long long)seq, (unsigned long long)retval);
+    for (int wi = 0; wi < count; wi++) {
+        const int arg = nwin > 0 ? ctx.after_win[wi].reg : fallback_arg;
+        const int off = nwin > 0 ? ctx.after_win[wi].off : fallback_off;
+        const int len = nwin > 0 ? ctx.after_win[wi].len : fallback_len;
+        const int deref = nwin > 0 ? ctx.after_win[wi].deref : fallback_deref;
+        if (arg < 0 || arg > 9 || len <= 0 || len > ADH_MEM_AFTER_MAX) continue;
+        const uint64_t base = (arg == 9) ? retval : regs[arg];
+        uint64_t addr = (uint64_t)((int64_t)base + (int64_t)off);
+        uint64_t resolved_ptr = 0;
+        int deref_failed = 0;
+        if (deref) {
+            unsigned char pbuf[8];
+            if (hook_mem_copy(addr, pbuf, 8) == 8) {
+                memcpy(&resolved_ptr, pbuf, 8);
+                addr = resolved_ptr;
+            } else {
+                deref_failed = 1;
+            }
+        }
+        unsigned char buf[ADH_MEM_AFTER_MAX];
+        int got = (!deref_failed && addr >= 0x10000ULL) ? hook_mem_copy(addr, buf, len) : 0;
+        if (got < 0) got = 0;
+        const int short_read = (got > 0 && got < len) ? 1 : 0;
+        if (wi > 0) joff = adh_json_append(json, sizeof(json), joff, ",");
+        if (arg == 9) {
+            joff = adh_json_append(json, sizeof(json), joff,
+                                   "{\"reg\":\"ret\",\"offset\":%d,\"requested\":%d,\"got\":%d,\"short\":%s",
+                                   off, len, got, short_read ? "true" : "false");
+        } else {
+            joff = adh_json_append(json, sizeof(json), joff,
+                                   "{\"reg\":\"x%d\",\"offset\":%d,\"requested\":%d,\"got\":%d,\"short\":%s",
+                                   arg, off, len, got, short_read ? "true" : "false");
+        }
+        if (deref) {
+            joff = adh_json_append(json, sizeof(json), joff, ",\"deref\":true,\"ptr\":\"0x%llx\"",
+                                   (unsigned long long)resolved_ptr);
+        }
+        if (got > 0) {
+            hex_encode(buf, got, hex);
+            joff = adh_json_append(json, sizeof(json), joff, ",\"hex\":\"%s\"}", hex);
+        } else {
+            joff = adh_json_append(json, sizeof(json), joff, ",\"error\":\"%s\"}",
+                                   deref_failed ? "deref-unreadable" : "unreadable");
+        }
     }
+    joff = adh_json_append(json, sizeof(json), joff, "]}");
     (void)joff;
     adh_capture_push_text("NATIVE_HOOK_MEM", json);
-    // A buffer the function just produced usually does not exist before the call, so the only
-    // moment its address is both known and live is right here: arm a watchpoint on it now (the
-    // first access after this point is what reveals who transforms the buffer).
-    adh_hw_watch_arm_for_hook(hook_uid, regs);
+    // Expose retval in regs[0] copy for hw_watch post-call arming when x0 was clobbered by return pointer
+    uint64_t after_regs[10];
+    memcpy(after_regs, regs, 9 * sizeof(uint64_t));
+    after_regs[0] = retval;
+    after_regs[9] = retval;
+    adh_hw_watch_arm_for_hook(hook_uid, after_regs);
     return retval;
 }
 

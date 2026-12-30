@@ -15,7 +15,9 @@ const execFileP = promisify(execFile);
 // failed with ENOENT and `analyzeSo` reported that as an ANALYSIS error — `defined-exports=none`,
 // `ERR spawn …llvm-objdump.exe` — so two acceptance scripts failed and the failure looked like the
 // binary was unparseable rather than the tool being absent.
-const HOST_TRIPLE = process.platform === 'win32' ? 'windows-x86_64' : 'linux-x86_64';
+const HOST_TRIPLE = process.platform === 'win32'
+  ? 'windows-x86_64'
+  : (process.platform === 'darwin' ? 'darwin-x86_64' : 'linux-x86_64');
 const EXE = process.platform === 'win32' ? '.exe' : '';
 function defaultNdkBin(): string {
   const ndkRoot = process.env.ANDROID_NDK_HOME

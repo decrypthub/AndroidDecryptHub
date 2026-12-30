@@ -10,7 +10,8 @@
 // otherwise the nearest preceding function is named and marked, and a module with no usable symbol
 // table reports `symbol: null` rather than inventing a name.
 import {captures} from "./capture_store.ts";
-import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
+import {modulesFromMaps, readDynSymbolsLiveCached, reconstructSo} from "./dump_service.ts";
+import {fetchAllMaps} from "./maps_query.ts";
 import {readMem} from "./memory_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
 import {stripArm64PacCandidates} from "./native_hook_args.ts";
@@ -214,9 +215,7 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
     }
   }
 
-  const maps = await sendCmd(opts.session, 'maps');
-  if (!maps?.ok) throw new Error(maps?.error ?? 'maps command failed');
-  const regions = (maps.regions ?? []) as any[];
+  const regions = (await fetchAllMaps(opts.session)) as any[];
   const modules = modulesFromMaps(regions);
   const inRegion = (addr: bigint) => regions.find((r) => addr >= BigInt(`0x${r.start}`) && addr < BigInt(`0x${r.end}`));
   // Strip ARM64 PAC/TBI upper bits when raw return addresses come from Android 15 PAC-enabled processes
@@ -257,8 +256,13 @@ export async function nativeBacktrace(opts: BacktraceOptions): Promise<any> {
     const key = `${opts.session}:${mod.base}`;
     if (!symbolCache.has(key)) {
       try {
-        const buf = await reconstructSo(opts.session, String(mod.base));
-        symbolCache.set(key, parseDynSymbols(buf));
+        const live = await readDynSymbolsLiveCached(opts.session, String(mod.base));
+        if (live) {
+          symbolCache.set(key, live);
+        } else {
+          const buf = await reconstructSo(opts.session, String(mod.base));
+          symbolCache.set(key, parseDynSymbols(buf));
+        }
       } catch { symbolCache.set(key, []); }
     }
     return symbolCache.get(key)!;

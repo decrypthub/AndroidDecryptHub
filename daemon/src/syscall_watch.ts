@@ -5,6 +5,7 @@
 import { svcScan } from './analysis.ts';
 import {modulesFromMaps, reconstructSo} from "./dump_service.ts";
 import {sendCmd} from "./runtime_commands.ts";
+import {fetchAllMaps} from "./maps_query.ts";
 import { NATIVE_HOOK_SLOT_CEILING } from './native_hook_all.ts';
 import { resolveModule } from './memory.ts';   // one strict module-name resolution for the whole daemon
 import { nativeHookInstallPayload, normalizeThrottleMs } from './native_hook_args.ts';
@@ -193,9 +194,8 @@ const findModule = resolveModule;   // exact -> unique suffix -> unique substrin
 
 export async function watchSyscalls(sid: string, opts: SyscallWatchOptions): Promise<any> {
   if (!opts.module) throw new Error('need module');
-  const maps = await sendCmd(sid, 'maps');
-  if (!maps.ok) throw new Error(maps.error ?? 'maps command failed');
-  const mod = findModule(modulesFromMaps(maps.regions ?? []), opts.module);
+  const regions = await fetchAllMaps(sid);
+  const mod = findModule(modulesFromMaps(regions as any), opts.module);
   if (!mod) throw new Error(`module not found: ${opts.module}`);
 
   const buf = await reconstructSo(sid, String(mod.base));

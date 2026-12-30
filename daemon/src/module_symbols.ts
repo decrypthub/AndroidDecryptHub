@@ -7,8 +7,8 @@
 //
 // It also owns the other direction - module -> its whole dynamic symbol table - because that is the
 // same dump, the same parser and the same honesty rule (`native_symbols`, see moduleSymbols below).
-import {modulesFromMaps, readDynSymbolsLive, reconstructSo} from "./dump_service.ts";
-import {sendCmd} from "./runtime_commands.ts";
+import {modulesFromMaps, readDynSymbolsLive, readDynSymbolsLiveCached, reconstructSo} from "./dump_service.ts";
+import {fetchAllMaps} from "./maps_query.ts";
 import { parseDynSymbols, symbolize, type DynSymbol } from './backtrace.ts';
 import { finiteNumber } from './num.ts';
 
@@ -36,9 +36,7 @@ export function parseHex(value: string | number | bigint | undefined | null): bi
 export const fromArchive = (path: string) => /\.(apk|jar|zip|apex)$/i.test(path);
 
 export async function loadModuleTable(session: string): Promise<ModuleTable> {
-  const maps = await sendCmd(session, 'maps');
-  if (!maps?.ok) throw new Error(maps?.error ?? 'maps command failed');
-  const regions = (maps.regions ?? []) as Region[];
+  const regions = (await fetchAllMaps(session)) as Region[];
   const modules = modulesFromMaps(regions as any) as ModuleInfo[];
   const inRegion = (addr: bigint) =>
     regions.find((r) => addr >= BigInt(`0x${r.start}`) && addr < BigInt(`0x${r.end}`));
@@ -98,8 +96,11 @@ export async function symbolizeAddresses(session: string, addrs: bigint[], table
       const cacheKey = `${session}:${mod.base}`;
       if (!cache.has(cacheKey)) {
         try {
-          const buf = await reconstructSo(session, String(mod.base));
-          const parsed = parseDynSymbols(buf);
+          let parsed: DynSymbol[] | null = await readDynSymbolsLiveCached(session, String(mod.base));
+          if (!parsed) {
+            const buf = await reconstructSo(session, String(mod.base));
+            parsed = parseDynSymbols(buf);
+          }
           if (!parsed.length) dumpFailures++;
           cache.set(cacheKey, parsed);
         } catch { dumpFailures++; cache.set(cacheKey, []); }
@@ -223,7 +224,7 @@ export function pageModuleSymbols(
  * live device cannot be made to produce on demand, so a unit test that could only grep this function
  * would leave them unverified. Production passes nothing.
  */
-const DEFAULT_MODULE_SYMBOL_DEPS = { loadModuleTable, reconstructSo, parseDynSymbols, readDynSymbolsLive };
+const DEFAULT_MODULE_SYMBOL_DEPS = { loadModuleTable, reconstructSo, parseDynSymbols, readDynSymbolsLive: readDynSymbolsLiveCached };
 
 export async function moduleSymbols(
   session: string,
@@ -306,4 +307,20 @@ export function resolveModule<T extends { name: string; path: string }>(modules:
     throw new Error(`module selector "${want}" is ambiguous (${loose.length} matches: ${names}${loose.length > 6 ? ', ...' : ''}) - pass the full path`);
   }
   return null;
+}
+
+/** Resolve module + symbol to a live runtime hex address using cached PT_DYNAMIC symbols (ADH-09). */
+export async function resolveLiveSymbolAddress(session: string, moduleSelector: string, symbolName: string): Promise<string | null> {
+  const symWant = String(symbolName ?? '').trim();
+  const modWant = String(moduleSelector ?? '').trim();
+  if (!symWant || !modWant) return null;
+  const table = await loadModuleTable(session);
+  const mod = resolveModule(table.modules, modWant);
+  if (!mod || fromArchive(String(mod.path ?? ''))) return null;
+  const syms = await readDynSymbolsLiveCached(session, String(mod.base));
+  if (!syms || !syms.length) return null;
+  const hit = syms.find((s) => s.name === symWant);
+  if (!hit) return null;
+  const base = BigInt(`0x${String(mod.base).replace(/^0x/i, '')}`);
+  return hex(base + hit.addr);
 }

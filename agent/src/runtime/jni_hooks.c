@@ -45,7 +45,7 @@ static int g_jni_observing = 0;
 // armed, so pushing it only as a capture record loses it exactly when the caller needs it (the
 // field report: "hook installed, hits=6, but nothing to read"). Keep the last N registrations in a
 // bounded ring here and expose them through jni_hook action:list.
-#define ADH_JNI_REG_SLOTS 256
+#define ADH_JNI_REG_SLOTS 1024
 typedef struct {
     unsigned int seq;
     char cls[192];
@@ -92,24 +92,37 @@ static jint JNICALL register_natives_wrapper(JNIEnv *env, jclass clazz,
         adh_jni_class_name(env, clazz, class_name, sizeof(class_name));
         adh_jni_ours_leave(prev_ours);
         json_escape(class_name, class_escaped, sizeof(class_escaped));
-        int limit = nMethods > 16 ? 16 : (int)nMethods;
+        int emit_limit = nMethods > 64 ? 64 : (int)nMethods;
+        int record_limit = nMethods > ADH_JNI_REG_SLOTS ? ADH_JNI_REG_SLOTS : (int)nMethods;
         long tid = (long)syscall(SYS_gettid);
         char tname[16] = {0}, tname_escaped[64] = {0};
         if (prctl(PR_GET_NAME, (unsigned long)tname, 0, 0, 0) != 0) tname[0] = '\0';
         tname[sizeof(tname) - 1] = '\0';
         json_escape(tname, tname_escaped, sizeof(tname_escaped));
-        for (int i = 0; i < limit; i++) {
-            char name_escaped[256], signature_escaped[256], event[1152];
-            json_escape(methods[i].name ? methods[i].name : "", name_escaped, sizeof(name_escaped));
-            json_escape(methods[i].signature ? methods[i].signature : "", signature_escaped,
-                        sizeof(signature_escaped));
-            snprintf(event, sizeof(event),
-                     "{\"class\":\"%s\",\"method\":\"%s\",\"signature\":\"%s\","
-                     "\"fnPtr\":\"0x%llx\",\"index\":%d,\"total\":%d,\"tid\":%ld,\"thread\":\"%s\"}",
-                     class_escaped, name_escaped, signature_escaped,
-                     (unsigned long long)(uintptr_t)methods[i].fnPtr, i, (int)nMethods, tid, tname_escaped);
-            adh_capture_push_text("JNI_NATIVE", event);
+        // ADH-11: always remember ALL registered methods (up to 1024) in g_jni_regs so
+        // jni_hook(action="list") never drops methods past index 15! Emit up to 64 live events
+        // plus an explicit truncatedCount summary if nMethods > 64.
+        for (int i = 0; i < record_limit; i++) {
             remember_registration(class_name, methods[i].name, methods[i].signature, methods[i].fnPtr);
+            if (i < emit_limit) {
+                char name_escaped[256], signature_escaped[256], event[1152];
+                json_escape(methods[i].name ? methods[i].name : "", name_escaped, sizeof(name_escaped));
+                json_escape(methods[i].signature ? methods[i].signature : "", signature_escaped,
+                            sizeof(signature_escaped));
+                snprintf(event, sizeof(event),
+                         "{\"class\":\"%s\",\"method\":\"%s\",\"signature\":\"%s\","
+                         "\"fnPtr\":\"0x%llx\",\"index\":%d,\"total\":%d,\"tid\":%ld,\"thread\":\"%s\"}",
+                         class_escaped, name_escaped, signature_escaped,
+                         (unsigned long long)(uintptr_t)methods[i].fnPtr, i, (int)nMethods, tid, tname_escaped);
+                adh_capture_push_text("JNI_NATIVE", event);
+            }
+        }
+        if ((int)nMethods > emit_limit) {
+            char summary[512];
+            snprintf(summary, sizeof(summary),
+                     "{\"class\":\"%s\",\"summary\":true,\"emitted\":%d,\"recorded\":%d,\"total\":%d,\"truncatedCount\":%d,\"tid\":%ld,\"thread\":\"%s\"}",
+                     class_escaped, emit_limit, record_limit, (int)nMethods, (int)nMethods - emit_limit, tid, tname_escaped);
+            adh_capture_push_text("JNI_NATIVE", summary);
         }
     }
 

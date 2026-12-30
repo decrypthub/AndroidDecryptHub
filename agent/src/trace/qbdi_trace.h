@@ -39,6 +39,8 @@ typedef struct {
     int only_pc_count;
     struct { unsigned long long lo, hi; } pc_ranges[ADH_QTRACE_MAX_PC_RANGES];
     int pc_range_count;
+    struct { unsigned long long lo, hi; } instrument_ranges[ADH_QTRACE_MAX_PC_RANGES];
+    int instrument_range_count;
 } adh_trace_filter_t;
 
 // Explicit command-thread collection. One bounded recording is retained until released/replaced;
@@ -53,6 +55,13 @@ int adh_qbdi_read(unsigned long long trace_id, int offset, int limit, int releas
                   char *out, int out_size);
 int adh_qbdi_read_ex(unsigned long long trace_id, int offset, int limit, int release,
                      int binary_format, char *out, int out_size);
+
+// One-shot hook-triggered paged trace (ADH-03): arms a target address so the next real hitting
+// thread runs directly into paged_store with its live JNI/TLS/callee-saved context, then disarms.
+int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int capacity,
+                                  const adh_trace_filter_t *filter, char *out, int out_size);
+int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
+                                 const uint64_t gpr[24]);
 
 // --- in-hook trace -------------------------------------------------------------------------------
 //

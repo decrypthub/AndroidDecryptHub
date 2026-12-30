@@ -3,12 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 /* Raw bounded instruction records only; execution remains in qbdi_trace.c. */
-#define ADH_QINSN_MAX_MEM 2
+#define ADH_QINSN_MAX_MEM 4
 struct QMemAccess {
     uint64_t addr;
     uint64_t val;
-    uint8_t op;    // 1=r, 2=w, 3=rw
-    uint8_t size;  // bytes accessed
+    uint64_t val_hi; // upper 64 bits for 128-bit NEON loads/stores when size > 8
+    uint8_t op;      // 1=r, 2=w, 3=rw
+    uint8_t size;    // bytes accessed
 };
 struct QInsn {
     unsigned long long addr;
@@ -20,6 +21,7 @@ struct QInsn {
 struct QRegs {
     uint64_t x[31];
     uint64_t sp;
+    uint64_t nzcv;
 };
 struct QEdge {
     uint64_t seq;

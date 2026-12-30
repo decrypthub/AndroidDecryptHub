@@ -20,7 +20,7 @@
 // .so, so "which agent is flashed?" and "which module is flashed?" must not be two different
 // answers. Reported by compat_probe and in the hello; the string is already compiled in either
 // way, so surfacing it adds no new string to the release image (v88 unaffected).
-#define AGENT_VER   "3.7.0"
+#define AGENT_VER   "3.8.0"
 #define TAG         "rt.agent"
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +72,7 @@ int adh_frame_single_writer_end(void);
 char *build_maps_json(int limit, int *total, int *truncated);
 char *build_maps_json_paged(int offset, int limit, const char *path_filter,
                             const char *perm_filter, const char *addr_hex,
+                            int exec_only, int anon_only,
                             size_t max_bytes, int *total_matched,
                             int *emitted_out, int *has_more_out, int *truncated_out);
 void cmd_read(int fd, const char *id, const char *addr_hex, long long size, const char *via);
@@ -105,7 +106,8 @@ void cmd_search(int fd, const char *id, const char *pat_hex, int limit,
                 unsigned long long win_lo, unsigned long long win_hi,
                 const char *perm_filter, int anon_only);
 void cmd_maps(int fd, const char *id, int offset, int limit,
-              const char *path_filter, const char *perm_filter, const char *addr_hex);
+              const char *path_filter, const char *perm_filter, const char *addr_hex,
+              int exec_only, int anon_only);
 
 // ---- mem_read.c ----
 // The one memory-read backend. /proc/self/mem when the target is dumpable, a bounds-checked

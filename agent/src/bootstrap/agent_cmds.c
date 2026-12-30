@@ -595,11 +595,15 @@ static int dispatch_unlocked(int fd, const char *line) {
         if (strcmp(op, "maps") == 0) {
             long long moff = json_get_num(line, "offset");
             long long mlim = json_get_num(line, "limit");
-            char mpath[512] = "", mperm[16] = "", maddr[32] = "";
+            char mpath[512] = "", mperm[16] = "", maddr[32] = "", mexec[8] = "", manon[8] = "";
             json_get_str(line, "path", mpath, sizeof(mpath));
             json_get_str(line, "perm", mperm, sizeof(mperm));
             json_get_str(line, "addr", maddr, sizeof(maddr));
-            cmd_maps(fd, id, moff > 0 ? (int)moff : 0, mlim > 0 ? (int)mlim : 0, mpath, mperm, maddr);
+            json_get_str(line, "exec", mexec, sizeof(mexec));
+            json_get_str(line, "anon", manon, sizeof(manon));
+            int exec_only = (strcmp(mexec, "1") == 0 || strcmp(mexec, "true") == 0 || strstr(line, "\"exec\":true") != NULL) ? 1 : 0;
+            int anon_only = (strcmp(manon, "1") == 0 || strcmp(manon, "true") == 0 || strstr(line, "\"anon\":true") != NULL) ? 1 : 0;
+            cmd_maps(fd, id, moff > 0 ? (int)moff : 0, mlim > 0 ? (int)mlim : 0, mpath, mperm, maddr, exec_only, anon_only);
         } else if (strcmp(op, "read") == 0) {
             char addr[40] = "", via[16] = "";
             json_get_str(line, "addr", addr, sizeof(addr));
@@ -936,18 +940,23 @@ static int dispatch_unlocked(int fd, const char *line) {
         } else if (strcmp(op, "file_probe") == 0) {
             adh_cmd_file_probe(fd, id);
         } else if (strcmp(op, "qbdi_trace") == 0) {
-            char sl[64] = "", sy[80] = "", targs[256] = "", taddr[40] = "";
-            char paged[8] = "", recmem[8] = "", recregs[8] = "", onlypcs[384] = "", pcranges[384] = "", tmode[16] = "";
+            // ADH-18: enlarged buffers so full Android .so paths (85-130B), C++ mangled symbols,
+            // and 16-entry onlyAtPcs / 8-entry pcRanges & instrumentRanges are never silently truncated.
+            char sl[384] = "", sy[256] = "", targs[256] = "", taddr[40] = "";
+            char paged[8] = "", recmem[8] = "", recregs[8] = "", tmode[16] = "", trigger[16] = "";
+            char onlypcs[2048] = "", pcranges[1024] = "", instrranges[1024] = "";
             json_get_str(line, "symLib", sl, sizeof(sl));
             json_get_str(line, "symbol", sy, sizeof(sy));
             json_get_str(line, "args", targs, sizeof(targs));
             json_get_str(line, "addr", taddr, sizeof(taddr));
             json_get_str(line, "paged", paged, sizeof(paged));
             json_get_str(line, "mode", tmode, sizeof(tmode));
+            json_get_str(line, "trigger", trigger, sizeof(trigger));
             json_get_str(line, "recordMem", recmem, sizeof(recmem));
             json_get_str(line, "recordRegs", recregs, sizeof(recregs));
             json_get_str(line, "onlyAtPcs", onlypcs, sizeof(onlypcs));
             json_get_str(line, "pcRanges", pcranges, sizeof(pcranges));
+            json_get_str(line, "instrumentRanges", instrranges, sizeof(instrranges));
             int rec_mem_flag = (strcmp(recmem, "true") == 0 || strcmp(recmem, "1") == 0 || strstr(line, "\"recordMem\":true") != NULL) ? 1 : 0;
             int rec_regs_flag = (strcmp(recregs, "true") == 0 || strcmp(recregs, "1") == 0 || strstr(line, "\"recordRegs\":true") != NULL) ? 1 : 0;
             long long skip_raw = json_get_num(line, "skipInsns");
@@ -955,7 +964,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
                 strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
                 (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"),
-                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode);
+                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode, instrranges, trigger);
         } else if (strcmp(op, "qbdi_read") == 0) {
             char release[8] = "", fmt[16] = "";
             json_get_str(line, "release", release, sizeof(release));
@@ -996,7 +1005,9 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "method", mth, sizeof(mth));
             adh_cmd_object_invoke(fd, id, cls, fld, mth);
         } else if (strcmp(op, "art_dexfiles") == 0) {
-            adh_cmd_art_dexfiles(fd, id);
+            long long aoff = json_get_num(line, "offset");
+            long long alim = json_get_num(line, "limit");
+            adh_cmd_art_dexfiles_paged(fd, id, aoff > 0 ? (int)aoff : 0, alim > 0 ? (int)alim : 256);
         } else if (strcmp(op, "list_dir") == 0) {
             char path[2048] = ""; json_get_str(line, "path", path, sizeof(path));
             cmd_list_dir(fd, id, path);

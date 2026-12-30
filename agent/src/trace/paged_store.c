@@ -99,6 +99,80 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
     if(!paged_has_active_buffer()||!trace_id||trace_id!=adh_trace_paged_id||paged_epoch!=adh_controller_current_epoch()){snprintf(out,outsz,"\"ok\":false,\"error\":\"trace expired, released, replaced or not owned; do not join runs\"");goto done;}
     if(release){paged_free_buffers();adh_controller_resource_done("trace",id,paged_epoch,1);result=snprintf(out,outsz,"\"ok\":true,\"released\":true,\"traceId\":%llu",trace_id);goto done;}
 
+    if (binary_format && adh_trace_paged_mode == ADH_QTRACE_MODE_FULL && adh_trace_paged_records) {
+        // Compact binary framing for mode="full" (ADH-14): packs 200-512 full rows per 64 KiB frame
+        // (8-10x fewer RPCs than JSON paging) while preserving mem[0..3], val_hi (NEON 128b), and nzcv.
+        const int max_lim = 512;
+        if (offset < 0 || adh_trace_paged_count <= 0 || offset >= adh_trace_paged_count || limit < 1 || limit > max_lim) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"offset outside recording or full binary limit outside 1..%d\"", max_lim);
+            goto done;
+        }
+        const int header_reserve = 260;
+        if (outsz <= header_reserve + 128) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"binary trace page does not fit\"");
+            goto done;
+        }
+        // Raw byte budget so base64 (~4/3x) fits comfortably inside outsz
+        size_t max_raw = ((size_t)(outsz - header_reserve) * 3u) / 4u;
+        if (max_raw > 44000u) max_raw = 44000u;
+        unsigned char *raw = (unsigned char *)malloc(max_raw + 16u);
+        if (!raw) { snprintf(out, outsz, "\"ok\":false,\"error\":\"trace page allocation failed\""); goto done; }
+        size_t pos = 8; // [magic 'QFL1':4][count:u32]
+        int cnt = 0;
+        int max_end_b = offset + limit;
+        if (max_end_b > adh_trace_paged_count) max_end_b = adh_trace_paged_count;
+        for (int i = offset; i < max_end_b; i++) {
+            const struct QInsn *rec = &adh_trace_paged_records[i];
+            size_t tlen = strnlen(rec->text, sizeof(rec->text) - 1);
+            uint8_t mn = rec->mem_n > ADH_QINSN_MAX_MEM ? ADH_QINSN_MAX_MEM : rec->mem_n;
+            uint8_t hreg = (rec->has_regs && adh_trace_paged_regs) ? 1u : 0u;
+            size_t need = 8u + 4u + tlen + (size_t)mn * 28u + (hreg ? (33u * 8u) : 0u);
+            if (pos + need > max_raw) {
+                if (cnt == 0) { free(raw); snprintf(out, outsz, "\"ok\":false,\"error\":\"binary trace row does not fit\""); goto done; }
+                break;
+            }
+            uint64_t addr64 = (uint64_t)rec->addr;
+            memcpy(raw + pos, &addr64, 8); pos += 8;
+            raw[pos++] = (uint8_t)tlen;
+            raw[pos++] = mn;
+            raw[pos++] = hreg;
+            raw[pos++] = 0;
+            if (tlen) { memcpy(raw + pos, rec->text, tlen); pos += tlen; }
+            for (uint8_t m = 0; m < mn; m++) {
+                uint64_t ma = rec->mem[m].addr, mv = rec->mem[m].val, mvh = rec->mem[m].val_hi;
+                memcpy(raw + pos, &ma, 8); pos += 8;
+                memcpy(raw + pos, &mv, 8); pos += 8;
+                memcpy(raw + pos, &mvh, 8); pos += 8;
+                raw[pos++] = rec->mem[m].op;
+                raw[pos++] = rec->mem[m].size;
+                raw[pos++] = 0;
+                raw[pos++] = 0;
+            }
+            if (hreg) {
+                const struct QRegs *rg = &adh_trace_paged_regs[i];
+                memcpy(raw + pos, rg->x, 31u * 8u); pos += 31u * 8u;
+                memcpy(raw + pos, &rg->sp, 8); pos += 8;
+                memcpy(raw + pos, &rg->nzcv, 8); pos += 8;
+            }
+            cnt++;
+        }
+        memcpy(raw, "QFL1", 4);
+        uint32_t cnt32 = (uint32_t)cnt;
+        memcpy(raw + 4, &cnt32, 4);
+        size_t b64_need = ((pos + 2u) / 3u) * 4u + 1u;
+        char *b64 = (char *)malloc(b64_need + 16u);
+        if (!b64) { free(raw); snprintf(out, outsz, "\"ok\":false,\"error\":\"trace page allocation failed\""); goto done; }
+        size_t b64_len = b64_encode(raw, pos, b64);
+        b64[b64_len] = 0;
+        free(raw);
+        result = snprintf(out, outsz,
+            "\"ok\":true,\"traceId\":%llu,\"mode\":\"full\",\"format\":\"bin\",\"recordBytes\":0,"
+            "\"offset\":%d,\"nextOffset\":%d,\"total\":%d,\"count\":%d,\"dataB64\":\"%s\"",
+            trace_id, offset, offset + cnt, adh_trace_paged_count, cnt, b64);
+        free(b64);
+        goto done;
+    }
+
     if (binary_format && (adh_trace_paged_mode == ADH_QTRACE_MODE_COMPACT || adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE)) {
         const int is_edge = (adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE);
         const int rec_bytes = is_edge ? (int)sizeof(struct QEdge) : (int)sizeof(uint64_t);
@@ -173,9 +247,15 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
                 uint8_t cnt=rec->mem_n>ADH_QINSN_MAX_MEM?ADH_QINSN_MAX_MEM:rec->mem_n;
                 for(uint8_t m=0;m<cnt;m++) {
                     const char *op_s=rec->mem[m].op==3?"rw":(rec->mem[m].op==2?"w":"r");
-                    mn=snprintf(row+roff,sizeof(row)-roff,"%s{\"op\":\"%s\",\"addr\":\"0x%llx\",\"size\":%u,\"val\":\"0x%llx\"}",
-                                m?",":"",op_s,(unsigned long long)rec->mem[m].addr,(unsigned)rec->mem[m].size,
-                                (unsigned long long)rec->mem[m].val);
+                    if (rec->mem[m].size > 8 && rec->mem[m].val_hi != 0) {
+                        mn=snprintf(row+roff,sizeof(row)-roff,"%s{\"op\":\"%s\",\"addr\":\"0x%llx\",\"size\":%u,\"val\":\"0x%llx\",\"valHi\":\"0x%llx\"}",
+                                    m?",":"",op_s,(unsigned long long)rec->mem[m].addr,(unsigned)rec->mem[m].size,
+                                    (unsigned long long)rec->mem[m].val,(unsigned long long)rec->mem[m].val_hi);
+                    } else {
+                        mn=snprintf(row+roff,sizeof(row)-roff,"%s{\"op\":\"%s\",\"addr\":\"0x%llx\",\"size\":%u,\"val\":\"0x%llx\"}",
+                                    m?",":"",op_s,(unsigned long long)rec->mem[m].addr,(unsigned)rec->mem[m].size,
+                                    (unsigned long long)rec->mem[m].val);
+                    }
                     if(mn<0||(size_t)mn>=sizeof(row)-roff) { roff=sizeof(row); break; }
                     roff+=(size_t)mn;
                 }
@@ -185,7 +265,8 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
             }
             if(rec->has_regs&&adh_trace_paged_regs) {
                 const struct QRegs *rg=&adh_trace_paged_regs[i];
-                int rgn=snprintf(row+roff,sizeof(row)-roff,",\"sp\":\"0x%llx\",\"regs\":[",(unsigned long long)rg->sp);
+                int rgn=snprintf(row+roff,sizeof(row)-roff,",\"sp\":\"0x%llx\",\"nzcv\":\"0x%llx\",\"regs\":[",
+                                 (unsigned long long)rg->sp,(unsigned long long)rg->nzcv);
                 if(rgn<0||(size_t)rgn>=sizeof(row)-roff) break;
                 roff+=(size_t)rgn;
                 for(int r=0;r<31;r++) {

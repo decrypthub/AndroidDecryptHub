@@ -38,7 +38,7 @@ export async function startDeviceRootWatch(target:RootWatchTarget,args:Record<st
  const run:DeviceRun={id:value.id,sid:target.sessionId,base:delegation.base,target:delegation.target,file,afterSeq:0,status:value};runs.set(run.id,run);
  atomicWriteJson(file+'.provenance.json',{schemaVersion:1,id:run.id,target:run.target,deviceId:run.base.peer.deviceId,bootId:run.base.peer.bootId,source:'rootWatch',createdAt:Date.now(),complete:false});
  const tick=()=>ordinary(run,()=>sync(run)).catch(error=>{run.archiveError=String(error?.message||error);if(run.timer)clearInterval(run.timer);});
- run.timer=setInterval(()=>{void tick();},100);run.timer.unref();void tick();
+ run.timer=setInterval(()=>{void tick();},50);run.timer.unref();void tick();
  return {...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector',...spec};
 }
 async function sync(run:DeviceRun):Promise<void>{
@@ -46,34 +46,40 @@ async function sync(run:DeviceRun):Promise<void>{
  if(run.sha256&&!run.status.running&&!run.status.hasMore)return;
  if(run.archiveError)throw new DeviceError('ARCHIVE_FAILED',run.archiveError);
  const job=(async()=>{
-  if(!run.ticket||Date.now()>=(run.ticketExpires??0)){
+  const ensureTicket=async(force=false)=>{
+   if(!force&&run.ticket&&Date.now()<(run.ticketExpires??0))return;
    const allowed=await callDeviceCapability('rootWatch.authorize',{id:run.id},run.base.serial);
    if(!/^[a-f0-9]{64}$/.test(allowed?.dataTicket??'')||!Number.isFinite(allowed.expiresInMs)||allowed.expiresInMs<=0||allowed.expiresInMs>30000)throw new DeviceError('INVALID_REPLY','collector data ticket invalid');
    run.ticket=allowed.dataTicket;run.ticketExpires=Date.now()+allowed.expiresInMs-1000;
-  }
-  const read=()=>callDeviceDataCapability('rootWatch.read',{id:run.id,ticket:run.ticket,afterSeq:run.afterSeq,limit:8},run.base);
-  let page;
-  try{page=await read();}catch(error){
+  };
+  await ensureTicket(false);
+  // Drain up to 32 pages per sync tick (while preserving fsync-before-cursor on every committed page).
+  let pagesDrained=0;
+  let lastPage:any=run.status;
+  while(pagesDrained<32){
+   const read=()=>callDeviceDataCapability('rootWatch.read',{id:run.id,ticket:run.ticket,afterSeq:run.afterSeq,limit:8},run.base);
+   let page;
+   try{page=await read();}catch(error){
     if(!['DATA_TICKET_EXPIRED','DATA_BUDGET_EXHAUSTED'].includes((error as any)?.code))throw error;
-    const allowed=await callDeviceCapability('rootWatch.authorize',{id:run.id},run.base.serial);
-    if(!/^[a-f0-9]{64}$/.test(allowed?.dataTicket??'')||!Number.isFinite(allowed.expiresInMs)||allowed.expiresInMs<=0||allowed.expiresInMs>30000)throw new DeviceError('INVALID_REPLY','collector data ticket invalid');
-    run.ticket=allowed.dataTicket;run.ticketExpires=Date.now()+allowed.expiresInMs-1000;
+    await ensureTicket(true);
     page=await read(); // one READ-only reauthorization, never another start/prepare
+   }
+   if(page?.id!==run.id||!Array.isArray(page.events)||page.events.length>8||!Number.isSafeInteger(page.nextSeq)||page.nextSeq<run.afterSeq||typeof page.hasMore!=='boolean')throw new DeviceError('INVALID_REPLY','collector data page invalid');
+   let seq=run.afterSeq;const lines:string[]=[];
+   for(const event of page.events){if(!Number.isSafeInteger(event?.seq)||event.seq<=seq||event.seq>8192)throw new DeviceError('SOURCE_CONFLICT','collector sequence is not increasing');seq=event.seq;lines.push(JSON.stringify(event)+'\n');}
+   if(seq!==page.nextSeq||page.hasMore&&!lines.length)throw new DeviceError('INVALID_REPLY','collector cursor did not match committed records');
+   if(lines.length){
+    const bytes=Buffer.from(lines.join(''));const fd=openSync(run.file,'a',0o600);
+    try{let at=0;while(at<bytes.length){const n=writeSync(fd,bytes,at,bytes.length-at);if(n<=0)throw new Error('artifact append did not progress');at+=n;}fsyncSync(fd);}finally{closeSync(fd);}
+   }
+   // Never acknowledge in-memory cursor before the PC file fsync succeeds.
+   run.afterSeq=seq;run.status=page;lastPage=page;pagesDrained++;
+   if(!page.hasMore)break;
   }
-  if(page?.id!==run.id||!Array.isArray(page.events)||page.events.length>8||!Number.isSafeInteger(page.nextSeq)||page.nextSeq<run.afterSeq||typeof page.hasMore!=='boolean')throw new DeviceError('INVALID_REPLY','collector data page invalid');
-  let seq=run.afterSeq;const lines:string[]=[];
-  for(const event of page.events){if(!Number.isSafeInteger(event?.seq)||event.seq<=seq||event.seq>8192)throw new DeviceError('SOURCE_CONFLICT','collector sequence is not increasing');seq=event.seq;lines.push(JSON.stringify(event)+'\n');}
-  if(seq!==page.nextSeq||page.hasMore&&!lines.length)throw new DeviceError('INVALID_REPLY','collector cursor did not match committed records');
-  if(lines.length){
-   const bytes=Buffer.from(lines.join(''));const fd=openSync(run.file,'a',0o600);
-   try{let at=0;while(at<bytes.length){const n=writeSync(fd,bytes,at,bytes.length-at);if(n<=0)throw new Error('artifact append did not progress');at+=n;}fsyncSync(fd);}finally{closeSync(fd);}
-  }
-  // Never acknowledge in-memory cursor before the PC file fsync succeeds.
-  run.afterSeq=seq;run.status=page;
-  if(!page.running&&!page.hasMore){
+  if(!lastPage.running&&!lastPage.hasMore){
    if(run.timer)clearInterval(run.timer);
    const digest=createHash('sha256');for await(const chunk of createReadStream(run.file))digest.update(chunk);run.sha256=digest.digest('hex');
-   atomicWriteJson(run.file+'.provenance.json',{schemaVersion:1,id:run.id,target:run.target,source:'rootWatch',committedSeq:run.afterSeq,sha256:run.sha256,complete:page.complete===true,finishedAt:Date.now()});
+   atomicWriteJson(run.file+'.provenance.json',{schemaVersion:1,id:run.id,target:run.target,source:'rootWatch',committedSeq:run.afterSeq,sha256:run.sha256,complete:lastPage.complete===true,finishedAt:Date.now()});
   }
  })();
  run.pending=job;try{await job;}catch(error){run.archiveError=String((error as Error).message);if(run.timer)clearInterval(run.timer);throw error;}finally{if(run.pending===job)run.pending=undefined;}

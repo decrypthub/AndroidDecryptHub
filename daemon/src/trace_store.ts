@@ -27,6 +27,7 @@ export interface StoredInsn {
   to?: string;
   mem?: TraceMemAccess[];
   sp?: string;
+  nzcv?: string;
   regs?: string[];
 }
 type Command = (op: string, args: Record<string, unknown>, timeout?: number) => Promise<any>;
@@ -99,6 +100,24 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       return `${lo}-${hi}`;
     }).join(',');
   }
+  let instrumentRanges = '';
+  if (opts.instrumentRanges !== undefined) {
+    if (!Array.isArray(opts.instrumentRanges) || opts.instrumentRanges.length > 8) throw new Error('instrumentRanges must be an array of at most 8 ranges');
+    instrumentRanges = opts.instrumentRanges.map((entry: any) => {
+      if (typeof entry === 'string') {
+        const m = /^((?:0x)?[a-f0-9]{1,16})\s*-\s*((?:0x)?[a-f0-9]{1,16})$/i.exec(entry.trim());
+        if (!m) throw new Error('instrumentRanges string entry must be 0xlo-0xhi');
+        const lo = address(m[1]), hi = address(m[2]);
+        if (BigInt(lo) >= BigInt(hi)) throw new Error('instrumentRanges requires lo < hi');
+        return `${lo}-${hi}`;
+      }
+      if (!entry || typeof entry !== 'object') throw new Error('instrumentRanges entries must be "0xlo-0xhi" or {start, end}');
+      const lo = address(entry.start), hi = address(entry.end);
+      if (BigInt(lo) >= BigInt(hi)) throw new Error('instrumentRanges requires start < end');
+      return `${lo}-${hi}`;
+    }).join(',');
+  }
+  const trigger = opts.trigger === 'next_hit' ? 'next_hit' : '';
   if (!opts.addr && (!opts.symLib || !opts.symbol)) throw new Error('addr or symLib+symbol required');
   if (!Array.isArray(opts.args ?? []) || (opts.args ?? []).length > 8) throw new Error('args must contain at most 8 unsigned integer/pointer values');
   const args = (opts.args ?? []).map((v: unknown) => {
@@ -117,11 +136,13 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     timeMs,
     capacity,
     ...(mode !== 'full' ? { mode } : {}),
+    ...(trigger ? { trigger } : {}),
     ...(recordMem ? { recordMem: 'true' } : {}),
     ...(recordRegs ? { recordRegs: 'true' } : {}),
     ...(skipInsns > 0 ? { skipInsns } : {}),
     ...(onlyAtPcs ? { onlyAtPcs } : {}),
     ...(pcRanges ? { pcRanges } : {}),
+    ...(instrumentRanges ? { instrumentRanges } : {}),
   }, timeMs + 10000);
   if (raw.ok === false || !Number.isSafeInteger(raw.traceId) || !Number.isSafeInteger(raw.count) || raw.count < 0 || raw.count > capacity) throw new Error(raw.error ?? 'agent does not support paged traces; deploy current agent');
   const effectiveMode: TraceMode = (raw.mode === 'compact' || raw.mode === 'edge' || raw.mode === 'full') ? raw.mode : mode;
@@ -138,7 +159,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
   let writeError: Error | null = null;
   writer.on('error', e => { writeError = e; });
   let offset = 0, error = '', released = false;
-  let useBinary = raw.binaryRead === true && (effectiveMode === 'compact' || effectiveMode === 'edge');
+  let useBinary = raw.binaryRead === true && (effectiveMode === 'compact' || effectiveMode === 'edge' || effectiveMode === 'full');
   let binaryDrained = false;
   const drainBudgetMs = raw.count > 65536 ? 120_000 : ((recordMem || recordRegs) ? 60_000 : 30_000);
   const drainDeadline = Date.now() + drainBudgetMs;
@@ -149,15 +170,15 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       if (remaining <= 0) throw new Error(`trace drain exceeded its ${drainBudgetMs / 1000} second Host budget`);
 
       if (useBinary) {
-        const pageLimit = effectiveMode === 'compact' ? 4096 : 1536;
-        const expectedRecBytes = effectiveMode === 'compact' ? 8 : 24;
+        const pageLimit = effectiveMode === 'compact' ? 4096 : (effectiveMode === 'edge' ? 1536 : 512);
+        const expectedRecBytes = effectiveMode === 'compact' ? 8 : (effectiveMode === 'edge' ? 24 : 0);
         let page: any;
         try {
           page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: pageLimit, format: 'bin' }, Math.min(15000, remaining));
         } catch (binErr: any) {
           // Older device-runtime bulk gateways cap trace page limit at 1..128 JSON rows; degrade cleanly on first page.
           const errText = `${String(binErr?.code ?? '')} ${String(binErr?.message ?? binErr)}`;
-          if (offset === 0 && /INVALID_ARGUMENT|1\.\.128|UNSUPPORTED|format/i.test(errText)) {
+          if (offset === 0 && /INVALID_ARGUMENT|1\.\.128|UNSUPPORTED|format|AGENT_INVALID_REPLY/i.test(errText)) {
             useBinary = false;
             continue;
           }
@@ -168,6 +189,10 @@ export async function recordTrace(root: string, session: string, opts: Record<st
           continue;
         }
         if (page?.ok !== true || page.traceId !== raw.traceId || page.offset !== offset || page.total !== raw.count || page.format !== 'bin' || page.recordBytes !== expectedRecBytes || typeof page.dataB64 !== 'string') {
+          if (offset === 0 && effectiveMode === 'full') {
+            useBinary = false;
+            continue;
+          }
           throw new Error(page?.error ?? 'trace binary page discontinuity');
         }
         const pageCount = page.nextOffset - offset;
@@ -175,17 +200,16 @@ export async function recordTrace(root: string, session: string, opts: Record<st
           throw new Error('trace binary page cursor discontinuity');
         }
         const buf = Buffer.from(page.dataB64, 'base64');
-        if (buf.length !== pageCount * expectedRecBytes) {
-          throw new Error(`trace binary page length mismatch: expected ${pageCount * expectedRecBytes}, got ${buf.length}`);
-        }
         binaryDrained = true;
         const linesOut: string[] = new Array(pageCount);
         if (effectiveMode === 'compact') {
+          if (buf.length !== pageCount * 8) throw new Error(`trace binary page length mismatch: expected ${pageCount * 8}, got ${buf.length}`);
           for (let i = 0; i < pageCount; i++) {
             const pc = buf.readBigUInt64LE(i * 8);
             linesOut[i] = `{"seq":${offset + i},"addr":"0x${pc.toString(16)}","text":""}`;
           }
-        } else {
+        } else if (effectiveMode === 'edge') {
+          if (buf.length !== pageCount * 24) throw new Error(`trace binary page length mismatch: expected ${pageCount * 24}, got ${buf.length}`);
           for (let i = 0; i < pageCount; i++) {
             const base = i * 24;
             const execSeq = buf.readBigUInt64LE(base);
@@ -193,6 +217,64 @@ export async function recordTrace(root: string, session: string, opts: Record<st
             const toPc = buf.readBigUInt64LE(base + 16);
             const toHex = `0x${toPc.toString(16)}`;
             linesOut[i] = `{"seq":${Number(execSeq)},"edgeIndex":${offset + i},"from":"0x${fromPc.toString(16)}","to":"${toHex}","addr":"${toHex}","text":""}`;
+          }
+        } else {
+          // QFL1 compact full binary frame (ADH-14)
+          if (buf.length < 8 || buf.subarray(0, 4).toString('ascii') !== 'QFL1') {
+            throw new Error('invalid QFL1 binary trace page header');
+          }
+          const hdrCount = buf.readUInt32LE(4);
+          if (hdrCount !== pageCount) throw new Error(`QFL1 count mismatch: header=${hdrCount} cursor=${pageCount}`);
+          let pos = 8;
+          for (let i = 0; i < pageCount; i++) {
+            if (pos + 12 > buf.length) throw new Error('truncated QFL1 record header');
+            const pc = buf.readBigUInt64LE(pos); pos += 8;
+            const tlen = buf[pos++];
+            const mn = buf[pos++];
+            const hreg = buf[pos++];
+            pos++; // pad
+            if (pos + tlen > buf.length) throw new Error('truncated QFL1 text');
+            const text = buf.subarray(pos, pos + tlen).toString('utf8').trim();
+            pos += tlen;
+            const row: StoredInsn = { seq: offset + i, addr: `0x${pc.toString(16)}`, text };
+            if (mn > 0) {
+              const mems: TraceMemAccess[] = [];
+              for (let m = 0; m < mn; m++) {
+                if (pos + 28 > buf.length) throw new Error('truncated QFL1 mem entry');
+                const ma = buf.readBigUInt64LE(pos); pos += 8;
+                const mv = buf.readBigUInt64LE(pos); pos += 8;
+                const mvh = buf.readBigUInt64LE(pos); pos += 8;
+                const mop = buf[pos++];
+                const msz = buf[pos++];
+                pos += 2;
+                const entry: any = {
+                  op: mop === 3 ? 'rw' : (mop === 2 ? 'w' : 'r'),
+                  addr: `0x${ma.toString(16)}`,
+                  size: msz,
+                  val: `0x${mv.toString(16)}`,
+                };
+                if (msz > 8 && mvh !== 0n) {
+                  const le16 = Buffer.allocUnsafe(16);
+                  le16.writeBigUInt64LE(mv, 0);
+                  le16.writeBigUInt64LE(mvh, 8);
+                  entry.valHex = le16.toString('hex');
+                }
+                mems.push(entry);
+              }
+              row.mem = mems;
+            }
+            if (hreg) {
+              if (pos + 33 * 8 > buf.length) throw new Error('truncated QFL1 regs');
+              const regs: string[] = new Array(31);
+              for (let r = 0; r < 31; r++) {
+                regs[r] = `0x${buf.readBigUInt64LE(pos).toString(16)}`;
+                pos += 8;
+              }
+              row.sp = `0x${buf.readBigUInt64LE(pos).toString(16)}`; pos += 8;
+              row.nzcv = `0x${buf.readBigUInt64LE(pos).toString(16)}`; pos += 8;
+              row.regs = regs;
+            }
+            linesOut[i] = JSON.stringify(row);
           }
         }
         const chunk = linesOut.join('\n') + '\n';
@@ -215,7 +297,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         if (r.seq !== offset + i || typeof r.text !== 'string' || r.text.length > 56) throw new Error('invalid trace instruction');
         const row: StoredInsn = { seq: r.seq, addr: address(r.addr), text: r.text.trim() };
         if (Array.isArray(r.mem) && r.mem.length > 0) {
-          row.mem = r.mem.slice(0, 2).map((m: any) => ({
+          row.mem = r.mem.slice(0, 4).map((m: any) => ({
             op: (m.op === 'w' || m.op === 'rw') ? m.op : 'r',
             addr: address(m.addr),
             size: Number(m.size) || 0,
@@ -224,6 +306,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         }
         if (typeof r.sp === 'string' && Array.isArray(r.regs)) {
           row.sp = address(r.sp);
+          if (typeof r.nzcv === 'string') row.nzcv = address(r.nzcv);
           row.regs = r.regs.slice(0, 31).map((x: unknown) => address(x));
         }
         return JSON.stringify(row);

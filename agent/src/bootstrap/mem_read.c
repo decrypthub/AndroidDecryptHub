@@ -286,5 +286,11 @@ ssize_t adh_mem_read_in_region(void *dst, size_t n, unsigned long long addr,
     addr = adh_untag(addr);
     if (region_end <= addr) return -1;
     if (region_end - addr < n) n = (size_t)(region_end - addr);
+    // Fast path: process_vm_readv avoids global mutex + 4x sigaction per scan chunk (ADH-13).
+    struct iovec local = { dst, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0) return got;
+    if (got < 0 && errno == EFAULT) return -1;
     return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n, 0);
 }

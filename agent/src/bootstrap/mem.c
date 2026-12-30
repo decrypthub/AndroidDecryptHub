@@ -76,6 +76,7 @@ static int ci_contains(const char *hay, const char *needle) {
 // *truncated_out is 1 iff OOM prevented growing the buffer (or budget stopped emission early).
 char *build_maps_json_paged(int offset, int limit, const char *path_filter,
                             const char *perm_filter, const char *addr_hex,
+                            int exec_only, int anon_only,
                             size_t max_bytes, int *total_matched,
                             int *emitted_out, int *has_more_out, int *truncated_out) {
     if (offset < 0) offset = 0;
@@ -129,6 +130,7 @@ char *build_maps_json_paged(int offset, int limit, const char *path_filter,
         }
         if (has_addr && !(parsed_range && target_addr >= rs && target_addr < re)) continue;
         if (perm_filter && perm_filter[0] && !strstr(perms, perm_filter)) continue;
+        if (exec_only && !strchr(perms, 'x')) continue;
         if (archive_sos.count > 0 && ends_with_archive_ext(p)) {
             for (size_t i = 0; i < archive_sos.count; i++) {
                 if (rs >= archive_sos.items[i].start && re <= archive_sos.items[i].end) {
@@ -137,6 +139,7 @@ char *build_maps_json_paged(int offset, int limit, const char *path_filter,
                 }
             }
         }
+        if (anon_only && effective_path[0] != '\0' && effective_path[0] != '[') continue;
         if (path_filter && path_filter[0] && !ci_contains(effective_path, path_filter)) continue;
 
         int idx = matched++;
@@ -179,7 +182,7 @@ char *build_maps_json_paged(int offset, int limit, const char *path_filter,
 
 // Build a JSON array of maps regions. limit<=0 = all (subject to frame-safe budget).
 char *build_maps_json(int limit, int *total, int *truncated) {
-    return build_maps_json_paged(0, limit, NULL, NULL, NULL, 0, total, NULL, NULL, truncated);
+    return build_maps_json_paged(0, limit, NULL, NULL, NULL, 0, 0, 0, total, NULL, NULL, truncated);
 }
 
 // ---- address -> region metadata -----------------------------------------------------------
@@ -732,12 +735,14 @@ void cmd_mem_backend(int fd, const char *id, const char *backend) {
 #define ADH_MAPS_PAGE_MAX_BYTES (400 * 1024)
 
 void cmd_maps(int fd, const char *id, int offset, int limit,
-              const char *path_filter, const char *perm_filter, const char *addr_hex) {
+              const char *path_filter, const char *perm_filter, const char *addr_hex,
+              int exec_only, int anon_only) {
     char idj[64]; json_escape(id, idj, sizeof(idj));
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
     int total = 0, emitted = 0, has_more = 0, trunc = 0;
     char *regions = build_maps_json_paged(offset, limit, path_filter, perm_filter, addr_hex,
+                                          exec_only, anon_only,
                                           ADH_MAPS_PAGE_MAX_BYTES, &total, &emitted, &has_more, &trunc);
     if (!regions) {
         char err[160];

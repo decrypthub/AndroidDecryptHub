@@ -32,9 +32,9 @@ export class RuntimeEventReceiver<T extends {id:number}> {
         const result=this.store.commit(this.target,page,this.project);
         this.health.cursor=result.cursor;this.health.inserted+=result.inserted;this.health.gaps=this.store.gapCount(this.target);this.health.state='committed';delete this.health.error;delete this.health.code;
         // No memory/UI confirmation can escape before the authoritative transaction COMMIT.
-        this.publish(result.captures,page);this.idleMs=page.more||result.inserted?50:Math.min(2000,this.idleMs*2);
+        this.publish(result.captures,page);this.idleMs=page.more||result.inserted?25:Math.min(400,this.idleMs*2);
         return page;
-      }catch(error){this.health.code=(error as {code?:string}).code;this.health.state=this.health.code==='BULK_QUEUE_LIMIT'?'backpressure':'failed';this.health.error=(error as Error).message;this.idleMs=2000;if(this.health.code==='TARGET_CHANGED'||this.health.code==='TARGET_NOT_FOUND')this.close();throw error;}
+      }catch(error){this.health.code=(error as {code?:string}).code;this.health.state=this.health.code==='BULK_QUEUE_LIMIT'?'backpressure':'failed';this.health.error=(error as Error).message;this.idleMs=1000;if(this.health.code==='TARGET_CHANGED'||this.health.code==='TARGET_NOT_FOUND')this.close();throw error;}
       finally{this.health.queuedBytes=0;}
     })();
     this.inFlight=job;job.finally(()=>{if(this.inFlight===job)this.inFlight=undefined;}).catch(()=>{});return job;

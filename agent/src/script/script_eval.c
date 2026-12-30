@@ -10,6 +10,7 @@
 
 #include "script_eval.h"
 #include "../bootstrap/agent_internal.h"
+#include "../hook/got.h"
 #include "../runtime/jni.h"
 
 #include <ctype.h>
@@ -91,6 +92,7 @@ typedef struct {
     long long deadline_ns;
     int timed_out;
     int allow_write;
+    int allow_call;
     char *logs_json;
     size_t logs_len;
     size_t logs_cap;
@@ -495,22 +497,198 @@ static JSValue js_mod_find_export(JSContext *ctx, JSValueConst this_val, int arg
     if (!mod_name || !mod_name[0]) {
         sym = dlsym(RTLD_DEFAULT, sym_name);
     } else {
-        void *h = dlopen(mod_name, RTLD_NOW | RTLD_NOLOAD);
-        if (!h) {
-            char path[512] = "";
-            if (find_module_in_maps(mod_name, NULL, NULL, path, sizeof(path))) {
-                h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+        // ADH-17: use adh_resolve_sym() (live ELF PT_DYNAMIC parser) FIRST so Zygisk linker
+        // namespaces never block symbol resolution on app .so or libart.so!
+        sym = adh_resolve_sym(mod_name, sym_name);
+        if (!sym) {
+            void *h = dlopen(mod_name, RTLD_NOW | RTLD_NOLOAD);
+            if (!h) {
+                char path[512] = "";
+                if (find_module_in_maps(mod_name, NULL, NULL, path, sizeof(path))) {
+                    sym = adh_resolve_sym(path, sym_name);
+                    if (!sym) h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+                }
             }
-        }
-        if (h) {
-            sym = dlsym(h, sym_name);
-            dlclose(h);
+            if (!sym && h) sym = dlsym(h, sym_name);
+            if (h) dlclose(h);
         }
     }
     if (mod_name) JS_FreeCString(ctx, mod_name);
     JS_FreeCString(ctx, sym_name);
     if (!sym) return JS_NULL;
     return make_hex_u64(ctx, (uint64_t)(uintptr_t)sym);
+}
+
+// ADH-17: bounded in-process byte pattern scan (`adh.mem.scan(addr, size<=1MiB, hexPat[, maxHits=32])`).
+static JSValue js_mem_scan(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 3) return JS_ThrowTypeError(ctx, "mem.scan(addr, size, hexPat[, maxHits]) requires 3 arguments");
+    uint64_t start = 0;
+    if (!parse_js_u64(ctx, argv[0], &start)) return JS_ThrowTypeError(ctx, "invalid addr");
+    int64_t sz_raw = 0;
+    if (JS_ToInt64(ctx, &sz_raw, argv[1]) != 0 || sz_raw <= 0 || sz_raw > (1024 * 1024)) {
+        return JS_ThrowRangeError(ctx, "mem.scan size must be 1..1048576");
+    }
+    const char *hex = JS_ToCString(ctx, argv[2]);
+    if (!hex) return JS_ThrowTypeError(ctx, "hexPat must be a hex string");
+    unsigned char pat[128];
+    int pat_len = hex2bytes(hex, pat, sizeof(pat));
+    JS_FreeCString(ctx, hex);
+    if (pat_len <= 0) return JS_ThrowTypeError(ctx, "hexPat must be valid even-length hex (1..128 bytes)");
+    int32_t max_hits = 32;
+    if (argc >= 4) {
+        if (JS_ToInt32(ctx, &max_hits, argv[3]) != 0 || max_hits < 1) max_hits = 1;
+        if (max_hits > 64) max_hits = 64;
+    }
+    JSValue arr = JS_NewArray(ctx);
+    const size_t CHUNK = 65536;
+    unsigned char *buf = (unsigned char *)malloc(CHUNK + (size_t)pat_len);
+    if (!buf) return arr;
+    uint32_t out_idx = 0;
+    size_t off = 0, total = (size_t)sz_raw, carry = 0;
+    ScriptCtxState *st = (ScriptCtxState *)JS_GetContextOpaque(ctx);
+    while (off < total && (int32_t)out_idx < max_hits) {
+        if (st && now_ns() > st->deadline_ns) { st->timed_out = 1; break; }
+        size_t want = (total - off) < CHUNK ? (total - off) : CHUNK;
+        ssize_t got = adh_mem_pread(buf + carry, want, (unsigned long long)(start + off));
+        if (got <= 0) break;
+        size_t avail = carry + (size_t)got;
+        unsigned char *cur = buf;
+        size_t rem = avail;
+        while ((int32_t)out_idx < max_hits) {
+            unsigned char *hit = (unsigned char *)memmem(cur, rem, pat, (size_t)pat_len);
+            if (!hit) break;
+            uint64_t hit_va = start + off - carry + (uint64_t)(hit - buf);
+            JS_SetPropertyUint32(ctx, arr, out_idx++, make_hex_u64(ctx, hit_va));
+            cur = hit + 1;
+            rem = avail - (size_t)(cur - buf);
+        }
+        carry = avail >= (size_t)pat_len ? (size_t)(pat_len - 1) : avail;
+        if (carry > 0) memmove(buf, buf + avail - carry, carry);
+        off += (size_t)got;
+    }
+    free(buf);
+    return arr;
+}
+
+// ADH-17 + ADH-01: bounded native call inside script_eval (`adh.call(addr, args)`), gated by allowCall:true+confirm:true.
+static JSValue js_adh_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    ScriptCtxState *st = (ScriptCtxState *)JS_GetContextOpaque(ctx);
+    if (!st || !st->allow_call) {
+        return JS_ThrowTypeError(ctx, "adh.call requires allowCall:true and confirm:true");
+    }
+    if (argc < 1) return JS_ThrowTypeError(ctx, "adh.call(addr[, argsArray]) requires target addr");
+    uint64_t target_va = 0;
+    if (!parse_js_u64(ctx, argv[0], &target_va) || target_va < 0x10000ULL || (target_va & 3ULL)) {
+        return JS_ThrowTypeError(ctx, "adh.call addr must be a valid 4-byte aligned executable address");
+    }
+    char perms[5] = "";
+    if (!adh_mem_region_of((unsigned long long)target_va, perms, NULL, NULL) || !strchr(perms, 'x')) {
+        return JS_ThrowTypeError(ctx, "adh.call target address is not in an executable mapping");
+    }
+    uint64_t call_args[8] = {0};
+    void *owned_bufs[8] = {0};
+    size_t out_sizes[8] = {0};
+    int is_outbuf[8] = {0};
+    int n_args = 0;
+    if (argc >= 2 && JS_IsArray(argv[1])) {
+        JSValue len_v = JS_GetPropertyStr(ctx, argv[1], "length");
+        uint32_t arr_len = 0;
+        JS_ToUint32(ctx, &arr_len, len_v);
+        JS_FreeValue(ctx, len_v);
+        if (arr_len > 8) arr_len = 8;
+        n_args = (int)arr_len;
+        for (int i = 0; i < n_args; i++) {
+            JSValue el = JS_GetPropertyUint32(ctx, argv[1], (uint32_t)i);
+            if (JS_IsObject(el) && !JS_IsNull(el)) {
+                JSValue tv = JS_GetPropertyStr(ctx, el, "type");
+                const char *ts = JS_IsString(tv) ? JS_ToCString(ctx, tv) : NULL;
+                if (ts && strcmp(ts, "bytes") == 0) {
+                    JSValue hv = JS_GetPropertyStr(ctx, el, "hex");
+                    const char *hs = JS_ToCString(ctx, hv);
+                    if (hs) {
+                        size_t blen = strlen(hs) / 2;
+                        if (blen > 65536) blen = 65536;
+                        unsigned char *b = (unsigned char *)calloc(1, blen + 16);
+                        if (b) {
+                            if (blen > 0) hex2bytes(hs, b, (int)blen);
+                            owned_bufs[i] = b;
+                            call_args[i] = (uint64_t)(uintptr_t)b;
+                        }
+                        JS_FreeCString(ctx, hs);
+                    }
+                    JS_FreeValue(ctx, hv);
+                } else if (ts && strcmp(ts, "cstr") == 0) {
+                    JSValue vv = JS_GetPropertyStr(ctx, el, "value");
+                    const char *vs = JS_ToCString(ctx, vv);
+                    if (vs) {
+                        size_t sl = strlen(vs);
+                        if (sl > 65536) sl = 65536;
+                        char *b = (char *)calloc(1, sl + 16);
+                        if (b) { memcpy(b, vs, sl); owned_bufs[i] = b; call_args[i] = (uint64_t)(uintptr_t)b; }
+                        JS_FreeCString(ctx, vs);
+                    }
+                    JS_FreeValue(ctx, vv);
+                } else if (ts && strcmp(ts, "outbuf") == 0) {
+                    JSValue sv = JS_GetPropertyStr(ctx, el, "size");
+                    int32_t osz = 64;
+                    JS_ToInt32(ctx, &osz, sv);
+                    JS_FreeValue(ctx, sv);
+                    if (osz < 1) osz = 1;
+                    if (osz > 65536) osz = 65536;
+                    unsigned char *b = (unsigned char *)calloc(1, (size_t)osz + 16);
+                    if (b) {
+                        owned_bufs[i] = b;
+                        out_sizes[i] = (size_t)osz;
+                        is_outbuf[i] = 1;
+                        call_args[i] = (uint64_t)(uintptr_t)b;
+                    }
+                }
+                if (ts) JS_FreeCString(ctx, ts);
+                JS_FreeValue(ctx, tv);
+            } else {
+                uint64_t iv = 0;
+                if (parse_js_u64(ctx, el, &iv)) call_args[i] = iv;
+            }
+            JS_FreeValue(ctx, el);
+        }
+    }
+    typedef uint64_t (*fn8_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    fn8_t fn = (fn8_t)(uintptr_t)target_va;
+    uint64_t ret = fn(call_args[0], call_args[1], call_args[2], call_args[3],
+                      call_args[4], call_args[5], call_args[6], call_args[7]);
+
+    JSValue res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "ret", JS_NewInt64(ctx, (int64_t)ret));
+    JS_SetPropertyStr(ctx, res, "retHex", make_hex_u64(ctx, ret));
+    JSValue outs = JS_NewArray(ctx);
+    uint32_t oi = 0;
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        if (is_outbuf[i] && owned_bufs[i]) {
+            size_t sz = out_sizes[i];
+            size_t preview = sz > 4096 ? 4096 : sz;
+            char *hbuf = (char *)malloc(preview * 2 + 1);
+            if (hbuf) {
+                const unsigned char *p = (const unsigned char *)owned_bufs[i];
+                for (size_t k = 0; k < preview; k++) {
+                    hbuf[k * 2] = hx[p[k] >> 4];
+                    hbuf[k * 2 + 1] = hx[p[k] & 0xf];
+                }
+                hbuf[preview * 2] = '\0';
+                JSValue item = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, item, "index", JS_NewInt32(ctx, i));
+                JS_SetPropertyStr(ctx, item, "size", JS_NewInt32(ctx, (int32_t)sz));
+                JS_SetPropertyStr(ctx, item, "hex", JS_NewString(ctx, hbuf));
+                JS_SetPropertyUint32(ctx, outs, oi++, item);
+                free(hbuf);
+            }
+        }
+        free(owned_bufs[i]);
+    }
+    JS_SetPropertyStr(ctx, res, "outBufs", outs);
+    return res;
 }
 
 // ---- adh.java -----------------------------------------------------------------------------
@@ -611,6 +789,7 @@ static void register_adh_bindings(JSContext *ctx, const char *args_json, size_t 
     JS_SetPropertyStr(ctx, mem_obj, "readU64", JS_NewCFunction(ctx, js_mem_read_u64, "readU64", 1));
     JS_SetPropertyStr(ctx, mem_obj, "readPtr", JS_NewCFunction(ctx, js_mem_read_ptr, "readPtr", 2));
     JS_SetPropertyStr(ctx, mem_obj, "region", JS_NewCFunction(ctx, js_mem_region, "region", 1));
+    JS_SetPropertyStr(ctx, mem_obj, "scan", JS_NewCFunction(ctx, js_mem_scan, "scan", 4));
     JS_SetPropertyStr(ctx, mem_obj, "writeHex", JS_NewCFunction(ctx, js_mem_write_hex, "writeHex", 2));
     JS_SetPropertyStr(ctx, adh_obj, "mem", mem_obj);
 
@@ -624,6 +803,7 @@ static void register_adh_bindings(JSContext *ctx, const char *args_json, size_t 
     JS_SetPropertyStr(ctx, java_obj, "getStaticField", JS_NewCFunction(ctx, js_java_get_static_field, "getStaticField", 3));
     JS_SetPropertyStr(ctx, adh_obj, "java", java_obj);
 
+    JS_SetPropertyStr(ctx, adh_obj, "call", JS_NewCFunction(ctx, js_adh_call, "call", 2));
     JS_SetPropertyStr(ctx, adh_obj, "emit", JS_NewCFunction(ctx, js_adh_emit, "emit", 1));
 
     JSValue parsed_args = JS_NewObject(ctx);
@@ -682,6 +862,7 @@ void adh_cmd_script_eval(int fd, const char *id, const char *line) {
     if (mem_kb < 1024) mem_kb = 1024;
     if (mem_kb > 32768) mem_kb = 32768;
     int allow_write = json_get_num(line, "allowWrite") == 1 ? 1 : 0;
+    int allow_call = json_get_num(line, "allowCall") == 1 ? 1 : 0;
 
     size_t code_len = 0, args_len = 0;
     char *code = decode_b64_alloc(code_b64, SCRIPT_MAX_CODE_BYTES, &code_len);
@@ -705,6 +886,7 @@ void adh_cmd_script_eval(int fd, const char *id, const char *line) {
     memset(&st, 0, sizeof(st));
     st.deadline_ns = started_ns + timeout_ms * 1000000LL;
     st.allow_write = allow_write;
+    st.allow_call = allow_call;
 
     JSRuntime *rt = JS_NewRuntime();
     if (!rt) {

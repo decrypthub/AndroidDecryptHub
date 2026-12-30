@@ -32,7 +32,7 @@ class AgentFrameTest {
         }
         val truncated = byteArrayOf(0, 0, 0, 10, 1, '{'.code.toByte())
         assertTrue(runCatching { AgentFrame.read(ByteArrayInputStream(truncated)) }.isFailure)
-        assertTrue(runCatching { AgentFrame.write(ByteArrayOutputStream(), JSONObject().put("s", "x".repeat(65536))) }.isFailure)
+        assertTrue(runCatching { AgentFrame.write(ByteArrayOutputStream(), JSONObject().put("s", "x".repeat(AgentFrame.MAX_REQUEST_BYTES))) }.isFailure)
     }
 
     @Test fun validChineseEmojiAndAnExplicitReplacementCharacterRoundTripUnchanged() {

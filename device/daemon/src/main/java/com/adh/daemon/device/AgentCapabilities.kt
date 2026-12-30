@@ -189,16 +189,20 @@ internal class AgentCapabilities(
             if (params.optString("format") == "bin") {
                 require(reply.getString("format") == "bin")
                 val mode = reply.getString("mode")
-                require(mode == "compact" || mode == "edge")
+                require(mode == "compact" || mode == "edge" || mode == "full")
                 val recBytes = reply.getInt("recordBytes")
-                require((mode == "compact" && recBytes == 8) || (mode == "edge" && recBytes == 24))
+                require((mode == "compact" && recBytes == 8) || (mode == "edge" && recBytes == 24) || (mode == "full" && recBytes == 0))
                 val cnt = next - offset
                 require(cnt > java.math.BigInteger.ZERO && cnt <= java.math.BigInteger.valueOf(params.getInt("limit").toLong()))
                 require(number(reply.get("count")) == cnt)
                 val b64 = reply.getString("dataB64")
                 val raw = java.util.Base64.getDecoder().decode(b64)
                 require(java.util.Base64.getEncoder().encodeToString(raw) == b64)
-                require(raw.size.toLong() == cnt.toLong() * recBytes.toLong() && raw.size <= AgentBulk.MAX_BYTES)
+                if (mode == "full") {
+                    require(raw.size >= 8 && raw[0] == 'Q'.code.toByte() && raw[1] == 'F'.code.toByte() && raw[2] == 'L'.code.toByte() && raw[3] == '1'.code.toByte() && raw.size <= AgentBulk.MAX_BYTES)
+                } else {
+                    require(raw.size.toLong() == cnt.toLong() * recBytes.toLong() && raw.size <= AgentBulk.MAX_BYTES)
+                }
                 return
             }
             val rows = reply.getJSONArray("insns")

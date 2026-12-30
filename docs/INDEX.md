@@ -1,6 +1,6 @@
 # ADH 文档库：从这里开始
 
-> 当前导航，核对日期：2026-12-29。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
+> 当前导航，核对日期：2026-12-30。**先读本页，再按任务只读相关专题与代码；改完回到同一专题更新。**
 > 本页描述 main，可能早于正式 Release；发布范围在专题中另标。本页是文档入口，不是另一份路线图。需求、实现和验收分别标注，不能把计划或旧通过数当成当前能力。
 
 ## 1. 先选任务，不先全仓搜索
@@ -15,7 +15,7 @@
 | Java / native Hook、Trace、DEX、文件等其他能力 | [实际架构](architecture.md) + 对应 MAP | [Agent](../agent/src/MAP.md) · [Host](../daemon/src/MAP.md)，不重新全仓考古 |
 | 改 Manager、Binder、注入与模块交付 | [Device MAP](../device/MAP.md) · [Injector MAP](../injector/MAP.md) | [能力契约](capability-platform/CONTRACT.md)；Manager 与 Daemon 成对核验 |
 | 改 `adh` CLI / stdio MCP 网关与桌面组件打包 | [CLI README](../cli/README.md) · [CLI AGENTS](../cli/AGENTS.md) | `cli/src/adh/`、`cli/scripts/build_component.py`；`pytest` in `cli/` |
-| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.7.0 发布说明](RELEASE_3.7.0.md) |
+| 选测试、打包发布、交接、更新文档 | [开发与文档维护](implementation/DEVELOPMENT.md) | [工具 MAP](../tools/MAP.md) · [v3.8.0 发布说明](RELEASE_3.8.0.md) |
 
 精确的**专题 → 文件 → 字面符号 → 测试**关系在 [机器可校验索引](implementation/index.json)。
 它只定位入口，不扫描依赖、数据、构建目录。找不到任务入口时，先补一个小条目，再定向查代码。
@@ -37,7 +37,7 @@
 
 ## 3. 已知缺口：不能用文档掩盖
 
-- **当前版本为 v3.7.0（Agent-First）**：提供 100 项 Host MCP 工具 + 9 项独立共享包 `decrypthub-vmp-core` PC 侧 VMP 工具，新增百万级 QBDI 二进制分页追踪（`compact`/`edge` + `format:"bin"` 4096 条/页 + 60s 长追踪预算透传）、Register-VM / Stack-VM 符号反虚拟化与 TraceDB 导出/合并、线程池 `observationControlsVersion=2` 过滤 + 共享 `libQBDI.so` / 8-VM 池上限、Android 15 `jni_hook` 函数表原子替换 + ARM64 PAC `XPACLRI` + 16B VMP 补丁守卫、声明式 `TOOL_POLICIES` 单一真源及四层发版前审计加固，配套仓内 `cli/`（`android-decrypt-hub 0.10.0`），发布与升级说明见 [v3.7.0 说明](RELEASE_3.7.0.md)。
+- **当前版本为 v3.8.0（Agent-First）**：提供 100 项 Host MCP 工具 + 9 项独立共享包 `decrypthub-vmp-core 0.2.0` PC 侧 VMP 工具，完成 18 项 OLLVM/VMP 全链路深度审计闭环（`vmp_snapshot_for_emu` `b64` 解码与 `live_oracle`、全链路 `fetchAllMaps` 分页缓存、QBDI `trigger="next_hit"` / 栈 GPR 重定位 / `instrumentRanges` / `QFL1` 二进制全量追踪、VMP 补丁守卫 `LR` 别名与 `dynamic-rw` LUT 识别、`art_dexfiles` ClassLinker 遍历分页与非零 `minVaddr` SO 重建、256 槽无锁预读事件环与 `root_watch` 50ms 极速排空、160 KiB 请求帧与 `script_eval` `adh.mem.scan`/`adh.call`、`memAfter` `ret/@xN` 等），配套仓内 `cli/`（`android-decrypt-hub 0.11.0`），发布与升级说明见 [v3.8.0 说明](RELEASE_3.8.0.md)。
 - 手机纯 LAN 直连默认关闭；开启后仅 IP＋端口连接，无配对码/电脑审批/USB/ADB，完整路径与风险边界见 [连接专题](implementation/CONNECTIONS.md)。
 - 自有沙盒通过不等于全部 App、ROM、JCA Provider 都通过；模拟注入不等于真实 Zygisk 注入。
 - 历史缓存、当前状态与某次写入结果分开；未知操作不重放、不凭状态相同改判成功。

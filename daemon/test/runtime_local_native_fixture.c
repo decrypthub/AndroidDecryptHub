@@ -128,7 +128,7 @@ static int session(void) {
     int fd = connect_local();
     char h[8192], ticks[24], instance[64], process[512], package[512], actual[512]; receive_json(fd,h,sizeof(h));
     assert(strstr(h,"\"t\":\"runtimeHello\"") && strstr(h,"\"protocol\":\"adh.runtime/1\""));
-    assert(strstr(h,"\"maxRequestBytes\":65536") && strstr(h,"\"maxResponseBytes\":786432"));
+    assert(strstr(h,"\"maxRequestBytes\":163840") && strstr(h,"\"maxResponseBytes\":786432"));
 #ifdef ADH_RUNTIME_LOCAL_MAX_CONNECTIONS
     assert(strstr(h,"\"maxControlConnections\":4")&&strstr(h,"\"protocol\":\"adh.controller/1\""));
 #else
@@ -226,7 +226,7 @@ static void reserved(void) {
     puts("PASS production parser rejects duplicate/escaped reserved keys and missing target");
 }
 static void frames(void) {
-    int fd=session(); unsigned char h[]={0,1,0,1,FRAME_JSON}; assert(write(fd,h,5)==5); closed(fd);
+    int fd=session(); unsigned char h[]={0,2,0x80,1,FRAME_JSON}; assert(write(fd,h,5)==5); closed(fd);
     fd=session(); request_frame(fd,FRAME_CAPTURE,"x",1); closed(fd);
     fd=session(); unsigned char truncated[]={0,0,0,9,FRAME_JSON,'{'}; assert(write(fd,truncated,sizeof(truncated))==sizeof(truncated)); shutdown(fd,SHUT_WR); closed(fd);
     fd=session(); request_frame(fd,FRAME_JSON,"{\0}",3); closed(fd);
