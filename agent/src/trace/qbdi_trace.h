@@ -23,12 +23,15 @@ int adh_qbdi_trace(void *func, const unsigned long long *args, int argc, char *o
 #define ADH_QTRACE_MODE_FULL 0
 #define ADH_QTRACE_MODE_COMPACT 1
 #define ADH_QTRACE_MODE_EDGE 2
+#define ADH_QTRACE_MODE_HEATMAP 3
 #define ADH_QTRACE_BUDGET_MAX 50000000
 #define ADH_QTRACE_TIME_MAX_MS 60000
 #define ADH_QTRACE_FULL_MAX 262144
 #define ADH_QTRACE_FULL_REGS_MAX 65536
 #define ADH_QTRACE_COMPACT_MAX 2000000
 #define ADH_QTRACE_EDGE_MAX 1000000
+#define ADH_QTRACE_HEATMAP_SLOTS 8192
+#define ADH_QTRACE_HEATMAP_MAX 8192
 
 typedef struct {
     int trace_mode;

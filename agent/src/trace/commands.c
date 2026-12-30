@@ -149,11 +149,13 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
         filter.trace_mode = ADH_QTRACE_MODE_COMPACT;
     } else if (strcmp(trace_mode, "edge") == 0) {
         filter.trace_mode = ADH_QTRACE_MODE_EDGE;
+    } else if (strcmp(trace_mode, "heatmap") == 0) {
+        filter.trace_mode = ADH_QTRACE_MODE_HEATMAP;
     } else {
         char errline[256];
         snprintf(errline, sizeof(errline),
                  "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",\"ok\":false,"
-                 "\"error\":\"mode must be full|compact|edge\"}\n", idj);
+                 "\"error\":\"mode must be full|compact|edge|heatmap\"}\n", idj);
         send_line(fd, errline);
         return;
     }

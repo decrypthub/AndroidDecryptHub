@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
+import platform
+import re
 import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +24,16 @@ from typing import Any
 from .config import config_path
 from .endpoint import DEFAULT_PORT, HostEndpoint
 from .http_mcp import probe_endpoint
+from .selfupdate import is_newer
+
+UPDATE_MANIFEST_URLS: tuple[str, ...] = (
+    "https://raw.githubusercontent.com/decrypthub/AndroidDecryptHub/main/injector/zygisk/update.json",
+    "https://cdn.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+    "https://fastly.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+    "https://gcore.jsdelivr.net/gh/decrypthub/AndroidDecryptHub@main/injector/zygisk/update.json",
+)
+_RELEASE_BASE_RE = re.compile(r"^(https://github\.com/[^/]+/[^/]+/releases/download/[^/]+)/.+$")
+_HOST_VER_RE = re.compile(r"""HOST_VERSION\s*=\s*['"]v?(\d+\.\d+\.\d+[^'"]*)['"]""")
 
 
 @dataclass(frozen=True)
@@ -630,6 +646,274 @@ def read_host_logs(lines: int = 50) -> dict[str, Any]:
         "ok": p.is_file(),
         "logFile": str(p),
         "content": _tail_log(lines),
+    }
+
+
+def detect_host_release_target() -> str | None:
+    """Return release artifact target string matching `tools/build_host_release.mjs`."""
+    sys_p = sys.platform.lower()
+    mach = platform.machine().lower()
+    if sys_p.startswith("win"):
+        return "windows-x64" if mach in ("amd64", "x86_64", "x64", "") else None
+    if sys_p == "darwin":
+        if mach in ("arm64", "aarch64"):
+            return "darwin-arm64"
+        if mach in ("x86_64", "amd64"):
+            return "darwin-x64"
+        return None
+    if sys_p.startswith("linux"):
+        if mach in ("arm64", "aarch64"):
+            return "linux-arm64"
+        if mach in ("x86_64", "amd64"):
+            return "linux-x64"
+    return None
+
+
+def _read_local_host_version(layout: HostLayout | None) -> str | None:
+    if layout is not None:
+        vfile = layout.daemon_dir / "src" / "version.ts"
+        if vfile.is_file():
+            try:
+                m = _HOST_VER_RE.search(vfile.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    return m.group(1).strip()
+            except OSError:
+                pass
+    prefs = host_prefs_path()
+    if prefs.is_file():
+        try:
+            obj = json.loads(prefs.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("installedVersion"), str) and obj["installedVersion"].strip():
+                return obj["installedVersion"].strip().lstrip("v")
+        except (OSError, json.JSONDecodeError):
+            pass
+    return None
+
+
+def _fetch_host_manifest(
+    *,
+    urls: tuple[str, ...] | list[str] | None = None,
+    timeout: float = 10.0,
+    opener: Any = None,
+) -> dict[str, Any] | None:
+    open_fn = opener or urllib.request.urlopen
+    for url in (urls or UPDATE_MANIFEST_URLS):
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "adh-cli-host-updater"})
+            with open_fn(req, timeout=timeout) as resp:
+                raw = resp.read()
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            obj = json.loads(text)
+            if isinstance(obj, dict) and isinstance(obj.get("version"), str) and obj["version"].strip():
+                ver = obj["version"].strip().lstrip("v")
+                zip_url = str(obj.get("zipUrl") or "").strip()
+                m = _RELEASE_BASE_RE.match(zip_url)
+                rel_base = m.group(1) if m else f"https://github.com/decrypthub/AndroidDecryptHub/releases/download/v{ver}"
+                rel_url = rel_base.replace("/releases/download/", "/releases/tag/")
+                return {
+                    "version": ver,
+                    "releaseDownloadBase": rel_base,
+                    "releaseUrl": rel_url,
+                    "manifestUrl": url,
+                }
+        except Exception:
+            continue
+    return None
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
+    """Extract zip safely (rejecting ZipSlip path traversal) and return the root containing `daemon/src/index.ts`."""
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            member = Path(info.filename)
+            if member.is_absolute() or ".." in member.parts:
+                raise ValueError(f"Unsafe path in Host release archive: {info.filename!r}")
+            target = (dest_resolved / member).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Host release archive entry escapes target directory: {info.filename!r}")
+        zf.extractall(dest_resolved)
+
+    if (dest_resolved / "daemon" / "src" / "index.ts").is_file():
+        return dest_resolved
+    children = [p for p in dest_resolved.iterdir() if p.is_dir()]
+    if len(children) == 1 and (children[0] / "daemon" / "src" / "index.ts").is_file():
+        return children[0]
+    raise ValueError("Extracted Host release archive does not contain daemon/src/index.ts")
+
+
+def _parse_sha256_text(raw: str) -> str | None:
+    for line in raw.splitlines():
+        tok = line.strip().split()
+        if tok and re.fullmatch(r"[0-9a-fA-F]{64}", tok[0]):
+            return tok[0].lower()
+    return None
+
+
+def update_host(
+    *,
+    port: int | None = None,
+    host_dir: str | None = None,
+    check_only: bool = False,
+    force: bool = False,
+    restart: bool = True,
+    timeout: float = 20.0,
+    target_override: str | None = None,
+    manifest_urls: tuple[str, ...] | list[str] | None = None,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """Download, SHA256-verify, stage into a versioned directory, and safely activate a Host ADH Daemon release."""
+    target = target_override or detect_host_release_target()
+    if not target:
+        return {"ok": False, "error": f"Unsupported platform/arch for portable Host bundle: {sys.platform}/{platform.machine()}"}
+
+    manifest = _fetch_host_manifest(urls=manifest_urls, timeout=min(timeout, 10.0), opener=opener)
+    if manifest is None:
+        return {"ok": False, "error": "Unable to fetch Host update manifest (update.json) from GitHub or mirrors"}
+
+    latest = manifest["version"]
+    st = host_status(port=port, timeout=2.0)
+    layout = find_host_layout(host_dir)
+    current = (str(st.get("version") or "").strip().lstrip("v") or None) or _read_local_host_version(layout)
+    available = True if not current else is_newer(latest, current)
+
+    asset_name = f"adh-host-v{latest}-{target}.zip"
+    zip_url = f"{manifest['releaseDownloadBase']}/{asset_name}"
+    sha_url = f"{zip_url}.sha256"
+
+    if check_only or (not available and not force):
+        return {
+            "ok": True,
+            "checkedOnly": bool(check_only),
+            "updateAvailable": available,
+            "current": current,
+            "latest": latest,
+            "target": target,
+            "asset": asset_name,
+            "downloadUrl": zip_url,
+            "releaseUrl": manifest["releaseUrl"],
+            "upToDate": not available,
+        }
+
+    open_fn = opener or urllib.request.urlopen
+    install_base = (
+        (Path(host_dir).expanduser().resolve() / "versions")
+        if host_dir
+        else (_state_dir() / "host-releases")
+    )
+    install_base.mkdir(parents=True, exist_ok=True)
+    version_dir = install_base / f"v{latest}"
+
+    # 1. Fetch & parse .sha256 file first (fail closed if missing or malformed)
+    try:
+        sha_req = urllib.request.Request(sha_url, headers={"User-Agent": "adh-cli-host-updater"})
+        with open_fn(sha_req, timeout=timeout) as resp:
+            sha_raw = resp.read()
+        sha_text = sha_raw.decode("utf-8", "replace") if isinstance(sha_raw, (bytes, bytearray)) else str(sha_raw)
+        expected_sha = _parse_sha256_text(sha_text)
+        if not expected_sha:
+            return {"ok": False, "error": f"Invalid or empty SHA256 checksum file at {sha_url}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to fetch Host release checksum ({sha_url}): {exc}"}
+
+    # 2. Download zip to temp file while computing SHA256
+    tmp_zip_fd, tmp_zip_name = tempfile.mkstemp(prefix=f".{asset_name}.", suffix=".tmp", dir=install_base)
+    tmp_zip = Path(tmp_zip_name)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".stage-v{latest}-", dir=install_base))
+    try:
+        hasher = hashlib.sha256()
+        zip_req = urllib.request.Request(zip_url, headers={"User-Agent": "adh-cli-host-updater"})
+        with os.fdopen(tmp_zip_fd, "wb") as out_fh, open_fn(zip_req, timeout=max(timeout, 30.0)) as resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+                hasher.update(chunk)
+        actual_sha = hasher.hexdigest().lower()
+        if actual_sha != expected_sha:
+            return {
+                "ok": False,
+                "error": f"SHA256 mismatch for {asset_name}: expected {expected_sha}, got {actual_sha}",
+            }
+
+        extracted_root = _safe_extract_zip(tmp_zip, stage_dir)
+        # Move into versioned target directory atomically (clean existing version dir if forcing reinstall)
+        if version_dir.exists():
+            backup_dir = install_base / f".old-v{latest}-{int(time.time())}"
+            os.replace(version_dir, backup_dir)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        os.replace(extracted_root, version_dir)
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to download/extract Host release: {exc}"}
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    new_layout = _probe_host_root(version_dir, "host-update")
+    if new_layout is None:
+        return {"ok": False, "error": f"Installed Host bundle at {version_dir} is missing daemon/src/index.ts or node runtime"}
+
+    effective_port = port if port is not None else DEFAULT_PORT
+    prefs_path = host_prefs_path()
+    try:
+        prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        prefs: dict[str, Any] = {}
+        if prefs_path.is_file():
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        prefs.update(
+            {
+                "hostDir": str(version_dir),
+                "daemonDir": str(new_layout.daemon_dir),
+                "installedVersion": latest,
+                "port": effective_port,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        prefs_path.write_text(json.dumps(prefs, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    restarted = False
+    restart_deferred: str | None = None
+    start_res: dict[str, Any] | None = None
+    if st.get("online"):
+        active_agents = int(st.get("agents") or 0)
+        if not restart:
+            restart_deferred = "restart skipped (--no-restart); run `adh host stop && adh host start` to activate"
+        elif active_agents > 0 and not force:
+            restart_deferred = (
+                f"{active_agents} active target session(s) detected on running Host; "
+                "refusing to interrupt live sessions (finish analysis then run `adh host stop && adh host start`, or pass --force)"
+            )
+        elif not st.get("managed") and not force:
+            restart_deferred = "Host is running outside CLI management; stop it manually and run `adh host start` (or pass --force)"
+        else:
+            stopped = stop_host(port=port, force=force)
+            if not stopped.get("ok"):
+                restart_deferred = f"staged v{latest}, but could not stop old Host: {stopped.get('error')}"
+            else:
+                start_res = start_host(port=effective_port, host_dir=str(version_dir), timeout=timeout)
+                restarted = bool(start_res.get("ok"))
+                if not restarted:
+                    restart_deferred = f"staged v{latest}, but restart failed: {start_res.get('error')}"
+
+    return {
+        "ok": True,
+        "updated": True,
+        "current": current,
+        "latest": latest,
+        "target": target,
+        "asset": asset_name,
+        "sha256": expected_sha,
+        "hostDir": str(version_dir),
+        "restarted": restarted,
+        **({"restartDeferredReason": restart_deferred} if restart_deferred else {}),
+        **({"hostStart": start_res} if start_res else {}),
+        "releaseUrl": manifest["releaseUrl"],
     }
 
 

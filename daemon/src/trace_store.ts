@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { sliceTraceRows, createVmpTraceAccumulator, type TraceMemAccess } from './vmp_trace_analyzer.ts';
 import { exportPersistedTraceDb } from './tracedb_exporter.ts';
 
-export type TraceMode = 'full' | 'compact' | 'edge';
+export type TraceMode = 'full' | 'compact' | 'edge' | 'heatmap';
 
 export const TRACE_BUDGET_MAX = 50_000_000;
 export const TRACE_TIME_MAX_MS = 60_000;
@@ -16,6 +16,7 @@ export const TRACE_FULL_MAX = 262_144;
 export const TRACE_FULL_REGS_MAX = 65_536;
 export const TRACE_COMPACT_MAX = 2_000_000;
 export const TRACE_EDGE_MAX = 1_000_000;
+export const TRACE_HEATMAP_MAX = 8_192;
 export const TRACE_MAX_SCAN = 2_000_000;
 
 export interface StoredInsn {
@@ -25,6 +26,9 @@ export interface StoredInsn {
   edgeIndex?: number;
   from?: string;
   to?: string;
+  hits?: number;
+  firstSeq?: number;
+  lastSeq?: number;
   mem?: TraceMemAccess[];
   sp?: string;
   nzcv?: string;
@@ -45,8 +49,8 @@ function address(v: unknown) {
 }
 function parseTraceMode(v: unknown): TraceMode {
   if (v === undefined || v === '') return 'full';
-  if (v === 'full' || v === 'compact' || v === 'edge') return v;
-  throw new Error('mode must be full, compact, or edge');
+  if (v === 'full' || v === 'compact' || v === 'edge' || v === 'heatmap') return v;
+  throw new Error('mode must be full, compact, edge, or heatmap');
 }
 export function traceMetadata(root: string, id: string) { return JSON.parse(readFileSync(file(root, id, 'json'), 'utf8')); }
 export function listTraces(root: string) {
@@ -68,12 +72,16 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     ? TRACE_COMPACT_MAX
     : mode === 'edge'
       ? TRACE_EDGE_MAX
-      : (recordRegs ? TRACE_FULL_REGS_MAX : TRACE_FULL_MAX);
+      : mode === 'heatmap'
+        ? TRACE_HEATMAP_MAX
+        : (recordRegs ? TRACE_FULL_REGS_MAX : TRACE_FULL_MAX);
   const defaultCap = mode === 'compact'
     ? 500_000
     : mode === 'edge'
       ? 250_000
-      : (recordRegs ? 32768 : 65536);
+      : mode === 'heatmap'
+        ? TRACE_HEATMAP_MAX
+        : (recordRegs ? 32768 : 65536);
   const budget = integer(opts.budget, 200000, 1, TRACE_BUDGET_MAX, 'budget');
   const timeMs = integer(opts.timeMs, 4000, 1, TRACE_TIME_MAX_MS, 'timeMs');
   const capacity = integer(opts.capacity, defaultCap, 1, maxCap, 'capacity');
@@ -145,7 +153,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     ...(instrumentRanges ? { instrumentRanges } : {}),
   }, timeMs + 10000);
   if (raw.ok === false || !Number.isSafeInteger(raw.traceId) || !Number.isSafeInteger(raw.count) || raw.count < 0 || raw.count > capacity) throw new Error(raw.error ?? 'agent does not support paged traces; deploy current agent');
-  const effectiveMode: TraceMode = (raw.mode === 'compact' || raw.mode === 'edge' || raw.mode === 'full') ? raw.mode : mode;
+  const effectiveMode: TraceMode = (raw.mode === 'compact' || raw.mode === 'edge' || raw.mode === 'heatmap' || raw.mode === 'full') ? raw.mode : mode;
   const id = randomUUID(), path = file(root, id, 'jsonl'), tmp = path + '.partial';
   let writer: ReturnType<typeof createWriteStream>;
   try {
@@ -159,7 +167,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
   let writeError: Error | null = null;
   writer.on('error', e => { writeError = e; });
   let offset = 0, error = '', released = false;
-  let useBinary = raw.binaryRead === true && (effectiveMode === 'compact' || effectiveMode === 'edge' || effectiveMode === 'full');
+  let useBinary = raw.binaryRead === true && (effectiveMode === 'compact' || effectiveMode === 'edge' || effectiveMode === 'heatmap' || effectiveMode === 'full');
   let binaryDrained = false;
   const drainBudgetMs = raw.count > 65536 ? 120_000 : ((recordMem || recordRegs) ? 60_000 : 30_000);
   const drainDeadline = Date.now() + drainBudgetMs;
@@ -170,8 +178,8 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       if (remaining <= 0) throw new Error(`trace drain exceeded its ${drainBudgetMs / 1000} second Host budget`);
 
       if (useBinary) {
-        const pageLimit = effectiveMode === 'compact' ? 4096 : (effectiveMode === 'edge' ? 1536 : 512);
-        const expectedRecBytes = effectiveMode === 'compact' ? 8 : (effectiveMode === 'edge' ? 24 : 0);
+        const pageLimit = effectiveMode === 'compact' ? 4096 : (effectiveMode === 'edge' ? 1536 : (effectiveMode === 'heatmap' ? 1024 : 512));
+        const expectedRecBytes = effectiveMode === 'compact' ? 8 : (effectiveMode === 'edge' ? 24 : (effectiveMode === 'heatmap' ? 40 : 0));
         let page: any;
         try {
           page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: pageLimit, format: 'bin' }, Math.min(15000, remaining));
@@ -217,6 +225,18 @@ export async function recordTrace(root: string, session: string, opts: Record<st
             const toPc = buf.readBigUInt64LE(base + 16);
             const toHex = `0x${toPc.toString(16)}`;
             linesOut[i] = `{"seq":${Number(execSeq)},"edgeIndex":${offset + i},"from":"0x${fromPc.toString(16)}","to":"${toHex}","addr":"${toHex}","text":""}`;
+          }
+        } else if (effectiveMode === 'heatmap') {
+          if (buf.length !== pageCount * 40) throw new Error(`trace binary page length mismatch: expected ${pageCount * 40}, got ${buf.length}`);
+          for (let i = 0; i < pageCount; i++) {
+            const base = i * 40;
+            const fromPc = buf.readBigUInt64LE(base);
+            const toPc = buf.readBigUInt64LE(base + 8);
+            const hits = buf.readBigUInt64LE(base + 16);
+            const firstSeq = buf.readBigUInt64LE(base + 24);
+            const lastSeq = buf.readBigUInt64LE(base + 32);
+            const toHex = `0x${toPc.toString(16)}`;
+            linesOut[i] = `{"seq":${Number(firstSeq)},"edgeIndex":${offset + i},"from":"0x${fromPc.toString(16)}","to":"${toHex}","addr":"${toHex}","hits":${Number(hits)},"firstSeq":${Number(firstSeq)},"lastSeq":${Number(lastSeq)},"text":""}`;
           }
         } else {
           // QFL1 compact full binary frame (ADH-14)
@@ -287,11 +307,21 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       const page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: 128 }, Math.min(10000, remaining));
       if (page.ok !== true || page.traceId !== raw.traceId || page.offset !== offset || page.total !== raw.count || !Array.isArray(page.insns) || page.insns.length === 0 || page.insns.length > 128 || page.nextOffset !== offset + page.insns.length || page.nextOffset > raw.count) throw new Error(page.error ?? 'trace page discontinuity');
       const lines = page.insns.map((r: any, i: number) => {
-        if (effectiveMode === 'edge' && typeof r.from === 'string' && typeof r.to === 'string') {
-          const execSeq = Number(r.execSeq ?? r.seq);
+        if ((effectiveMode === 'edge' || effectiveMode === 'heatmap') && typeof r.from === 'string' && typeof r.to === 'string') {
+          const execSeq = Number(r.firstSeq ?? r.execSeq ?? r.seq);
           if (!Number.isSafeInteger(execSeq) || execSeq < 0) throw new Error('invalid trace edge sequence');
           const toHex = address(r.to);
-          const row: StoredInsn = { seq: execSeq, edgeIndex: offset + i, from: address(r.from), to: toHex, addr: toHex, text: '' };
+          const row: StoredInsn = {
+            seq: execSeq,
+            edgeIndex: offset + i,
+            from: address(r.from),
+            to: toHex,
+            addr: toHex,
+            ...(typeof r.hits === 'number' ? { hits: r.hits } : {}),
+            ...(typeof r.firstSeq === 'number' ? { firstSeq: r.firstSeq } : {}),
+            ...(typeof r.lastSeq === 'number' ? { lastSeq: r.lastSeq } : {}),
+            text: '',
+          };
           return JSON.stringify(row);
         }
         if (r.seq !== offset + i || typeof r.text !== 'string' || r.text.length > 56) throw new Error('invalid trace instruction');
@@ -353,7 +383,9 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       'Invokes the function on a virtual stack with integer arguments; not the original call context.',
       'Only instructions instrumented by QBDI are recorded; external modules and native transfers are outside this coverage.',
       'The execution time guard runs at instrumented instructions and cannot interrupt a blocking external native call.',
-      effectiveMode === 'edge'
+      effectiveMode === 'heatmap'
+        ? 'Heatmap mode aggregates constant-memory (from -> to) edge counts + firstSeq/lastSeq at basic-block entry granularity (320 KiB bounded agent RAM) scaling past 50M+ instructions without log blowup.'
+        : effectiveMode === 'edge'
         ? 'Edge mode records non-sequential control-flow transitions (from -> to with exec seq) without per-instruction disassembly; use trace_session(action="vmp"|"export_tracedb") or re-record a narrow window with mode="full" for dataflow slicing.'
         : effectiveMode === 'compact'
           ? 'Compact mode records executed PCs without disassembly text; use trace_session(action="vmp"|"export_tracedb") or pair with static binary disassembly.'
@@ -440,7 +472,7 @@ export async function traceStats(root: string, id: string) {
  *  and stays conservative (reporting memory provenance barrier) when memory accesses were not recorded. */
 export async function sliceTrace(root: string, id: string, opts: Record<string, unknown>) {
   const meta = traceMetadata(root, id);
-  if (meta.mode === 'compact' || meta.mode === 'edge') {
+  if (meta.mode === 'compact' || meta.mode === 'edge' || meta.mode === 'heatmap') {
     throw new Error(`slice requires mode="full" disassembled instructions (trace ${id} is mode="${meta.mode}")`);
   }
   const hasExplicitBefore = opts.beforeSeq !== undefined && opts.beforeSeq !== null && opts.beforeSeq !== '';

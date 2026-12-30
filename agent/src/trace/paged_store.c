@@ -9,6 +9,7 @@ struct QInsn *adh_trace_paged_records;
 struct QRegs *adh_trace_paged_regs;
 uint64_t *adh_trace_paged_compact;
 struct QEdge *adh_trace_paged_edges;
+struct QHeatmapEntry *adh_trace_paged_heatmap;
 int adh_trace_paged_mode;
 int adh_trace_paged_count;
 unsigned long long adh_trace_paged_id;
@@ -18,11 +19,13 @@ static unsigned long long paged_epoch;
 static const char *trace_mode_name(int mode) {
     if (mode == ADH_QTRACE_MODE_COMPACT) return "compact";
     if (mode == ADH_QTRACE_MODE_EDGE) return "edge";
+    if (mode == ADH_QTRACE_MODE_HEATMAP) return "heatmap";
     return "full";
 }
 
 static int paged_has_active_buffer(void) {
-    return adh_trace_paged_records != NULL || adh_trace_paged_compact != NULL || adh_trace_paged_edges != NULL;
+    return adh_trace_paged_records != NULL || adh_trace_paged_compact != NULL ||
+           adh_trace_paged_edges != NULL || adh_trace_paged_heatmap != NULL;
 }
 
 static void paged_free_buffers(void) {
@@ -30,6 +33,7 @@ static void paged_free_buffers(void) {
     free(adh_trace_paged_regs);    adh_trace_paged_regs = NULL;
     free(adh_trace_paged_compact); adh_trace_paged_compact = NULL;
     free(adh_trace_paged_edges);   adh_trace_paged_edges = NULL;
+    free(adh_trace_paged_heatmap); adh_trace_paged_heatmap = NULL;
     adh_trace_paged_count = 0;
     adh_trace_paged_mode = ADH_QTRACE_MODE_FULL;
 }
@@ -38,6 +42,7 @@ int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *out,i
     int max_cap = ADH_QTRACE_FULL_MAX;
     if (mode == ADH_QTRACE_MODE_COMPACT) max_cap = ADH_QTRACE_COMPACT_MAX;
     else if (mode == ADH_QTRACE_MODE_EDGE) max_cap = ADH_QTRACE_EDGE_MAX;
+    else if (mode == ADH_QTRACE_MODE_HEATMAP) max_cap = ADH_QTRACE_HEATMAP_MAX;
     else if (mode == ADH_QTRACE_MODE_FULL) max_cap = record_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX;
     else { snprintf(out,outsz,"\"ok\":false,\"error\":\"invalid trace mode\""); return -1; }
     if (mode != ADH_QTRACE_MODE_FULL && record_regs) {
@@ -52,12 +57,16 @@ int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *out,i
     struct QRegs *next_regs = NULL;
     uint64_t *next_compact = NULL;
     struct QEdge *next_edges = NULL;
+    struct QHeatmapEntry *next_heatmap = NULL;
     if (mode == ADH_QTRACE_MODE_COMPACT) {
         next_compact = (uint64_t *)calloc((size_t)capacity, sizeof(*next_compact));
         if (!next_compact) { pthread_mutex_unlock(&paged_lock); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
     } else if (mode == ADH_QTRACE_MODE_EDGE) {
         next_edges = (struct QEdge *)calloc((size_t)capacity, sizeof(*next_edges));
         if (!next_edges) { pthread_mutex_unlock(&paged_lock); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
+    } else if (mode == ADH_QTRACE_MODE_HEATMAP) {
+        next_heatmap = (struct QHeatmapEntry *)calloc((size_t)ADH_QTRACE_HEATMAP_SLOTS, sizeof(*next_heatmap));
+        if (!next_heatmap) { pthread_mutex_unlock(&paged_lock); snprintf(out,outsz,"\"ok\":false,\"error\":\"trace allocation failed\""); return -1; }
     } else {
         next_rec = (struct QInsn *)calloc((size_t)capacity, sizeof(*next_rec));
         next_regs = record_regs ? (struct QRegs *)calloc((size_t)capacity, sizeof(*next_regs)) : NULL;
@@ -70,6 +79,7 @@ int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *out,i
     adh_trace_paged_regs = next_regs;
     adh_trace_paged_compact = next_compact;
     adh_trace_paged_edges = next_edges;
+    adh_trace_paged_heatmap = next_heatmap;
     adh_trace_paged_mode = mode;
     adh_trace_paged_count = 0;
     adh_trace_paged_id++;
@@ -173,10 +183,14 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
         goto done;
     }
 
-    if (binary_format && (adh_trace_paged_mode == ADH_QTRACE_MODE_COMPACT || adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE)) {
+    if (binary_format && (adh_trace_paged_mode == ADH_QTRACE_MODE_COMPACT ||
+                          adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE ||
+                          adh_trace_paged_mode == ADH_QTRACE_MODE_HEATMAP)) {
         const int is_edge = (adh_trace_paged_mode == ADH_QTRACE_MODE_EDGE);
-        const int rec_bytes = is_edge ? (int)sizeof(struct QEdge) : (int)sizeof(uint64_t);
-        const int max_lim = is_edge ? 1536 : 4096;
+        const int is_heatmap = (adh_trace_paged_mode == ADH_QTRACE_MODE_HEATMAP);
+        const int rec_bytes = is_heatmap ? (int)sizeof(struct QHeatmapEntry)
+                            : (is_edge ? (int)sizeof(struct QEdge) : (int)sizeof(uint64_t));
+        const int max_lim = is_heatmap ? 1024 : (is_edge ? 1536 : 4096);
         if (offset < 0 || adh_trace_paged_count <= 0 || offset >= adh_trace_paged_count || limit < 1 || limit > max_lim) {
             snprintf(out,outsz,"\"ok\":false,\"error\":\"offset outside recording or binary limit outside 1..%d\"", max_lim);
             goto done;
@@ -192,9 +206,11 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
         }
         char *b64 = (char *)malloc(b64_need + 16u);
         if (!b64) { snprintf(out,outsz,"\"ok\":false,\"error\":\"trace page allocation failed\""); goto done; }
-        const unsigned char *src = is_edge
-            ? (const unsigned char *)(adh_trace_paged_edges + offset)
-            : (const unsigned char *)(adh_trace_paged_compact + offset);
+        const unsigned char *src = is_heatmap
+            ? (const unsigned char *)(adh_trace_paged_heatmap + offset)
+            : (is_edge
+                ? (const unsigned char *)(adh_trace_paged_edges + offset)
+                : (const unsigned char *)(adh_trace_paged_compact + offset));
         size_t b64_len = b64_encode(src, raw_bytes, b64);
         b64[b64_len] = 0;
         int actual_end = offset + cnt;
@@ -231,6 +247,17 @@ int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int releas
                               i == offset ? "" : ",", i, (unsigned long long)e->seq,
                               (unsigned long long)e->from_pc, (unsigned long long)e->to_pc,
                               (unsigned long long)e->to_pc);
+            if (rn < 0 || (size_t)rn >= sizeof(row)) break;
+            roff = (size_t)rn;
+        } else if (adh_trace_paged_mode == ADH_QTRACE_MODE_HEATMAP && adh_trace_paged_heatmap) {
+            const struct QHeatmapEntry *h = &adh_trace_paged_heatmap[i];
+            int rn = snprintf(row, sizeof(row),
+                              "%s{\"seq\":%llu,\"edgeIndex\":%d,\"from\":\"0x%llx\",\"to\":\"0x%llx\",\"addr\":\"0x%llx\",\"hits\":%llu,\"firstSeq\":%llu,\"lastSeq\":%llu,\"text\":\"\"}",
+                              i == offset ? "" : ",",
+                              (unsigned long long)h->first_seq, i,
+                              (unsigned long long)h->from_pc, (unsigned long long)h->to_pc,
+                              (unsigned long long)h->to_pc, (unsigned long long)h->hits,
+                              (unsigned long long)h->first_seq, (unsigned long long)h->last_seq);
             if (rn < 0 || (size_t)rn >= sizeof(row)) break;
             roff = (size_t)rn;
         } else if (adh_trace_paged_records) {

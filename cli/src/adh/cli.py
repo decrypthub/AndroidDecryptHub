@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Sequence
 
@@ -17,8 +18,18 @@ from .host_manager import (
     read_host_logs,
     start_host,
     stop_host,
+    update_host,
 )
 from .http_mcp import MCPHTTPClient, MCPTransportError, probe_endpoint
+from .selfupdate import (
+    cached_update_status,
+    check_for_update,
+    current_vmp_core_version,
+    detect_install_method,
+    maybe_auto_update,
+    mcp_update_notice,
+    run_upgrade,
+)
 from .stdio import TransparentProxy, configure_stdio_utf8, serve_stdio
 from .status import inventory
 
@@ -66,9 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--focused", action="store_true", help="expose curated core tools + adh_find_tools to reduce LLM tool context overhead")
     mcp.add_argument("--profile", choices=["full", "focused"], help="MCP tool exposure profile (overrides ADH_MCP_PROFILE)")
     mcp.add_argument("--no-auto-control", action="store_true", help="disable automatic single-agent snapshot injection on CONTROL_REQUIRED")
+    mcp.add_argument("--no-auto-update", action="store_true", help="skip background PyPI/mirror update check during MCP startup")
 
-    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target)")
-    host.add_argument("action", choices=["start", "stop", "status", "logs", "restart-target"])
+    update_p = sub.add_parser("update", help="check or upgrade adh CLI and decrypthub-vmp-core via PyPI/mirrors")
+    update_p.add_argument("--check-only", action="store_true", help="only check for newer versions without installing")
+    update_p.add_argument("--yes", "-y", action="store_true", help="upgrade without interactive confirmation")
+    update_p.add_argument("--json", action="store_true")
+
+    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target/update)")
+    host.add_argument("action", choices=["start", "stop", "status", "logs", "restart-target", "update"])
+    host.add_argument("--check", action="store_true", help="for `host update`, only check for a newer Host release")
+    host.add_argument("--no-restart", action="store_true", help="for `host update`, stage the new Host without restarting")
     host.add_argument("--port", type=int, default=None, help=f"local Host port (default {DEFAULT_PORT}; `host stop`/`status` reuse the managed port from host-state.json when omitted)")
     host.add_argument("--host-dir", help="path to extracted Host bundle or AndroidDecryptHub repo")
     host.add_argument("--data-dir", help="override ADH_DATA_DIR")
@@ -326,6 +345,12 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     notice = _format_update_notice(probed)
     if notice:
         print(notice, file=sys.stderr)
+    if not getattr(args, "no_auto_update", False) and not os.environ.get("PYTEST_CURRENT_TEST"):
+        threading.Thread(
+            target=maybe_auto_update,
+            kwargs={"force": False, "allow_upgrade": False, "stream": sys.stderr},
+            daemon=True,
+        ).start()
     env_profile = os.environ.get("ADH_MCP_PROFILE", "").strip().lower()
     if getattr(args, "profile", None):
         profile = args.profile
@@ -572,6 +597,32 @@ def _cmd_host(args: argparse.Namespace) -> int:
             print(f"adh: restart-target failed for {pkg}: {err or 'unknown error'}", file=sys.stderr)
         return 0 if isinstance(parsed, dict) and parsed.get("ok") else 1
 
+    if args.action == "update":
+        result = update_host(
+            port=args.port,
+            host_dir=args.host_dir,
+            check_only=bool(getattr(args, "check", False)),
+            force=bool(getattr(args, "force", False)),
+            restart=not bool(getattr(args, "no_restart", False)),
+            timeout=args.timeout,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif not result.get("ok"):
+            print(f"adh: host update failed: {result.get('error')}", file=sys.stderr)
+        elif result.get("upToDate") and not result.get("updated"):
+            print(f"adh: Host is already up to date ({result.get('current') or result.get('latest')})")
+        elif result.get("checkedOnly"):
+            print(f"adh: Host update available: {result.get('current') or '?'} -> {result.get('latest')} ({result.get('asset')})")
+            print(f"  release {result.get('releaseUrl')}")
+        else:
+            print(f"adh: Host v{result.get('latest')} installed to {result.get('hostDir')} (sha256 verified)")
+            if result.get("restarted"):
+                print("  restarted local Host daemon")
+            elif result.get("restartDeferredReason"):
+                print(f"  note: {result['restartDeferredReason']}")
+        return 0 if result.get("ok") else 1
+
     if args.action == "logs":
         result = read_host_logs(lines=args.lines)
         if args.json:
@@ -613,8 +664,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     inv_targets = explicit if explicit else saved
     inv_source = "explicit" if explicit else "saved"
     inv = inventory(inv_targets, timeout=PROBE_TIMEOUT, source=inv_source)
+    cli_upd = cached_update_status()
+    host_upd = local_host.get("update") if isinstance(local_host.get("update"), dict) else {}
+    upd_notice = mcp_update_notice(
+        host_version=local_host.get("version"),
+        host_latest=host_upd.get("latest") if host_upd.get("available") else None,
+        host_release_url=host_upd.get("releaseUrl"),
+    )
     report = {
         "cliVersion": __version__,
+        "vmpCoreVersion": current_vmp_core_version(),
+        "cliUpdate": cli_upd,
+        **({"updateNotice": upd_notice} if upd_notice is not None else {}),
         "configFile": str(config_path()),
         "savedHosts": [item.mcp_url for item in saved],
         "localHost": local_host,
@@ -634,18 +695,20 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"adh doctor — CLI v{__version__}")
+    print(f"adh doctor — CLI v{__version__} · decrypthub-vmp-core v{current_vmp_core_version()}")
     print(f"  local Host : {'online' if local_host['online'] else 'offline'} ({local_host['endpoint']})"
           + (f" v{local_host['version']} · {local_host['mcpTools']} MCP tools" if local_host['online'] else ""))
     if layout:
         print(f"  Host files : {layout.daemon_dir} ({layout.source})")
     else:
-        print("  Host files : not detected (set ADH_HOST_DIR or download adh-host-* from GitHub Releases)")
+        print("  Host files : not detected (set ADH_HOST_DIR or run `adh host update`)")
     print(f"  saved Host : {', '.join(item.mcp_url for item in saved) or '(none — run `adh connect 127.0.0.1:8088`)'}")
     print(f"  live apps  : {len(inv.get('targets', []))}")
     if isinstance(local_host.get("update"), dict) and local_host["update"].get("available"):
         upd = local_host["update"]
-        print(f"  update     : {upd.get('current')} -> {upd.get('latest')} ({upd.get('releaseUrl')})")
+        print(f"  host update: {upd.get('current')} -> {upd.get('latest')} (run `adh host update` · {upd.get('releaseUrl')})")
+    if upd_notice is not None:
+        print(f"  notice     : {upd_notice['summary']}")
     print("\nMCP client config (Cursor / Claude Desktop / Codex):")
     print(json.dumps(cfg, ensure_ascii=False, indent=2))
     return 0
@@ -1011,6 +1074,59 @@ def _cmd_emu_run(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    info = check_for_update()
+    cli_avail = bool(info.get("update_available"))
+    core_avail = bool(info.get("core_update_available"))
+    if not info.get("latest") and not info.get("core_latest"):
+        if args.json:
+            print(json.dumps({"ok": False, "error": "cannot reach PyPI or mirrors", **info}, ensure_ascii=False, indent=2))
+        else:
+            print("adh: cannot check PyPI or mirrors (network unreachable)", file=sys.stderr)
+        return 1
+    if not (cli_avail or core_avail):
+        if args.json:
+            print(json.dumps({"ok": True, "upToDate": True, **info}, ensure_ascii=False, indent=2))
+        else:
+            print(f"adh is already up to date ({info['current']}, decrypthub-vmp-core {info['core_current']})")
+        return 0
+    method = info.get("install_method") or detect_install_method()
+    if args.check_only:
+        if args.json:
+            print(json.dumps({"ok": True, "checkedOnly": True, **info}, ensure_ascii=False, indent=2))
+        else:
+            if cli_avail:
+                print(f"new adh version available: {info['current']} -> {info['latest']}")
+            if core_avail:
+                print(f"new decrypthub-vmp-core available: {info['core_current']} -> {info['core_latest']}")
+            print(f"install method: {method}")
+        return 0
+    if not args.yes and not args.json:
+        if cli_avail:
+            print(f"new adh version available: {info['current']} -> {info['latest']}")
+        if core_avail:
+            print(f"new decrypthub-vmp-core available: {info['core_current']} -> {info['core_latest']}")
+        print(f"install method: {method}")
+        try:
+            confirm = input("upgrade now? [y/N] ")
+        except EOFError:
+            confirm = ""
+        if confirm.strip().lower() != "y":
+            print("cancelled")
+            return 0
+    ok, output = run_upgrade(method, capture=True)
+    if args.json:
+        print(json.dumps({"ok": ok, "upgraded": ok, "method": method, "output": output, **info}, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+    if output:
+        print(output)
+    if not ok:
+        print(f"adh: upgrade failed ({method}): {output}", file=sys.stderr)
+        return 1
+    print("adh: upgrade complete; restart any active `adh mcp` session to load the new version.")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     configure_stdio_utf8()
     parser = build_parser()
@@ -1025,6 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "status": _cmd_status,
         "tools": _cmd_tools,
         "mcp": _cmd_mcp,
+        "update": _cmd_update,
         "host": _cmd_host,
         "doctor": _cmd_doctor,
         "call": _cmd_call,

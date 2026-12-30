@@ -2,7 +2,7 @@
 // Summarizes Host state, connected devices, live Runtime sessions, retained capture counts,
 // recent artifacts, and concrete next tool-call templates with zero target mutations.
 import { HOST_VERSION } from './version.ts';
-import { cachedHostUpdate } from './update_check.ts';
+import { cachedHostUpdate, compareSemver } from './update_check.ts';
 import { getDevices } from './device_host.ts';
 import { sessions } from './session_store.ts';
 import { captures, capturePackage, capStats, storeLossNote } from './capture_store.ts';
@@ -66,14 +66,25 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
   const onlineSessions = sessionRows.filter((s) => s.online);
   const versionMismatches = onlineSessions
     .filter((s) => s.agentVer && s.agentVer !== HOST_VERSION)
-    .map((s) => ({
-      sessionId: s.sessionId,
-      package: s.package,
-      pid: s.pid,
-      agentVer: s.agentVer,
-      hostVer: HOST_VERSION,
-      hint: `Agent ${s.agentVer} != Host ${HOST_VERSION}; update the ADH Zygisk module to v${HOST_VERSION} and reboot the device to get all fixes.`,
-    }));
+    .map((s) => {
+      const cmp = compareSemver(s.agentVer!, HOST_VERSION);
+      const direction = cmp > 0 ? 'host_behind_agent' : cmp < 0 ? 'agent_behind_host' : 'mismatch';
+      const hint =
+        direction === 'host_behind_agent'
+          ? `Agent ${s.agentVer} != Host ${HOST_VERSION} (phone is newer); run \`adh host update\` (and \`adh update\`) on your PC to match the phone.`
+          : direction === 'agent_behind_host'
+            ? `Agent ${s.agentVer} != Host ${HOST_VERSION} (phone is older); update the ADH Zygisk module to v${HOST_VERSION} and reboot the device.`
+            : `Agent ${s.agentVer} != Host ${HOST_VERSION}; align the PC Host (\`adh host update\`) and phone Zygisk module versions.`;
+      return {
+        sessionId: s.sessionId,
+        package: s.package,
+        pid: s.pid,
+        agentVer: s.agentVer,
+        hostVer: HOST_VERSION,
+        direction,
+        hint,
+      };
+    });
 
   const selectedSession = sidFilter
     ? onlineSessions.find((s) => s.sessionId === sidFilter) ?? sessionRows[0]
@@ -181,9 +192,39 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
     ...versionMismatches.map((m) => m.hint),
     ...blockedControls.map((b) => b.hint).filter((h): h is string => Boolean(h)),
   ])];
+  const hostBehind = versionMismatches.some((m) => m.direction === 'host_behind_agent');
+  const agentBehind = versionMismatches.some((m) => m.direction === 'agent_behind_host');
+  const versionSkew: 'host_behind_agent' | 'agent_behind_host' | undefined = hostBehind
+    ? 'host_behind_agent'
+    : agentBehind
+      ? 'agent_behind_host'
+      : undefined;
+  const updateNotice: {
+    updateAvailable: boolean;
+    hostVersion: string;
+    hostUpdate?: ReturnType<typeof cachedHostUpdate> extends infer T ? Exclude<T, null> : never;
+    versionSkew?: 'host_behind_agent' | 'agent_behind_host';
+    summary: string;
+    recommendedCommands: string[];
+  } | null = (update?.available || versionMismatches.length > 0)
+    ? {
+        updateAvailable: Boolean(update?.available || hostBehind),
+        hostVersion: HOST_VERSION,
+        ...(update ? { hostUpdate: update } : {}),
+        ...(versionSkew ? { versionSkew } : {}),
+        summary: [
+          ...(update?.available ? [`PC Host update available (${update.current} -> ${update.latest}).`] : []),
+          ...versionMismatches.map((m) => m.hint),
+        ].join(' '),
+        recommendedCommands: [
+          ...((update?.available || hostBehind) ? ['adh host update', 'adh update'] : []),
+        ],
+      }
+    : null;
   return {
     ok: true,
     readOnly: true,
+    ...(updateNotice ? { updateNotice } : {}),
     host: {
       version: HOST_VERSION,
       mcpTools: mcpToolsCount,

@@ -11,8 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore, Lock
 from typing import Any, Callable, TextIO
 
+from . import __version__
 from .endpoint import HostEndpoint
 from .http_mcp import MCPHTTPClient, MCPTransportError
+from .selfupdate import current_vmp_core_version, mcp_update_notice
 from decrypthub_vmp_core.mcp_tools import (
     LiveBridge,
     VMP_TOOL_NAMES,
@@ -429,6 +431,43 @@ class TransparentProxy:
         }
         return self._client.send(retry_msg)
 
+    @classmethod
+    def _augment_quick_triage_update_notice(cls, response: dict[str, Any]) -> dict[str, Any]:
+        """Inject non-blocking CLI/vmp-core/Host/phone version visibility into quick_triage responses."""
+        payload = cls._parse_tool_payload(response)
+        if not payload or payload.get("ok") is False:
+            return response
+        host_info = payload.get("host") if isinstance(payload.get("host"), dict) else {}
+        host_ver = str(host_info.get("version") or "").strip() or None
+        host_upd = host_info.get("update") if isinstance(host_info.get("update"), dict) else {}
+        host_latest = str(host_upd.get("latest") or "").strip() or None if host_upd.get("available") else None
+        host_rel_url = str(host_upd.get("releaseUrl") or "").strip() or None
+        sessions_obj = payload.get("sessions") if isinstance(payload.get("sessions"), dict) else {}
+        rows = sessions_obj.get("rows") if isinstance(sessions_obj.get("rows"), list) else []
+        dev_ver: str | None = None
+        for r in rows:
+            if isinstance(r, dict) and r.get("online") and isinstance(r.get("agentVer"), str) and r["agentVer"].strip():
+                dev_ver = r["agentVer"].strip()
+                break
+        notice = mcp_update_notice(
+            host_version=host_ver,
+            host_latest=host_latest,
+            host_release_url=host_rel_url,
+            device_version=dev_ver,
+        )
+        updated = dict(payload)
+        updated["cliVersions"] = {"cli": __version__, "vmpCore": current_vmp_core_version()}
+        if notice is not None:
+            updated["cliUpdateNotice"] = notice
+        result = dict(response.get("result") or {})
+        content = list(result.get("content") or [])
+        if content and isinstance(content[0], dict):
+            content[0] = {**content[0], "text": json.dumps(updated, ensure_ascii=False)}
+            result["content"] = content
+        if "structuredContent" in result:
+            result["structuredContent"] = updated
+        return {**response, "result": result}
+
     def handle(self, message: Any) -> Any | None:
         try:
             if isinstance(message, dict):
@@ -498,12 +537,25 @@ class TransparentProxy:
                             "AUTO-CONTROL ENABLED: when a write tool omits _operation and no operator holds the target, "
                             "adh mcp observes operations(snapshot) once automatically; explicit _operation conflicts and operator locks still fail closed."
                         )
+                    upd_notice = mcp_update_notice()
+                    if upd_notice is not None:
+                        cmds = upd_notice.get("recommendedCommands") or []
+                        cmd_hint = f" (run: {', '.join(cmds)})" if cmds else ""
+                        notes.append(f"[UPDATE NOTICE] {upd_notice['summary']}{cmd_hint}")
                     if notes:
                         existing = str(response["result"].get("instructions") or "")
                         joined = (existing + "\n\n" + "\n".join(notes)).strip()
                         return {**response, "result": {**response["result"], "instructions": joined}}
-                elif method == "tools/call" and self._auto_control:
-                    return self._try_auto_control(message, response)
+                elif method == "tools/call":
+                    if self._auto_control:
+                        response = self._try_auto_control(message, response)
+                    if (
+                        isinstance(message.get("params"), dict)
+                        and message["params"].get("name") == "quick_triage"
+                        and isinstance(response, dict)
+                    ):
+                        response = self._augment_quick_triage_update_notice(response)
+                    return response
                 return response
             return self._client.send(message)
         except MCPTransportError as exc:

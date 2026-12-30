@@ -41,6 +41,8 @@ typedef bool (*p_allocStack_t)(GPRState *, uint32_t, uint8_t **);
 typedef bool (*p_addMod_t)(VMInstanceRef, rword);
 typedef void (*p_addRange_t)(VMInstanceRef, rword, rword);
 typedef uint32_t (*p_addCodeCB_t)(VMInstanceRef, InstPosition, InstCallback, void *, int);
+typedef uint32_t (*p_addCodeAddrCB_t)(VMInstanceRef, rword, InstPosition, InstCallback, void *, int);
+typedef uint32_t (*p_addVMEventCB_t)(VMInstanceRef, VMEvent, VMCallback, void *);
 typedef bool (*p_run_t)(VMInstanceRef, rword, rword);
 typedef bool (*p_call_t)(VMInstanceRef, rword *, rword, uint32_t, ...);
 typedef const InstAnalysis *(*p_getInstAnalysis_t)(VMInstanceRef, AnalysisType);
@@ -63,6 +65,8 @@ struct QbdiApi {
     p_addMod_t addInstrumentedModuleFromAddr;
     p_addRange_t addInstrumentedRange;
     p_addCodeCB_t addCodeCB;
+    p_addCodeAddrCB_t addCodeAddrCB;
+    p_addVMEventCB_t addVMEventCB;
     p_run_t run;
     p_call_t call;
     p_getInstAnalysis_t getInstAnalysis;
@@ -154,6 +158,8 @@ static int api_load(struct QbdiApi *api, const char *libname, char *err, size_t 
     api->addInstrumentedModuleFromAddr = (p_addMod_t)dlsym(api->handle, "qbdi_addInstrumentedModuleFromAddr");
     api->addInstrumentedRange = (p_addRange_t)dlsym(api->handle, "qbdi_addInstrumentedRange");
     api->addCodeCB = (p_addCodeCB_t)dlsym(api->handle, "qbdi_addCodeCB");
+    api->addCodeAddrCB = (p_addCodeAddrCB_t)dlsym(api->handle, "qbdi_addCodeAddrCB");
+    api->addVMEventCB = (p_addVMEventCB_t)dlsym(api->handle, "qbdi_addVMEventCB");
     api->run = (p_run_t)dlsym(api->handle, "qbdi_run");
     api->call = (p_call_t)dlsym(api->handle, "qbdi_call");
     api->getInstAnalysis = (p_getInstAnalysis_t)dlsym(api->handle, "qbdi_getInstAnalysis");
@@ -319,7 +325,10 @@ struct RunCtx {
     struct QRegs *regs_out;
     uint64_t *compact_out;
     struct QEdge *edges_out;
+    struct QHeatmapEntry *heatmap_out;
     unsigned long long prev_pc;
+    unsigned long long prev_bb_end;
+    unsigned long long bb_hits;
     int have_prev_pc;
     int max_insns;
     int n_insns;
@@ -374,6 +383,208 @@ static void mnemonic_count(struct RunCtx *c, const char *mnemonic) {
     }
 }
 
+static void heatmap_record_edge(struct RunCtx *c, uint64_t from_pc, uint64_t to_pc, uint64_t seq) {
+    if (!c || !c->heatmap_out) return;
+    uint64_t h = (from_pc * 0x9E3779B97F4A7C15ULL) ^ ((to_pc * 0xBF58476D1CE4E5B9ULL) >> 7);
+    h ^= (h >> 30);
+    const uint32_t mask = (uint32_t)(ADH_QTRACE_HEATMAP_SLOTS - 1u);
+    uint32_t base = (uint32_t)(h & mask);
+    for (uint32_t probe = 0; probe < 64u; probe++) {
+        struct QHeatmapEntry *slot = &c->heatmap_out[(base + probe) & mask];
+        if (slot->hits == 0) {
+            slot->from_pc = from_pc;
+            slot->to_pc = to_pc;
+            slot->hits = 1;
+            slot->first_seq = seq;
+            slot->last_seq = seq;
+            c->n_insns++;
+            return;
+        }
+        if (slot->from_pc == from_pc && slot->to_pc == to_pc) {
+            slot->hits++;
+            slot->last_seq = seq;
+            return;
+        }
+    }
+    c->capped = 1;
+}
+
+static int heatmap_cmp_desc(const void *a, const void *b) {
+    const struct QHeatmapEntry *ha = (const struct QHeatmapEntry *)a;
+    const struct QHeatmapEntry *hb = (const struct QHeatmapEntry *)b;
+    if (ha->hits != hb->hits) return (ha->hits < hb->hits) ? 1 : -1;
+    if (ha->first_seq != hb->first_seq) return (ha->first_seq > hb->first_seq) ? 1 : -1;
+    return 0;
+}
+
+static int heatmap_compact_and_sort(struct QHeatmapEntry *tbl, int capacity) {
+    if (!tbl || capacity <= 0) return 0;
+    int out = 0;
+    for (int i = 0; i < ADH_QTRACE_HEATMAP_SLOTS; i++) {
+        if (tbl[i].hits > 0) {
+            if (out != i) tbl[out] = tbl[i];
+            out++;
+        }
+    }
+    if (out > 1) {
+        qsort(tbl, (size_t)out, sizeof(struct QHeatmapEntry), heatmap_cmp_desc);
+    }
+    return out < capacity ? out : capacity;
+}
+
+// Fast-path BASIC_BLOCK_ENTRY callback for mode=edge and mode=heatmap (fires ONCE per basic block
+// instead of once per instruction, delivering 5x-15x lower instrumentation overhead on ARM64 loops).
+static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmState,
+                                           GPRState *gpr, FPRState *fpr, void *data) {
+    (void)vm; (void)gpr; (void)fpr;
+    struct RunCtx *c = (struct RunCtx *)data;
+    if (!c || !vmState) return QBDI_STOP;
+    if (c->seen >= (unsigned long long)c->budget) {
+        c->budget_hit = 1;
+        return QBDI_STOP;
+    }
+    c->bb_hits++;
+    if (c->deadline_ms && (c->bb_hits & 31ULL) == 0ULL && monotonic_ms() >= c->deadline_ms) {
+        c->time_hit = 1;
+        return QBDI_STOP;
+    }
+    unsigned long long bb_start = (unsigned long long)vmState->basicBlockStart;
+    unsigned long long bb_end = (unsigned long long)vmState->basicBlockEnd;
+    if (bb_start) {
+        if (c->stop_pc && bb_start == c->stop_pc) {
+            c->returned = 1;
+            return QBDI_STOP;
+        }
+        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_start)) {
+            c->runaway = 1;
+            c->runaway_pc = bb_start;
+            return QBDI_STOP;
+        }
+        c->last_pc = bb_start;
+    }
+    unsigned long long cur_seq = c->seen;
+    unsigned long long bb_insns = (bb_end > bb_start) ? ((bb_end - bb_start) / 4ULL) : 1ULL;
+    if (bb_insns == 0ULL) bb_insns = 1ULL;
+    c->seen += bb_insns;
+    const int had_prev = c->have_prev_pc;
+    const unsigned long long prev_end = c->prev_bb_end;
+    const unsigned long long prev_pc_saved = c->prev_pc;
+    c->prev_bb_end = bb_end;
+    c->prev_pc = (bb_end >= 4ULL) ? (bb_end - 4ULL) : bb_start;
+    c->have_prev_pc = 1;
+    if (cur_seq < c->skip_insns) {
+        c->skipped = cur_seq + bb_insns;
+        return QBDI_CONTINUE;
+    }
+    if (had_prev && bb_start != prev_end) {
+        uint64_t from_pc = (uint64_t)(prev_end >= 4ULL ? (prev_end - 4ULL) : prev_pc_saved);
+        if (c->heatmap_out) {
+            heatmap_record_edge(c, from_pc, (uint64_t)bb_start, (uint64_t)cur_seq);
+        } else if (c->edges_out) {
+            if (c->n_insns >= c->max_insns) {
+                c->capped = 1;
+                return QBDI_STOP;
+            }
+            struct QEdge *e = &c->edges_out[c->n_insns++];
+            e->seq = (uint64_t)cur_seq;
+            e->from_pc = from_pc;
+            e->to_pc = (uint64_t)bb_start;
+        }
+    }
+    return QBDI_CONTINUE;
+}
+
+// Fast-path BASIC_BLOCK_ENTRY guard paired with qbdi_addCodeAddrCB for only_pcs filtering:
+// enforces budget/deadline/stop_pc/runaway once per basic block without per-insn callback overhead.
+static VMAction qbdi_bb_guard_cb(VMInstanceRef vm, const VMState *vmState,
+                                 GPRState *gpr, FPRState *fpr, void *data) {
+    (void)vm; (void)gpr; (void)fpr;
+    struct RunCtx *c = (struct RunCtx *)data;
+    if (!c || !vmState) return QBDI_STOP;
+    if (c->seen >= (unsigned long long)c->budget) {
+        c->budget_hit = 1;
+        return QBDI_STOP;
+    }
+    c->bb_hits++;
+    if (c->deadline_ms && (c->bb_hits & 31ULL) == 0ULL && monotonic_ms() >= c->deadline_ms) {
+        c->time_hit = 1;
+        return QBDI_STOP;
+    }
+    unsigned long long bb_start = (unsigned long long)vmState->basicBlockStart;
+    unsigned long long bb_end = (unsigned long long)vmState->basicBlockEnd;
+    if (bb_start) {
+        if (c->stop_pc && bb_start == c->stop_pc) {
+            c->returned = 1;
+            return QBDI_STOP;
+        }
+        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_start)) {
+            c->runaway = 1;
+            c->runaway_pc = bb_start;
+            return QBDI_STOP;
+        }
+        c->last_pc = bb_start;
+    }
+    unsigned long long bb_insns = (bb_end > bb_start) ? ((bb_end - bb_start) / 4ULL) : 1ULL;
+    if (bb_insns == 0ULL) bb_insns = 1ULL;
+    c->seen += bb_insns;
+    c->prev_bb_end = bb_end;
+    c->prev_pc = (bb_end >= 4ULL) ? (bb_end - 4ULL) : bb_start;
+    c->have_prev_pc = 1;
+    return QBDI_CONTINUE;
+}
+
+// Fast-path exact-PC callback registered ONLY on only_pcs[] via qbdi_addCodeAddrCB.
+static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
+    (void)fpr;
+    struct RunCtx *c = (struct RunCtx *)data;
+    if (!c) return QBDI_STOP;
+    unsigned long long pc = gpr ? (unsigned long long)gpr->pc : 0ULL;
+    if (c->seen < c->skip_insns) {
+        c->skipped++;
+        return QBDI_CONTINUE;
+    }
+    if (c->compact_out) {
+        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        c->compact_out[c->n_insns++] = (uint64_t)pc;
+        return QBDI_CONTINUE;
+    }
+    if (c->heatmap_out) {
+        heatmap_record_edge(c, (uint64_t)pc, (uint64_t)pc, (uint64_t)c->seen);
+        return QBDI_CONTINUE;
+    }
+    if (c->edges_out) {
+        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        struct QEdge *e = &c->edges_out[c->n_insns++];
+        e->seq = (uint64_t)c->seen;
+        e->from_pc = (uint64_t)pc;
+        e->to_pc = (uint64_t)pc;
+        return QBDI_CONTINUE;
+    }
+    if (c->insns) {
+        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        const InstAnalysis *a = (c->api && c->api->getInstAnalysis)
+            ? c->api->getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY)
+            : NULL;
+        if (a && !pc) pc = (unsigned long long)a->address;
+        int idx = c->n_insns++;
+        struct QInsn *r = &c->insns[idx];
+        r->addr = pc;
+        r->mem_n = 0;
+        r->has_regs = 0;
+        const char *s = a && a->disassembly ? a->disassembly : (a && a->mnemonic ? a->mnemonic : "");
+        if (!pc || !s[0] || strlen(s) >= sizeof(r->text)) c->text_clipped++;
+        sanitize_text(r->text, sizeof(r->text), s);
+        if (c->record_regs && c->regs_out && gpr) {
+            struct QRegs *rg = &c->regs_out[idx];
+            memcpy(rg->x, &gpr->x0, sizeof(rg->x));
+            rg->sp = (uint64_t)gpr->sp;
+            rg->nzcv = (uint64_t)gpr->nzcv;
+            r->has_regs = 1;
+        }
+    }
+    return QBDI_CONTINUE;
+}
+
 // One instrumented instruction. Every guard lives here so both paths get the same three bounds.
 static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
     if (!c) return QBDI_STOP;
@@ -413,7 +624,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         c->last_pc = pc;
     }
     c->seen++;
-    const int has_sink = (c->insns != NULL || c->compact_out != NULL || c->edges_out != NULL);
+    const int has_sink = (c->insns != NULL || c->compact_out != NULL || c->edges_out != NULL || c->heatmap_out != NULL);
     if (has_sink && !c->sum) {
         const unsigned long long prev_exec_pc = c->prev_pc;
         const int had_prev_exec_pc = c->have_prev_pc;
@@ -449,6 +660,12 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
                 return QBDI_STOP;
             }
             c->compact_out[c->n_insns++] = (uint64_t)pc;
+            return QBDI_CONTINUE;
+        }
+        if (c->heatmap_out) {
+            if (had_prev_exec_pc && pc != prev_exec_pc + 4ULL) {
+                heatmap_record_edge(c, (uint64_t)prev_exec_pc, (uint64_t)pc, (uint64_t)(c->seen - 1ULL));
+            }
             return QBDI_CONTINUE;
         }
         if (c->edges_out) {
@@ -1197,6 +1414,7 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     ctx.regs_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_FULL && filter && filter->record_regs) ? adh_trace_paged_regs : NULL;
     ctx.compact_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? adh_trace_paged_compact : NULL;
     ctx.edges_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? adh_trace_paged_edges : NULL;
+    ctx.heatmap_out = (paged && ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) ? adh_trace_paged_heatmap : NULL;
     ctx.max_insns = capacity;
     ctx.last_rec_idx = -1;
     if (filter) {
@@ -1237,17 +1455,43 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
             }
         }
     }
-    // QBDI event IDs are opaque; zero is a valid ID (and commonly the first callback registered on a
-    // fresh VM). Only the documented sentinel means registration failed.
-    if (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeCB failed\"");
-        api->alignedFree(stack); api->terminateVM(vm); return -1;
-    }
-    if (ctx.record_mem) {
-        if (!api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
-            api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
-            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_recordMemoryAccess/POSTINST setup failed\"");
+    // Select fastest safe QBDI instrumentation path:
+    //  1) BASIC_BLOCK_ENTRY fast-path for mode=edge/heatmap without per-PC filters
+    //  2) addCodeAddrCB + BASIC_BLOCK_ENTRY guard fast-path for only_pcs without recordMem/pcRanges
+    //  3) Standard per-instruction QBDI_PREINST fallback
+    int used_fast_cb = 0;
+    if (paged && (ctx.trace_mode == ADH_QTRACE_MODE_EDGE || ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) &&
+        ctx.only_pc_count == 0 && ctx.pc_range_count == 0 && api->addVMEventCB) {
+        if (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_edge_or_heatmap_cb, &ctx) == QBDI_INVALID_EVENTID) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addVMEventCB failed\"");
             api->alignedFree(stack); api->terminateVM(vm); return -1;
+        }
+        used_fast_cb = 1;
+    } else if (paged && ctx.only_pc_count > 0 && ctx.pc_range_count == 0 && !ctx.record_mem &&
+               api->addCodeAddrCB && api->addVMEventCB) {
+        if (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_guard_cb, &ctx) == QBDI_INVALID_EVENTID) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addVMEventCB(guard) failed\"");
+            api->alignedFree(stack); api->terminateVM(vm); return -1;
+        }
+        for (int i = 0; i < ctx.only_pc_count; i++) {
+            if (api->addCodeAddrCB(vm, (rword)ctx.only_pcs[i], QBDI_PREINST, qbdi_only_pc_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+                snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeAddrCB failed\"");
+                api->alignedFree(stack); api->terminateVM(vm); return -1;
+            }
+        }
+        used_fast_cb = 1;
+    }
+    if (!used_fast_cb) {
+        if (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeCB failed\"");
+            api->alignedFree(stack); api->terminateVM(vm); return -1;
+        }
+        if (ctx.record_mem) {
+            if (!api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
+                api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
+                snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_recordMemoryAccess/POSTINST setup failed\"");
+                api->alignedFree(stack); api->terminateVM(vm); return -1;
+            }
         }
     }
     rword ret = 0;
@@ -1267,7 +1511,9 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         default: called = api->call(vm, &ret, (rword)(uintptr_t)func, 8, (rword)args[0], (rword)args[1], (rword)args[2], (rword)args[3], (rword)args[4], (rword)args[5], (rword)args[6], (rword)args[7]); break;
     }
     t_qbdi_depth--;
-    int n = ctx.n_insns;
+    int n = (paged && ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP && ctx.heatmap_out)
+          ? heatmap_compact_and_sort(ctx.heatmap_out, capacity)
+          : ctx.n_insns;
     api->alignedFree(stack);
     api->terminateVM(vm);
 
@@ -1291,7 +1537,8 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     if (paged) {
         g_paged_count = n;
         const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
-                             : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge" : "full";
+                             : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge"
+                             : ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP ? "heatmap" : "full";
         snprintf(out, outsz,
             "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"active-call\",\"virtualStack\":true,"
             "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
@@ -1358,6 +1605,7 @@ int adh_qbdi_trace_paged_ex(void *func, const unsigned long long *args, int argc
     }
     int max_cap = mode == ADH_QTRACE_MODE_COMPACT ? ADH_QTRACE_COMPACT_MAX
                 : mode == ADH_QTRACE_MODE_EDGE ? ADH_QTRACE_EDGE_MAX
+                : mode == ADH_QTRACE_MODE_HEATMAP ? ADH_QTRACE_HEATMAP_MAX
                 : (rec_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX);
     if (!capacity) capacity = max_cap;
     if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
@@ -1483,6 +1731,7 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     ctx.regs_out = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_regs) ? adh_trace_paged_regs : NULL;
     ctx.compact_out = (ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? adh_trace_paged_compact : NULL;
     ctx.edges_out = (ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? adh_trace_paged_edges : NULL;
+    ctx.heatmap_out = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) ? adh_trace_paged_heatmap : NULL;
     ctx.max_insns = g_armed_paged.capacity;
     ctx.last_rec_idx = -1;
     ctx.record_mem = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_mem) ? 1 : 0;
@@ -1493,10 +1742,22 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     ctx.pc_range_count = g_armed_paged.filter.pc_range_count;
     if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, g_armed_paged.filter.pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
 
-    int cb_ok = (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
-    if (cb_ok && ctx.record_mem && api->recordMemoryAccess && api->getInstMemoryAccess) {
-        cb_ok = api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) &&
-                (api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+    int cb_ok = 0;
+    if ((ctx.trace_mode == ADH_QTRACE_MODE_EDGE || ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) &&
+        ctx.only_pc_count == 0 && ctx.pc_range_count == 0 && api->addVMEventCB) {
+        cb_ok = (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_edge_or_heatmap_cb, &ctx) != QBDI_INVALID_EVENTID);
+    } else if (ctx.only_pc_count > 0 && ctx.pc_range_count == 0 && !ctx.record_mem &&
+               api->addCodeAddrCB && api->addVMEventCB) {
+        cb_ok = (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_guard_cb, &ctx) != QBDI_INVALID_EVENTID);
+        for (int i = 0; cb_ok && i < ctx.only_pc_count; i++) {
+            cb_ok = (api->addCodeAddrCB(vm, (rword)ctx.only_pcs[i], QBDI_PREINST, qbdi_only_pc_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+        }
+    } else {
+        cb_ok = (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+        if (cb_ok && ctx.record_mem && api->recordMemoryAccess && api->getInstMemoryAccess) {
+            cb_ok = api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) &&
+                    (api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
+        }
     }
     bool ran = false;
     if (cb_ok) {
@@ -1508,10 +1769,13 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     api->alignedFree(stack);
     api->terminateVM(vm);
 
-    int n = ctx.n_insns;
+    int n = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP && ctx.heatmap_out)
+          ? heatmap_compact_and_sort(ctx.heatmap_out, g_armed_paged.capacity)
+          : ctx.n_insns;
     g_paged_count = n;
     const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
-                         : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge" : "full";
+                         : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge"
+                         : ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP ? "heatmap" : "full";
     const char *stop_reason = ctx.runaway ? "ran-away"
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
@@ -1543,6 +1807,7 @@ int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms,
     int rec_regs = filter && filter->record_regs ? 1 : 0;
     int max_cap = mode == ADH_QTRACE_MODE_COMPACT ? ADH_QTRACE_COMPACT_MAX
                 : mode == ADH_QTRACE_MODE_EDGE ? ADH_QTRACE_EDGE_MAX
+                : mode == ADH_QTRACE_MODE_HEATMAP ? ADH_QTRACE_HEATMAP_MAX
                 : (rec_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX);
     if (!capacity) capacity = max_cap;
     if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
