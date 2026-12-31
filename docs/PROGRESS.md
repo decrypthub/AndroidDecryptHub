@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `quick_triage` 捕获分类计数修正（聚焦修复上游 PR #28 遗留项；Host-only）
+
+- **按实际 `category` 字段统计捕获分类（`daemon/src/quick_triage.ts`）**：`captures.byCategory` 原读取不存在的 `cat` / `kind` 字段，所有记录落入 `other`；现改读 capture 记录真实的 `category` 字段，保留未知值回退 `other`。
+- **测试**：`daemon/test/quick_triage.test.ts` 新增带 `category:'crypto'` 的会话 fixture，断言 `byCategory.crypto === 1` 且不产生 `other`。验证：`cd daemon && npm run typecheck`；定向 `node test/run.mjs test/quick_triage.test.ts test/update_skew_and_heatmap.test.ts`。Host-only；不改协议、Device、Agent、CLI。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
