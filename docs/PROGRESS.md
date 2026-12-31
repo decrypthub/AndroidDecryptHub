@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — MCP 失败分类保留（聚焦修复上游 PR #28 遗留项；Host-only，未升版/未触碰手机与 `:8088`）
+
+- **修复 MCP 错误码被通用 `OPERATION_FAILED` 覆盖（`daemon/src/mcp.ts`）**：新增 `failureErrorPayload(e)`，统一用于 `handleMcp` 异常分支与 `batch_ops` 步骤失败路径；保留显式业务错误码（如 `INVALID_ARGUMENT`）及 `operationFailure` 的附加字段，无显式码时采用 `errorPayload(e)` 的分类码/hint（如 `NO_SESSION`），避免 `{ ...errorPayload(e), ...operationFailure(e) }` 把分类结果覆写为 `OPERATION_FAILED`。
+- **测试与文档**：新增 `daemon/test/mcp_error_classification.test.ts`（3/3：`memory_disasm` 无会话返回 `NO_SESSION`+hint、`root_watch` 显式 `INVALID_ARGUMENT` 优先、`batch_ops` 内部步骤保留分类码）；同步 `daemon/src/MAP.md`、`docs/implementation/STATE_AND_OPERATIONS.md` 与 `docs/implementation/index.json`（新增 `mcp-error-classification`）。
+- **验证**：`daemon` 下 `npm run typecheck` PASS；定向 `mcp_error_classification.test.ts` + `error_codes.test.ts` + `v327_hardening.test.ts` 11/11 PASS；`npm test` 1,136 tests（998 pass / 0 fail / 138 skipped）。Host-only；不改 Device/Agent/CLI/协议，不重启共享 Host，不触碰真机或发版流程。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：

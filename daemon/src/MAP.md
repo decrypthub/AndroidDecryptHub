@@ -9,7 +9,7 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | 位置 | 职责 |
 |---|---|
 | index.ts、http/router.ts、http/routes_*.ts | 启动与 HTTP/WS 适配，不是第二套业务 |
-| mcp.ts、cli.ts | MCP 目录与 CLI 客户端 |
+| mcp.ts、cli.ts | MCP 目录与 CLI 客户端（`failureErrorPayload` 合并分类失败码与操作附加字段，显式业务码优先） |
 | operation_host.ts、operation_registry.ts、execution_context.ts | 操作身份、版本、控制权、未知结果和执行证据（操作员 `resolve(acknowledge=true)` 成功后联动 `clearResolvedRuntimeController` 解除内存态 unknown 隔离；`snapshot`/`resolve` 支持已离线会话资源定位；`getOperation`/`getTask` 互认错传 ID 给出提示） |
 | devices.ts、device_host.ts、device_bridge.ts、transport/（lan_device.ts 直连） | Device 身份、连接和 USB/LAN 适配（keepalive 心跳记录 `lastStateRevision`） |
 | device_protocol.ts、device_data.ts、device_actions.ts | Device RPC 协议主体、数据投影、设备操作 |

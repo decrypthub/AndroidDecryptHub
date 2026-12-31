@@ -436,6 +436,22 @@
       "testMeaning": "Shipping decoder counterexamples and offline public gateway fixture; not live Android acceptance."
     },
     {
+      "id": "mcp-error-classification",
+      "status": "current",
+      "summary": "MCP tool and batch_ops failures keep classified error codes/hints and explicit business codes; operation extras preserved.",
+      "doc": "docs/implementation/STATE_AND_OPERATIONS.md",
+      "sources": [
+        {
+          "path": "daemon/src/mcp.ts",
+          "symbol": "failureErrorPayload"
+        }
+      ],
+      "tests": [
+        "daemon/test/mcp_error_classification.test.ts"
+      ],
+      "testMeaning": "Host-only MCP handler fixtures verify NO_SESSION classification, explicit code precedence and batch_ops step codes; not device runtime acceptance."
+    },
+    {
       "id": "vmp-patch-guard-and-threadpool",
       "status": "current",
       "summary": "Host-side ARM64 16B VMP/PLT/short-function patch guard, 64-slot batch hook ceiling, shared QBDI handle with 8-VM thread cap, PAC-aware backtrace symbolication, and thread-pool capture filtering.",
