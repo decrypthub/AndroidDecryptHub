@@ -8,11 +8,11 @@ const header=`# ADH MCP Tools
 
 Generated from the source registry (${MCP_TOOLS.length} tools). Endpoint: \`POST /mcp\` (JSON-RPC 2.0).
 
-Writes require \`_operation\` state/control versions: [P1_OPERATIONS.md](P1_OPERATIONS.md). Human workbench, task CAS, intent lookup and effect metadata: [P2_WORKBENCH.md](P2_WORKBENCH.md). Read queries remain compatible; unversioned writes fail closed.
+Writes require \`_operation\` state/control versions: [P1_OPERATIONS.md](P1_OPERATIONS.md). Read queries remain compatible; unversioned writes fail closed.
 
-Verified installation identities and USB RPC: [P3_DEVICE_DOMAIN.md](P3_DEVICE_DOMAIN.md). Paired LAN/TLS, permissions, revocation, the capability parity matrix and durable reconciliation: [P4_LAN_AUTH.md](P4_LAN_AUTH.md). Legacy target sessions remain unassociated; unmigrated device/LAN routes fail explicitly.
+Device connections: [connections topic](implementation/CONNECTIONS.md) (USB or opt-in direct LAN with IP + port, no pairing). State/control/failure semantics: [STATE_AND_OPERATIONS.md](implementation/STATE_AND_OPERATIONS.md). Architecture: [architecture.md](architecture.md).
 
-Host-owned Hook plans, early-cache limits and reversible legacy migration: [P5_HOOK_PLANS.md](P5_HOOK_PLANS.md).
+Host-owned Hook plans and early-cache limits: [P5_HOOK_PLANS.md](P5_HOOK_PLANS.md). Historical phase records: [P2_WORKBENCH.md](P2_WORKBENCH.md), [P3_DEVICE_DOMAIN.md](P3_DEVICE_DOMAIN.md), [P4_LAN_AUTH.md](P4_LAN_AUTH.md).
 
 | Tool | Description | Args |
 |---|---|---|
