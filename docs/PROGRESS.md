@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `operations` 取消子 ID 别名归一化（聚焦修复上游 PR #28 遗留项；Host-only）
+
+- **按规范父操作 ID 取消（`daemon/src/operations.ts`）**：`cancelOperation` 先通过 `getOperation` 支持已记录的子 `deviceOperationId` 别名定位，但后续 `store.update` 与返回读取仍使用原始别名，可能写 `data.operations[alias]` 失败；现统一使用规范 `op.id`，取消请求与返回都指向父操作。
+- **测试与文档**：`daemon/test/operations.test.ts` 新增运行中操作按子 `deviceOperationId` 取消的回归，断言返回父操作、写入 `cancelRequested` 且未破坏完成结果；同步 `docs/implementation/STATE_AND_OPERATIONS.md`。验证：`cd daemon && npm run typecheck`；定向 `node test/run.mjs test/operations.test.ts`。Host-only；不改协议、Device、Agent、CLI。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：

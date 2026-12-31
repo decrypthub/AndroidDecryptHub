@@ -412,8 +412,9 @@ export class Operations {
   }
   cancelOperation(id: string, principal: Principal) {
     const op = this.getOperation(id); if(terminal.has(op.state))return op;
+    const opId = op.id;
     this.store.update(data=>{
-      const current=data.operations[id];
+      const current=data.operations[opId];
       if(principal.role!=='operator' && current.owner!==principal.role)fail('OPERATOR_REQUIRED','operation is operator-owned');
       if(terminal.has(current.state))return;
       current.cancelRequested=true;
@@ -421,7 +422,7 @@ export class Operations {
       current.updatedAt=Date.now();
       if(data.tasks[current.taskId].implicit){data.tasks[current.taskId].state=current.state==='cancelled'?'cancelled':'cancel_requested';touchTask(data.tasks[current.taskId]);}
     });
-    this.pump();return this.getOperation(id);
+    this.pump();return this.getOperation(opId);
   }
   private saveResult(id: string, value: any, late = false) {
     const text = JSON.stringify(value ?? null);
