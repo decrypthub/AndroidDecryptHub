@@ -84,6 +84,17 @@ import {MAX_BODY_BYTES} from "./http_body.ts";
 import {settings, hostSettingsSnapshot} from "./host_settings.ts";
 import {type DumpMeta} from "./host_types.ts";
 
+/** Merge classified failure code/hint with operation failure metadata without letting the
+ * generic OPERATION_FAILED fallback overwrite a classified code; explicit business codes win. */
+function failureErrorPayload(e: unknown): Record<string, unknown> {
+  const classified = errorPayload(e);
+  const operation = operationFailure(e);
+  const explicit = typeof (e as any)?.code === 'string' && (e as any).code && (e as any).code !== 'OPERATION_FAILED' ? (e as any).code : undefined;
+  const merged: Record<string, unknown> = { ...operation, ...classified, ...(explicit ? { code: explicit } : {}) };
+  if (classified.error) merged.error = classified.error;
+  return merged;
+}
+
 const S = { type: 'string' }, N = { type: 'number' };
 
 /** Best-effort active hook IDs for validation error replies. Uses controlledRead via sendCmd when a
@@ -624,7 +635,7 @@ export const MCP_TOOLS: { name: string; description: string; inputSchema: any; h
         }
       } catch (err: any) {
         failed++;
-        const payload = { ...errorPayload(err), ...operationFailure(err) };
+        const payload = failureErrorPayload(err);
         results.push({ index: i, tool: toolName, ok: false, error: payload.error ?? String(err?.message ?? err), code: payload.code ?? 'OPERATION_FAILED' });
         if (stopOnError) { stoppedEarly = i < steps.length - 1; break; }
       }
@@ -935,7 +946,7 @@ export async function handleMcp(reqBody: string, res: ServerResponse, opts?: { p
       return reply({ content: [{ type: 'text', text: JSON.stringify(coded, null, 2) }],
         ...((coded as any)?.ok === false ? { isError: true } : {}) });
     } catch (e) {
-      const merged: Record<string, unknown> = { ...errorPayload(e), ...operationFailure(e) };
+      const merged: Record<string, unknown> = failureErrorPayload(e);
       const hint = errorHint(String(merged.code ?? ''), String(merged.error ?? ''));
       if (hint) merged.hint = hint;
       return reply({ content: [{ type: 'text', text: JSON.stringify(merged) }], isError: true });

@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — MCP 失败分类保留（聚焦修复上游 PR #28 遗留项；Host-only，未升版/未触碰手机与 `:8088`）
+
+- **修复 MCP 错误码被通用 `OPERATION_FAILED` 覆盖（`daemon/src/mcp.ts`）**：新增 `failureErrorPayload(e)`，统一用于 `handleMcp` 异常分支与 `batch_ops` 步骤失败路径；保留显式业务错误码（如 `INVALID_ARGUMENT`）及 `operationFailure` 的附加字段，无显式码时采用 `errorPayload(e)` 的分类码/hint（如 `NO_SESSION`），避免 `{ ...errorPayload(e), ...operationFailure(e) }` 把分类结果覆写为 `OPERATION_FAILED`。
+- **测试与文档**：新增 `daemon/test/mcp_error_classification.test.ts`（3/3：`memory_disasm` 无会话返回 `NO_SESSION`+hint、`root_watch` 显式 `INVALID_ARGUMENT` 优先、`batch_ops` 内部步骤保留分类码）；同步 `daemon/src/MAP.md`、`docs/implementation/STATE_AND_OPERATIONS.md` 与 `docs/implementation/index.json`（新增 `mcp-error-classification`）。
+- **验证**：`daemon` 下 `npm run typecheck` PASS；定向 `mcp_error_classification.test.ts` + `error_codes.test.ts` + `v327_hardening.test.ts` 11/11 PASS；`npm test` 1,136 tests（998 pass / 0 fail / 138 skipped）。Host-only；不改 Device/Agent/CLI/协议，不重启共享 Host，不触碰真机或发版流程。
+
 ## 2026-12-30 — 过时文档技术事实清理（上游 PR #29 非翻译部分；未升版/未触碰手机与 `:8088`）
 
 - **`docs/SECURITY.md` / `docs/threat-model.md`**：移除已退役的 Agent TCP `8761`、`adb reverse` 与 Web 工作台渲染说明；按当前实现改写为 Agent 抽象 UDS、Device Daemon 认证路由、默认端口 `8762` 的 opt-in LAN 开放边界（关闭即断开全部流，首连不独立鉴权）、Host `8088` 读无鉴权/写走操作层与 operator 凭据、`ADH_LAN_ONLY=1`、SQLite/JSONL 采集持久化、Java-only crypto（native/EVP 已退役）、`hw_watch` 平台限制与 SHA-pinned `root_watch`。保留原有英文文档语言，不翻译中文文档、不删除双语 README。
