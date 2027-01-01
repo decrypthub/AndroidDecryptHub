@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-31 — GitHub Actions 最小权限（聚焦修复上游 PR #28 遗留项；CI）
+
+- **工作流权限收敛（`.github/workflows/`）**：`host.yml` / `cli-release.yml` / `release.yml` 顶层 `permissions: contents: read`；只有 `release.yml` 与 `cli-release.yml` 的 `publish` job 提权 `contents: write`，其余 job 保持只读。全部 `actions/checkout@v4` 设置 `persist-credentials: false`。
+- **CLI 发布拆分**：`cli-release.yml` 将 build 与 publish 拆为两个 job，`build-and-verify` 输出 `version` 并上传 artifact，`publish` 下载 artifact 后设置 Python、安装 twine 再发布 GitHub Release / PyPI；发布条件与 tag 校验语义不变。
+- **测试**：`tools/test_module_scripts.mjs` 增加静态契约检查（顶层只读、publish 提权、checkout 禁用凭据持久化、CLI build/publish 拆分与 artifact 传递），`node --test tools/test_module_scripts.mjs` 4/4 PASS、`node --test tools/test_host_release.mjs` 5/5 PASS；四个工作流均通过 PyYAML 解析检查（本地无 `actionlint`；未触发 GitHub Actions 实际运行）。文档索引 / MCP 文档校验通过。
+
 ## 2026-12-31 — `pack_zip.mjs` 保留 Unix 可执行位（聚焦修复上游 PR #28 遗留项；Tooling）
 
 - **ZIP central directory 写入 Unix mode（`tools/lib/pack_zip.mjs`）**：`walk()` 记录 `statSync().mode`；central directory 的 version-made-by 改为 `(3 << 8) | 20`（Unix，ZIP 2.0），external attrs 高 16 位写入 `st_mode`，解压后保留 `start.sh` 等脚本的可执行位。
