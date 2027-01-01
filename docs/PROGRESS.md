@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `AgentControllers` 续租明确拒绝回滚（聚焦修复上游 PR #28 遗留项；Device-only）
+
+- **确定拒绝恢复续租 CAS 并记录结果（`device/daemon/src/main/java/com/adh/daemon/device/AgentControllers.kt`）**：续租派发前仍保留原序号与待处理 `Renewal`；`DeviceFault` 且 `!uncertain` 时恢复 `renewalSeq` 并把拒绝结果记录在 `Renewal.rejection`，同 `operationId` 重放直接返回该确定拒绝且不重派；新 `operationId` 可使用原 `expectedRenewalVersion`。不确定 `DeviceFault` 保持原序号与 unknown，不重放；非 `DeviceFault` 异常包装为 `UNKNOWN_EXECUTION`（uncertain）并保留 unknown。
+- **测试**：`device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt` 新增明确拒绝回滚/同 ID 重放/新意图成功、以及不确定拒绝保持 unknown 且新意图 `STALE_RENEWAL` 两条回归。验证：`cd device && bash gradlew :daemon:testDebugUnitTest --tests '*AgentControllersTest*'`（13/13 PASS）及全量 `:daemon:testDebugUnitTest` BUILD SUCCESSFUL；`node tools/check_docs_index.mjs`、`node tools/generate_mcp_docs.mjs --check` PASS。仅 Device host 单元/UVM 夹具；不改协议、Agent、Host 或 UI。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
