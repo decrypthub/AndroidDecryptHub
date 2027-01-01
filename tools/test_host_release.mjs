@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, writeFileSync, mkdirSync, rmSync} from 'node:fs';
+import {mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {runtimePackages, ownedChild, inventory, hostReadme, platformTag} from './build_host_release.mjs';
 
 test('candidate instructions keep CLI on the computer Host and use direct phone LAN run/tasks', () => {
@@ -55,4 +57,29 @@ test('payload inventory rejects private configuration and captures, hashes actua
     // This path was returned by mkdtempSync, not derived from user input.
     rmSync(root, {recursive: true});
   }
+});
+
+test('pack_zip preserves Unix executable bits for host release scripts', { skip: process.platform === 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'adh-packzip-'));
+  try {
+    writeFileSync(join(root, 'start.sh'), '#!/bin/sh\necho hi\n');
+    chmodSync(join(root, 'start.sh'), 0o755);
+    writeFileSync(join(root, 'data.txt'), 'data');
+    chmodSync(join(root, 'data.txt'), 0o644);
+    const zip = join(root, 'out.zip');
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL('./lib/pack_zip.mjs', import.meta.url)), zip, root], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const buf = readFileSync(zip);
+    const sig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+    let at = -1, madeBy = 0; const modes = {};
+    while ((at = buf.indexOf(sig, at + 1)) >= 0) {
+      madeBy = buf.readUInt16LE(at + 4);
+      const nameLen = buf.readUInt16LE(at + 28);
+      const name = buf.subarray(at + 46, at + 46 + nameLen).toString('utf8');
+      modes[name] = buf.readUInt32LE(at + 38) >>> 16;
+    }
+    assert.equal(madeBy >> 8, 3, 'central directory must declare Unix as version-made-by');
+    assert.equal(modes['start.sh'] & 0o777, 0o755);
+    assert.equal(modes['data.txt'] & 0o777, 0o644);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

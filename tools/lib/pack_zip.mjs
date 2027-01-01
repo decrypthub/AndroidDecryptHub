@@ -24,8 +24,9 @@ function walk(directory, prefix = '') {
   for (const name of fs.readdirSync(directory)) {
     const fullPath = path.join(directory, name);
     const relativePath = prefix ? `${prefix}/${name}` : name;
-    if (fs.statSync(fullPath).isDirectory()) entries.push(...walk(fullPath, relativePath));
-    else entries.push({ name: relativePath.replaceAll('\\', '/'), data: fs.readFileSync(fullPath) });
+    const st = fs.statSync(fullPath);
+    if (st.isDirectory()) entries.push(...walk(fullPath, relativePath));
+    else entries.push({ name: relativePath.replaceAll('\\', '/'), data: fs.readFileSync(fullPath), mode: st.mode });
   }
   return entries;
 }
@@ -55,13 +56,14 @@ for (const entry of walk(root)) {
 
   const record = Buffer.alloc(46);
   record.writeUInt32LE(0x02014b50, 0);
-  record.writeUInt16LE(20, 4);
+  record.writeUInt16LE((3 << 8) | 20, 4);      // version made by: Unix, ZIP 2.0 (preserves st_mode)
   record.writeUInt16LE(20, 6);
   record.writeUInt16LE(method, 10);
   record.writeUInt32LE(crc, 16);
   record.writeUInt32LE(payload.length, 20);
   record.writeUInt32LE(entry.data.length, 24);
   record.writeUInt16LE(name.length, 28);
+  record.writeUInt32LE(((entry.mode & 0xffff) * 0x10000) >>> 0, 38);   // external attrs: unix mode in high 16 bits
   record.writeUInt32LE(localOffset, 42);
   central.push(record, name);
 }

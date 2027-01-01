@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-31 — `pack_zip.mjs` 保留 Unix 可执行位（聚焦修复上游 PR #28 遗留项；Tooling）
+
+- **ZIP central directory 写入 Unix mode（`tools/lib/pack_zip.mjs`）**：`walk()` 记录 `statSync().mode`；central directory 的 version-made-by 改为 `(3 << 8) | 20`（Unix，ZIP 2.0），external attrs 高 16 位写入 `st_mode`，解压后保留 `start.sh` 等脚本的可执行位。
+- **测试**：`tools/test_host_release.mjs` 新增回归，实际运行 `tools/lib/pack_zip.mjs` 并解析 central directory 验证 `madeBy` 与 `0755`/`0644`；`node --test tools/test_host_release.mjs` 6/6 PASS、`node --test tools/test_module_scripts.mjs` 3/3 PASS；文档索引 / MCP 文档校验通过。
+
 ## 2026-12-30 — `jni_onload` 状态字段与 JSON 转义（聚焦修复上游 PR #28 遗留项；Agent-only）
 
 - **状态字段修正与 JSON 转义（`agent/src/runtime/jni_onload.c`）**：`jni_onload status` 的 watch 段改用 `g_watch_skip_original` / `g_watch_return_value`；`onload_dispatch` 捕获事件、`send_action_result`、`watch` 结果 extra 与两处 `watch-miss` 事件统一对模块/路径/错误字符串做 `json_escape`，并把结果缓冲扩大为 `8192` / `3072` / `2048` / `1200`，避免截断出非法 JSON。仅包含该修复，不夹带 PR #28 中其他模块改动。
