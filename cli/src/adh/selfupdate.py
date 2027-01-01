@@ -238,7 +238,23 @@ def upgrade_commands(method: str, *, upgrade_core: bool = True) -> list[list[str
     return [[sys.executable, "-m", "pip", "install", "--upgrade", *pkgs]]
 
 
-def run_upgrade(method: str, *, capture: bool = True, upgrade_core: bool = True) -> tuple[bool, str]:
+def run_upgrade(
+    method: str,
+    *,
+    capture: bool = True,
+    upgrade_core: bool = True,
+    force: bool = False,
+) -> tuple[bool, str]:
+    if _core_updater is not None and hasattr(_core_updater, "should_allow_auto_upgrade"):
+        allowed, reason = _core_updater.should_allow_auto_upgrade(method, package_name=PACKAGE_NAME, force=force)
+        if not allowed:
+            return False, reason
+    elif (method or "").strip().casefold() == "editable" and not force:
+        return (
+            False,
+            f"Auto-upgrade blocked: '{PACKAGE_NAME}' is installed in editable (source-checkout) mode. "
+            "Pull/update your local git repository directly (or pass force=True) so local edits are not overwritten.",
+        )
     commands = upgrade_commands(method, upgrade_core=upgrade_core)
     outputs: list[str] = []
     for cmd in commands:
