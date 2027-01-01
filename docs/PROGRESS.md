@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `java_lsplant.cpp` 一次性初始化锁（聚焦修复上游 PR #28 遗留项；Agent-only）
+
+- **按调用线程传递 `JNIEnv*`（`agent/src/hook/java_lsplant.cpp`）**：移除跨线程保存 JNIEnv 的 `g_init_env` / `pthread_once`，改为 `pthread_mutex_t` + `g_init_attempted`；首个调用线程在锁内把自己的 `JNIEnv*` 直接交给 `do_init(env)` / `lsplant::Init`，并发调用者等待后复用初始化结果，不保存或跨线程使用 JNIEnv。只包含该锁修复，未夹带 PR #28 的桥 DEX 内容校验等其余改动。
+- **测试**：`bash tools/build_agent.sh` BUILD SUCCESSFUL（含 LSPlant/Dobby/QBDI 静态链接，产物 1,520,112 B）；`agent/src/MAP.md` 同步初始化语义。未运行真机 `verify_v42_lsplant.sh` / `verify_v43_javahook.sh`（需显式测试机；本项不做设备操作）。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
