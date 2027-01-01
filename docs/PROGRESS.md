@@ -5,6 +5,12 @@
 - **ZIP central directory 写入 Unix mode（`tools/lib/pack_zip.mjs`）**：`walk()` 记录 `statSync().mode`；central directory 的 version-made-by 改为 `(3 << 8) | 20`（Unix，ZIP 2.0），external attrs 高 16 位写入 `st_mode`，解压后保留 `start.sh` 等脚本的可执行位。
 - **测试**：`tools/test_host_release.mjs` 新增回归，实际运行 `tools/lib/pack_zip.mjs` 并解析 central directory 验证 `madeBy` 与 `0755`/`0644`；`node --test tools/test_host_release.mjs` 6/6 PASS、`node --test tools/test_module_scripts.mjs` 3/3 PASS；文档索引 / MCP 文档校验通过。
 
+## 2026-12-30 — CLI stdio 自动控制阻塞字段与 VMP stdout 改道（聚焦修复上游 PR #28 遗留项；CLI-only）
+
+- **按当前 Host 快照字段拒绝自动重试（`cli/src/adh/stdio.py`）**：`_try_auto_control` 不再检查已不存在的 `held` / `quarantined` 字段，改为同时检查 `owner == "operator"`、`paused == True` 以及非空 `holders`、`uncertainResources`、`uncertainOperations`，避免自动填充 `_operation` 越过真实持有者或未解决 unknown。
+- **VMP 工具输出改道 stderr（`cli/src/adh/stdio.py`）**：`_handle_vmp_tool` 在 `dispatch_vmp_tool` 期间用 `contextlib.redirect_stdout(sys.stderr)`，候选脚本或工具打印不会污染 `adh mcp` 的 JSON-RPC stdout；不携带 PR #28 中未获欢迎的 VMP 注解或 `use_cache` 默认值改动。
+- **测试**：`cli/tests/test_mcp_ergonomics.py` 覆盖当前快照阻塞字段（`paused` / `holders` / `uncertainResources` / `uncertainOperations`）及未阻塞时自动填充；`cli/tests/test_adh_v011.py` 覆盖工具 stdout 改道 stderr。验证：定向 `pytest -q tests/test_mcp_ergonomics.py tests/test_adh_v011.py` 11/11 PASS；全量 `pytest -q` 108 passed / 9 skipped / 1 failed（`test_host_stop_force_stops_verified_unmanaged_host`，当前环境无 `lsof`/`fuser`，Linux 分支无法解析监听 PID，与本次改动无关）。`node tools/check_docs_index.mjs`、`node tools/generate_mcp_docs.mjs --check` PASS。
+
 ## 2026-12-30 — `jni_onload` 状态字段与 JSON 转义（聚焦修复上游 PR #28 遗留项；Agent-only）
 
 - **状态字段修正与 JSON 转义（`agent/src/runtime/jni_onload.c`）**：`jni_onload status` 的 watch 段改用 `g_watch_skip_original` / `g_watch_return_value`；`onload_dispatch` 捕获事件、`send_action_result`、`watch` 结果 extra 与两处 `watch-miss` 事件统一对模块/路径/错误字符串做 `json_escape`，并把结果缓冲扩大为 `8192` / `3072` / `2048` / `1200`，避免截断出非法 JSON。仅包含该修复，不夹带 PR #28 中其他模块改动。

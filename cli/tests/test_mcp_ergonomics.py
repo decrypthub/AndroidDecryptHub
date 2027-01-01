@@ -17,7 +17,11 @@ from adh.stdio import TransparentProxy
 def mock_host():
     state = SimpleNamespace(
         calls=[],
-        snapshot_payload={"ok": True, "revision": 12, "epoch": 3, "hostEpoch": 1, "owner": "ai", "held": False},
+        snapshot_payload={
+            "ok": True, "revision": 12, "epoch": 3, "hostEpoch": 1,
+            "owner": "ai", "paused": False, "holders": [],
+            "uncertainResources": [], "uncertainOperations": [],
+        },
         write_reply={"ok": True, "hookId": 7},
     )
 
@@ -158,9 +162,36 @@ def test_auto_control_observes_snapshot_once_on_control_required_and_respects_fe
 
     # 3. Operator-held resource -> NEVER overridden.
     mock_host.calls.clear()
-    mock_host.snapshot_payload = {"ok": True, "revision": 12, "epoch": 3, "hostEpoch": 1, "owner": "operator", "held": True}
+    mock_host.snapshot_payload = {
+        "ok": True, "revision": 12, "epoch": 3, "hostEpoch": 1,
+        "owner": "operator", "paused": False, "holders": ["host"],
+        "uncertainResources": [], "uncertainOperations": [],
+    }
     blocked = proxy.handle({
         "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "native_hook", "arguments": {"session": "s1"}},
+    })
+    assert blocked["result"]["isError"] is True
+    assert json.loads(blocked["result"]["content"][0]["text"])["code"] == "CONTROL_REQUIRED"
+    assert [c["params"]["name"] for c in mock_host.calls] == ["native_hook", "operations"]
+
+
+@pytest.mark.parametrize("snapshot_patch", [
+    {"paused": True},
+    {"holders": ["target:one"]},
+    {"uncertainResources": ["target:one"]},
+    {"uncertainOperations": ["op-1"]},
+])
+def test_auto_control_respects_current_snapshot_blockers(mock_host, snapshot_patch):
+    proxy = TransparentProxy(HostEndpoint.from_url(mock_host.url), auto_control=True)
+    mock_host.snapshot_payload = {
+        "ok": True, "revision": 12, "epoch": 3, "hostEpoch": 1,
+        "owner": "ai", "paused": False, "holders": [],
+        "uncertainResources": [], "uncertainOperations": [],
+        **snapshot_patch,
+    }
+    blocked = proxy.handle({
+        "jsonrpc": "2.0", "id": 13, "method": "tools/call",
         "params": {"name": "native_hook", "arguments": {"session": "s1"}},
     })
     assert blocked["result"]["isError"] is True
