@@ -47,6 +47,8 @@ class AgentControllersTest {
         val scopes = ScopeDocuments(File(dir, "scope.json"), files)
         val calls = mutableListOf<JSONObject>()
         var lostAck = false
+        var rejectRenew: String? = null
+        var rejectRenewUncertain = false
         var controllerEpoch = "1"
         var resourceVersion: Any? = "7"
         var afterStatus: () -> Unit = {}
@@ -67,6 +69,11 @@ class AgentControllersTest {
                         calls.add(JSONObject(command.toString()))
                         val op = command.getString("op")
                         val reply = JSONObject().put("t", "cmdResult").put("id", command.getString("id")).put("op", op).put("ok", true)
+                        if (op == "controller_renew" && rejectRenew != null) {
+                            reply.put("ok", false).put("error", rejectRenew)
+                            if (rejectRenewUncertain) reply.put("uncertain", true)
+                            return reply
+                        }
                         when (op) {
                             "controller_acquire", "controller_recover", "controller_renew", "controller_revoke", "controller_status" -> {
                                 val controller = JSONObject().put("controllerId", "controller-one").put("epoch", controllerEpoch).put("controllerVersion", "1").put("state", "active")
@@ -133,6 +140,51 @@ class AgentControllersTest {
             assertTrue(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start) < 500)
         } finally { release.countDown(); thread.join(2000) }
         assertEquals("succeeded", effect!!.getString("state"))
+    }
+
+    @Test fun definiteRenewalRejectionRestoresCasAndAllowsANewAttempt() {
+        val f = Fixture(); val (target, handle) = f.claim()
+        val params = JSONObject().put("target", target).put("handle", handle).put("leaseMs", 60000).put("expectedRenewalVersion", "0")
+        f.rejectRenew = "LEASE_REJECTED"
+        val rejected = runCatching { f.write("agent.controller.renew", params, "renew-rejected") }.exceptionOrNull()
+        assertTrue(rejected is DeviceFault)
+        assertEquals("LEASE_REJECTED", (rejected as DeviceFault).code)
+        assertFalse(rejected.uncertain)
+        val callsAfterReject = f.calls.count { it.getString("op") == "controller_renew" }
+        assertEquals(1, callsAfterReject)
+        // Replaying the same operationId returns the recorded definite rejection without re-dispatch.
+        val replay = runCatching { f.write("agent.controller.renew", params, "renew-rejected") }.exceptionOrNull()
+        assertTrue(replay is DeviceFault)
+        assertEquals("LEASE_REJECTED", (replay as DeviceFault).code)
+        assertFalse(replay.uncertain)
+        assertEquals(callsAfterReject, f.calls.count { it.getString("op") == "controller_renew" })
+        // A fresh intent may still use expectedRenewalVersion 0 (the rejected CAS was not committed).
+        f.rejectRenew = null
+        val accepted = f.write("agent.controller.renew", params, "renew-accepted")
+        assertEquals("succeeded", accepted.getString("state"))
+        assertEquals("1", f.calls.last().getString("operationSeq"))
+        assertEquals("1", accepted.getJSONObject("result").getJSONObject("response").getJSONObject("controller").getString("renewalVersion"))
+    }
+
+    @Test fun uncertainRenewalReplyRemainsUnknownAndDoesNotReuseSequence() {
+        val f = Fixture(); val (target, handle) = f.claim()
+        val params = JSONObject().put("target", target).put("handle", handle).put("leaseMs", 60000).put("expectedRenewalVersion", "0")
+        f.rejectRenew = "LEASE_UNCERTAIN"; f.rejectRenewUncertain = true
+        val first = runCatching { f.write("agent.controller.renew", params, "renew-uncertain") }.exceptionOrNull()
+        assertTrue(first is DeviceFault)
+        first as DeviceFault
+        assertEquals("LEASE_UNCERTAIN", first.code)
+        assertTrue(first.uncertain)
+        val callsAfterFirst = f.calls.count { it.getString("op") == "controller_renew" }
+        val retry = runCatching { f.write("agent.controller.renew", params, "renew-uncertain") }.exceptionOrNull()
+        assertTrue(retry is DeviceFault)
+        assertEquals("UNKNOWN_EXECUTION", (retry as DeviceFault).code)
+        assertTrue(retry.uncertain)
+        assertEquals(callsAfterFirst, f.calls.count { it.getString("op") == "controller_renew" })
+        f.rejectRenew = null; f.rejectRenewUncertain = false
+        val stale = runCatching { f.write("agent.controller.renew", params, "renew-new-id") }.exceptionOrNull()
+        assertTrue(stale is DeviceFault)
+        assertEquals("STALE_RENEWAL", (stale as DeviceFault).code)
     }
 
     @Test fun controlledPurePollingNeverConsumesEffectLedgerAndDisguisedWriteIsRejectedByRuntime() {

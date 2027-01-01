@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `AgentControllers` 续租明确拒绝回滚（聚焦修复上游 PR #28 遗留项；Device-only）
+
+- **确定拒绝恢复续租 CAS 并记录结果（`device/daemon/src/main/java/com/adh/daemon/device/AgentControllers.kt`）**：续租派发前仍保留原序号与待处理 `Renewal`；`DeviceFault` 且 `!uncertain` 时恢复 `renewalSeq` 并把拒绝结果记录在 `Renewal.rejection`，同 `operationId` 重放直接返回该确定拒绝且不重派；新 `operationId` 可使用原 `expectedRenewalVersion`。不确定 `DeviceFault` 保持原序号与 unknown，不重放；非 `DeviceFault` 异常包装为 `UNKNOWN_EXECUTION`（uncertain）并保留 unknown。
+- **测试**：`device/daemon/src/test/java/com/adh/daemon/device/AgentControllersTest.kt` 新增明确拒绝回滚/同 ID 重放/新意图成功、以及不确定拒绝保持 unknown 且新意图 `STALE_RENEWAL` 两条回归。验证：`cd device && bash gradlew :daemon:testDebugUnitTest --tests '*AgentControllersTest*'`（13/13 PASS）及全量 `:daemon:testDebugUnitTest` BUILD SUCCESSFUL；`node tools/check_docs_index.mjs`、`node tools/generate_mcp_docs.mjs --check` PASS。仅 Device host 单元/UVM 夹具；不改协议、Agent、Host 或 UI。
+
 ## 2026-12-30 — `operations` 取消子 ID 别名归一化（聚焦修复上游 PR #28 遗留项；Host-only）
 
 - **按规范父操作 ID 取消（`daemon/src/operations.ts`）**：`cancelOperation` 先通过 `getOperation` 支持已记录的子 `deviceOperationId` 别名定位，但后续 `store.update` 与返回读取仍使用原始别名，可能写 `data.operations[alias]` 失败；现统一使用规范 `op.id`，取消请求与返回都指向父操作。
