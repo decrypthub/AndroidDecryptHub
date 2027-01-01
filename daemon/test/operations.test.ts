@@ -95,6 +95,28 @@ test('queued cancellation confirms no dispatch; running cancellation remains req
   }finally{f.close();}
 });
 
+test('cancellation by a recorded child deviceOperationId updates and returns the parent operation',async()=>{
+  const f=fixture();try{
+    let release!:()=>void,entered=false;
+    const gate=new Promise<void>(r=>release=r);
+    const op=f.engine.submit(spec,{},ai,metadata(f.engine),()=>trackedEffect(async()=>{
+      entered=true;await gate;return {ok:true};
+    }, undefined, {
+      kind:'device',action:'memory_write',deviceId:'device-cancel-alias',
+      deviceOperationId:'child-cancel-alias-d1',
+      deviceTarget:{deviceId:'device-cancel-alias',bootId:'boot-cancel',daemonInstanceId:'daemon-cancel'},
+    }));
+    await until(()=>entered);
+    const cancelled=f.engine.cancelOperation('child-cancel-alias-d1',ai);
+    assert.equal(cancelled.id,op.id);
+    assert.equal(cancelled.state,'cancel_requested');
+    assert.equal(cancelled.cancelRequested,true);
+    assert.equal(f.engine.getOperation(op.id).cancelRequested,true);
+    release();await until(()=>f.engine.getOperation(op.id).settled);
+    assert.equal(f.engine.getOperation(op.id).state,'succeeded');
+  }finally{f.close();}
+});
+
 test('timeout records unknown, blocks retries and preserves late evidence without pretending to stop the target',async()=>{
   const f=fixture();try{
     let release!:()=>void;

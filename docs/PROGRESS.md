@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `operations` 取消子 ID 别名归一化（聚焦修复上游 PR #28 遗留项；Host-only）
+
+- **按规范父操作 ID 取消（`daemon/src/operations.ts`）**：`cancelOperation` 先通过 `getOperation` 支持已记录的子 `deviceOperationId` 别名定位，但后续 `store.update` 与返回读取仍使用原始别名，可能写 `data.operations[alias]` 失败；现统一使用规范 `op.id`，取消请求与返回都指向父操作。
+- **测试与文档**：`daemon/test/operations.test.ts` 新增运行中操作按子 `deviceOperationId` 取消的回归，断言返回父操作、写入 `cancelRequested` 且未破坏完成结果；同步 `docs/implementation/STATE_AND_OPERATIONS.md`。验证：`cd daemon && npm run typecheck`；定向 `node test/run.mjs test/operations.test.ts`。Host-only；不改协议、Device、Agent、CLI。
+
 ## 2026-12-30 — `quick_triage` 捕获分类计数修正（聚焦修复上游 PR #28 遗留项；Host-only）
 
 - **按实际 `category` 字段统计捕获分类（`daemon/src/quick_triage.ts`）**：`captures.byCategory` 原读取不存在的 `cat` / `kind` 字段，所有记录落入 `other`；现改读 capture 记录真实的 `category` 字段，保留未知值回退 `other`。
