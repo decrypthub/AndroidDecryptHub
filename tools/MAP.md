@@ -16,6 +16,7 @@
 | build_agent.sh / build_detect.sh / build_zygisk.sh | 各自构建，不暗改在线设备 |
 | build_bundle.sh / check_release_versions.mjs | 成对签名/pin、版本一致性；不代替实际部署核对 |
 | build_host_release.mjs / test_host_release.mjs | Windows x64 便携包、依赖/私有文件门禁和 CLI→Host→手机 LAN 说明；--candidate 标记本地候选，见 docs/RELEASE_2.2.0.md；不发布或安装 |
+| lib/pack_zip.mjs | 无依赖 ZIP 打包（release bundle / 宿主包后备）；central directory 标记 Unix version-made-by 并把 `st_mode` 写入 external attrs 高 16 位，保留可执行位 |
 | backup_device_upgrade.ts | 源码仓外私有备份并核哈希；保护当前 device-rpc/identity.json，不依赖退役的回拨配置 |
 | flash_device.sh | 显式刷包，不替代单个 UI/Host 验收 |
 | test_build_capability_bundle.mjs | 构建/安装契约与退役开关负对照 |

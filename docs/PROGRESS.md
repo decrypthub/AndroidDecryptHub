@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-31 — `pack_zip.mjs` 保留 Unix 可执行位（聚焦修复上游 PR #28 遗留项；Tooling）
+
+- **ZIP central directory 写入 Unix mode（`tools/lib/pack_zip.mjs`）**：`walk()` 记录 `statSync().mode`；central directory 的 version-made-by 改为 `(3 << 8) | 20`（Unix，ZIP 2.0），external attrs 高 16 位写入 `st_mode`，解压后保留 `start.sh` 等脚本的可执行位。
+- **测试**：`tools/test_host_release.mjs` 新增回归，实际运行 `tools/lib/pack_zip.mjs` 并解析 central directory 验证 `madeBy` 与 `0755`/`0644`；`node --test tools/test_host_release.mjs` 6/6 PASS、`node --test tools/test_module_scripts.mjs` 3/3 PASS；文档索引 / MCP 文档校验通过。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
