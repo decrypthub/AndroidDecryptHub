@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — 过时文档技术事实清理（上游 PR #29 非翻译部分；未升版/未触碰手机与 `:8088`）
+
+- **`docs/SECURITY.md` / `docs/threat-model.md`**：移除已退役的 Agent TCP `8761`、`adb reverse` 与 Web 工作台渲染说明；按当前实现改写为 Agent 抽象 UDS、Device Daemon 认证路由、默认端口 `8762` 的 opt-in LAN 开放边界（关闭即断开全部流，首连不独立鉴权）、Host `8088` 读无鉴权/写走操作层与 operator 凭据、`ADH_LAN_ONLY=1`、SQLite/JSONL 采集持久化、Java-only crypto（native/EVP 已退役）、`hw_watch` 平台限制与 SHA-pinned `root_watch`。保留原有英文文档语言，不翻译中文文档、不删除双语 README。
+- **`tools/generate_mcp_docs.mjs` + `docs/mcp-tools.md`**：生成头改链当前 `CONNECTIONS.md` / `STATE_AND_OPERATIONS.md` / `architecture.md`，将 `P2_WORKBENCH.md` / `P3_DEVICE_DOMAIN.md` / `P4_LAN_AUTH.md` 标为历史阶段记录，移除“Human workbench / Paired LAN/TLS”等过时描述；重新生成 `docs/mcp-tools.md`（100 tools，工具说明保持原样）。
+- **验证**：`node tools/generate_mcp_docs.mjs --check` PASS（100 tools）、`node tools/check_docs_index.mjs` PASS（15 entries / 21 docs / 133 links）、`node --test tools/test_docs_index.mjs` 19/19 PASS。
+
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
 - **全栈 18 项审计修复闭环（`ADH-01`–`ADH-18`，依赖 `decrypthub-vmp-core >= 0.2.0`）**：
