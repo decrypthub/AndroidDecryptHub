@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `jni_onload` 状态字段与 JSON 转义（聚焦修复上游 PR #28 遗留项；Agent-only）
+
+- **状态字段修正与 JSON 转义（`agent/src/runtime/jni_onload.c`）**：`jni_onload status` 的 watch 段改用 `g_watch_skip_original` / `g_watch_return_value`；`onload_dispatch` 捕获事件、`send_action_result`、`watch` 结果 extra 与两处 `watch-miss` 事件统一对模块/路径/错误字符串做 `json_escape`，并把结果缓冲扩大为 `8192` / `3072` / `2048` / `1200`，避免截断出非法 JSON。仅包含该修复，不夹带 PR #28 中其他模块改动。
+- **测试**：`bash tools/build_agent.sh` BUILD SUCCESSFUL（含 LSPlant/Dobby/QBDI 静态链接，产物 1,520,432 B）；`agent/src/MAP.md` 同步说明。未运行真机 `verify_v57_jni_onload.sh` / `verify_v67_jni_onload_watch.sh`（需显式测试机；本项不做设备操作）。
+
 ## 2026-12-30 — `java_lsplant.cpp` 一次性初始化锁（聚焦修复上游 PR #28 遗留项；Agent-only）
 
 - **按调用线程传递 `JNIEnv*`（`agent/src/hook/java_lsplant.cpp`）**：移除跨线程保存 JNIEnv 的 `g_init_env` / `pthread_once`，改为 `pthread_mutex_t` + `g_init_attempted`；首个调用线程在锁内把自己的 `JNIEnv*` 直接交给 `do_init(env)` / `lsplant::Init`，并发调用者等待后复用初始化结果，不保存或跨线程使用 JNIEnv。只包含该锁修复，未夹带 PR #28 的桥 DEX 内容校验等其余改动。

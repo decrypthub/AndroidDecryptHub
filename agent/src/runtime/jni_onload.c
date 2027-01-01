@@ -107,8 +107,9 @@ static jint onload_dispatch(int slot,JavaVM *vm,void *reserved) {
         __atomic_store_n(&g_onload_hits,hits,__ATOMIC_RELAXED);
         __atomic_store_n(&g_onload_last_ret,ret,__ATOMIC_RELAXED);
     }
-    char json[768];
-    snprintf(json,sizeof(json),"{\"module\":\"%s\",\"retval\":%d,\"hits\":%llu,\"phase\":\"%s\",\"skipped\":%s}",ctx->module,(int)ret,hits,ctx->from_watch?"load":"manual",ctx->skip?"true":"false");
+    char modj[256], json[1024];
+    json_escape(ctx->module, modj, sizeof(modj));
+    snprintf(json,sizeof(json),"{\"module\":\"%s\",\"retval\":%d,\"hits\":%llu,\"phase\":\"%s\",\"skipped\":%s}",modj,(int)ret,hits,ctx->from_watch?"load":"manual",ctx->skip?"true":"false");
     if(__atomic_load_n(&ctx->active,__ATOMIC_ACQUIRE) && adh_controller_epoch_active(ctx->epoch)) adh_capture_push_text("JNI_ONLOAD",json);
     g_onload_in_wrapper=0; return ret;
 }
@@ -204,7 +205,7 @@ static void send_action_result(int fd, const char *id, const char *action, int o
     json_escape(action ? action : "", actionj, sizeof(actionj));
     json_escape(module ? module : "", modulej, sizeof(modulej));
     json_escape(error ? error : "", errorj, sizeof(errorj));
-    char out[2048];
+    char out[8192];
     snprintf(out, sizeof(out),
              "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_onload\",\"ok\":%s,"
              "\"action\":\"%s\",\"module\":\"%s\",\"installed\":%s,\"active\":%s,"
@@ -270,6 +271,14 @@ static void list_onload_modules(int fd, const char *id) {
     send_line(fd, out); free(out);
 }
 
+static void push_onload_watch_miss(const char *base, const char *error) {
+    char basej[512], errj[512], miss[1200];
+    json_escape(base ? base : "", basej, sizeof(basej));
+    json_escape(error ? error : "", errj, sizeof(errj));
+    snprintf(miss, sizeof(miss), "{\"module\":\"%s\",\"phase\":\"watch-miss\",\"error\":\"%s\"}", basej, errj);
+    adh_capture_push_text("JNI_ONLOAD", miss);
+}
+
 // Called by the dlopen watch once a newly loaded module is mapped and BEFORE the VM calls its
 // JNI_OnLoad, so the patch is in place for the real load-time call. One-shot per watch command.
 static int on_module_loaded_owned(const char *path, void *handle, char *error, size_t error_size) {
@@ -296,9 +305,7 @@ static int on_module_loaded_owned(const char *path, void *handle, char *error, s
         snprintf(g_watch_error, sizeof(g_watch_error), "%s", error);
         g_watch_armed = 0;
         pthread_mutex_unlock(&g_onload_lock);
-        char miss[320];
-        snprintf(miss, sizeof(miss), "{\"module\":\"%s\",\"phase\":\"watch-miss\",\"error\":\"%s\"}", base, error);
-        adh_capture_push_text("JNI_ONLOAD", miss);
+        push_onload_watch_miss(base, error);
         return 0;
     }
     pthread_mutex_lock(&g_onload_lock);
@@ -309,9 +316,7 @@ static int on_module_loaded_owned(const char *path, void *handle, char *error, s
         snprintf(g_watch_error, sizeof(g_watch_error), "%s", error);
         g_watch_armed = 0;
         pthread_mutex_unlock(&g_onload_lock);
-        char miss2[320];
-        snprintf(miss2, sizeof(miss2), "{\"module\":\"%s\",\"phase\":\"watch-miss\",\"error\":\"%s\"}", base, error);
-        adh_capture_push_text("JNI_ONLOAD", miss2);
+        push_onload_watch_miss(base, error);
         return 0;
     }
     g_watch_armed = 0;
@@ -374,12 +379,14 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
     if (!action || !action[0]) { send_action_result(fd, id, action, 0, module, "jni_onload requires action", ""); return; }
     if (strcmp(action, "list") == 0) { list_onload_modules(fd, id); return; }
     if (strcmp(action, "status") == 0) {
-        char extra[384];
+        char extra[3072], wmj[1024], wej[1280];
         pthread_mutex_lock(&g_onload_lock);
+        json_escape(g_watch_module, wmj, sizeof(wmj));
+        json_escape(g_watch_error, wej, sizeof(wej));
         snprintf(extra, sizeof(extra),
                  "\"watch\":{\"armed\":%s,\"fired\":%s,\"module\":\"%s\",\"skipOriginal\":%s,\"returnValue\":%d,\"error\":\"%s\"},\"dlopenWatch\":%d",
-                 g_watch_armed ? "true" : "false", g_watch_fired ? "true" : "false", g_watch_module,
-                 g_onload_skip_original ? "true" : "false", (int)g_onload_return_value, g_watch_error, adh_dlopen_watch_installed());
+                 g_watch_armed ? "true" : "false", g_watch_fired ? "true" : "false", wmj,
+                 g_watch_skip_original ? "true" : "false", (int)g_watch_return_value, wej, adh_dlopen_watch_installed());
         pthread_mutex_unlock(&g_onload_lock);
         send_action_result(fd, id, action, 1, g_onload_module, "", extra);
         return;
@@ -419,10 +426,11 @@ void adh_cmd_jni_onload(int fd, const char *id, const char *action, const char *
         snprintf(g_watch_module, sizeof(g_watch_module), "%s", module);
         int hook_installed = adh_dlopen_watch_installed();
         pthread_mutex_unlock(&g_onload_lock);
-        char extra[320];
+        char extra[2048], modj[1024];
+        json_escape(module, modj, sizeof(modj));
         snprintf(extra, sizeof(extra),
                  "\"watch\":{\"armed\":true,\"module\":\"%s\",\"skipOriginal\":%s,\"returnValue\":%d},\"dlopenWatch\":%d",
-                 module, skip_original ? "true" : "false", return_value, hook_installed);
+                 modj, skip_original ? "true" : "false", return_value, hook_installed);
         send_action_result(fd, id, action, 1, module, "", extra);
         adh_controller_resource("jni-onload-watch",module,g_watch_epoch);
         return;
