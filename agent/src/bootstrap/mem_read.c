@@ -265,6 +265,31 @@ ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr) {
     return adh_mem_copy_guarded(dst, (const void *)(uintptr_t)addr, n, 0);
 }
 
+// Non-faulting read for target-adjacent paths (slot/call-site status, revert, scanning): tries
+// process_vm_readv(self), then /proc/self/mem pread when that syscall is refused. It never installs
+// or swaps process SIGSEGV/SIGBUS handlers, so an unmapped/mprotect'd range fails cleanly instead
+// of risking the target. Existing adh_mem_pread/adh_mem_read_direct behavior is unchanged.
+ssize_t adh_mem_read_safe(void *dst, size_t n, unsigned long long addr) {
+    if (!dst || n == 0) return 0;
+    addr = adh_untag(addr);
+    if (addr < 0x1000) { errno = EFAULT; return -1; }
+    if (addr > ~0ull - (unsigned long long)n) { errno = EFAULT; return -1; }
+    struct iovec local = { dst, n };
+    struct iovec remote = { (void *)(uintptr_t)addr, n };
+    ssize_t got = process_vm_readv(adh_raw_getpid(), &local, 1, &remote, 1, 0);
+    if (got > 0) return got;
+    if (got == 0) { errno = EFAULT; return -1; }
+    if (errno == EFAULT) return -1;
+    int saved = errno;
+    int fd = adh_mem_fd_acquire();
+    if (fd < 0) { errno = saved; return -1; }
+    got = pread(fd, dst, n, (off_t)addr);
+    int pread_errno = errno;
+    adh_mem_fd_put(fd);
+    errno = pread_errno;
+    return got > 0 ? got : -1;
+}
+
 // Drop the cached fd. Callers that open it for a bounded command release it when they are done, so
 // ADH does not leave a standing /proc/self/mem descriptor in the target between commands (that open
 // fd is itself an observable "someone is reading my memory" signal). The trace preview keeps it,

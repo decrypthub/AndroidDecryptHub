@@ -261,6 +261,20 @@ static int range_readable(const struct mod_range *rs, int n, unsigned long long 
     return 0;
 }
 
+// True only when the FULL [addr, addr+len) interval lies inside one readable mapping (mapping
+// permissions can be --xp on protected libraries; touching a non-readable or split range would
+// fault). Used before every prologue/instruction/PLT-slot read.
+static int range_readable_len(const struct mod_range *rs, int n, unsigned long long addr, size_t len) {
+    if (!len || addr + len < addr) return 0;
+    for (int i = 0; i < n; i++) {
+        if (addr >= rs[i].start && addr < rs[i].end) {
+            if (!rs[i].read) return 0;
+            return (unsigned long long)len <= rs[i].end - addr;
+        }
+    }
+    return 0;
+}
+
 static int range_contains_addr(const struct mod_range *rs, int n, unsigned long long addr, int want_exec) {
     for (int i = 0; i < n; i++) {
         if (addr >= rs[i].start && addr < rs[i].end && (!want_exec || rs[i].exec)) return 1;
@@ -283,29 +297,34 @@ static void module_of_addr(const struct mod_range *rs, int n, unsigned long long
 // interposable symbol (which is how the compiler calls a function exported by another module, and
 // even a same-module default-visibility symbol) goes through such a stub.
 static void *stub_jump_target(const struct mod_range *all, int all_n, void *stub) {
-    if (!range_contains_addr(all, all_n, (unsigned long long)(uintptr_t)stub, 1)) return NULL;
-    unsigned int i0 = *(unsigned int *)stub;
+    unsigned long long stub_addr = (unsigned long long)(uintptr_t)stub;
+    if ((stub_addr & 3ull) != 0) return NULL;                     // AArch64: 4-byte aligned
+    if (!range_contains_addr(all, all_n, stub_addr, 1)) return NULL;
+    if (!range_readable_len(all, all_n, stub_addr, 8)) return NULL;
+    unsigned int insn[2] = {0, 0};
+    if (adh_mem_read_safe(insn, sizeof(insn), stub_addr) != (ssize_t)sizeof(insn)) return NULL;
+    unsigned int i0 = insn[0];
     if (((i0 >> 24) & 0x1Fu) != 0x10u) return NULL;              // ADRP
     if ((int)(i0 & 31u) != 16) return NULL;
     unsigned long long immlo = (i0 >> 29) & 3u;
     unsigned long long immhi = (i0 >> 5) & 0x7FFFFu;
     long long imm = (long long)((immhi << 2) | immlo);
     if (imm & (1LL << 20)) imm -= (1LL << 21);
-    unsigned long long page = ((unsigned long long)(uintptr_t)stub & ~0xFFFull) + ((unsigned long long)imm << 12);
-    unsigned int i1 = *((unsigned int *)stub + 1);
+    unsigned long long page = (stub_addr & ~0xFFFull) + ((unsigned long long)imm << 12);
+    unsigned int i1 = insn[1];
     if ((i1 & 0xFFC00000u) != 0xF9400000u) return NULL;          // LDR (unsigned offset, 64-bit)
     if ((int)((i1 >> 5) & 31u) != 16) return NULL;
     unsigned long long slot = page + (unsigned long long)((i1 >> 10) & 0xFFFu) * 8ull;
-    if (!range_readable(all, all_n, slot)) return NULL;
+    if (!range_readable(all, all_n, slot) || !range_readable_len(all, all_n, slot, 8)) return NULL;
     // The slot must belong to the same module as the stub: the GOT a PLT entry reads is in its own
     // module, and without this check a random data word elsewhere could resolve to the target and
     // turn a non-call instruction into a "site".
     char stub_mod[96] = "", slot_mod[96] = "";
-    module_of_addr(all, all_n, (unsigned long long)(uintptr_t)stub, stub_mod, sizeof(stub_mod));
+    module_of_addr(all, all_n, stub_addr, stub_mod, sizeof(stub_mod));
     module_of_addr(all, all_n, slot, slot_mod, sizeof(slot_mod));
     if (!stub_mod[0] || strcmp(stub_mod, slot_mod) != 0) return NULL;
     void *value=NULL;
-    return adh_mem_read_direct(&value,sizeof(value),slot)==sizeof(value)?value:NULL;
+    return adh_mem_read_safe(&value,sizeof(value),slot)==sizeof(value)?value:NULL;
 }
 
 // ---- near page ---------------------------------------------------------------------------
@@ -389,7 +408,8 @@ static void *alloc_near_page(unsigned long long near_addr, size_t len, const str
 // executable mapping except our own agent (never hook ourselves).
 static int wanted_range(const struct mod_range *r, const char *scope, const char *target_module,
                         const char *self_module) {
-    if (!r->exec || !r->is_file) return 0;
+    // Skip executable-only (--xp) mappings: the site scanner must READ every instruction it examines.
+    if (!r->exec || !r->read || !r->is_file) return 0;
     char bn[96];
     if (!basename_of(r->path, bn, sizeof(bn))) return 0;
     if (self_module[0] && strcmp(bn, self_module) == 0) return 0;
@@ -426,25 +446,42 @@ static int scan_sites(void *target, int max_sites, const struct mod_range *all, 
     for (int r = 0; r < all_n && found < max_sites; r++) {
         if (!wanted_range(&all[r], scope, target_module, self_module)) continue;
         if (range_class(&all[r], target_module, target_dir) != pass) continue;
-        unsigned long long len = all[r].end - all[r].start;
+        unsigned long long start = all[r].start;
+        unsigned long long len = all[r].end - start;
+        if ((start & 3ull) != 0 || len < 4) continue;
         if (budget + (long long)len > (long long)ADH_SITE_SCAN_BUDGET) { *truncated = 1; goto scan_done; }
         budget += (long long)len;
-        unsigned int *p = (unsigned int *)(uintptr_t)all[r].start;
-        unsigned int *end = (unsigned int *)(uintptr_t)all[r].end;
-        for (; p < end && found < max_sites; p++) {
-            unsigned int insn = *p;
-            // B (tail call) and BL both reach the function; the patch keeps the same form.
-            if ((insn & 0x7C000000u) != 0x14000000u) continue;
-            int imm26 = (int)(insn & 0x03FFFFFFu);
-            if (imm26 & 0x02000000) imm26 -= 0x04000000;
-            void *dst = (void *)((uintptr_t)p + (intptr_t)imm26 * 4);
-            if (dst != target && stub_jump_target(all, all_n, dst) != target) continue;
-            out[found].at = p;
-            out[found].orig = insn;
-            out[found].thunk = NULL;
-            out[found].page = NULL;
-            module_of_addr(all, all_n, (unsigned long long)(uintptr_t)p, out[found].mod, sizeof(out[found].mod));
-            found++;
+        // Chunked non-faulting read: never dereference target code directly. The wanted range is
+        // known readable from /proc/self/maps, but a concurrent munmap/mprotect or a partially
+        // readable mapping must still yield a short failed read, not a target SIGSEGV.
+        unsigned char chunk_buf[16384];
+        unsigned long long off = 0;
+        while (off + 4 <= len && found < max_sites) {
+            size_t want = (size_t)((len - off) < sizeof(chunk_buf) ? (len - off) : sizeof(chunk_buf));
+            want &= ~(size_t)3;
+            if (want == 0) break;
+            ssize_t got = adh_mem_read_safe(chunk_buf, want, start + off);
+            if (got < 4) break;
+            size_t usable = ((size_t)got) & ~(size_t)3;
+            for (size_t j = 0; j + 4 <= usable && found < max_sites; j += 4) {
+                unsigned int insn = 0;
+                memcpy(&insn, chunk_buf + j, 4);
+                // B (tail call) and BL both reach the function; the patch keeps the same form.
+                if ((insn & 0x7C000000u) != 0x14000000u) continue;
+                int imm26 = (int)(insn & 0x03FFFFFFu);
+                if (imm26 & 0x02000000) imm26 -= 0x04000000;
+                unsigned long long paddr = start + off + (unsigned long long)j;
+                void *dst = (void *)(uintptr_t)(paddr + (unsigned long long)((intptr_t)imm26 * 4));
+                if (dst != target && stub_jump_target(all, all_n, dst) != target) continue;
+                out[found].at = (unsigned int *)(uintptr_t)paddr;
+                out[found].orig = insn;
+                out[found].thunk = NULL;
+                out[found].page = NULL;
+                module_of_addr(all, all_n, paddr, out[found].mod, sizeof(out[found].mod));
+                found++;
+            }
+            off += (unsigned long long)usable;
+            if ((size_t)got < want) break;
         }
     }
     }
@@ -456,7 +493,7 @@ scan_done:
 // ---- apply / revert ----------------------------------------------------------------------
 static int patch_owned_site(struct site_entry *s,unsigned int expected,unsigned int replacement) {
     unsigned int live=0;
-    if(adh_mem_read_direct(&live,sizeof(live),(uintptr_t)s->at)!=sizeof(live)) return 0;
+    if(adh_mem_read_safe(&live,sizeof(live),(uintptr_t)s->at)!=sizeof(live)) return 0;
     if(live==replacement) return 1; // idempotent retry
     if(live!=expected) return -1;
     char perms[8];adh_perms_of_addr(s->at,perms,sizeof(perms));
@@ -477,8 +514,8 @@ int adh_site_hook_apply(int slot, void *target, int max_sites, const char *scope
         snprintf(error, error_size, "site slot %d out of range", slot);
         return 0;
     }
-    if (!target || !adh_addr_is_executable(target)) {
-        snprintf(error, error_size, "site hook target is not in an executable mapping");
+    if (!target || ((uintptr_t)target & 3) || !adh_addr_is_executable(target)) {
+        snprintf(error, error_size, "site hook target must be a 4-byte-aligned address in an executable mapping");
         return 0;
     }
     if (max_sites <= 0) max_sites = ADH_SITE_MAX_SITES;
@@ -785,13 +822,19 @@ void adh_site_hook_sites_json(int slot, char *out, size_t out_size, size_t *used
     off += (size_t)n;
     for (int i = 0; i < ctx->count; i++) {
         unsigned int now=0;
-        if(ctx->sites[i].at) adh_mem_read_direct(&now,sizeof(now),(uintptr_t)ctx->sites[i].at);
+        int readable=0;
+        if(ctx->sites[i].at && adh_mem_read_safe(&now,sizeof(now),(uintptr_t)ctx->sites[i].at)==sizeof(now)) readable=1;
+        char now_json[32];
+        if (readable) snprintf(now_json, sizeof(now_json), "\"0x%08x\"", now);
+        else snprintf(now_json, sizeof(now_json), "\"unreadable\"");
+        char modj[256];
+        json_escape(ctx->sites[i].mod, modj, sizeof(modj));
         n = snprintf(out + off, out_size - off,
                      "%s{\"at\":\"0x%llx\",\"form\":\"%s\",\"module\":\"%s\",\"orig\":\"0x%08x\","
-                     "\"now\":\"0x%08x\",\"thunk\":\"0x%llx\",\"page\":\"0x%llx\"}",
+                     "\"now\":%s,\"unreadable\":%s,\"thunk\":\"0x%llx\",\"page\":\"0x%llx\"}",
                      i ? "," : "", (unsigned long long)(uintptr_t)ctx->sites[i].at,
                      ((ctx->sites[i].orig & 0xFC000000u) == 0x94000000u) ? "bl" : "b",
-                     ctx->sites[i].mod, ctx->sites[i].orig, now,
+                     modj, ctx->sites[i].orig, now_json, readable ? "false" : "true",
                      (unsigned long long)(uintptr_t)ctx->sites[i].thunk,
                      (unsigned long long)(uintptr_t)ctx->sites[i].page);
         if (n < 0 || (size_t)n >= out_size - off) return;

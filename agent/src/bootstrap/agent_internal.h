@@ -116,6 +116,7 @@ int adh_mem_fd(void);
 void adh_mem_fd_release(void);
 ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr);
 ssize_t adh_mem_read_direct(void *dst, size_t n, unsigned long long addr);
+ssize_t adh_mem_read_safe(void *dst, size_t n, unsigned long long addr);
 ssize_t adh_mem_read_in_region(void *dst, size_t n, unsigned long long addr,
                                unsigned long long region_end);
 int adh_mem_region_end(unsigned long long addr, unsigned long long *end);
