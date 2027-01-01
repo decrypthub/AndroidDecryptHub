@@ -108,7 +108,7 @@ export function buildQuickTriage(args: QuickTriageArgs = {}, mcpToolsCount = 0) 
   });
   const byCat: Record<string, number> = {};
   for (const c of relevantCaptures) {
-    const k = String((c as any).cat ?? (c as any).kind ?? 'other');
+    const k = String((c as any).category ?? 'other');
     byCat[k] = (byCat[k] ?? 0) + 1;
   }
 

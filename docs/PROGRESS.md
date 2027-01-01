@@ -1,5 +1,10 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-30 — `quick_triage` 捕获分类计数修正（聚焦修复上游 PR #28 遗留项；Host-only）
+
+- **按实际 `category` 字段统计捕获分类（`daemon/src/quick_triage.ts`）**：`captures.byCategory` 原读取不存在的 `cat` / `kind` 字段，所有记录落入 `other`；现改读 capture 记录真实的 `category` 字段，保留未知值回退 `other`。
+- **测试**：`daemon/test/quick_triage.test.ts` 新增带 `category:'crypto'` 的会话 fixture，断言 `byCategory.crypto === 1` 且不产生 `other`。验证：`cd daemon && npm run typecheck`；定向 `node test/run.mjs test/quick_triage.test.ts test/update_skew_and_heatmap.test.ts`。Host-only；不改协议、Device、Agent、CLI。
+
 ## 2026-12-30 — MCP 失败分类保留（聚焦修复上游 PR #28 遗留项；Host-only，未升版/未触碰手机与 `:8088`）
 
 - **修复 MCP 错误码被通用 `OPERATION_FAILED` 覆盖（`daemon/src/mcp.ts`）**：新增 `failureErrorPayload(e)`，统一用于 `handleMcp` 异常分支与 `batch_ops` 步骤失败路径；保留显式业务错误码（如 `INVALID_ARGUMENT`）及 `operationFailure` 的附加字段，无显式码时采用 `errorPayload(e)` 的分类码/hint（如 `NO_SESSION`），避免 `{ ...errorPayload(e), ...operationFailure(e) }` 把分类结果覆写为 `OPERATION_FAILED`。
