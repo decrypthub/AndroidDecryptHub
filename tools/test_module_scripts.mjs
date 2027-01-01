@@ -68,6 +68,46 @@ test('customize.sh, service.sh, action.sh, and build_zygisk.sh enforce install, 
   assert.match(action, /pm install --user 0 -r -S "\$apk_size"/);
 });
 
+test('GitHub Actions workflows use least-privilege permissions and non-persistent checkout credentials', () => {
+  const jobBlock = (yml, name) => {
+    const start = yml.indexOf(`\n  ${name}:\n`);
+    assert.ok(start >= 0, `job ${name} must exist`);
+    const rest = yml.slice(start + 1);
+    const next = rest.slice(1).search(/\n  [A-Za-z0-9_-]+:\n/);
+    return next >= 0 ? rest.slice(0, next + 1) : rest;
+  };
+
+  for (const file of ['host.yml', 'release.yml', 'cli-release.yml', 'cli-component.yml']) {
+    const yml = read(`.github/workflows/${file}`);
+    const beforeJobs = yml.split(/\njobs:\n/)[0];
+    assert.match(beforeJobs, /\npermissions:\n  contents: read(?:\n|$)/, `${file} must default to contents: read`);
+    assert.doesNotMatch(beforeJobs, /contents: write/, `${file} must not grant top-level write permission`);
+    const checkouts = yml.match(/uses: actions\/checkout@v\d+/g) ?? [];
+    assert.ok(checkouts.length > 0, `${file} must configure a checkout step`);
+    const safeCheckouts = yml.match(/uses: actions\/checkout@v\d+\n(?:        if: [^\n]+\n)?        with:\n          persist-credentials: false/g) ?? [];
+    assert.equal(safeCheckouts.length, checkouts.length, `${file} checkout steps must set persist-credentials: false`);
+  }
+
+  const cliRelease = read('.github/workflows/cli-release.yml');
+  const cliBuild = jobBlock(cliRelease, 'build-and-verify');
+  const cliPublish = jobBlock(cliRelease, 'publish');
+  assert.match(cliBuild, /outputs:\n      version: \$\{\{ steps\.meta\.outputs\.version \}\}/);
+  assert.doesNotMatch(cliBuild, /contents: write|twine upload|gh release/);
+  assert.match(cliPublish, /needs: build-and-verify/);
+  assert.match(cliPublish, /permissions:\n      contents: write/);
+  assert.match(cliPublish, /actions\/download-artifact@v4/);
+  assert.match(cliPublish, /pip install --upgrade twine/);
+  assert.match(cliPublish, /twine upload/);
+
+  const releaseYml = read('.github/workflows/release.yml');
+  assert.equal((releaseYml.match(/contents: write/g) ?? []).length, 1);
+  const publish = jobBlock(releaseYml, 'publish');
+  assert.match(publish, /permissions:\n      contents: write/);
+  for (const job of ['verify', 'build-host', 'build-bundle', 'publish-pypi']) {
+    assert.doesNotMatch(jobBlock(releaseYml, job), /contents: write/, `release.yml job ${job} must stay read-only`);
+  }
+});
+
 test('build_bundle.sh, build_zygisk.sh, and release.yml enforce release strictness, manifest emission, and red-line parity', () => {
   const buildBundle = read('tools/build_bundle.sh');
   const buildZygisk = read('tools/build_zygisk.sh');
