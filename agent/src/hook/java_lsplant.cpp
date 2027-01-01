@@ -179,8 +179,10 @@ static bool dobby_unhooker(void *func) {
 // ---- one-time LSPlant init -------------------------------------------------------------
 static int g_init_ok = 0;
 static char g_init_error[256] = "";
-static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
-static JNIEnv *g_init_env = nullptr;
+// Serializes one-time LSPlant init. The JNIEnv is passed directly to do_init on the calling
+// thread; no other thread's JNIEnv is ever stored or used (JNIEnv is thread-local).
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_init_attempted = 0;
 
 static void set_init_error(const char *message) {
     if (!message) message = "unknown ART hook initialization failure";
@@ -188,8 +190,8 @@ static void set_init_error(const char *message) {
     g_init_error[sizeof(g_init_error) - 1] = 0;
 }
 
-static void do_init(void) {
-    if (!g_init_env) {
+static void do_init(JNIEnv *env) {
+    if (!env) {
         set_init_error("no JavaVM/JNIEnv available");
         return;
     }
@@ -212,7 +214,7 @@ static void do_init(void) {
     };
 
     try {
-        g_init_ok = lsplant::Init(g_init_env, info) ? 1 : 0;
+        g_init_ok = lsplant::Init(env, info) ? 1 : 0;
     } catch (...) {
         g_init_ok = 0;
         set_init_error("java hook backend init threw a C++ exception");
@@ -233,12 +235,19 @@ extern "C" int adh_javahook_available(void) {
 
 extern "C" int adh_javahook_init(JNIEnv *env) {
     if (!env) {
+        pthread_mutex_lock(&g_init_lock);
         set_init_error("no JavaVM/JNIEnv available");
+        pthread_mutex_unlock(&g_init_lock);
         return 0;
     }
-    g_init_env = env;
-    pthread_once(&g_init_once, do_init);
-    return g_init_ok;
+    pthread_mutex_lock(&g_init_lock);
+    if (!g_init_attempted) {
+        g_init_attempted = 1;
+        do_init(env);
+    }
+    int ok = g_init_ok;
+    pthread_mutex_unlock(&g_init_lock);
+    return ok;
 }
 
 extern "C" const char *adh_javahook_last_error(void) {
