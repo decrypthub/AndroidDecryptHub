@@ -84,3 +84,22 @@ def test_adh18_vmp_compact_json_over_4096() -> None:
     text = reply["result"]["content"][0]["text"]
     assert "\n" not in text
     assert json.loads(text)["ok"] is True
+
+
+def test_vmp_tool_stdout_is_redirected_to_stderr(capsys) -> None:
+    proxy = TransparentProxy(HostEndpoint("http://127.0.0.1:18088"))
+
+    def noisy_dispatch(*_args, **_kwargs):
+        print("candidate debug output")
+        return {"ok": True}
+
+    with patch("adh.stdio.dispatch_vmp_tool", side_effect=noisy_dispatch):
+        reply = proxy._handle_vmp_tool(
+            {"id": 2, "params": {"arguments": {}}},
+            "vmp_analyze_binary",
+        )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "candidate debug output" in captured.err
+    assert reply["result"]["isError"] is False
+    assert json.loads(reply["result"]["content"][0]["text"]) == {"ok": True}

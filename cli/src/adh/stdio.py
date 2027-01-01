@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import math
@@ -1124,7 +1125,9 @@ class TransparentProxy:
                 "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}], "isError": True},
             }
         try:
-            payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
+            # Candidate scripts / tool code must never write into the JSON-RPC stdout stream.
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
             is_err = payload.get("ok") is False
             compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             text = compact if len(compact) > 4096 else json.dumps(payload, ensure_ascii=False, indent=2)
@@ -1244,12 +1247,17 @@ class TransparentProxy:
         snap = self._parse_tool_payload(snap_resp)
         if not snap or snap.get("ok") is not True:
             return first_response
-        # Never override operator-held, paused, or quarantined resources.
+        # Never override current Host snapshot blockers: operator holds, paused
+        # controls, blocking holders, or uncertain work requiring explicit resolution.
+        holders = snap.get("holders")
+        uncertain_resources = snap.get("uncertainResources")
+        uncertain_ops = snap.get("uncertainOperations")
         if (
             snap.get("owner") == "operator"
-            or snap.get("held") is True
             or snap.get("paused") is True
-            or snap.get("quarantined") is True
+            or bool(holders)
+            or bool(uncertain_resources)
+            or bool(uncertain_ops)
         ):
             return first_response
         rev, epoch, host_epoch = snap.get("revision"), snap.get("epoch"), snap.get("hostEpoch")
