@@ -1,5 +1,11 @@
 # PROGRESS — 跨会话进度看板
 
+## 2026-12-31 — `slot_hooks` / `site_hooks` 非故障安全读取（聚焦修复上游 PR #28 遗留项；Agent-only）
+
+- **新增 `adh_mem_read_safe`（`agent/src/bootstrap/mem_read.c`、`agent_internal.h`）**：`process_vm_readv(self)` 优先，失败时用 `/proc/self/mem` `pread`；不安装或替换进程 SIGSEGV/SIGBUS handler，不改现有 `adh_mem_pread` / `adh_mem_read_direct` 的 guarded fallback 行为。
+- **`slot_hooks.c` / `site_hooks.c`**：vtable 槽位 revert/status 与 call-site PLT 解析、扫描、patch 回读、status 统一改用非故障读取；读取前核对完整 `[addr, addr+len)` 位于同一可读映射，`scan_sites` 分块读取并跳过 `--xp` 映射；状态中的不可读槽位/站点返回 `"now":"unreadable","unreadable":true`，模块名经 `json_escape`，target 需 4 字节对齐。
+- **测试**：`bash tools/build_agent.sh` BUILD SUCCESSFUL（含 LSPlant/Dobby/QBDI 静态链接，产物 1,521,984 B）；`daemon/test/hooks_safe_read.test.ts` 1/1 PASS；文档索引 / MCP 文档校验通过。未运行真机 `verify_v70_site_hooks.sh`、`verify_v72_site_hooks_cross.sh`、`verify_v74_slot_object_callback.sh`（需显式测试机；本项不做设备操作）。
+
 ## 2026-12-31 — `pack_zip.mjs` 保留 Unix 可执行位（聚焦修复上游 PR #28 遗留项；Tooling）
 
 - **ZIP central directory 写入 Unix mode（`tools/lib/pack_zip.mjs`）**：`walk()` 记录 `statSync().mode`；central directory 的 version-made-by 改为 `(3 << 8) | 20`（Unix，ZIP 2.0），external attrs 高 16 位写入 `st_mode`，解压后保留 `start.sh` 等脚本的可执行位。
@@ -41,6 +47,7 @@
 - **`docs/SECURITY.md` / `docs/threat-model.md`**：移除已退役的 Agent TCP `8761`、`adb reverse` 与 Web 工作台渲染说明；按当前实现改写为 Agent 抽象 UDS、Device Daemon 认证路由、默认端口 `8762` 的 opt-in LAN 开放边界（关闭即断开全部流，首连不独立鉴权）、Host `8088` 读无鉴权/写走操作层与 operator 凭据、`ADH_LAN_ONLY=1`、SQLite/JSONL 采集持久化、Java-only crypto（native/EVP 已退役）、`hw_watch` 平台限制与 SHA-pinned `root_watch`。保留原有英文文档语言，不翻译中文文档、不删除双语 README。
 - **`tools/generate_mcp_docs.mjs` + `docs/mcp-tools.md`**：生成头改链当前 `CONNECTIONS.md` / `STATE_AND_OPERATIONS.md` / `architecture.md`，将 `P2_WORKBENCH.md` / `P3_DEVICE_DOMAIN.md` / `P4_LAN_AUTH.md` 标为历史阶段记录，移除“Human workbench / Paired LAN/TLS”等过时描述；重新生成 `docs/mcp-tools.md`（100 tools，工具说明保持原样）。
 - **验证**：`node tools/generate_mcp_docs.mjs --check` PASS（100 tools）、`node tools/check_docs_index.mjs` PASS（15 entries / 21 docs / 133 links）、`node --test tools/test_docs_index.mjs` 19/19 PASS。
+
 
 ## 2026-12-30 — `v3.8.0`（`versionCode 56`）/ CLI `0.11.0` OLLVM & VMP 18 项深度审计修复、真机 `aa165071` 全链路验收与发版
 
