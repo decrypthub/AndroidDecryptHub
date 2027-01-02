@@ -22,7 +22,7 @@ const RETIRED_NATIVE_METHODS=new Set(["native.EVP_AEAD_CTX_seal", "native.EVP_AE
 export function pruneRetiredNativeMethods(config:any){return {...config,features:Object.fromEntries(Object.entries(config.features).map(([key,value]:[string,any])=>[key,{...value,methods:value.methods.filter((id:string)=>!RETIRED_NATIVE_METHODS.has(id))}]))};}
 export function emptyCaptureConfig(){return {schemaVersion:1,features:Object.fromEntries(CAPTURE_FEATURES.map(([key])=>[key,{enabled:false,methods:[] as string[]}])),modules:{crypto:'',file:'',system:''},boards:captureBoards()};}
 function exact(value:any,keys:string[]){if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!keys.includes(k)))fail('INVALID_CAPTURE_CONFIG','配置包含未知字段或不是对象');}
-export function mergeCaptureConfigPatch(base: ReturnType<typeof emptyCaptureConfig>, patch: any) {
+export function mergeCaptureConfigPatch(base: ReturnType<typeof emptyCaptureConfig>, patch: any, catalogMethods?: any[]) {
   exact(patch, ['schemaVersion', 'features', 'modules', 'boards']);
   if (patch.schemaVersion !== undefined && patch.schemaVersion !== 1) fail('INVALID_CAPTURE_CONFIG', '配置版本不支持');
   const next = {
@@ -33,8 +33,26 @@ export function mergeCaptureConfigPatch(base: ReturnType<typeof emptyCaptureConf
   };
   if (patch.features !== undefined) {
     exact(patch.features, CAPTURE_FEATURES.map(([k]) => k));
-    for (const [key] of CAPTURE_FEATURES) {
-      if (Object.hasOwn(patch.features, key)) next.features[key] = patch.features[key];
+    for (const [key, , bit] of CAPTURE_FEATURES) {
+      if (!Object.hasOwn(patch.features, key)) continue;
+      const pf = patch.features[key];
+      exact(pf, ['enabled', 'methods']);
+      const prev = base.features[key] ?? { enabled: false, methods: [] as string[] };
+      const enabled = Object.hasOwn(pf, 'enabled') ? pf.enabled : prev.enabled;
+      const hasMethodsProp = Object.hasOwn(pf, 'methods') && pf.methods !== undefined;
+      let methods: any = hasMethodsProp ? pf.methods : [...prev.methods];
+      const wantsAutoDefault =
+        enabled === true &&
+        Array.isArray(catalogMethods) &&
+        catalogMethods.length > 0 &&
+        prev.methods.length === 0 &&
+        (!hasMethodsProp || (Array.isArray(pf.methods) && pf.methods.length === 0));
+      if (wantsAutoDefault) {
+        methods = catalogMethods
+          .filter((m: any) => typeof m?.id === 'string' && (Number(m.families) & bit) !== 0)
+          .map((m: any) => m.id);
+      }
+      next.features[key] = { enabled, methods };
     }
   }
   if (patch.modules !== undefined) {
@@ -50,7 +68,9 @@ export function mergeCaptureConfigPatch(base: ReturnType<typeof emptyCaptureConf
   return next;
 }
 export function validateCaptureConfig(value:any,methods:any[],previousBoards?:ReturnType<typeof captureBoards>){
- exact(value,['schemaVersion','features','modules','boards']);if(value.schemaVersion!==1)fail('INVALID_CAPTURE_CONFIG','配置版本不支持');
+ exact(value,['schemaVersion','features','modules','boards']);
+ if(value.schemaVersion===undefined)fail('INVALID_CAPTURE_CONFIG','config requires schemaVersion: 1 — pass `patch: {features:{...}}` for partial updates, or include `schemaVersion: 1` for full config');
+ if(value.schemaVersion!==1)fail('INVALID_CAPTURE_CONFIG',`unsupported schemaVersion (${JSON.stringify(value.schemaVersion)}) — pass \`patch: {features:{...}}\` for partial updates, or include \`schemaVersion: 1\` for full config`);
  exact(value.features,CAPTURE_FEATURES.map(([k])=>k));exact(value.modules,['crypto','file','system']);
  if(value.boards!==undefined){exact(value.boards,[...CAPTURE_BOARDS]);if(CAPTURE_BOARDS.some(k=>typeof value.boards[k]!=='boolean'))fail('INVALID_CAPTURE_CONFIG','板块总开关需要完整的布尔状态');}
  const byId=new Map(methods.map(m=>[m.id,m]));const config=emptyCaptureConfig();config.boards=captureBoards(value.boards??previousBoards);
@@ -122,10 +142,13 @@ export class CaptureControls {
    try{r=await this.deps.command(a.session,op,args);}catch(error){const e=error as any;receipts.push({op,args,error:e.message,code:e.code,uncertain:e.uncertain===true,deviceOperationId:e.deviceOperationId,runtimeOperationId:e.runtimeOperationId,...(typeof e.mayHaveExecuted==='boolean'?{mayHaveExecuted:e.mayHaveExecuted}:{})});throw error;}
    receipts.push({op,args,result:r});if(r.ok!==true)fail('CAPTURE_APPLY_FAILED',`${op}: ${r.error??'目标拒绝操作'}`);return r;};
   try{
-   record=this.read(a);if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG','配置已被其他页面修改，请保留草稿后刷新',{currentRevision:record.revision});target=this.target(a);
+   record=this.read(a);
+   if(a.expectedRevision===undefined||a.expectedRevision===null)fail('STALE_CAPTURE_CONFIG',`expectedRevision is required (currentRevision=${record.revision}); pass expectedRevision: ${record.revision} (or call capture_controls(action="get") first)`,{currentRevision:record.revision});
+   if(a.expectedRevision!==record.revision)fail('STALE_CAPTURE_CONFIG',`配置版本不匹配（expectedRevision=${a.expectedRevision}, currentRevision=${record.revision}）；配置已被其他页面修改，请保留草稿后刷新`,{currentRevision:record.revision});
+   target=this.target(a);
    if(apply&&!target)fail('TARGET_REQUIRED','应用配置必须选择明确的在线进程');
    const before=await this.runtime(a,target),catalogs=before?{native:before.native,java:before.java,methods:before.methods,historical:false}:record.catalogs;
-   const rawConfig=a.config!==undefined?a.config:a.patch!==undefined?mergeCaptureConfigPatch(record.config,a.patch):apply?record.config:undefined;
+   const rawConfig=a.config!==undefined?a.config:a.patch!==undefined?mergeCaptureConfigPatch(record.config,a.patch,catalogs?.methods??[]):apply?record.config:undefined;
    const config=validateCaptureConfig(rawConfig,catalogs?.methods??[],record.config.boards),configured=desiredCaptureMethods(config,catalogs?.methods??[]);
    let desired=configured,modules={...config.modules};const previousApplied=record.appliedBySession?.[a.session]??record.lastApplied;
    if(board&&before){
@@ -139,8 +162,8 @@ export class CaptureControls {
    const previousFlags=new Map<string,string>(String(before?.policy??'').split(',').map((p:string)=>p.split('=') as [string,string]));const flags=CAPTURE_FEATURES.slice(0,7).map(([key],i)=>{const flag='dhsatey'[i];if(board&&featureBoard(key)!==board){const value=previousFlags.get(flag);if(value!=='0'&&value!=='1')fail('CAPTURE_POLICY_UNCONFIRMED','其他板块策略未确认');return flag+'='+value;}return flag+'='+(featureCaptureEnabled(config,key)?'1':'0');}).join(',');
 
    if(apply){
-    if(!before||!a.runtimeToken)fail('STALE_CAPTURE_RUNTIME','缺少 runtimeToken；请先调用 capture_controls(action="discover"|"get", session=...) 读取最新的 revision 与 runtime.token，再在 apply 中传入 expectedRevision 与 runtimeToken',{currentRevision:record.revision,...(before?.token?{currentRuntimeToken:before.token}:{})});
-    if(a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME','进程或运行时版本已改变，未执行；请重新调用 capture_controls(action="discover"|"get", session=...) 获取最新 revision 与 runtime.token 后再 apply',{currentRevision:record.revision,currentRuntimeToken:before.token});
+    if(!before||!a.runtimeToken)fail('STALE_CAPTURE_RUNTIME',`缺少 runtimeToken (currentRevision=${record.revision}${before?.token?`, currentRuntimeToken=${before.token}`:''})；请先调用 capture_controls(action="discover"|"get", session=...) 读取最新的 revision 与 runtimeToken，再在 apply 中传入 expectedRevision 与 runtimeToken`,{currentRevision:record.revision,...(before?.token?{currentRuntimeToken:before.token}:{})});
+    if(a.runtimeToken!==before.token)fail('STALE_CAPTURE_RUNTIME',`进程或运行时版本已改变，未执行 (currentRevision=${record.revision}, currentRuntimeToken=${before.token})；请重新调用 capture_controls(action="discover"|"get", session=...) 获取最新 revision 与 runtimeToken 后再 apply`,{currentRevision:record.revision,currentRuntimeToken:before.token});
     if(this.deps.held(a.session))fail('CAPTURE_OWNER_CONFLICT','此进程由已有 Hook 计划持有，不能覆盖其他计划');
     if(!before.native.supported||!(target.caps?.ops??[]).includes('capture_stop')||!(target.caps?.ops??[]).includes('capture_policy'))fail('UNSUPPORTED_CAPTURE_CONTROL','Agent 缺少安全停止/方法配置能力，请升级后重试');
     if([...desired.chosen].some(x=>x.startsWith('java.'))&&(!before.java.supported||!before.java.discovered||before.java.truncated))fail('JAVA_CATALOG_REQUIRED','请先读取完整 Java 方法目录');
@@ -188,6 +211,109 @@ export class CaptureControls {
  }
  has(serial:string,pkg:string){return existsSync(this.file({serial,package:pkg}));}
 }
+export function summarizeCaptureReceipts(receipts: any[]) {
+  let okCount = 0;
+  let failedCount = 0;
+  const items = receipts.map((r: any) => {
+    const ok = !r?.error && r?.result?.ok !== false;
+    if (ok) okCount++; else failedCount++;
+    return {
+      op: r?.op ?? 'unknown',
+      ok,
+      ...(r?.code ? { code: r.code } : {}),
+      ...(r?.error ? { error: r.error } : {}),
+      ...(r?.uncertain === true ? { uncertain: true } : {}),
+      ...(r?.deviceOperationId ? { deviceOperationId: r.deviceOperationId } : {}),
+      ...(typeof r?.mayHaveExecuted === 'boolean' ? { mayHaveExecuted: r.mayHaveExecuted } : {}),
+    };
+  });
+  return { total: receipts.length, okCount, failedCount, items };
+}
+
+export function summarizeCaptureResults(results: any[]) {
+  const failed = results.filter((r: any) => !r?.ok);
+  const activeIds = results.filter((r: any) => r?.expected && r?.active).map((r: any) => r.id);
+  const notApplicableCount = results.filter((r: any) => r?.notApplicable).length;
+  return {
+    total: results.length,
+    okCount: results.length - failed.length,
+    activeCount: activeIds.length,
+    notApplicableCount,
+    failedCount: failed.length,
+    activeIds,
+    ...(failed.length ? { failed } : {}),
+  };
+}
+
+export function compactCaptureControlsReply(reply: any): any {
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return reply;
+  const hasBloat = Boolean(
+    reply.runtime ||
+    reply.catalogs ||
+    Array.isArray(reply.receipts) ||
+    Array.isArray(reply.results) ||
+    Array.isArray(reply.lastIntent?.receipts) ||
+    Array.isArray(reply.lastIntent?.results),
+  );
+  if (!hasBloat) return reply;
+
+  const {
+    runtime,
+    catalogs,
+    receipts,
+    results,
+    lastIntent,
+    ...rest
+  } = reply;
+
+  const methods: any[] = Array.isArray(runtime?.methods)
+    ? runtime.methods
+    : Array.isArray(catalogs?.methods)
+      ? catalogs.methods
+      : [];
+  const byFeature: Record<string, string[]> = {};
+  for (const [key, , bit] of CAPTURE_FEATURES) {
+    const ids = methods
+      .filter((m: any) => typeof m?.id === 'string' && (Number(m.families) & bit) !== 0)
+      .map((m: any) => m.id);
+    if (ids.length > 0) byFeature[key] = ids;
+  }
+  const activeMethodIds = methods.filter((m: any) => captureMethodActive(m)).map((m: any) => m.id);
+  const javaCount = methods.filter((m: any) => m?.backend === 'java' || String(m?.id ?? '').startsWith('java.')).length;
+  const nativeCount = methods.length - javaCount;
+  const catalogSummary = methods.length > 0 || runtime || catalogs ? {
+    total: methods.length,
+    javaCount,
+    nativeCount,
+    ...(catalogs?.historical === true && !runtime ? { historical: true } : {}),
+    ...(runtime?.native ? { nativeSupported: runtime.native.supported === true, nativeOn: runtime.native.on === true, nativeRevision: runtime.native.revision ?? null } : {}),
+    ...(runtime?.java ? { javaSupported: runtime.java.supported === true, javaDiscovered: runtime.java.discovered === true, javaOn: runtime.java.on === true, javaTruncated: runtime.java.truncated === true, javaRevision: runtime.java.revision ?? null } : {}),
+    ...(typeof runtime?.policy === 'string' ? { policy: runtime.policy } : {}),
+    byFeature,
+    activeMethodIds,
+  } : null;
+
+  let compactLastIntent = lastIntent;
+  if (lastIntent && typeof lastIntent === 'object') {
+    const { receipts: liReceipts, results: liResults, ...liRest } = lastIntent;
+    compactLastIntent = {
+      ...liRest,
+      ...(Array.isArray(liResults) ? { resultsSummary: summarizeCaptureResults(liResults) } : {}),
+      ...(Array.isArray(liReceipts) ? { receiptsSummary: summarizeCaptureReceipts(liReceipts) } : {}),
+    };
+  }
+
+  return {
+    ...rest,
+    ...(typeof runtime?.token === 'string' && runtime.token ? { runtimeToken: runtime.token } : {}),
+    ...(compactLastIntent !== undefined ? { lastIntent: compactLastIntent } : {}),
+    ...(catalogSummary !== null ? { catalogSummary } : {}),
+    ...(Array.isArray(results) ? { resultsSummary: summarizeCaptureResults(results) } : {}),
+    ...(Array.isArray(receipts) ? { receiptsSummary: summarizeCaptureReceipts(receipts) } : {}),
+    compactNote: 'Full method catalog omitted to keep response bounded; pass verbose:true for complete runtime/catalogs/receipts.',
+  };
+}
+
 let controller:CaptureControls|undefined;
 export function getCaptureControls(){return controller??=new CaptureControls(join(DATA_DIR,'capture-controls'),{target:id=>sessions.get(id),observe:observeCaptureSession,command:sendCmd,verify:verifyAgentBinding,held:id=>getHookPlans().heldSessions().has(id),drain:drainSession,pause:pauseCaptureDrains,resume:resumeCaptureDrains,ensureDrain:id=>startCaptureLoop(id),clearMemo:clearCaptureEchoMemo,recordHooks:recordCaptureHooks});}
 export async function captureControlAction(a:any){const c=getCaptureControls();const withSessionTarget=(input:any)=>{const s=input?.session?sessions.get(input.session):undefined;return s?{...input,package:input.package??s.package,deviceId:input.deviceId??s.route?.target?.deviceId,connectionId:input.connectionId??(s.route?.kind==='device-runtime'?s.route.connectionId:undefined),serial:input.serial??s.deviceBinding?.serial}:input;};switch(a.action??'get'){case'get':return c.status(withSessionTarget(a));case'observe':return c.status(withSessionTarget(a),true);case'claim':{await claimRuntimeController(a.session);return c.status(withSessionTarget(a));}case'recover':{const disposition=a.disposition==='cleanup'?'cleanup':'retain';const rec=await recoverRuntimeController(a.session,disposition);const target=withSessionTarget(a);const status=target.package&&(target.deviceId||target.serial)?await c.status(target):{ok:true,session:a.session};return {...status,ok:true,recovery:rec};}case'discover':return c.discover(withSessionTarget(a));case'save':return c.change(withSessionTarget(a),false);case'apply':return c.change(withSessionTarget(a),true);case'board':return c.changeBoard(a);default:return fail('INVALID_ACTION','未知的 Hook 管理动作');}}

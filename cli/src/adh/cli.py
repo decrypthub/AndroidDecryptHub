@@ -32,6 +32,7 @@ from .selfupdate import (
 )
 from .stdio import TransparentProxy, configure_stdio_utf8, serve_stdio
 from .status import inventory
+from decrypthub_vmp_core.mcp_tools import VMP_TOOL_NAMES, vmp_tool_definitions
 
 PROBE_TIMEOUT = 3.0
 DEFAULT_CONNECT = f"127.0.0.1:{DEFAULT_PORT}"
@@ -151,6 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
     control.add_argument("action", choices=["snapshot", "takeover", "release", "resolve", "hold", "recover"])
     control.add_argument("--session")
     control.add_argument("--resource")
+    control.add_argument("--device", dest="device_id", help="for `control recover`: one-shot resolve unresolved device/Host resources on this deviceId")
+    control.add_argument("--all", dest="recover_all", action="store_true", help="for `control recover`: inspect and resolve all uncertain/held Host & device resources in one shot")
     control.add_argument("--disposition", choices=["retain", "cleanup"], default="retain",
                          help="for `control recover`: retain existing hooks/evidence (default) or cleanup")
     control.add_argument("--revision", type=int)
@@ -313,7 +316,13 @@ def _cmd_tools(args: argparse.Namespace) -> int:
         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
             print("adh: invalid tools/list response", file=sys.stderr)
             return 1
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        host_tools = list(result["tools"])
+        existing_names = {str(t.get("name", "")) for t in host_tools if isinstance(t, dict)}
+        for vdef in vmp_tool_definitions(platform="android"):
+            if vdef.get("name") not in existing_names:
+                host_tools.append(vdef)
+        merged = {**result, "tools": host_tools}
+        print(json.dumps(merged, ensure_ascii=False, indent=2))
         return 0
     except MCPTransportError as exc:
         print(f"adh: {exc}", file=sys.stderr)
@@ -715,7 +724,6 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_call(args: argparse.Namespace) -> int:
-    endpoint = _resolve_saved(args.endpoint)
     try:
         arguments = json.loads(args.arguments)
     except json.JSONDecodeError as exc:
@@ -724,6 +732,37 @@ def _cmd_call(args: argparse.Namespace) -> int:
     if not isinstance(arguments, dict):
         print("adh: --arguments must be a JSON object", file=sys.stderr)
         return 2
+    if args.tool_name in VMP_TOOL_NAMES:
+        try:
+            endpoint = _resolve_saved(args.endpoint)
+        except SystemExit:
+            endpoint = HostEndpoint.from_url(DEFAULT_CONNECT)
+        proxy = TransparentProxy(endpoint, auto_control=True)
+        response = proxy._handle_vmp_tool(
+            {
+                "jsonrpc": "2.0",
+                "id": "adh-call",
+                "method": "tools/call",
+                "params": {"name": args.tool_name, "arguments": arguments},
+            },
+            args.tool_name,
+        )
+        result = response.get("result") if isinstance(response, dict) else None
+        if getattr(args, "unwrap", False):
+            unwrapped: object = result.get("structuredContent") if isinstance(result, dict) and "structuredContent" in result else result
+            if isinstance(unwrapped, str):
+                print(unwrapped)
+            else:
+                print(json.dumps(unwrapped, ensure_ascii=False, indent=2))
+            inner_failed = isinstance(unwrapped, dict) and unwrapped.get("ok") is False
+            return 1 if not isinstance(result, dict) or result.get("isError") or inner_failed else 0
+        if args.json:
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(result if result is not None else response, ensure_ascii=False, indent=2))
+        return 1 if not isinstance(result, dict) or result.get("isError") else 0
+
+    endpoint = _resolve_saved(args.endpoint)
     if args.operation:
         try:
             metadata = json.loads(args.operation)
@@ -839,43 +878,342 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     metadata["taskId"] = args.task_id
                 value = _operation_rpc(client, {"action": "submit", "tool": args.tool_name, "arguments": values, "_operation": metadata})
         elif args.command == "control":
-            if args.action == "recover":
+            def _is_target_offline(payload: object) -> bool:
+                if not isinstance(payload, dict):
+                    return False
+                code = str(payload.get("code") or "").upper()
+                if code in ("TARGET_OFFLINE", "TARGET_NOT_FOUND", "SESSION_OFFLINE"):
+                    return True
+                err = str(payload.get("error") or "").lower()
+                return "offline" in err or "explicit online session required" in err or "exited before dispatch" in err
+
+            def _fmt_err(payload: object, fallback: str) -> str:
+                if isinstance(payload, dict):
+                    code = str(payload.get("code") or "").strip()
+                    msg = str(payload.get("error") or "").strip()
+                    if code and msg and code not in msg:
+                        return f"{code}: {msg}"
+                    if msg:
+                        return msg
+                    if code:
+                        return code
+                return fallback
+
+            if args.action == "recover" and (
+                getattr(args, "device_id", None)
+                or getattr(args, "recover_all", False)
+                or getattr(args, "resource", None)
+            ):
+                if not args.operator:
+                    raise ValueError(
+                        "`control recover --device/--all/--resource` requires --operator and ADH_OPERATOR_TOKEN "
+                        "(hint: read `operatorKey` from <ADH_DATA_DIR>/operations/operator-access.json)"
+                    )
+                dev_ids: list[str] = []
+                if getattr(args, "device_id", None):
+                    dev_ids.append(args.device_id.strip())
+                elif getattr(args, "recover_all", False):
+                    dev_list = _tool_call(client, "devices", {"action": "list"})
+                    for d in (dev_list.get("devices") or []) if isinstance(dev_list, dict) else []:
+                        if isinstance(d, dict) and d.get("deviceId"):
+                            dev_ids.append(str(d["deviceId"]))
+                elif isinstance(args.resource, str) and args.resource.startswith("device:"):
+                    dev_ids.append(args.resource[len("device:"):].strip())
+
+                resolved_device_ops: list[dict] = []
+                resolved_host_resources: list[dict] = []
+                released_resources: list[dict] = []
+                warnings: list[str] = []
+                overall_ok = True
+
+                def _extract_device_info_fields(payload: object) -> tuple[list, object, object, object]:
+                    layers: list[dict] = []
+                    cur = payload
+                    for _ in range(3):
+                        if isinstance(cur, dict):
+                            layers.append(cur)
+                            cur = cur.get("result")
+                        else:
+                            break
+                    unresolved_list: list = []
+                    rev_val = None
+                    boot_val = None
+                    daemon_val = None
+                    for layer in layers:
+                        if not unresolved_list and isinstance(layer.get("unresolvedOperations"), list):
+                            unresolved_list = layer["unresolvedOperations"]
+                        if rev_val is None and layer.get("stateRevision") is not None:
+                            rev_val = layer.get("stateRevision")
+                        if boot_val is None and layer.get("bootId"):
+                            boot_val = layer.get("bootId")
+                        if daemon_val is None and layer.get("daemonInstanceId"):
+                            daemon_val = layer.get("daemonInstanceId")
+                    return unresolved_list, rev_val, boot_val, daemon_val
+
+                # 1) Collect and resolve Host uncertain ops FIRST so Host quarantines (e.g. device:<id>)
+                #    do not reject Device operations.resolve writes in Step 2.
+                resources_to_check: list[str] = []
+                if args.resource:
+                    resources_to_check.append(args.resource)
+                for dev_id in dev_ids:
+                    rname = f"device:{dev_id}"
+                    if rname not in resources_to_check:
+                        resources_to_check.append(rname)
+                if getattr(args, "recover_all", False):
+                    if "host" not in resources_to_check:
+                        resources_to_check.append("host")
+                    host_snap = _operation_rpc(client, {"action": "snapshot", "resource": "host"})
+                    if isinstance(host_snap, dict):
+                        for entry in (host_snap.get("uncertainResources") or []) + (host_snap.get("holders") or []):
+                            rn = entry.get("resource") if isinstance(entry, dict) else None
+                            if rn and str(rn) not in resources_to_check:
+                                resources_to_check.append(str(rn))
+                    ops_list = _operation_rpc(client, {"action": "list", "limit": 100})
+                    for op_row in (ops_list.get("operations") or []) if isinstance(ops_list, dict) else []:
+                        if isinstance(op_row, dict) and op_row.get("resource"):
+                            rn = str(op_row["resource"])
+                            if rn not in resources_to_check and (op_row.get("state") == "unknown" or op_row.get("uncertain") is True):
+                                resources_to_check.append(rn)
+                if args.session:
+                    s_snap = _operation_rpc(client, {"action": "snapshot", "session": args.session})
+                    if isinstance(s_snap, dict) and s_snap.get("resource") and s_snap["resource"] not in resources_to_check:
+                        resources_to_check.append(str(s_snap["resource"]))
+
+                for rname in resources_to_check:
+                    snap = _operation_rpc(client, {"action": "snapshot", "resource": rname})
+                    if snap.get("ok") is False:
+                        continue
+                    is_uncertain = bool(snap.get("quarantined") or snap.get("uncertainOperations") or snap.get("unknown"))
+                    if is_uncertain:
+                        r_res = _operation_rpc(client, {
+                            "action": "resolve",
+                            "resource": rname,
+                            "acknowledge": True,
+                            "_operation": {
+                                "expectedRevision": snap["revision"],
+                                "controlEpoch": snap["epoch"],
+                                "hostEpoch": snap["hostEpoch"],
+                            },
+                        })
+                        r_ok = isinstance(r_res, dict) and r_res.get("ok") is not False
+                        resolved_host_resources.append({
+                            "resource": rname,
+                            "ok": r_ok,
+                            **({"code": r_res.get("code")} if not r_ok and isinstance(r_res, dict) and r_res.get("code") else {}),
+                            **({"error": _fmt_err(r_res, "host resolve failed")} if not r_ok else {}),
+                        })
+                        if not r_ok:
+                            overall_ok = False
+
+                # 2) Resolve every unresolved device-ledger operation SECOND using fresh live device.info revisions.
+                for dev_id in dev_ids:
+                    info = _tool_call(client, "devices", {"action": "info", "deviceId": dev_id})
+                    if isinstance(info, dict) and info.get("ok") is False:
+                        warnings.append(f"devices(info) failed for {dev_id}: {_fmt_err(info, 'device info failed')}")
+                        continue
+                    unresolved, _, _, _ = _extract_device_info_fields(info)
+                    for item in unresolved:
+                        op_id = item.get("operationId") if isinstance(item, dict) else str(item)
+                        if not op_id:
+                            continue
+                        live_info = _tool_call(client, "devices", {"action": "info", "deviceId": dev_id})
+                        _, rev, boot_id, daemon_id = _extract_device_info_fields(live_info)
+                        call_args = {
+                            "action": "call",
+                            "method": "operations.resolve",
+                            "deviceId": dev_id,
+                            "bootId": boot_id,
+                            "daemonInstanceId": daemon_id,
+                            "expectedDeviceRevision": rev,
+                            "params": {"operationId": op_id, "acknowledge": True},
+                        }
+                        dsnap = _operation_rpc(client, {"action": "snapshot", "resource": f"device:{dev_id}"})
+                        if dsnap.get("ok") is False:
+                            resolved_device_ops.append({
+                                "deviceId": dev_id,
+                                "operationId": op_id,
+                                "ok": False,
+                                **({"code": dsnap.get("code")} if dsnap.get("code") else {}),
+                                "error": _fmt_err(dsnap, "device resource snapshot failed"),
+                            })
+                            overall_ok = False
+                            continue
+                        dres = _tool_call(client, "devices", {
+                            **call_args,
+                            "_operation": {
+                                "expectedRevision": dsnap["revision"],
+                                "controlEpoch": dsnap["epoch"],
+                                "hostEpoch": dsnap["hostEpoch"],
+                            },
+                        })
+                        ok_one = isinstance(dres, dict) and dres.get("ok") is not False
+                        resolved_device_ops.append({
+                            "deviceId": dev_id,
+                            "operationId": op_id,
+                            "ok": ok_one,
+                            **({"code": dres.get("code")} if not ok_one and isinstance(dres, dict) and dres.get("code") else {}),
+                            **({"error": _fmt_err(dres, "device operations.resolve failed")} if not ok_one else {}),
+                        })
+                        if not ok_one:
+                            overall_ok = False
+
+                # 3) Optional --release THIRD (after both Host & Device uncertain ops are resolved).
+                if getattr(args, "release", False):
+                    if getattr(args, "recover_all", False):
+                        host_snap_after = _operation_rpc(client, {"action": "snapshot", "resource": "host"})
+                        if isinstance(host_snap_after, dict):
+                            for entry in (host_snap_after.get("holders") or []):
+                                rn = entry.get("resource") if isinstance(entry, dict) else None
+                                if rn and str(rn) not in resources_to_check:
+                                    resources_to_check.append(str(rn))
+                    for rname in resources_to_check:
+                        snap = _operation_rpc(client, {"action": "snapshot", "resource": rname})
+                        if snap.get("ok") is False:
+                            continue
+                        if snap.get("owner") == "operator" or snap.get("held") is True or snap.get("paused") is True:
+                            rel = _operation_rpc(client, {
+                                "action": "release",
+                                "resource": rname,
+                                "_operation": {
+                                    "expectedRevision": snap["revision"],
+                                    "controlEpoch": snap["epoch"],
+                                    "hostEpoch": snap["hostEpoch"],
+                                },
+                            })
+                            rel_ok = isinstance(rel, dict) and rel.get("ok") is not False
+                            released_resources.append({
+                                "resource": rname,
+                                "ok": rel_ok,
+                                **({"code": rel.get("code")} if not rel_ok and isinstance(rel, dict) and rel.get("code") else {}),
+                                **({"error": _fmt_err(rel, "resource release failed")} if not rel_ok else {}),
+                            })
+                            if not rel_ok:
+                                overall_ok = False
+
+                # 4) Optional AI runtime controller rebind FOURTH (gracefully handle dead/offline targets).
+                ai_recover = None
+                if args.session and getattr(args, "release", False) and overall_ok:
+                    ai_client = MCPHTTPClient(endpoint, timeout=120.0, operator=False)
+                    rebind_args = {"action": "recover", "session": args.session, "disposition": args.disposition}
+                    ai_snap = _operation_rpc(ai_client, {"action": "snapshot", "tool": "capture_controls", "arguments": rebind_args})
+                    if ai_snap.get("ok") is False:
+                        if _is_target_offline(ai_snap):
+                            ai_recover = {
+                                "ok": True,
+                                "alreadyOffline": True,
+                                "code": ai_snap.get("code") or "TARGET_OFFLINE",
+                                "note": "target process is already offline; nothing to release or rebind on a dead PID",
+                            }
+                            warnings.append(f"session {args.session} is already offline ({ai_snap.get('code') or 'TARGET_OFFLINE'}); skipped runtime controller rebind")
+                        else:
+                            ai_recover = ai_snap
+                            overall_ok = False
+                    else:
+                        ai_recover = _tool_call(ai_client, "capture_controls", {
+                            **rebind_args,
+                            "_operation": {
+                                "expectedRevision": ai_snap["revision"],
+                                "controlEpoch": ai_snap["epoch"],
+                                "hostEpoch": ai_snap["hostEpoch"],
+                            },
+                        })
+                        if not (isinstance(ai_recover, dict) and ai_recover.get("ok") is True):
+                            if _is_target_offline(ai_recover):
+                                ai_recover = {
+                                    **(ai_recover if isinstance(ai_recover, dict) else {}),
+                                    "ok": True,
+                                    "alreadyOffline": True,
+                                    "note": "target process is already offline; nothing to release or rebind on a dead PID",
+                                }
+                                warnings.append(f"session {args.session} is already offline; skipped runtime controller rebind")
+                            else:
+                                overall_ok = False
+                elif not getattr(args, "release", False) and (resolved_device_ops or resolved_host_resources):
+                    warnings.append("resolved resources remain operator-held until released; pass --release to hand control back to AI")
+
+                step_errors: list[str] = []
+                for item in resolved_host_resources:
+                    if not item.get("ok"):
+                        step_errors.append(f"host resolve {item.get('resource')}: {_fmt_err(item, 'failed')}")
+                for item in resolved_device_ops:
+                    if not item.get("ok"):
+                        step_errors.append(f"device resolve {item.get('deviceId')}/{item.get('operationId')}: {_fmt_err(item, 'failed')}")
+                for item in released_resources:
+                    if not item.get("ok"):
+                        step_errors.append(f"release {item.get('resource')}: {_fmt_err(item, 'failed')}")
+                if isinstance(ai_recover, dict) and ai_recover.get("ok") is False:
+                    step_errors.append(f"aiRecover: {_fmt_err(ai_recover, 'capture_controls recover failed')}")
+
+                scope_label = "all" if getattr(args, "recover_all", False) else ("device" if getattr(args, "device_id", None) else "resource")
+                value = {
+                    "ok": overall_ok,
+                    "action": "recover",
+                    "scope": scope_label,
+                    "devicesChecked": dev_ids,
+                    "resourcesChecked": resources_to_check,
+                    "resolvedHostResources": resolved_host_resources,
+                    "resolvedDeviceOps": resolved_device_ops,
+                    "releasedResources": released_resources,
+                    **({"aiRecover": ai_recover} if ai_recover is not None else {}),
+                    **({"alreadyOffline": True} if isinstance(ai_recover, dict) and ai_recover.get("alreadyOffline") is True else {}),
+                    **({"error": "; ".join(step_errors)} if not overall_ok and step_errors else {}),
+                    **({"warnings": warnings} if warnings else {}),
+                }
+            elif args.action == "recover":
                 if not args.session:
-                    raise ValueError("`control recover` requires --session <sessionId>")
+                    raise ValueError("`control recover` requires --session <sessionId>, --resource <resource>, --device <deviceId>, or --all")
                 tool_args = {"action": "recover", "session": args.session, "disposition": args.disposition}
                 numbers = [args.revision, args.epoch, args.host_epoch]
                 if any(n is not None for n in numbers) and not all(n is not None for n in numbers):
                     raise ValueError("supply --revision, --epoch and --host-epoch together")
                 snapshot = _operation_rpc(client, {"action": "snapshot", "tool": "capture_controls", "arguments": tool_args}) if numbers[0] is None else None
+                already_offline = False
+                warnings: list[str] = []
+                steps: dict[str, dict] = {}
                 if snapshot and snapshot.get("ok") is False:
-                    print(json.dumps(snapshot, ensure_ascii=False, indent=2))
-                    return 1
-                metadata = {
-                    "expectedRevision": snapshot["revision"] if snapshot else args.revision,
-                    "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
-                    "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch,
-                }
-                # Synchronous direct call (Host engine.execute waits until recover settles), never an
-                # unwaited async submit that reports ok:true while recover is still queued or later fails.
-                first = _tool_call(client, "capture_controls", {**tool_args, "_operation": metadata})
-                first_ok = isinstance(first, dict) and first.get("ok") is True
-                steps: dict[str, dict] = {
-                    "recover": {
-                        "ok": first_ok,
-                        **({"error": first.get("error")} if not first_ok and isinstance(first, dict) and first.get("error") else {}),
-                    },
-                }
+                    if _is_target_offline(snapshot) and args.operator and getattr(args, "release", False):
+                        already_offline = True
+                        first: dict = {"ok": True, "alreadyOffline": True, "code": snapshot.get("code") or "TARGET_OFFLINE", "note": "target process is already offline"}
+                        first_ok = True
+                        steps["recover"] = {"ok": True, "alreadyOffline": True}
+                        warnings.append(f"session {args.session} is already offline; resolving/releasing Host resource only")
+                    else:
+                        print(f"adh: control recover failed: {_fmt_err(snapshot, 'snapshot failed')}", file=sys.stderr)
+                        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+                        return 1
+                else:
+                    metadata = {
+                        "expectedRevision": snapshot["revision"] if snapshot else args.revision,
+                        "controlEpoch": snapshot["epoch"] if snapshot else args.epoch,
+                        "hostEpoch": snapshot["hostEpoch"] if snapshot else args.host_epoch,
+                    }
+                    # Synchronous direct call (Host engine.execute waits until recover settles), never an
+                    # unwaited async submit that reports ok:true while recover is still queued or later fails.
+                    first = _tool_call(client, "capture_controls", {**tool_args, "_operation": metadata})
+                    first_ok = isinstance(first, dict) and first.get("ok") is True
+                    if not first_ok and _is_target_offline(first) and args.operator and getattr(args, "release", False):
+                        already_offline = True
+                        first_ok = True
+                        first = {**(first if isinstance(first, dict) else {}), "ok": True, "alreadyOffline": True}
+                        steps["recover"] = {"ok": True, "alreadyOffline": True}
+                        warnings.append(f"session {args.session} is already offline; releasing Host resource only")
+                    else:
+                        steps["recover"] = {
+                            "ok": first_ok,
+                            **({"code": first.get("code")} if not first_ok and isinstance(first, dict) and first.get("code") else {}),
+                            **({"error": _fmt_err(first, "capture_controls recover failed")} if not first_ok else {}),
+                        }
                 parsed: dict = {
                     **(first if isinstance(first, dict) else {"value": first}),
                     "ok": first_ok,
                     "action": "recover",
                     "session": args.session,
                     "disposition": args.disposition,
+                    **({"alreadyOffline": True} if already_offline else {}),
                     "steps": steps,
                 }
                 if not first_ok and not parsed.get("error"):
-                    parsed["error"] = "capture_controls recover failed"
-                warnings: list[str] = []
+                    parsed["error"] = _fmt_err(first, "capture_controls recover failed")
                 release_ok = True
                 ai_recover_ok = True
                 if first_ok and args.operator and getattr(args, "release", False):
@@ -883,34 +1221,62 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                     if r_snap.get("ok") is False:
                         parsed["release"] = r_snap
                         release_ok = False
-                        steps["release"] = {"ok": False, **({"error": r_snap.get("error")} if r_snap.get("error") else {})}
+                        steps["release"] = {"ok": False, "error": _fmt_err(r_snap, "release snapshot failed")}
                     else:
                         rel_resource = r_snap.get("resource")
-                        rel_args = {
-                            "action": "release",
-                            **({"resource": rel_resource} if rel_resource else {"session": args.session}),
-                            "_operation": {
-                                "expectedRevision": r_snap["revision"],
-                                "controlEpoch": r_snap["epoch"],
-                                "hostEpoch": r_snap["hostEpoch"],
-                            },
-                        }
-                        rel = _operation_rpc(client, rel_args)
-                        parsed["release"] = rel
-                        release_ok = isinstance(rel, dict) and rel.get("ok") is True
-                        steps["release"] = {
-                            "ok": release_ok,
-                            **({"error": rel.get("error")} if isinstance(rel, dict) and not release_ok and rel.get("error") else {}),
-                        }
-                    if release_ok:
+                        if bool(r_snap.get("quarantined") or r_snap.get("uncertainOperations") or r_snap.get("unknown")):
+                            res_op = _operation_rpc(client, {
+                                "action": "resolve",
+                                **({"resource": rel_resource} if rel_resource else {"session": args.session}),
+                                "acknowledge": True,
+                                "_operation": {
+                                    "expectedRevision": r_snap["revision"],
+                                    "controlEpoch": r_snap["epoch"],
+                                    "hostEpoch": r_snap["hostEpoch"],
+                                },
+                            })
+                            parsed["resolve"] = res_op
+                            if isinstance(res_op, dict) and res_op.get("ok") is False:
+                                release_ok = False
+                                steps["resolve"] = {"ok": False, "error": _fmt_err(res_op, "resolve failed")}
+                            else:
+                                steps["resolve"] = {"ok": True}
+                                r_snap = _operation_rpc(client, {"action": "snapshot", "session": args.session})
+                        if release_ok and (r_snap.get("owner") == "operator" or r_snap.get("held") is True or r_snap.get("paused") is True):
+                            rel_args = {
+                                "action": "release",
+                                **({"resource": rel_resource} if rel_resource else {"session": args.session}),
+                                "_operation": {
+                                    "expectedRevision": r_snap["revision"],
+                                    "controlEpoch": r_snap["epoch"],
+                                    "hostEpoch": r_snap["hostEpoch"],
+                                },
+                            }
+                            rel = _operation_rpc(client, rel_args)
+                            parsed["release"] = rel
+                            release_ok = isinstance(rel, dict) and rel.get("ok") is True
+                            steps["release"] = {
+                                "ok": release_ok,
+                                **({"error": _fmt_err(rel, "release failed")} if not release_ok else {}),
+                            }
+                        else:
+                            steps["release"] = {"ok": True, "alreadyReleased": True}
+                    if release_ok and not already_offline:
                         # release bumped controlEpoch, invalidating the operator-bound cached runtime handle;
                         # recover again as AI (non-operator client) so the final lease belongs to AI and current epoch.
                         ai_client = MCPHTTPClient(endpoint, timeout=120.0, operator=False)
                         rebind_args = {"action": "recover", "session": args.session, "disposition": "retain"}
                         ai_snap = _operation_rpc(ai_client, {"action": "snapshot", "tool": "capture_controls", "arguments": rebind_args})
                         if ai_snap.get("ok") is False:
-                            ai_rec = ai_snap
-                            ai_recover_ok = False
+                            if _is_target_offline(ai_snap):
+                                already_offline = True
+                                ai_rec = {"ok": True, "alreadyOffline": True, "code": ai_snap.get("code") or "TARGET_OFFLINE", "note": "target process is already offline"}
+                                ai_recover_ok = True
+                                parsed["alreadyOffline"] = True
+                                warnings.append(f"session {args.session} went offline before AI rebind; skipped runtime controller rebind")
+                            else:
+                                ai_rec = ai_snap
+                                ai_recover_ok = False
                         else:
                             ai_rec = _tool_call(ai_client, "capture_controls", {
                                 **rebind_args,
@@ -921,11 +1287,21 @@ def _cmd_operations(args: argparse.Namespace) -> int:
                                 },
                             })
                             ai_recover_ok = isinstance(ai_rec, dict) and ai_rec.get("ok") is True
+                            if not ai_recover_ok and _is_target_offline(ai_rec):
+                                already_offline = True
+                                ai_recover_ok = True
+                                ai_rec = {**(ai_rec if isinstance(ai_rec, dict) else {}), "ok": True, "alreadyOffline": True}
+                                parsed["alreadyOffline"] = True
+                                warnings.append(f"session {args.session} went offline before AI rebind; skipped runtime controller rebind")
                         parsed["aiRecover"] = ai_rec
                         steps["aiRecover"] = {
                             "ok": ai_recover_ok,
-                            **({"error": ai_rec.get("error")} if isinstance(ai_rec, dict) and not ai_recover_ok and ai_rec.get("error") else {}),
+                            **({"alreadyOffline": True} if already_offline else {}),
+                            **({"error": _fmt_err(ai_rec, "AI controller recover failed")} if not ai_recover_ok else {}),
                         }
+                    elif release_ok and already_offline:
+                        parsed["aiRecover"] = {"ok": True, "alreadyOffline": True, "note": "target process is already offline; nothing to rebind on a dead PID"}
+                        steps["aiRecover"] = {"ok": True, "alreadyOffline": True}
                 elif first_ok and args.operator and not getattr(args, "release", False):
                     warnings.append(
                         f"target control is held by operator after --operator recover (AI writes stay paused); pass --release for automatic handoff, "

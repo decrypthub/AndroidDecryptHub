@@ -61,8 +61,43 @@ export function normalizeCallParamType(input: string): string {
   return out;
 }
 
-/** Exact mirror of java_call.cpp split_call_params (space/tab trim, drop empty entries). */
+const JVM_DESC_PRIM: Record<string, string> = {
+  Z: 'boolean', B: 'byte', C: 'char', S: 'short', I: 'int', J: 'long', F: 'float', D: 'double', V: 'void',
+};
+
+/** Exact mirror of java_call.cpp split_jvm_call_descriptor. */
+function splitJvmDescriptorParams(desc: string): string[] {
+  const close = desc.indexOf(')');
+  if (close < 0) return ['<invalid-descriptor>'];
+  const out: string[] = [];
+  let i = 1;
+  while (i < close) {
+    while (i < close && /[ \t\r\n]/.test(desc[i])) i++;
+    if (i >= close) break;
+    let dims = 0;
+    while (i < close && desc[i] === '[') { dims++; i++; }
+    if (i >= close) { out.push('<invalid-descriptor>'); break; }
+    const ch = desc[i++];
+    if (ch in JVM_DESC_PRIM) {
+      out.push(dims > 0 ? '['.repeat(dims) + ch : JVM_DESC_PRIM[ch]);
+    } else if (ch === 'L') {
+      const semi = desc.indexOf(';', i);
+      if (semi < 0 || semi >= close) { out.push('<invalid-descriptor>'); break; }
+      const cls = desc.slice(i, semi).replace(/\//g, '.');
+      i = semi + 1;
+      out.push(dims > 0 ? '['.repeat(dims) + `L${cls};` : cls);
+    } else {
+      out.push('<invalid-descriptor>');
+      break;
+    }
+  }
+  return out;
+}
+
+/** Exact mirror of java_call.cpp split_call_params (JVM descriptors + comma-separated lists). */
 export function splitJavaCallParams(params: string): string[] {
+  const trimmed = params.trim();
+  if (trimmed.startsWith('(')) return splitJvmDescriptorParams(trimmed);
   const out: string[] = [];
   for (const raw of params.split(',')) {
     const item = raw.replace(/^[ \t]+|[ \t]+$/g, '');
@@ -246,6 +281,9 @@ export function validateJavaCallArgs(input: { params?: unknown; args?: unknown }
   }
   const paramsText = typeof rawParams === 'string' ? rawParams : '';
   const wanted = splitJavaCallParams(paramsText);
+  if (wanted.includes('<invalid-descriptor>')) {
+    return fail(`java_call params contains a malformed JVM descriptor: ${JSON.stringify(paramsText)} (expected comma-separated Java types like "android.content.Context,long,java.lang.String,byte[]" or a valid JVM descriptor like "(Landroid/content/Context;JLjava/lang/String;[B)...")`);
+  }
   if (wanted.some((t) => t === 'void')) {
     return fail('java_call params must not declare void as a parameter type');
   }

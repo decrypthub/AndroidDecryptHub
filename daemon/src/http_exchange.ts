@@ -16,8 +16,9 @@ const REQUEST_LINE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT) (\
 const STATUS_LINE = /^HTTP\/(?:1\.[01]|2) (\d{3})(?: |$)/;
 
 export const HTTP_EXCHANGE_CAVEAT =
-  '同一条 SSL 连接上，发送字节和接收字节各自按时间拼回去。HTTP/1.1 用 Content-Length 或 chunked 拆开后按顺序配对；' +
-  'HTTP/2 按流还原成一条完整请求。gzip、deflate、br 在这里解开。没有连接号的记录拼不回去。';
+  'On each SSL* connection, SSL_write (sent) and SSL_read (received) byte streams are reassembled chronologically. ' +
+  'HTTP/1.1 messages are split by Content-Length or chunked framing and paired in order; HTTP/2 frames are reassembled per stream. ' +
+  'gzip, deflate, and br bodies are decoded here. Records without an SSL* conn pointer cannot be joined.';
 
 export interface TlsChunk {
   id: number;
@@ -630,6 +631,25 @@ function extractHeaderValue(headerText: string, name: string): string | undefine
   return undefined;
 }
 
+function parseRequestMeta(part: HttpPart | null): { method?: string; host?: string; url?: string } {
+  if (!part) return {};
+  const m = part.startLine.match(REQUEST_LINE);
+  if (!m) return {};
+  const method = m[1].toUpperCase();
+  const target = m[2];
+  const headerHost = extractHeaderValue(part.headerText, 'host') ?? extractHeaderValue(part.headerText, ':authority');
+  if (/^https?:\/\//i.test(target)) {
+    let host = headerHost;
+    if (!host) {
+      try { host = new URL(target).host; } catch { /* ignore malformed URL */ }
+    }
+    return { method, ...(host ? { host } : {}), url: target };
+  }
+  const scheme = /:scheme:\s*http$/im.test(part.headerText) ? 'http' : 'https';
+  const url = headerHost && target.startsWith('/') ? `${scheme}://${headerHost}${target}` : target;
+  return { method, ...(headerHost ? { host: headerHost } : {}), url };
+}
+
 function summarizePart(part: HttpPart | null, includeHeaders: boolean): HttpPartSummary | null {
   if (!part) return null;
   const contentType = extractHeaderValue(part.headerText, 'content-type');
@@ -700,6 +720,7 @@ export function formatHttpExchangesView(assembly: HttpAssembly, opts: HttpExchan
   const exchanges = fullMode
     ? page.map((ex) => ({
         ...ex,
+        ...parseRequestMeta(ex.request),
         request: trimPartBody(ex.request, maxBodyChars),
         response: trimPartBody(ex.response, maxBodyChars),
       }))
@@ -708,6 +729,7 @@ export function formatHttpExchangesView(assembly: HttpAssembly, opts: HttpExchan
         seq: ex.seq,
         sessionId: ex.sessionId,
         conn: ex.conn,
+        ...parseRequestMeta(ex.request),
         label: ex.label,
         status: ex.status,
         ts: ex.ts,

@@ -274,7 +274,12 @@ static void cmd_java_hook(int fd, const char *id, const char *action, const char
         }
     } else if (strcmp(action, "unhook") == 0) {
         ok = adh_javahook_unhook_id(env, (int)requested_hook_id, error, sizeof(error));
-        if(ok){char key[32];snprintf(key,sizeof(key),"%d",(int)requested_hook_id);adh_controller_resource_done_prefix("java-",key,adh_controller_current_epoch(),2);}
+        if (ok) {
+            if (requested_hook_id > 0) new_hook_id = (int)requested_hook_id;
+            char key[32];
+            snprintf(key, sizeof(key), "%d", (int)requested_hook_id);
+            adh_controller_resource_done_prefix("java-", key, adh_controller_current_epoch(), 2);
+        }
     } else if (strcmp(action, "status") == 0) {
         ok = 1;
     } else {
@@ -516,7 +521,12 @@ static void cmd_native_hook(int fd, const char *id, const char *action, const ch
         }
     } else if (strcmp(action, "unhook") == 0) {
         ok = adh_native_hook_unhook((int)requested_id, hard, error, sizeof(error));
-        if(ok){char key[32];snprintf(key,sizeof(key),"%d",(int)requested_id);adh_controller_resource_done_prefix("native-",key,adh_controller_current_epoch(),2);}
+        if (ok) {
+            if (requested_id > 0) new_id = (int)requested_id;
+            char key[32];
+            snprintf(key, sizeof(key), "%d", (int)requested_id);
+            adh_controller_resource_done_prefix("native-", key, adh_controller_current_epoch(), 2);
+        }
     } else if (strcmp(action, "status") == 0) {
         ok = 1;
     } else {
@@ -632,13 +642,22 @@ static int dispatch_unlocked(int fd, const char *line) {
             int oreturn_value = oreturn[0] ? (int)strtol(oreturn, NULL, 0) : 0;
             adh_cmd_jni_onload(fd, id, oaction, omodule, oskip_original, oreturn_value);
         } else if (strcmp(op, "jni_env_hook") == 0) {
-            char eaction[16] = "", efunction[64] = "", esetval[48] = "";
+            char eaction[16] = "", efunction[512] = "", esetval[48] = "";
             char ecallerrange[64] = "", ecallermod[96] = "";
             json_get_str(line, "action", eaction, sizeof(eaction));
             json_get_str(line, "function", efunction, sizeof(efunction));
             json_get_str(line, "setValue", esetval, sizeof(esetval));
             json_get_str(line, "returnAddressRange", ecallerrange, sizeof(ecallerrange));
             json_get_str(line, "callerModule", ecallermod, sizeof(ecallermod));
+            if (strlen(efunction) >= sizeof(efunction) - 1) {
+                char idj[64], e[256];
+                json_escape(id, idj, sizeof(idj));
+                snprintf(e, sizeof(e),
+                         "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"jni_env_hook\",\"ok\":false,"
+                         "\"error\":\"jni_env_hook function list too long (max 510 chars)\"}\n", idj);
+                send_line(fd, e);
+                return -1;
+            }
             long long etid = json_get_num(line, "tid");
             int etid_filter = etid == -1 ? 0 : (etid >= 0 && etid <= 2147483647 ? (int)etid : -1);
             // setValue rewrites what a Set<Type>Field hook stores. Parsed into both an integer
@@ -943,7 +962,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             // ADH-18: enlarged buffers so full Android .so paths (85-130B), C++ mangled symbols,
             // and 16-entry onlyAtPcs / 8-entry pcRanges & instrumentRanges are never silently truncated.
             char sl[384] = "", sy[256] = "", targs[256] = "", taddr[40] = "";
-            char paged[8] = "", recmem[8] = "", recregs[8] = "", tmode[16] = "", trigger[16] = "";
+            char paged[8] = "", recmem[8] = "", recregs[8] = "", tmode[16] = "", trigger[32] = "";
             char onlypcs[2048] = "", pcranges[1024] = "", instrranges[1024] = "";
             json_get_str(line, "symLib", sl, sizeof(sl));
             json_get_str(line, "symbol", sy, sizeof(sy));
@@ -961,9 +980,11 @@ static int dispatch_unlocked(int fd, const char *line) {
             int rec_regs_flag = (strcmp(recregs, "true") == 0 || strcmp(recregs, "1") == 0 || strstr(line, "\"recordRegs\":true") != NULL) ? 1 : 0;
             long long skip_raw = json_get_num(line, "skipInsns");
             unsigned long long skip_insns = skip_raw > 0 ? (unsigned long long)skip_raw : 0ULL;
+            long long rec_ms_raw = json_get_num(line, "recordTimeMs");
+            int rec_time_ms = rec_ms_raw > 0 ? (int)rec_ms_raw : 0;
             adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
                 strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
-                (int)json_get_num(line, "timeMs"), (int)json_get_num(line, "capacity"),
+                (int)json_get_num(line, "timeMs"), rec_time_ms, (int)json_get_num(line, "capacity"),
                 rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode, instrranges, trigger);
         } else if (strcmp(op, "qbdi_read") == 0) {
             char release[8] = "", fmt[16] = "";

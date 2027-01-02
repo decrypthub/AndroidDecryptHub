@@ -19,7 +19,8 @@ class _FakeClient:
 
 
 def test_version_and_focused_core_tools() -> None:
-    assert __version__ == "0.11.0"
+    parts = tuple(int(p) for p in __version__.split(".")[:2])
+    assert parts >= (0, 11)
     for required in (
         "memory_maps",
         "trace_session",

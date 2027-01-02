@@ -15,6 +15,7 @@
 #include "paged_store.h"
 #include "../hook/native_hooks.h"
 #include "../bootstrap/agent_internal.h"
+#include "../runtime/jni.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -146,8 +147,7 @@ static int api_load(struct QbdiApi *api, const char *libname, char *err, size_t 
         if (!api->handle) {
             size_t used = strlen(err);
             snprintf(err + used, errsz > used ? errsz - used : 0,
-                     "%s not available (dlopen); QBDI delivery is off for this target "
-                     "(enable it in the module, then restart the target)", libname);
+                     "%s not available (dlopen); enable Zygisk QBDI delivery (/data/adb/adh/qbdi.enabled via tools/qbdi_toggle.sh on) and cold-restart target, or stage an app-readable copy via trace_session(action=\"prepare\")", libname);
             return 0;
         }
     }
@@ -318,7 +318,7 @@ struct RunCtx {
     unsigned long long seen;
     unsigned long long last_pc;
     unsigned long long runaway_pc;
-    int budget_hit, time_hit, runaway, returned, capped, text_clipped;
+    int budget_hit, time_hit, runaway, returned, capped, cap_hit, text_clipped;
     // Standalone sink.
     int trace_mode;
     struct QInsn *insns;
@@ -483,6 +483,7 @@ static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmSt
         } else if (c->edges_out) {
             if (c->n_insns >= c->max_insns) {
                 c->capped = 1;
+                c->cap_hit = 1;
                 return QBDI_STOP;
             }
             struct QEdge *e = &c->edges_out[c->n_insns++];
@@ -544,7 +545,7 @@ static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
         return QBDI_CONTINUE;
     }
     if (c->compact_out) {
-        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        if (c->n_insns >= c->max_insns) { c->capped = 1; c->cap_hit = 1; return QBDI_STOP; }
         c->compact_out[c->n_insns++] = (uint64_t)pc;
         return QBDI_CONTINUE;
     }
@@ -553,7 +554,7 @@ static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
         return QBDI_CONTINUE;
     }
     if (c->edges_out) {
-        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        if (c->n_insns >= c->max_insns) { c->capped = 1; c->cap_hit = 1; return QBDI_STOP; }
         struct QEdge *e = &c->edges_out[c->n_insns++];
         e->seq = (uint64_t)c->seen;
         e->from_pc = (uint64_t)pc;
@@ -561,7 +562,7 @@ static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
         return QBDI_CONTINUE;
     }
     if (c->insns) {
-        if (c->n_insns >= c->max_insns) { c->capped = 1; return QBDI_STOP; }
+        if (c->n_insns >= c->max_insns) { c->capped = 1; c->cap_hit = 1; return QBDI_STOP; }
         const InstAnalysis *a = (c->api && c->api->getInstAnalysis)
             ? c->api->getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY)
             : NULL;
@@ -657,6 +658,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         if (c->compact_out) {
             if (c->n_insns >= c->max_insns) {
                 c->capped = 1;
+                c->cap_hit = 1;
                 return QBDI_STOP;
             }
             c->compact_out[c->n_insns++] = (uint64_t)pc;
@@ -673,6 +675,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
             if (had_prev_exec_pc && pc != prev_exec_pc + 4ULL) {
                 if (c->n_insns >= c->max_insns) {
                     c->capped = 1;
+                    c->cap_hit = 1;
                     return QBDI_STOP;
                 }
                 struct QEdge *e = &c->edges_out[c->n_insns++];
@@ -685,6 +688,7 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         // ADH-08: stop immediately once mode=full buffer is full BEFORE calling LLVM disassembly!
         if (c->insns && c->n_insns >= c->max_insns) {
             c->capped = 1;
+            c->cap_hit = 1;
             return QBDI_STOP;
         }
     }
@@ -1062,6 +1066,26 @@ static int instrument_addr_or_range(const struct QbdiApi *api, VMInstanceRef vm,
     return 1;
 }
 
+static int gpr_contains_current_jni_env(const GPRState *st) {
+    // On Android 13+ ART, JNI reference arguments (jclass/jobject/jstring/jbyteArray) passed in
+    // x1..x7 are kJniTransitionFrame pointers into the caller's real ManagedStack frame.
+    // Relocating them onto QBDI's virtual shadow stack makes ART CheckJNI / Thread::DecodeJObject
+    // abort the target with "invalid JNI transition frame reference". Detect active JNI calls by
+    // checking whether any argument register x0..x7 matches this thread's live JNIEnv*.
+    JavaVM *vm = adh_jni_get_vm();
+    if (!vm || !st) return 0;
+    void *env = NULL;
+    if ((*vm)->GetEnv(vm, &env, JNI_VERSION_1_6) != JNI_OK || !env) return 0;
+    uint64_t env_u = (uint64_t)(uintptr_t)env & 0x00FFFFFFFFFFFFFFULL;
+    if (env_u < 0x10000ULL) return 0;
+    const rword *regs = &st->x0;
+    for (int i = 0; i <= 7; i++) {
+        uint64_t v = (uint64_t)regs[i] & 0x00FFFFFFFFFFFFFFULL;
+        if (v == env_u) return 1;
+    }
+    return 0;
+}
+
 static void relocate_stack_gprs(GPRState *st, uint64_t source_sp, size_t copied, uintptr_t guest_sp) {
     // ADH-04: relocate ALL x0..x28 pointers landing in the copied stack frame onto the shadow stack
     // so stack-allocated buffers are caught by traceWatch and replay never clobbers the live stack.
@@ -1193,15 +1217,17 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
         stack_source_lo = source_sp - below;
         stack_shadow_lo = guest_sp - below;
         stack_span = below + copied;
-        if (gpr[9] >= source_sp && gpr[9] < source_end) {
-            if (gpr[9] - source_sp >= copied) {
-                snprintf(out->error, sizeof(out->error), "live FP leaves the bounded stack snapshot");
-                out->stop_reason = "did-not-run";
-                return -1;
+        if (!gpr_contains_current_jni_env(st)) {
+            if (gpr[9] >= source_sp && gpr[9] < source_end) {
+                if (gpr[9] - source_sp >= copied) {
+                    snprintf(out->error, sizeof(out->error), "live FP leaves the bounded stack snapshot");
+                    out->stop_reason = "did-not-run";
+                    return -1;
+                }
+                st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
             }
-            st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
+            relocate_stack_gprs(st, source_sp, copied, guest_sp);
         }
-        relocate_stack_gprs(st, source_sp, copied, guest_sp);
     } else {
         st->sp = (rword)(((uintptr_t)tv->stack + ADH_QTRACE_VSTACK - 64) & ~(uintptr_t)15);
         st->x29 = st->sp;
@@ -1527,13 +1553,17 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     if (outsz > headroom && fits > (outsz - headroom) / PER_RECORD) fits = (outsz - headroom) / PER_RECORD;
     if (fits < 0) fits = 0;
     int truncated = ctx.capped || fits < n ? 1 : 0;
+    int was_truncated = paged ? ctx.capped : truncated;
     // A stopped run has no trustworthy return value: say so instead of handing back whatever x0 held
     // when the VM was halted. `stopReason` is the fact the caller acts on.
     const char *stop_reason = ctx.runaway ? "ran-away"
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
-                             : !called || ctx.seen == 0 ? "did-not-run" : "completed";
-    int retval_valid = called && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit;
+                             : ctx.cap_hit ? "record-cap"
+                             : !called || ctx.seen == 0 ? "did-not-run"
+                             : was_truncated ? "completed-truncated"
+                             : "completed";
+    int retval_valid = called && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit;
     if (paged) {
         g_paged_count = n;
         const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
@@ -1635,6 +1665,7 @@ int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
 struct ArmedPagedTrace {
     int state; // 0=idle, 1=armed, 2=running, 3=done
     uint64_t target_addr;
+    unsigned long long trace_id;
     int budget;
     int time_ms;
     int capacity;
@@ -1644,6 +1675,29 @@ struct ArmedPagedTrace {
     char receipt[1024];
 };
 static struct ArmedPagedTrace g_armed_paged;
+
+int adh_qbdi_armed_busy(void) {
+    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    return (st == 1 || st == 2) ? 1 : 0;
+}
+
+int adh_qbdi_status(char *out, int outsz) {
+    int has_fd = (__atomic_load_n(&g_qbdi_source_fd, __ATOMIC_ACQUIRE) >= 0) ? 1 : 0;
+    void *h = dlopen("libQBDI.so", RTLD_LAZY | RTLD_NOLOAD);
+    int loaded = (h != NULL) ? 1 : 0;
+    if (h) (void)dlclose(h);
+    int ready = (has_fd || loaded) ? 1 : 0;
+    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    const char *st_name = st == 1 ? "armed" : st == 2 ? "running" : st == 3 ? "ready" : "idle";
+    const char *src = loaded ? "already-loaded" : has_fd ? "zygisk-memfd" : "unavailable";
+    snprintf(out, (size_t)outsz,
+             "\"ok\":true,\"qbdiReady\":%s,\"hasSourceFd\":%s,\"alreadyLoaded\":%s,\"source\":\"%s\","
+             "\"armedState\":\"%s\",\"armedTraceId\":%llu,\"armedTarget\":\"0x%llx\"",
+             ready ? "true" : "false", has_fd ? "true" : "false", loaded ? "true" : "false", src,
+             st_name, st ? g_armed_paged.trace_id : 0ULL,
+             st ? (unsigned long long)g_armed_paged.target_addr : 0ULL);
+    return ready;
+}
 
 int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
                                  const uint64_t gpr[24]) {
@@ -1711,10 +1765,12 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
             size_t copied = avail < cap_s ? avail : cap_s;
             if (adh_mem_pread((void *)guest_sp, copied, source_sp) == (ssize_t)copied) {
                 st->sp = (rword)guest_sp;
-                if (gpr[9] >= source_sp && gpr[9] < source_sp + copied) {
-                    st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
+                if (!gpr_contains_current_jni_env(st)) {
+                    if (gpr[9] >= source_sp && gpr[9] < source_sp + copied) {
+                        st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
+                    }
+                    relocate_stack_gprs(st, source_sp, copied, guest_sp);
                 }
-                relocate_stack_gprs(st, source_sp, copied, guest_sp);
             }
         }
     }
@@ -1779,8 +1835,11 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     const char *stop_reason = ctx.runaway ? "ran-away"
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
-                             : !ran || ctx.seen == 0 ? "did-not-run" : "completed";
-    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit;
+                             : ctx.cap_hit ? "record-cap"
+                             : !ran || ctx.seen == 0 ? "did-not-run"
+                             : ctx.capped ? "completed-truncated"
+                             : "completed";
+    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit;
     snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
         "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"next-hit-hook\",\"virtualStack\":true,"
         "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
@@ -1798,11 +1857,16 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     return 1;
 }
 
-int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int capacity,
-                                  const adh_trace_filter_t *filter, char *out, int outsz) {
-    if (!target_addr) { snprintf(out, outsz, "\"ok\":false,\"error\":\"trigger=next_hit requires resolved target address\""); return -1; }
+static int validate_and_begin_armed_paged(uint64_t target_addr, int budget, int record_time_ms,
+                                          int capacity, const adh_trace_filter_t *filter,
+                                          int *eff_budget, int *eff_record_ms, int *eff_cap,
+                                          const char **mode_name_out, char *out, int outsz) {
+    if (!target_addr) {
+        snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"next_hit requires resolved target address\"");
+        return -1;
+    }
     if (!budget) budget = ADH_QTRACE_BUDGET;
-    if (!time_ms) time_ms = 5000;
+    if (record_time_ms <= 0) record_time_ms = 4000;
     int mode = filter ? filter->trace_mode : ADH_QTRACE_MODE_FULL;
     int rec_regs = filter && filter->record_regs ? 1 : 0;
     int max_cap = mode == ADH_QTRACE_MODE_COMPACT ? ADH_QTRACE_COMPACT_MAX
@@ -1810,32 +1874,179 @@ int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms,
                 : mode == ADH_QTRACE_MODE_HEATMAP ? ADH_QTRACE_HEATMAP_MAX
                 : (rec_regs ? ADH_QTRACE_FULL_REGS_MAX : ADH_QTRACE_FULL_MAX);
     if (!capacity) capacity = max_cap;
-    if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX || time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS ||
+    if (budget < 1 || budget > ADH_QTRACE_BUDGET_MAX ||
+        record_time_ms < 1 || record_time_ms > ADH_QTRACE_TIME_MAX_MS ||
         capacity < 1 || capacity > max_cap) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"budget/timeMs/capacity out of bounds\"");
+        snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"budget/recordTimeMs/capacity out of bounds\"");
+        return -1;
+    }
+    if (mode != ADH_QTRACE_MODE_FULL && (rec_regs || (filter && filter->record_mem))) {
+        snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"recordMem/recordRegs require mode=full\"");
+        return -1;
+    }
+    // Fail fast at arm time if libQBDI.so is unavailable (rather than arming and failing on hit).
+    char apierr[256] = "";
+    if (!shared_tv_api(apierr, sizeof(apierr))) {
+        char errj[320];
+        json_escape(apierr[0] ? apierr : "libQBDI.so unavailable", errj, sizeof(errj));
+        snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"%s\"", errj);
         return -1;
     }
     if (adh_trace_paged_begin_mode(mode, capacity, rec_regs, out, outsz)) return -1;
+    *eff_budget = budget;
+    *eff_record_ms = record_time_ms;
+    *eff_cap = capacity;
+    *mode_name_out = mode == ADH_QTRACE_MODE_COMPACT ? "compact"
+                   : mode == ADH_QTRACE_MODE_EDGE ? "edge"
+                   : mode == ADH_QTRACE_MODE_HEATMAP ? "heatmap" : "full";
+    return 0;
+}
+
+int adh_qbdi_arm_next_hit_paged(uint64_t target_addr, int budget, int record_time_ms, int capacity,
+                                const adh_trace_filter_t *filter, char *out, int outsz) {
+    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    if (st == 1 || st == 2) {
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"error\":\"next_hit trace already %s (traceId=%llu); collect or disarm first\"",
+                 st == 1 ? "armed" : "running", g_armed_paged.trace_id);
+        return -1;
+    }
+    if (st == 3) {
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"error\":\"previous next_hit trace is ready (traceId=%llu); collect or disarm first\"",
+                 g_armed_paged.trace_id);
+        return -1;
+    }
+    int eff_budget = 0, eff_record_ms = 0, eff_cap = 0;
+    const char *mode_name = "full";
+    if (validate_and_begin_armed_paged(target_addr, budget, record_time_ms, capacity, filter,
+                                       &eff_budget, &eff_record_ms, &eff_cap, &mode_name, out, outsz)) {
+        return -1;
+    }
     memset(&g_armed_paged, 0, sizeof(g_armed_paged));
     g_armed_paged.target_addr = target_addr;
-    g_armed_paged.budget = budget;
-    g_armed_paged.time_ms = time_ms < ADH_QTRACE_INHOOK_TIME_MS ? time_ms : ADH_QTRACE_INHOOK_TIME_MS;
-    g_armed_paged.capacity = capacity;
+    g_armed_paged.trace_id = g_paged_id;
+    g_armed_paged.budget = eff_budget;
+    g_armed_paged.time_ms = eff_record_ms;
+    g_armed_paged.capacity = eff_cap;
+    if (filter) g_armed_paged.filter = *filter;
+    __atomic_store_n(&g_armed_paged.state, 1, __ATOMIC_RELEASE);
+    // Keep the allocated paged store alive and unlock paged_lock; adh_qbdi_armed_busy() protects
+    // the active buffers while state is armed(1) or running(2) so commands/java_call never deadlock.
+    adh_trace_paged_end(1);
+    snprintf(out, (size_t)outsz,
+             "\"ok\":true,\"armed\":true,\"state\":\"armed\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\","
+             "\"mode\":\"%s\",\"budget\":%d,\"recordTimeMs\":%d,\"capacity\":%d",
+             g_armed_paged.trace_id, (unsigned long long)target_addr,
+             mode_name, eff_budget, eff_record_ms, eff_cap);
+    return 0;
+}
+
+int adh_qbdi_poll_next_hit_paged(int wait_ms, char *out, int outsz) {
+    if (wait_ms < 0) wait_ms = 0;
+    if (wait_ms > 5000) wait_ms = 5000;
+    if (wait_ms > 0) {
+        unsigned long long deadline = monotonic_ms() + (unsigned long long)wait_ms;
+        while (monotonic_ms() < deadline) {
+            int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+            if (st != 1 && st != 2) break;
+            struct timespec ts = { 0, 5000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        snprintf(out, (size_t)outsz, "\"ok\":true,\"ready\":false,\"state\":\"idle\"");
+        return 0;
+    }
+    if (st == 1 || st == 2) {
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":true,\"ready\":false,\"state\":\"%s\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\"",
+                 st == 1 ? "armed" : "running", g_armed_paged.trace_id,
+                 (unsigned long long)g_armed_paged.target_addr);
+        return 0;
+    }
+    int ok = g_armed_paged.ok;
+    int cnt = g_armed_paged.count;
+    unsigned long long tid = g_armed_paged.trace_id;
+    snprintf(out, (size_t)outsz, "%s,\"ready\":true,\"state\":\"ready\"", g_armed_paged.receipt);
+    __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+    if (!ok) adh_trace_paged_discard_if_id(tid);
+    return ok ? cnt : -1;
+}
+
+int adh_qbdi_disarm_next_hit_paged(char *out, int outsz) {
+    int expected = 1;
+    if (__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        unsigned long long tid = g_armed_paged.trace_id;
+        adh_trace_paged_discard_if_id(tid);
+        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"traceId\":%llu", tid);
+        return 0;
+    }
+    if (expected == 2) {
+        unsigned long long deadline = monotonic_ms() + 5000ULL;
+        while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2 && monotonic_ms() < deadline) {
+            struct timespec ts = { 0, 5000000 };
+            nanosleep(&ts, NULL);
+        }
+        if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2) {
+            snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"armed trace is still executing on target thread\"");
+            return -1;
+        }
+        unsigned long long tid = g_armed_paged.trace_id;
+        __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+        adh_trace_paged_discard_if_id(tid);
+        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"wasRunning\":true,\"traceId\":%llu", tid);
+        return 0;
+    }
+    if (expected == 3) {
+        unsigned long long tid = g_armed_paged.trace_id;
+        __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+        adh_trace_paged_discard_if_id(tid);
+        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"wasReady\":true,\"traceId\":%llu", tid);
+        return 0;
+    }
+    snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":false,\"state\":\"idle\"");
+    return 0;
+}
+
+int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int record_time_ms,
+                                  int capacity, const adh_trace_filter_t *filter, char *out, int outsz) {
+    if (!time_ms) time_ms = 5000;
+    if (time_ms < 1 || time_ms > ADH_QTRACE_TIME_MAX_MS) {
+        snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"timeMs out of bounds\"");
+        return -1;
+    }
+    int default_rec_ms = record_time_ms > 0 ? record_time_ms : (time_ms < 4000 ? time_ms : 4000);
+    int eff_budget = 0, eff_record_ms = 0, eff_cap = 0;
+    const char *mode_name = "full";
+    if (validate_and_begin_armed_paged(target_addr, budget, default_rec_ms, capacity, filter,
+                                       &eff_budget, &eff_record_ms, &eff_cap, &mode_name, out, outsz)) {
+        return -1;
+    }
+    (void)mode_name;
+    memset(&g_armed_paged, 0, sizeof(g_armed_paged));
+    g_armed_paged.target_addr = target_addr;
+    g_armed_paged.trace_id = g_paged_id;
+    g_armed_paged.budget = eff_budget;
+    g_armed_paged.time_ms = eff_record_ms;
+    g_armed_paged.capacity = eff_cap;
     if (filter) g_armed_paged.filter = *filter;
     __atomic_store_n(&g_armed_paged.state, 1, __ATOMIC_RELEASE);
 
-    // Wait up to `time_ms` for an already-installed native hook on `target_addr` (or any hook hit) to fire once.
+    // Wait up to `time_ms` for an already-installed native hook on `target_addr` to fire once.
     unsigned long long deadline = monotonic_ms() + (unsigned long long)time_ms;
     while (monotonic_ms() < deadline) {
         if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 3) break;
         struct timespec ts = { 0, 5000000 }; // 5ms poll
         nanosleep(&ts, NULL);
     }
-    // Disarm safely: if still armed (1), transition to 0; if currently running (2), wait briefly to finish!
+    // Disarm safely: if still armed (1), transition to 0; if currently running (2), wait to finish.
     int expected = 1;
     if (__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         adh_trace_paged_end(0);
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"trigger=next_hit timed out after %dms waiting for hook hit at 0x%llx (install native_hook on target first and trigger it)\"",
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"error\":\"trigger=next_hit timed out after %dms waiting for hook hit at 0x%llx (install native_hook on target first or use non-blocking trace_session action=arm -> trigger -> action=collect)\"",
                  time_ms, (unsigned long long)target_addr);
         return -1;
     }
@@ -1845,7 +2056,7 @@ int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms,
     }
     int ok = g_armed_paged.ok;
     int cnt = g_armed_paged.count;
-    snprintf(out, outsz, "%s", g_armed_paged.receipt);
+    snprintf(out, (size_t)outsz, "%s", g_armed_paged.receipt);
     __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
     adh_trace_paged_end(ok ? 1 : 0);
     return ok ? cnt : -1;

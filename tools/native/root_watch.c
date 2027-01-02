@@ -67,8 +67,8 @@
 #define MAX_BP_SPECS_PERF 4
 #define MAX_BP_SPECS 16
 #define HW_BREAKPOINT_RET 0x80000000U
-#define MAX_WATCH_SLOTS 256
-#define MAX_TRACKED_TIDS 256
+#define MAX_WATCH_SLOTS 2048
+#define MAX_TRACKED_TIDS 1024
 #define MAX_KNOWN_TIDS 8192
 #define MAX_CPUS 128
 #define MAX_DYN_ARMS 16
@@ -673,21 +673,43 @@ static int attach_tid(pid_t tid, int is_profile, uint64_t period_us, uint64_t st
     tracked_tids[tracked_tid_count++] = tid;
     return 1;
 }
+static int g_total_threads_seen = 0;
+static int g_skipped_threads_cap = 0;
+static int g_attach_errors = 0;
+static int g_last_attach_errno = 0;
+static int g_threads_truncated = 0;
+
 static int scan_process_threads(pid_t pid, int is_profile, uint64_t period_us,
                                 uint64_t stack_bytes, int enable_now) {
     char path[64]; snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
     DIR *d = opendir(path);
     if (!d) return 0;
     int attached = 0;
+    int seen_now = 0;
+    int skipped_now = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
         uint64_t tv = 0;
         if (!number(de->d_name, &tv) || tv == 0 || tv > INT32_MAX) continue;
-        int rc = attach_tid((pid_t)tv, is_profile, period_us, stack_bytes, PAGES_MULTI, enable_now, NULL);
-        if (rc > 0) attached++;
+        seen_now++;
+        int err = 0;
+        int rc = attach_tid((pid_t)tv, is_profile, period_us, stack_bytes, PAGES_MULTI, enable_now, &err);
+        if (rc > 0) {
+            attached++;
+        } else if (rc < 0) {
+            if (err == ENOSPC) {
+                skipped_now++;
+                g_threads_truncated = 1;
+            } else if (err != 0 && err != ESRCH) {
+                g_attach_errors++;
+                g_last_attach_errno = err;
+            }
+        }
     }
     closedir(d);
+    if (seen_now > g_total_threads_seen) g_total_threads_seen = seen_now;
+    if (skipped_now > g_skipped_threads_cap) g_skipped_threads_cap = skipped_now;
     return attached;
 }
 static int dyn_already_armed(pid_t tid, uint64_t addr) {
@@ -2138,6 +2160,18 @@ int main(int argc, char **argv) {
     atexit(resume_target);
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(VERSION); return 0; }
     if (geteuid() != 0) { errno = EPERM; return fail("root-required"); }
+    // Raise RLIMIT_NOFILE (best-effort) so allThreads mode can attach >256 threads without hitting EMFILE.
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t target_fd = 16384;
+            if (rl.rlim_max != RLIM_INFINITY && target_fd > rl.rlim_max) target_fd = rl.rlim_max;
+            if (rl.rlim_cur < target_fd) {
+                rl.rlim_cur = target_fd;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
     uint64_t pid, tid, addr, width, duration, maximum, stack_bytes;
     uint64_t period_us = 500;
     const char *stop_file = NULL;
@@ -2446,7 +2480,7 @@ int main(int argc, char **argv) {
             errno = saved_err;
             return fail("enable");
         }
-    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"backend\":\"perf\",%s\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
+    printf("{\"ready\":true,\"version\":\"%s\",\"collectorPid\":%d,\"pid\":%llu,\"tid\":%llu,\"scope\":\"%s\",\"backend\":\"perf\",%s\"allThreads\":%s,\"perCpu\":%s,\"openedCpus\":%d,\"possibleCpus\":%d,\"excludeMainThread\":%s,\"newThreadsOnly\":%s,\"stopOnHit\":%s,\"regFilter\":%s,\"attachedThreads\":%d,\"totalThreads\":%d,\"skippedThreads\":%d,\"threadsTruncated\":%s,\"attachErrors\":%d,\"mode\":\"%s\",\"breakpoints\":%d,\"mem\":%d,\"dynamicWatch\":%s}\n",
            VERSION, getpid(), (unsigned long long)pid, (unsigned long long)tid,
            g_per_cpu ? "per-cpu" : (all_threads ? "process-all-threads" : "one-existing-thread"),
            g_did_fallback_perf ? "\"fallbackFrom\":\"ebpf_uprobe\"," : "",
@@ -2456,20 +2490,24 @@ int main(int argc, char **argv) {
            g_stop_on_hit ? "true" : "false",
            g_reg_filter.enabled ? "true" : "false",
            tracked_tid_count,
+           all_threads ? g_total_threads_seen : tracked_tid_count,
+           g_skipped_threads_cap,
+           g_threads_truncated ? "true" : "false",
+           g_attach_errors,
            is_profile ? "profile" : "breakpoint",
            is_profile ? 0 : bp_cfg_count, mem_count, g_dyn.enabled ? "true" : "false");
     fflush(stdout);
     if (self_test || self_test_percpu) { (void)write(gate[1], "x", 1); close(gate[1]); gate[1] = -1; }
     uint64_t samples = 0, lost = 0, throttles = 0, malformed = 0;
     uint64_t self_ok = 0; int64_t until = millis() + (int64_t)duration;
-    int64_t next_scan = millis() + 25;
+    int64_t next_scan = millis() + 5;
     int disabled = 0, thread_exited = 0;
     for (;;) {
         if (stop_file && access(stop_file, F_OK) == 0) stopping = 1;
         int64_t now = millis();
         if (!disabled && all_threads && now >= next_scan) {
             (void)scan_process_threads((pid_t)pid, is_profile, period_us, stack_bytes, 1);
-            next_scan = now + 25;
+            next_scan = now + 5;
         }
         if (!disabled && (stopping || now >= until || samples >= maximum)) {
             for (int i = 0; i < slot_count; i++) if (ioctl(slots[i].fd, PERF_EVENT_IOC_DISABLE, 0)) malformed++;
@@ -2486,7 +2524,7 @@ int main(int argc, char **argv) {
                 usleep(10000);
             }
         } else if (!disabled && slot_count > 0) {
-            rc = poll(slot_pfds, (nfds_t)slot_count, g_per_cpu ? 2 : (all_threads ? 10 : 50));
+            rc = poll(slot_pfds, (nfds_t)slot_count, g_per_cpu ? 2 : (all_threads ? 5 : 50));
             if (rc < 0 && errno != EINTR) { malformed++; break; }
             for (int i = slot_count - 1; i >= 0; i--) {
                 if (slot_pfds[i].revents & (POLLHUP | POLLERR)) {
@@ -2557,9 +2595,14 @@ int main(int argc, char **argv) {
     int percpu_pass = self_test_percpu && self_ok == 3 && g_main_thread_filtered >= 1 && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
     int st_any = self_test || self_test_percpu;
     int st_pass = self_test ? (self_ok == 3) : percpu_pass;
-    printf("{\"done\":true,\"backend\":\"perf\",\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
+    printf("{\"done\":true,\"backend\":\"perf\",\"samples\":%llu,\"lost\":%llu,\"throttles\":%llu,\"malformed\":%llu,\"attachedThreads\":%d,\"totalThreads\":%d,\"skippedThreads\":%d,\"threadsTruncated\":%s,\"attachErrors\":%d,\"lastAttachErrno\":%d,\"openedCpus\":%d,\"possibleCpus\":%d,\"otherPidFiltered\":%llu,\"mainThreadFiltered\":%llu,\"knownThreadFiltered\":%llu,\"regFiltered\":%llu,\"dynamicArms\":%d,\"complete\":%s,\"stopReason\":\"%s\",\"selfTest\":%s}\n",
            (unsigned long long)samples, (unsigned long long)lost, (unsigned long long)throttles, (unsigned long long)malformed,
-           tracked_tid_count, g_opened_cpus, g_possible_cpus,
+           tracked_tid_count,
+           all_threads ? g_total_threads_seen : tracked_tid_count,
+           g_skipped_threads_cap,
+           g_threads_truncated ? "true" : "false",
+           g_attach_errors, g_last_attach_errno,
+           g_opened_cpus, g_possible_cpus,
            (unsigned long long)g_other_pid_filtered, (unsigned long long)g_main_thread_filtered,
            (unsigned long long)g_known_thread_filtered,
            (unsigned long long)g_reg_filtered,

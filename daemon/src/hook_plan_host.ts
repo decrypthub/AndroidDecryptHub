@@ -1,11 +1,12 @@
 import {join} from 'node:path';
 import {DATA_DIR} from "./host_environment.ts";
 import {settings} from "./host_settings.ts";
-import {HookPlans,validatePlan,validateEarlyPlan,summarizeEarlyReceipt,legacyPlan,canonical,type PlanTool} from './hook_plans.ts';
+import {HookPlans,validatePlan,validateEarlyPlan,summarizeEarlyReceipt,legacyPlan,hookPlanSchemaDoc,canonical,type PlanTool} from './hook_plans.ts';
 import {getDevices} from './device_host.ts';
 import {OperationError} from './execution_context.ts';
 import {getOperations} from './operation_host.ts';
 import {sessions} from './session_store.ts';
+import {readScopeFile} from './scope_list.ts';
 let library:HookPlans|undefined;
 export const getHookPlans=()=>library??=new HookPlans(join(DATA_DIR,'hook-plans'));
 type Lookup=(name:string)=>PlanTool|undefined;
@@ -13,10 +14,20 @@ export async function hookPlanAction(a:any,lookup:Lookup){
   const plans=getHookPlans();
   switch(a.action||'list'){
     case 'list':return plans.list();
+    case 'schema':return hookPlanSchemaDoc();
     case 'get':return plans.get(a.digest);
     case 'validate':return {ok:true,plan:validatePlan(a.plan,lookup),applied:false};
     case 'put':return plans.put(a.plan,a.expectedLibraryRevision,lookup);
-    case 'import-legacy':return plans.put(legacyPlan(a.scope,a.settings||structuredClone(settings),a.package,a.id),a.expectedLibraryRevision,lookup);
+    case 'import-legacy':{
+      let scopeDoc=a.scope;
+      if(scopeDoc===undefined||scopeDoc===null){
+        try{
+          if(a.deviceId)scopeDoc=await getDevices().call({...a,method:'scope.get',params:{}});
+          else{const live=await readScopeFile();if(!live.error)scopeDoc=live;}
+        }catch{/* let legacyPlan report clear missing-scope diagnostics */}
+      }
+      return plans.put(legacyPlan(scopeDoc,a.settings||structuredClone(settings),a.package,a.id),a.expectedLibraryRevision,lookup);
+    }
     case 'preflight':return plans.preflight(a.digest,a.session,lookup);
     case 'apply':return plans.apply(a.digest,a.session,lookup);
     case 'run':return {ok:true,run:plans.run(a.runId),operation:getOperations().getOperation(a.runId),recordedStateIsHistorical:true};
@@ -57,6 +68,6 @@ export async function hookPlanAction(a:any,lookup:Lookup){
     case 'migration-preview':return getDevices().call({...a,method:'hooks.migration.preview',params:{package:a.package}});
     case 'migration-apply':return getDevices().call({...a,method:'hooks.migration.apply',params:{package:a.package,scopeRevision:a.scopeRevision,planDigest:a.digest}});
     case 'migration-rollback':return getDevices().call({...a,method:'hooks.migration.rollback',params:{migrationId:a.migrationId,scopeRevision:a.scopeRevision}});
-    default:throw new OperationError('INVALID_ACTION','unknown hook plan action');
+    default:throw new OperationError('INVALID_ACTION',`unknown hook plan action "${String(a.action??'')}"; allowed actions: schema, list, get, validate, put, import-legacy, preflight, apply, run, observe, undo, early-prepare, early-status, early-stage, early-revoke, migration-preview, migration-apply, migration-rollback (plans are immutable content-addressed digests)`);
   }
 }

@@ -185,7 +185,8 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
       const stepArgs = { ...(step.arguments && typeof step.arguments === 'object' ? step.arguments : {}) };
       if (!stepArgs.session && topSession) stepArgs.session = topSession;
       const sub = describeTool(step.tool, stepArgs);
-      if (sub.mode !== 'read') mode = 'write';
+      if (sub.mode === 'write') mode = 'write';
+      else if (sub.mode === 'analysis' && mode === 'read') mode = 'analysis';
       if (sub.global) global = true;
       if (sub.session) seenSessions.add(sub.session);
       if (sub.deviceId) seenDevices.add(sub.deviceId);
@@ -220,7 +221,7 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
   }
   if (name === 'hook_plans') {
     const action = args.action || 'list', device = action.startsWith('early-') || action.startsWith('migration-');
-    const read = ['list', 'get', 'validate', 'preflight', 'run', 'observe', 'early-prepare', 'early-status', 'migration-preview'].includes(action);
+    const read = ['list', 'get', 'validate', 'schema', 'preflight', 'run', 'observe', 'early-prepare', 'early-status', 'migration-preview'].includes(action);
     return { name, mode: read ? 'read' : 'write', deviceId: device ? args.deviceId : undefined, session: device ? undefined : args.session, global: !device && !['apply', 'undo'].includes(action), securityOnly: action === 'early-revoke' };
   }
   if (name === 'devices') {

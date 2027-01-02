@@ -182,8 +182,8 @@ export function classify(func: string): { algo: string; op: string } {
   if (func === 'EVP_DVerifyUpdate_asym') return { algo: 'RSA/EC 验签', op: '待验签数据' };
   if (func === 'EVP_DVerifyFinal_sig')   return { algo: 'RSA/EC 验签', op: '签名值' };
   if (func.startsWith('EVP_Digest')) return { algo: '摘要 Digest', op: '输入' };
-  if (func === 'SSL_write') return { algo: 'TLS', op: '发送明文' };
-  if (func === 'SSL_read') return { algo: 'TLS', op: '接收明文' };
+  if (func === 'SSL_write') return { algo: 'TLS', op: 'send' };
+  if (func === 'SSL_read') return { algo: 'TLS', op: 'recv' };
   if (func === 'openat' || func === 'open') return { algo: '文件', op: '打开' };
   if (func === 'read') return { algo: '文件', op: '读取' };
   if (func === 'write') return { algo: '文件', op: '写入' };

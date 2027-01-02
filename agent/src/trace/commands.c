@@ -73,7 +73,7 @@ static int parse_range_list(const char *csv, const char *label,
 
 void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
                         const char *symbol, const char *args_csv, const char *addr_hex,
-                        int paged, int budget, int time_ms, int capacity,
+                        int paged, int budget, int time_ms, int record_time_ms, int capacity,
                         int record_mem, int record_regs, unsigned long long skip_insns,
                         const char *only_pcs_csv, const char *pc_ranges_csv,
                         const char *trace_mode, const char *instrument_ranges_csv,
@@ -86,6 +86,23 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
     // comes from the static method table) — symbol-only tracing could not reach them.
     char idj[64];
     json_escape(id, idj, sizeof(idj));
+    // Non-blocking control sub-triggers that do not require a target address.
+    if (trigger_mode && (strcmp(trigger_mode, "status") == 0 ||
+                         strcmp(trigger_mode, "poll_next_hit") == 0 ||
+                         strcmp(trigger_mode, "disarm_next_hit") == 0)) {
+        char body[2048] = "";
+        if (strcmp(trigger_mode, "status") == 0) {
+            adh_qbdi_status(body, sizeof(body));
+        } else if (strcmp(trigger_mode, "poll_next_hit") == 0) {
+            adh_qbdi_poll_next_hit_paged(time_ms > 0 ? time_ms : 0, body, sizeof(body));
+        } else {
+            adh_qbdi_disarm_next_hit_paged(body, sizeof(body));
+        }
+        char msg[2304];
+        snprintf(msg, sizeof(msg), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",%s}\n", idj, body);
+        send_line(fd, msg);
+        return;
+    }
     void *function = NULL;
     char target_label[96] = "";
     unsigned long long addr = 0;
@@ -191,8 +208,13 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
         return;
     }
     trace[0] = 0;
-    if (paged && trigger_mode && strcmp(trigger_mode, "next_hit") == 0) {
-        adh_qbdi_trace_next_hit_paged((uint64_t)(uintptr_t)function, budget, time_ms, capacity, &filter, trace, (1 << 18) - 64);
+    if (paged && trigger_mode && strcmp(trigger_mode, "arm_next_hit") == 0) {
+        adh_qbdi_arm_next_hit_paged((uint64_t)(uintptr_t)function, budget,
+                                    record_time_ms > 0 ? record_time_ms : time_ms,
+                                    capacity, &filter, trace, (1 << 18) - 64);
+    } else if (paged && trigger_mode && strcmp(trigger_mode, "next_hit") == 0) {
+        adh_qbdi_trace_next_hit_paged((uint64_t)(uintptr_t)function, budget, time_ms, record_time_ms,
+                                      capacity, &filter, trace, (1 << 18) - 64);
     } else if (paged) {
         adh_qbdi_trace_paged_ex(function, args, argc, budget, time_ms, capacity, &filter, trace, (1 << 18) - 64);
     } else {

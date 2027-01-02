@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 
 import { sliceTraceRows, createVmpTraceAccumulator, type TraceMemAccess } from './vmp_trace_analyzer.ts';
 import { exportPersistedTraceDb } from './tracedb_exporter.ts';
+import { OperationError } from './execution_context.ts';
 
 export type TraceMode = 'full' | 'compact' | 'edge' | 'heatmap';
 
@@ -37,7 +38,15 @@ export interface StoredInsn {
 type Command = (op: string, args: Record<string, unknown>, timeout?: number) => Promise<any>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 function dir(root: string) { return join(root, 'traces'); }
-function file(root: string, id: string, ext: string) { if (!UUID.test(id)) throw new Error('invalid trace id'); return join(dir(root), `${id}.${ext}`); }
+function file(root: string, id: string, ext: string) {
+  if (!UUID.test(id)) {
+    const hint = /^\d+$/.test(String(id))
+      ? ' (expected UUID from receipt.id, not numeric agentTraceId)'
+      : '';
+    throw new Error(`invalid trace id${hint}`);
+  }
+  return join(dir(root), `${id}.${ext}`);
+}
 function integer(v: unknown, fallback: number, lo: number, hi: number, name: string): number {
   const n = v === undefined ? fallback : v;
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < lo || n > hi) throw new Error(`${name} must be ${lo}..${hi}`);
@@ -59,9 +68,22 @@ export function listTraces(root: string) {
 }
 export function dropTrace(root: string, id: string) { traceMetadata(root, id); rmSync(file(root, id, 'jsonl')); rmSync(file(root, id, 'json')); return { ok: true, id }; }
 
-/** Explicit active call, not a recording of the original application's execution. */
-export async function recordTrace(root: string, session: string, opts: Record<string, any>, cmd: Command) {
-  if (opts.confirm !== true) throw new Error('trace record actively invokes the function; confirm:true required');
+interface ParsedTraceConfig {
+  mode: TraceMode;
+  recordMem: boolean;
+  recordRegs: boolean;
+  budget: number;
+  timeMs: number;
+  recordTimeMs?: number;
+  capacity: number;
+  skipInsns: number;
+  onlyAtPcs: string;
+  pcRanges: string;
+  instrumentRanges: string;
+  args: string;
+}
+
+function parseTraceConfig(opts: Record<string, any>, requireTarget = true): ParsedTraceConfig {
   const mode = parseTraceMode(opts.mode);
   const recordMem = opts.recordMem === true;
   const recordRegs = opts.recordRegs === true;
@@ -75,7 +97,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       : mode === 'heatmap'
         ? TRACE_HEATMAP_MAX
         : (recordRegs ? TRACE_FULL_REGS_MAX : TRACE_FULL_MAX);
-  const defaultCap = mode === 'compact'
+  const baseDefaultCap = mode === 'compact'
     ? 500_000
     : mode === 'edge'
       ? 250_000
@@ -83,7 +105,13 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         ? TRACE_HEATMAP_MAX
         : (recordRegs ? 32768 : 65536);
   const budget = integer(opts.budget, 200000, 1, TRACE_BUDGET_MAX, 'budget');
+  const defaultCap = opts.budget !== undefined
+    ? Math.min(maxCap, Math.max(baseDefaultCap, Math.min(budget, maxCap)))
+    : baseDefaultCap;
   const timeMs = integer(opts.timeMs, 4000, 1, TRACE_TIME_MAX_MS, 'timeMs');
+  const recordTimeMs = opts.recordTimeMs !== undefined
+    ? integer(opts.recordTimeMs, 4000, 1, TRACE_TIME_MAX_MS, 'recordTimeMs')
+    : undefined;
   const capacity = integer(opts.capacity, defaultCap, 1, maxCap, 'capacity');
   const skipInsns = integer(opts.skipInsns, 0, 0, TRACE_BUDGET_MAX, 'skipInsns');
   let onlyAtPcs = '';
@@ -125,8 +153,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       return `${lo}-${hi}`;
     }).join(',');
   }
-  const trigger = opts.trigger === 'next_hit' ? 'next_hit' : '';
-  if (!opts.addr && (!opts.symLib || !opts.symbol)) throw new Error('addr or symLib+symbol required');
+  if (requireTarget && !opts.addr && (!opts.symLib || !opts.symbol)) throw new Error('addr or symLib+symbol required');
   if (!Array.isArray(opts.args ?? []) || (opts.args ?? []).length > 8) throw new Error('args must contain at most 8 unsigned integer/pointer values');
   const args = (opts.args ?? []).map((v: unknown) => {
     if ((typeof v !== 'string' && typeof v !== 'number') || !/^(0x[0-9a-f]+|[0-9]+)$/i.test(String(v))) throw new Error('args must be unsigned integer/pointer strings');
@@ -134,33 +161,29 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     if (BigInt(v) > 0xffffffffffffffffn) throw new Error('argument exceeds uint64');
     return String(v);
   }).join(',');
-  const raw = await cmd('qbdi_trace', {
-    symLib: opts.symLib ?? '',
-    symbol: opts.symbol ?? '',
-    addr: opts.addr ? address(opts.addr) : '',
-    args,
-    paged: 'true',
-    budget,
-    timeMs,
-    capacity,
-    ...(mode !== 'full' ? { mode } : {}),
-    ...(trigger ? { trigger } : {}),
-    ...(recordMem ? { recordMem: 'true' } : {}),
-    ...(recordRegs ? { recordRegs: 'true' } : {}),
-    ...(skipInsns > 0 ? { skipInsns } : {}),
-    ...(onlyAtPcs ? { onlyAtPcs } : {}),
-    ...(pcRanges ? { pcRanges } : {}),
-    ...(instrumentRanges ? { instrumentRanges } : {}),
-  }, timeMs + 10000);
-  if (raw.ok === false || !Number.isSafeInteger(raw.traceId) || !Number.isSafeInteger(raw.count) || raw.count < 0 || raw.count > capacity) throw new Error(raw.error ?? 'agent does not support paged traces; deploy current agent');
-  const effectiveMode: TraceMode = (raw.mode === 'compact' || raw.mode === 'edge' || raw.mode === 'heatmap' || raw.mode === 'full') ? raw.mode : mode;
+  return { mode, recordMem, recordRegs, budget, timeMs, recordTimeMs, capacity, skipInsns, onlyAtPcs, pcRanges, instrumentRanges, args };
+}
+
+async function drainAndPersistTrace(
+  root: string,
+  session: string,
+  raw: any,
+  cfg: { mode: TraceMode; recordMem: boolean; recordRegs: boolean; capacity: number },
+  readPage: (args: Record<string, unknown>, timeout?: number) => Promise<any>,
+): Promise<Record<string, any>> {
+  if (raw.ok === false || !Number.isSafeInteger(raw.traceId) || !Number.isSafeInteger(raw.count) || raw.count < 0 || raw.count > cfg.capacity) {
+    throw new Error(raw.error ?? 'agent does not support paged traces; deploy current agent');
+  }
+  const effectiveMode: TraceMode = (raw.mode === 'compact' || raw.mode === 'edge' || raw.mode === 'heatmap' || raw.mode === 'full') ? raw.mode : cfg.mode;
+  const recordMem = raw.recordMem === true || cfg.recordMem;
+  const recordRegs = raw.recordRegs === true || cfg.recordRegs;
   const id = randomUUID(), path = file(root, id, 'jsonl'), tmp = path + '.partial';
   let writer: ReturnType<typeof createWriteStream>;
   try {
     mkdirSync(dir(root), { recursive: true });
     writer = createWriteStream(tmp, { flags: 'wx', mode: 0o600 });
   } catch (e) {
-    try { await cmd('qbdi_read', { traceId: raw.traceId, release: 'true' }, 5000); }
+    try { await readPage({ traceId: raw.traceId, release: 'true' }, 5000); }
     catch (releaseError) { throw new Error(`${(e as Error).message}; agent release failed: ${(releaseError as Error).message}`); }
     throw e;
   }
@@ -169,6 +192,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
   let offset = 0, error = '', released = false;
   let useBinary = raw.binaryRead === true && (effectiveMode === 'compact' || effectiveMode === 'edge' || effectiveMode === 'heatmap' || effectiveMode === 'full');
   let binaryDrained = false;
+  const heatmapEdges: Array<{ from: string; to: string; hits: number; firstSeq: number; lastSeq: number }> = [];
   const drainBudgetMs = raw.count > 65536 ? 120_000 : ((recordMem || recordRegs) ? 60_000 : 30_000);
   const drainDeadline = Date.now() + drainBudgetMs;
   try {
@@ -182,9 +206,8 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         const expectedRecBytes = effectiveMode === 'compact' ? 8 : (effectiveMode === 'edge' ? 24 : (effectiveMode === 'heatmap' ? 40 : 0));
         let page: any;
         try {
-          page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: pageLimit, format: 'bin' }, Math.min(15000, remaining));
+          page = await readPage({ traceId: raw.traceId, offset, limit: pageLimit, format: 'bin' }, Math.min(15000, remaining));
         } catch (binErr: any) {
-          // Older device-runtime bulk gateways cap trace page limit at 1..128 JSON rows; degrade cleanly on first page.
           const errText = `${String(binErr?.code ?? '')} ${String(binErr?.message ?? binErr)}`;
           if (offset === 0 && /INVALID_ARGUMENT|1\.\.128|UNSUPPORTED|format|AGENT_INVALID_REPLY/i.test(errText)) {
             useBinary = false;
@@ -235,11 +258,12 @@ export async function recordTrace(root: string, session: string, opts: Record<st
             const hits = buf.readBigUInt64LE(base + 16);
             const firstSeq = buf.readBigUInt64LE(base + 24);
             const lastSeq = buf.readBigUInt64LE(base + 32);
+            const fromHex = `0x${fromPc.toString(16)}`;
             const toHex = `0x${toPc.toString(16)}`;
-            linesOut[i] = `{"seq":${Number(firstSeq)},"edgeIndex":${offset + i},"from":"0x${fromPc.toString(16)}","to":"${toHex}","addr":"${toHex}","hits":${Number(hits)},"firstSeq":${Number(firstSeq)},"lastSeq":${Number(lastSeq)},"text":""}`;
+            heatmapEdges.push({ from: fromHex, to: toHex, hits: Number(hits), firstSeq: Number(firstSeq), lastSeq: Number(lastSeq) });
+            linesOut[i] = `{"seq":${Number(firstSeq)},"edgeIndex":${offset + i},"from":"${fromHex}","to":"${toHex}","addr":"${toHex}","hits":${Number(hits)},"firstSeq":${Number(firstSeq)},"lastSeq":${Number(lastSeq)},"text":""}`;
           }
         } else {
-          // QFL1 compact full binary frame (ADH-14)
           if (buf.length < 8 || buf.subarray(0, 4).toString('ascii') !== 'QFL1') {
             throw new Error('invalid QFL1 binary trace page header');
           }
@@ -252,7 +276,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
             const tlen = buf[pos++];
             const mn = buf[pos++];
             const hreg = buf[pos++];
-            pos++; // pad
+            pos++;
             if (pos + tlen > buf.length) throw new Error('truncated QFL1 text');
             const text = buf.subarray(pos, pos + tlen).toString('utf8').trim();
             pos += tlen;
@@ -304,17 +328,27 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         continue;
       }
 
-      const page = await cmd('qbdi_read', { traceId: raw.traceId, offset, limit: 128 }, Math.min(10000, remaining));
+      const page = await readPage({ traceId: raw.traceId, offset, limit: 128 }, Math.min(10000, remaining));
       if (page.ok !== true || page.traceId !== raw.traceId || page.offset !== offset || page.total !== raw.count || !Array.isArray(page.insns) || page.insns.length === 0 || page.insns.length > 128 || page.nextOffset !== offset + page.insns.length || page.nextOffset > raw.count) throw new Error(page.error ?? 'trace page discontinuity');
       const lines = page.insns.map((r: any, i: number) => {
         if ((effectiveMode === 'edge' || effectiveMode === 'heatmap') && typeof r.from === 'string' && typeof r.to === 'string') {
           const execSeq = Number(r.firstSeq ?? r.execSeq ?? r.seq);
           if (!Number.isSafeInteger(execSeq) || execSeq < 0) throw new Error('invalid trace edge sequence');
+          const fromHex = address(r.from);
           const toHex = address(r.to);
+          if (effectiveMode === 'heatmap') {
+            heatmapEdges.push({
+              from: fromHex,
+              to: toHex,
+              hits: typeof r.hits === 'number' ? r.hits : 1,
+              firstSeq: typeof r.firstSeq === 'number' ? r.firstSeq : execSeq,
+              lastSeq: typeof r.lastSeq === 'number' ? r.lastSeq : execSeq,
+            });
+          }
           const row: StoredInsn = {
             seq: execSeq,
             edgeIndex: offset + i,
-            from: address(r.from),
+            from: fromHex,
             to: toHex,
             addr: toHex,
             ...(typeof r.hits === 'number' ? { hits: r.hits } : {}),
@@ -352,7 +386,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
       if (!writer.closed) await once(writer, 'close');
     } catch (e) { error ||= `trace file failed: ${(e as Error).message}`; }
     finally {
-      try { released = (await cmd('qbdi_read', { traceId: raw.traceId, release: 'true' }, 5000)).ok === true; }
+      try { released = (await readPage({ traceId: raw.traceId, release: 'true' }, 5000)).ok === true; }
       catch (e) { error ||= `agent release failed: ${(e as Error).message}`; }
     }
   }
@@ -361,18 +395,28 @@ export async function recordTrace(root: string, session: string, opts: Record<st
   renameSync(tmp, path);
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(path)) hash.update(chunk);
-  const { insns: _insns, ...metadata } = raw;
+  const { insns: _insns, t: _t, op: _op, id: _rawId, traceId: agentTraceId, ready: _ready, state: _state, ...metadata } = raw;
+  const execution = raw.execution === 'next-hit-hook' ? 'next-hit-hook' : 'active-call';
+  const topEdges = effectiveMode === 'heatmap'
+    ? [...heatmapEdges].sort((a, b) => (b.hits - a.hits) || (a.firstSeq - b.firstSeq)).slice(0, 12)
+    : undefined;
+  const metaFile = file(root, id, 'json');
   const receipt = {
     ...metadata,
+    ...(raw.retvalValid === false ? { retvalNote: 'Target stopped before returning cleanly; retval is raw x0 at stopPc, not a function return value.' } : {}),
+    ...(topEdges !== undefined ? { topEdges } : {}),
     id,
+    tracePath: resolve(path),
+    metaPath: resolve(metaFile),
+    ...(agentTraceId !== undefined ? { agentTraceId } : {}),
     session,
     mode: effectiveMode,
     binaryDrained,
     createdAt: new Date().toISOString(),
-    execution: 'active-call',
+    execution,
     coverage: 'instrumented-module',
-    recordMem: raw.recordMem === true || recordMem,
-    recordRegs: raw.recordRegs === true || recordRegs,
+    recordMem,
+    recordRegs,
     recorded: offset,
     complete: raw.complete === true && offset === raw.count && !error,
     transportComplete: offset === raw.count && !error,
@@ -380,7 +424,9 @@ export async function recordTrace(root: string, session: string, opts: Record<st
     sha256: hash.digest('hex'),
     ...(error ? { error } : {}),
     limits: [
-      'Invokes the function on a virtual stack with integer arguments; not the original call context.',
+      execution === 'next-hit-hook'
+        ? 'Captured on a real target thread hit (via armed native hook) with live GPRs and a bounded stack copy; replayed under QBDI on a virtual stack before the original call ran.'
+        : 'Invokes the function on a virtual stack with integer arguments; not the original call context.',
       'Only instructions instrumented by QBDI are recorded; external modules and native transfers are outside this coverage.',
       'The execution time guard runs at instrumented instructions and cannot interrupt a blocking external native call.',
       effectiveMode === 'heatmap'
@@ -390,7 +436,7 @@ export async function recordTrace(root: string, session: string, opts: Record<st
         : effectiveMode === 'compact'
           ? 'Compact mode records executed PCs without disassembly text; use trace_session(action="vmp"|"export_tracedb") or pair with static binary disassembly.'
           : (recordMem || recordRegs)
-            ? 'Memory accesses (up to 2 per instruction) and/or GPR snapshots were captured where enabled; SIMD/FP and uninstrumented calls remain outside coverage.'
+            ? 'Memory accesses (up to 4 per instruction) and/or GPR snapshots were captured where enabled; SIMD/FP and uninstrumented calls remain outside coverage.'
             : 'Memory values and full register states are not recorded (pass recordMem:true / recordRegs:true to enable). Text fields are bounded to 55 characters.',
       `Host page drain has a ${drainBudgetMs / 1000} second budget; incomplete transfers remain incomplete.`,
     ],
@@ -399,6 +445,232 @@ export async function recordTrace(root: string, session: string, opts: Record<st
   const metaFd = openSync(file(root, id, 'json.tmp'), 'r+'); try { fsyncSync(metaFd); } finally { closeSync(metaFd); }
   renameSync(file(root, id, 'json.tmp'), file(root, id, 'json'));
   return receipt;
+}
+
+interface ArmedTraceEntry {
+  addr: string;
+  mode: TraceMode;
+  recordMem: boolean;
+  recordRegs: boolean;
+  capacity: number;
+  autoHookId?: number;
+  armedAt: number;
+}
+const armedTraces = new Map<string, ArmedTraceEntry>();
+
+/** Explicit active call (or blocking next_hit), returning a persisted Host trace receipt. */
+export async function recordTrace(root: string, session: string, opts: Record<string, any>, cmd: Command) {
+  if (opts.confirm !== true) throw new OperationError('CONFIRMATION_REQUIRED', 'trace record actively invokes the function; confirm:true required');
+  const cfg = parseTraceConfig(opts, true);
+  const trigger = opts.trigger === 'next_hit' ? 'next_hit' : '';
+  const raw = await cmd('qbdi_trace', {
+    symLib: opts.symLib ?? '',
+    symbol: opts.symbol ?? '',
+    addr: opts.addr ? address(opts.addr) : '',
+    args: cfg.args,
+    paged: 'true',
+    budget: cfg.budget,
+    timeMs: cfg.timeMs,
+    ...(cfg.recordTimeMs !== undefined ? { recordTimeMs: cfg.recordTimeMs } : {}),
+    capacity: cfg.capacity,
+    ...(cfg.mode !== 'full' ? { mode: cfg.mode } : {}),
+    ...(trigger ? { trigger } : {}),
+    ...(cfg.recordMem ? { recordMem: 'true' } : {}),
+    ...(cfg.recordRegs ? { recordRegs: 'true' } : {}),
+    ...(cfg.skipInsns > 0 ? { skipInsns: cfg.skipInsns } : {}),
+    ...(cfg.onlyAtPcs ? { onlyAtPcs: cfg.onlyAtPcs } : {}),
+    ...(cfg.pcRanges ? { pcRanges: cfg.pcRanges } : {}),
+    ...(cfg.instrumentRanges ? { instrumentRanges: cfg.instrumentRanges } : {}),
+  }, cfg.timeMs + 10000);
+  return drainAndPersistTrace(root, session, raw, cfg, (args, timeout) => cmd('qbdi_read', args, timeout));
+}
+
+/** Non-blocking next-hit arm: returns immediately so caller can run java_call / app traffic without deadlock. */
+export async function armTrace(session: string, opts: Record<string, any>, cmd: Command) {
+  if (opts.confirm !== true) throw new OperationError('CONFIRMATION_REQUIRED', 'trace arm installs/arms target instrumentation; confirm:true required');
+  const cfg = parseTraceConfig(opts, true);
+  const targetAddr = opts.addr ? address(opts.addr) : '';
+  const recordTimeMs = cfg.recordTimeMs ?? cfg.timeMs;
+  let autoHookId: number | undefined;
+  let hookAlreadyPresent = false;
+  if (opts.autoHook !== false && targetAddr) {
+    try {
+      const st = await cmd('native_hook', { action: 'status' }, 8000);
+      const hooks = Array.isArray(st?.status?.hooks) ? st.status.hooks : (Array.isArray(st?.hooks) ? st.hooks : []);
+      const want = BigInt(targetAddr);
+      for (const h of hooks) {
+        if (h?.active === false || h?.state === 'inactive' || h?.state === 'retired') continue;
+        const hAddr = h?.addr ?? h?.target ?? h?.address;
+        if (typeof hAddr === 'string' && /^(?:0x)?[0-9a-f]+$/i.test(hAddr)) {
+          if (BigInt(/^0x/i.test(hAddr) ? hAddr : `0x${hAddr}`) === want) {
+            hookAlreadyPresent = true;
+            break;
+          }
+        }
+      }
+    } catch { /* best-effort check before auto-hook */ }
+    if (!hookAlreadyPresent) {
+      const hk = await cmd('native_hook', {
+        action: 'hook',
+        mode: 'inline',
+        addr: targetAddr,
+        throttleMs: 0,
+        maxEvents: 0,
+      }, 15000);
+      if (!hk || hk.ok === false || !Number.isSafeInteger(Number(hk.hookId)) || Number(hk.hookId) <= 0) {
+        throw new Error(`trace_session arm could not auto-install inline hook at ${targetAddr}: ${hk?.error ?? 'hook failed'}`);
+      }
+      autoHookId = Number(hk.hookId);
+    }
+  }
+  let raw: any;
+  try {
+    raw = await cmd('qbdi_trace', {
+      symLib: opts.symLib ?? '',
+      symbol: opts.symbol ?? '',
+      addr: targetAddr,
+      args: '',
+      paged: 'true',
+      trigger: 'arm_next_hit',
+      budget: cfg.budget,
+      timeMs: recordTimeMs,
+      recordTimeMs,
+      capacity: cfg.capacity,
+      ...(cfg.mode !== 'full' ? { mode: cfg.mode } : {}),
+      ...(cfg.recordMem ? { recordMem: 'true' } : {}),
+      ...(cfg.recordRegs ? { recordRegs: 'true' } : {}),
+      ...(cfg.skipInsns > 0 ? { skipInsns: cfg.skipInsns } : {}),
+      ...(cfg.onlyAtPcs ? { onlyAtPcs: cfg.onlyAtPcs } : {}),
+      ...(cfg.pcRanges ? { pcRanges: cfg.pcRanges } : {}),
+      ...(cfg.instrumentRanges ? { instrumentRanges: cfg.instrumentRanges } : {}),
+    }, 15000);
+  } catch (err) {
+    if (autoHookId) {
+      try { await cmd('native_hook', { action: 'unhook', hookId: autoHookId, hard: 'true' }, 8000); } catch { /* best-effort rollback */ }
+    }
+    throw err;
+  }
+  if (!raw || raw.ok === false) {
+    if (autoHookId) {
+      try { await cmd('native_hook', { action: 'unhook', hookId: autoHookId, hard: 'true' }, 8000); } catch { /* best-effort rollback */ }
+    }
+    throw new Error(raw?.error ?? 'agent does not support non-blocking arm_next_hit; deploy current agent');
+  }
+  armedTraces.set(session, {
+    addr: targetAddr,
+    mode: cfg.mode,
+    recordMem: cfg.recordMem,
+    recordRegs: cfg.recordRegs,
+    capacity: cfg.capacity,
+    autoHookId,
+    armedAt: Date.now(),
+  });
+  const { t: _t, op: _op, id: _rawId, traceId: agentTraceId, ...rest } = raw;
+  return {
+    ...rest,
+    ok: true,
+    armed: true,
+    session,
+    ...(agentTraceId !== undefined ? { agentTraceId } : {}),
+    ...(autoHookId ? { autoHookId, autoHookInstalled: true } : { hookAlreadyPresent }),
+    nextStep: `Trigger the target (e.g. java_call or app UI), then call trace_session(action="collect", session="${session}")`,
+  };
+}
+
+/** Poll and drain a previously armed non-blocking next_hit trace, cleaning up any auto-installed hook. */
+export async function collectTrace(root: string, session: string, opts: Record<string, any>, cmd: Command) {
+  const waitMs = integer(opts.waitMs ?? opts.timeMs, 5000, 0, TRACE_TIME_MAX_MS, 'waitMs');
+  const tracked = armedTraces.get(session);
+  const deadline = Date.now() + waitMs;
+  let raw: any = null;
+  for (;;) {
+    const remaining = Math.max(0, deadline - Date.now());
+    const slice = Math.min(5000, remaining);
+    raw = await cmd('qbdi_trace', { paged: 'true', trigger: 'poll_next_hit', timeMs: slice }, slice + 10000);
+    if (!raw || raw.state === 'ready' || raw.ready === true || raw.state === 'idle' || remaining <= 0) break;
+  }
+  if (!raw) throw new Error('poll_next_hit returned no reply');
+  if (raw.ready !== true && raw.state !== 'ready') {
+    if (raw.state === 'idle') {
+      if (tracked?.autoHookId) {
+        try { await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: 'true' }, 8000); } catch { /* best-effort */ }
+      }
+      armedTraces.delete(session);
+      return {
+        ok: false,
+        ready: false,
+        state: 'idle',
+        session,
+        error: 'no armed next_hit trace active on this session; call trace_session(action="arm") first',
+      };
+    }
+    return {
+      ok: true,
+      ready: false,
+      state: raw.state ?? 'armed',
+      session,
+      ...(raw.traceId !== undefined ? { agentTraceId: raw.traceId } : {}),
+      ...(raw.targetAddr ? { targetAddr: raw.targetAddr } : {}),
+      ...(tracked?.autoHookId ? { autoHookId: tracked.autoHookId } : {}),
+      hint: 'Armed trace has not finished yet; trigger the target and call trace_session(action="collect") again, or call action="disarm" to cancel.',
+    };
+  }
+  const cfg = tracked ?? {
+    mode: parseTraceMode(raw.mode),
+    recordMem: raw.recordMem === true,
+    recordRegs: raw.recordRegs === true,
+    capacity: Number(raw.cap) || TRACE_FULL_MAX,
+  };
+  let receipt: any;
+  let autoHookRemoved: boolean | undefined;
+  try {
+    receipt = await drainAndPersistTrace(root, session, raw, cfg, (args, timeout) => cmd('qbdi_read', args, timeout));
+  } finally {
+    armedTraces.delete(session);
+    if (tracked?.autoHookId) {
+      try {
+        const uh = await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: 'true' }, 8000);
+        autoHookRemoved = uh?.ok !== false;
+      } catch {
+        autoHookRemoved = false;
+      }
+    }
+  }
+  return {
+    ...receipt,
+    ...(autoHookRemoved !== undefined ? { autoHookRemoved } : {}),
+    replayNotice: 'QBDI executed as a shadow replay BEFORE the original call ran; for randomized functions, inspect outputs inside trace memory writes rather than comparing against the outer java_call return value.',
+  };
+}
+
+/** Cancel an armed next_hit trace and clean up any auto-installed temporary hook. */
+export async function disarmTrace(session: string, cmd: Command) {
+  const tracked = armedTraces.get(session);
+  const raw = await cmd('qbdi_trace', { paged: 'true', trigger: 'disarm_next_hit' }, 10000);
+  let autoHookRemoved: boolean | undefined;
+  if (tracked?.autoHookId) {
+    try {
+      const uh = await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: 'true' }, 8000);
+      autoHookRemoved = uh?.ok !== false;
+    } catch {
+      autoHookRemoved = false;
+    }
+  }
+  armedTraces.delete(session);
+  const { t: _t, op: _op, id: _rawId, traceId: agentTraceId, ...rest } = raw ?? {};
+  return {
+    ...rest,
+    session,
+    ...(agentTraceId !== undefined ? { agentTraceId } : {}),
+    ...(autoHookRemoved !== undefined ? { autoHookRemoved } : {}),
+  };
+}
+
+/** Probe agent QBDI readiness (Zygisk fd or already loaded) without modifying target mappings. */
+export async function checkQbdiStatus(cmd: Command) {
+  const raw = await cmd('qbdi_trace', { paged: 'true', trigger: 'status' }, 8000);
+  const { t: _t, op: _op, id: _rawId, ...rest } = raw ?? {};
+  return rest;
 }
 
 export async function queryTrace(root: string, id: string, opts: Record<string, unknown> = {}) {
@@ -457,7 +729,12 @@ export async function traceStats(root: string, id: string) {
   } finally { lines.close(); stream.destroy(); }
   const top = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, 32).map(([value, cnt]) => ({ value, count: cnt }));
   return {
-    ...meta,
+    id: meta.id ?? id,
+    tracePath: resolve(file(root, id, 'jsonl')),
+    metaPath: resolve(file(root, id, 'json')),
+    mode: meta.mode ?? 'full',
+    execution: meta.execution ?? 'active-call',
+    complete: meta.complete,
     count,
     edgeRows,
     uniquePcs: pcs.size,
@@ -465,6 +742,7 @@ export async function traceStats(root: string, id: string) {
     mnemonics: top(mnemonics),
     hotPcs: top(pcs),
     observedBlockEntries: top(blocks),
+    ...meta,
   };
 }
 
@@ -672,7 +950,7 @@ export async function diffTraces(root: string, id: string, otherId: string, opts
 }
 
 /** Streaming VMP analyzer over persisted full/compact/edge traces (scales to 2,000,000+ rows without OOM). */
-export async function analyzeVmpTrace(root: string, id: string, opts: { maxScan?: number } = {}) {
+export async function analyzeVmpTrace(root: string, id: string, opts: { maxScan?: number; detail?: boolean } = {}) {
   const meta = traceMetadata(root, id);
   const maxRows = integer(opts.maxScan, TRACE_MAX_SCAN, 1, TRACE_MAX_SCAN, 'maxScan');
   const expected = Math.min(Number(meta.recorded ?? 0) || 0, maxRows);
@@ -700,7 +978,7 @@ export async function analyzeVmpTrace(root: string, id: string, opts: { maxScan?
     scanTruncated,
     recordMem: meta.recordMem === true,
     recordRegs: meta.recordRegs === true,
-    ...acc.finish(),
+    ...acc.finish({ detail: opts.detail === true }),
   };
 }
 

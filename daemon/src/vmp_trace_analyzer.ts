@@ -37,9 +37,13 @@ function classifyTableSpan(span: number): string {
   return `${span}B (read-only lookup table candidate)`;
 }
 
+export interface VmpFinishOptions {
+  detail?: boolean;
+}
+
 export interface VmpTraceAccumulator {
   push(row: TraceRow): void;
-  finish(): ReturnType<typeof finalizeVmpAcc>;
+  finish(opts?: VmpFinishOptions): ReturnType<typeof finalizeVmpAcc>;
 }
 
 interface DispatcherState {
@@ -115,7 +119,47 @@ export function resolveIndirectTargetFromRegs(text: string, regs?: string[]): st
   return null;
 }
 
-function finalizeVmpAcc(state: VmpAccState) {
+function selectBoundedWindows<T extends { totalInsns: number; cryptoOps: number; indirectBranches: number; memReads: number; memWrites: number }>(
+  windows: T[],
+  limit: number,
+): { windows: T[]; totalWindows: number; windowsTruncated: boolean } {
+  const totalWindows = windows.length;
+  if (totalWindows <= limit) {
+    return { windows, totalWindows, windowsTruncated: false };
+  }
+  const picked = new Set<number>([0, totalWindows - 1]);
+  // Always keep the highest-activity windows (crypto/dispatcher/memory dense)
+  const ranked = windows
+    .map((w, i) => ({ i, score: w.cryptoOps * 4 + w.indirectBranches * 2 + w.memReads + w.memWrites + w.totalInsns }))
+    .sort((a, b) => b.score - a.score || a.i - b.i);
+  const topActivityQuota = Math.min(4, Math.max(0, limit - picked.size));
+  for (const entry of ranked) {
+    if (picked.size >= 2 + topActivityQuota) break;
+    picked.add(entry.i);
+  }
+  // Fill remaining slots evenly across the timeline
+  if (picked.size < limit) {
+    const step = (totalWindows - 1) / Math.max(1, limit - 1);
+    for (let k = 0; k < limit && picked.size < limit; k++) {
+      picked.add(Math.round(k * step));
+    }
+    for (let i = 0; i < totalWindows && picked.size < limit; i++) {
+      picked.add(i);
+    }
+  }
+  const selected = [...picked].sort((a, b) => a - b).map((i) => windows[i]);
+  return { windows: selected, totalWindows, windowsTruncated: true };
+}
+
+function finalizeVmpAcc(state: VmpAccState, opts?: VmpFinishOptions) {
+  const detail = opts?.detail === true;
+  const maxTopTargets = detail ? 24 : 12;
+  const maxIndirect = detail ? 16 : 8;
+  const maxTransitions = detail ? 128 : 32;
+  const maxTables = detail ? 16 : 8;
+  const maxVmState = detail ? 16 : 8;
+  const maxWindows = detail ? state.windows.length : 16;
+
   const merged = new Map<string, DispatcherState>(state.dispatchers);
   for (const [pc, d] of state.compactTransitions) {
     if (d.targets.size >= 2 && !merged.has(pc)) {
@@ -131,7 +175,7 @@ function finalizeVmpAcc(state: VmpAccState) {
     hits: d.hits,
     uniqueTargets: d.targets.size,
     likelyVmpDispatcher: (d.hits >= 4 && d.targets.size >= 3) || (d.hits >= 8 && d.targets.size >= 2),
-    topTargets: [...d.targets.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([target, hits]) => ({ target, hits })),
+    topTargets: [...d.targets.entries()].sort((a, b) => b[1] - a[1]).slice(0, maxTopTargets).map(([target, hits]) => ({ target, hits })),
     _seqs: d.seqs,
   })).sort((a, b) => {
     const tierA = a.uniqueTargets >= 3 ? 1 : 0;
@@ -144,21 +188,24 @@ function finalizeVmpAcc(state: VmpAccState) {
   let foldedHandlers: any = null;
   if (primary) {
     const seqs = primary._seqs;
-    const transitions = seqs.slice(0, 128).map((item, idx) => ({
+    const allTransitions = seqs.slice(0, 128).map((item, idx) => ({
       dispatchIndex: idx,
       dispatchSeq: item.seq,
       handlerPc: item.target,
       insnsInHandler: idx + 1 < seqs.length ? seqs[idx + 1].seq - item.seq : null,
     }));
-    const spans = transitions.map(t => t.insnsInHandler).filter((v): v is number => v !== null && v > 0);
+    const spans = allTransitions.map(t => t.insnsInHandler).filter((v): v is number => v !== null && v > 0);
     const avgInsns = spans.length ? Math.round((spans.reduce((a, b) => a + b, 0) / spans.length) * 10) / 10 : null;
+    const transitions = allTransitions.slice(0, maxTransitions);
     foldedHandlers = {
       dispatcherPc: primary.pc,
       dispatcherInsn: primary.insn,
       totalDispatches: primary.hits,
+      totalTransitions: primary.hits,
       uniqueHandlers: primary.uniqueTargets,
       avgArmInsnsPerHandler: avgInsns,
       sequencePreview: transitions,
+      ...(allTransitions.length > maxTransitions ? { sequencePreviewTruncated: true } : {}),
     };
   }
 
@@ -235,20 +282,31 @@ function finalizeVmpAcc(state: VmpAccState) {
   lookupTableCandidates.sort((a, b) => b.reads - a.reads);
   vmStateRegionCandidates.sort((a, b) => (b.reads + b.writes) - (a.reads + a.writes));
 
-  const windowSummaries = state.windows
+  const allWindowSummaries = state.windows
     .filter(w => w.totalInsns > 0 || state.totalRows === 0)
     .map(w => ({
       ...w,
       cryptoRatio: w.totalInsns ? Math.round((w.cryptoOps / w.totalInsns) * 1000) / 1000 : 0,
     }));
-  const cryptoHotspots = [...windowSummaries]
+  const cryptoHotspots = [...allWindowSummaries]
     .filter(w => w.cryptoOps >= 4)
     .sort((a, b) => b.cryptoRatio - a.cryptoRatio || b.cryptoOps - a.cryptoOps)
     .slice(0, 5);
+  const boundedWindows = selectBoundedWindows(allWindowSummaries, Math.max(1, maxWindows));
 
   const traceKind = state.edgeRows > 0 && state.fullRows === 0
     ? 'edge'
     : (state.compactRows > 0 && state.fullRows === 0 ? 'compact' : 'full');
+
+  const trimmed =
+    !detail && (
+      boundedWindows.windowsTruncated ||
+      foldedHandlers?.sequencePreviewTruncated === true ||
+      allIndirect.length > maxIndirect ||
+      allIndirect.some(d => d.uniqueTargets > maxTopTargets) ||
+      lookupTableCandidates.length > maxTables ||
+      vmStateRegionCandidates.length > maxVmState
+    );
 
   return {
     traceKind,
@@ -258,19 +316,22 @@ function finalizeVmpAcc(state: VmpAccState) {
     totalMemWrites: state.totalMemWrites,
     totalCryptoOps: state.totalCryptoOps,
     cryptoOpRatio: state.totalRows ? Math.round((state.totalCryptoOps / state.totalRows) * 1000) / 1000 : 0,
-    indirectBranches: allIndirect.slice(0, 16).map(({ _seqs, ...rest }) => rest),
+    indirectBranches: allIndirect.slice(0, maxIndirect).map(({ _seqs, ...rest }) => rest),
     likelyVmpDispatchers: allIndirect.filter(d => d.likelyVmpDispatcher).slice(0, 8).map(({ _seqs, ...rest }) => rest),
     foldedHandlers,
-    lookupTableCandidates: lookupTableCandidates.slice(0, 16),
-    vmStateRegionCandidates: vmStateRegionCandidates.slice(0, 16),
+    lookupTableCandidates: lookupTableCandidates.slice(0, maxTables),
+    vmStateRegionCandidates: vmStateRegionCandidates.slice(0, maxVmState),
     cryptoHotspots,
-    windows: windowSummaries,
+    totalWindows: boundedWindows.totalWindows,
+    ...(boundedWindows.windowsTruncated ? { windowsTruncated: true } : {}),
+    windows: boundedWindows.windows,
+    ...(trimmed ? { detailHint: 'Compact VMP summary; pass detail:true for full topTargets, sequencePreview, and windows.' } : {}),
   };
 }
 
 export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator {
   const est = Math.max(1, expectedRows || 16);
-  const bucketCount = Math.min(16, Math.max(1, expectedRows > 0 ? expectedRows : 16));
+  const bucketCount = expectedRows > 1000 ? 32 : Math.min(16, Math.max(1, expectedRows > 0 ? expectedRows : 16));
   const bucketSize = Math.max(1, Math.ceil(est / bucketCount));
   const state: VmpAccState = {
     expectedRows,
@@ -434,7 +495,7 @@ export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator
         }
       }
     },
-    finish() {
+    finish(opts?: VmpFinishOptions) {
       if (state.pendingSparseRet && state.dispatchers.has(state.pendingSparseRet.addr)) {
         recordDispatcherHit(
           state.dispatchers,
@@ -445,13 +506,13 @@ export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator
         );
         state.pendingSparseRet = null;
       }
-      return finalizeVmpAcc(state);
+      return finalizeVmpAcc(state, opts);
     },
   };
 }
 
-export function analyzeVmpRows(rows: TraceRow[]) {
+export function analyzeVmpRows(rows: TraceRow[], opts?: VmpFinishOptions) {
   const acc = createVmpTraceAccumulator(rows.length);
   for (let i = 0; i < rows.length; i++) acc.push(rows[i]);
-  return acc.finish();
+  return acc.finish(opts);
 }

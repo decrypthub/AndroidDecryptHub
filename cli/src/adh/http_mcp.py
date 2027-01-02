@@ -30,7 +30,10 @@ class MCPHTTPClient:
         self.client_id = uuid.uuid4().hex
         self.operator_token = os.environ.get("ADH_OPERATOR_TOKEN") if operator else None
         if operator and not self.operator_token:
-            raise MCPTransportError("--operator requires ADH_OPERATOR_TOKEN in this process environment")
+            raise MCPTransportError(
+                "--operator requires ADH_OPERATOR_TOKEN in this process environment "
+                "(hint: read `operatorKey` from <ADH_DATA_DIR>/operations/operator-access.json and set ADH_OPERATOR_TOKEN)"
+            )
 
     def update_endpoint(self, endpoint: HostEndpoint) -> None:
         with self._state_lock:

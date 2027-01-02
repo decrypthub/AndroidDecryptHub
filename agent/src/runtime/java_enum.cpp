@@ -3,6 +3,218 @@
 // lives in java_call.cpp.
 
 #include "java_enum_internal.h"
+#include <android/api-level.h>
+#include <dlfcn.h>
+
+extern "C" ssize_t adh_mem_pread(void *dst, size_t n, unsigned long long addr);
+
+// Safe read-only ART ArtMethod::data_ (entry_point_from_jni_) introspection for native methods.
+// Uses the same Throwable constructor stride measurement as LSPlant, then cross-checks on a known
+// bootstrap native method (System.currentTimeMillis) through adh_mem_pread before enabling.
+struct ArtJniLayout {
+    bool initialized = false;
+    bool ready = false;
+    jfieldID art_method_field = nullptr;
+    size_t data_offset = 0;
+};
+static std::mutex g_art_jni_mu;
+static ArtJniLayout g_art_jni;
+
+static inline uint64_t untag_u64(uint64_t addr) {
+#if UINTPTR_MAX > 0xffffffffULL
+    return addr & 0x00FFFFFFFFFFFFFFULL;
+#else
+    return addr;
+#endif
+}
+
+static bool init_art_jni_layout(JNIEnv *env) {
+    std::lock_guard<std::mutex> lock(g_art_jni_mu);
+    if (g_art_jni.initialized) return g_art_jni.ready;
+    g_art_jni.initialized = true;
+    g_art_jni.ready = false;
+    if (!env) return false;
+    int sdk = android_get_device_api_level();
+    if (sdk < __ANDROID_API_M__) return false;
+
+    jclass exec_cls = env->FindClass(sdk >= __ANDROID_API_O__
+                                         ? "java/lang/reflect/Executable"
+                                         : "java/lang/reflect/AbstractMethod");
+    if (!exec_cls) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        LOGE("art_jni_layout: Executable class not found (sdk=%d)", sdk);
+        return false;
+    }
+    jfieldID art_field = env->GetFieldID(exec_cls, "artMethod", "J");
+    env->DeleteLocalRef(exec_cls);
+    if (!art_field) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        LOGE("art_jni_layout: Executable.artMethod field not found (sdk=%d)", sdk);
+        return false;
+    }
+
+    jclass throwable_cls = env->FindClass("java/lang/Throwable");
+    jclass class_cls = env->FindClass("java/lang/Class");
+    jmethodID get_ctors = class_cls ? env->GetMethodID(class_cls, "getDeclaredConstructors",
+                                                       "()[Ljava/lang/reflect/Constructor;") : nullptr;
+    jobjectArray ctors = (throwable_cls && get_ctors)
+        ? (jobjectArray)env->CallObjectMethod(throwable_cls, get_ctors) : nullptr;
+    if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+    size_t method_size = 0;
+    std::vector<uint64_t> ctor_addrs;
+    if (ctors) {
+        jsize n_ctors = env->GetArrayLength(ctors);
+        ctor_addrs.reserve((size_t)n_ctors);
+        for (jsize i = 0; i < n_ctors; i++) {
+            jobject c = env->GetObjectArrayElement(ctors, i);
+            if (!c) continue;
+            uint64_t addr = untag_u64((uint64_t)env->GetLongField(c, art_field));
+            if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+            if (addr >= 0x10000ULL) ctor_addrs.push_back(addr);
+            env->DeleteLocalRef(c);
+        }
+        // Reflection does not guarantee ascending ArtMethod address order; find the smallest
+        // valid positive stride across all Throwable constructors.
+        uint64_t min_stride = 0;
+        for (size_t i = 0; i < ctor_addrs.size(); i++) {
+            for (size_t j = i + 1; j < ctor_addrs.size(); j++) {
+                uint64_t d = ctor_addrs[i] > ctor_addrs[j]
+                    ? (ctor_addrs[i] - ctor_addrs[j])
+                    : (ctor_addrs[j] - ctor_addrs[i]);
+                if (d >= 2 * sizeof(void *) && d <= 128 && (d % sizeof(void *)) == 0) {
+                    if (min_stride == 0 || d < min_stride) min_stride = d;
+                }
+            }
+        }
+        method_size = (size_t)min_stride;
+    }
+    if (ctors) env->DeleteLocalRef(ctors);
+    if (throwable_cls) env->DeleteLocalRef(throwable_cls);
+    if (method_size < 2 * sizeof(void *) || method_size > 128 || (method_size % sizeof(void *)) != 0) {
+        LOGE("art_jni_layout: invalid Throwable ctor stride=%zu (count=%zu, sdk=%d)",
+             method_size, ctor_addrs.size(), sdk);
+        if (class_cls) env->DeleteLocalRef(class_cls);
+        return false;
+    }
+    size_t data_offset = method_size - 2 * sizeof(void *);
+
+    // Sanity-verify data_offset on bootstrap native methods of java.lang.System.
+    bool verified = false;
+    uint64_t sample_art = 0, sample_fn = 0;
+    jclass sys_cls = env->FindClass("java/lang/System");
+    jmethodID get_methods = class_cls ? env->GetMethodID(class_cls, "getDeclaredMethods",
+                                                         "()[Ljava/lang/reflect/Method;") : nullptr;
+    jclass method_cls = env->FindClass("java/lang/reflect/Method");
+    jmethodID m_get_name = method_cls ? env->GetMethodID(method_cls, "getName", "()Ljava/lang/String;") : nullptr;
+    jmethodID m_get_mods = method_cls ? env->GetMethodID(method_cls, "getModifiers", "()I") : nullptr;
+    jobjectArray sys_methods = (sys_cls && get_methods)
+        ? (jobjectArray)env->CallObjectMethod(sys_cls, get_methods) : nullptr;
+    if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+    if (sys_methods && m_get_name && m_get_mods) {
+        jsize n = env->GetArrayLength(sys_methods);
+        for (jsize i = 0; i < n && !verified; i++) {
+            jobject m = env->GetObjectArrayElement(sys_methods, i);
+            if (!m) continue;
+            jint mods = env->CallIntMethod(m, m_get_mods);
+            if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); env->DeleteLocalRef(m); continue; }
+            if ((mods & 0x0100) != 0) {
+                jstring jn = (jstring)env->CallObjectMethod(m, m_get_name);
+                std::string nm = jstring_to_utf(env, jn);
+                if (jn) env->DeleteLocalRef(jn);
+                if (nm == "currentTimeMillis" || nm == "nanoTime" || nm == "arraycopy" || nm == "identityHashCode") {
+                    uint64_t art_ptr = untag_u64((uint64_t)env->GetLongField(m, art_field));
+                    if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+                    uintptr_t fn_ptr_raw = 0;
+                    if (art_ptr >= 0x10000ULL &&
+                        adh_mem_pread(&fn_ptr_raw, sizeof(fn_ptr_raw), (unsigned long long)(art_ptr + data_offset)) == (ssize_t)sizeof(fn_ptr_raw)) {
+                        uint64_t fn_ptr = untag_u64((uint64_t)fn_ptr_raw);
+                        sample_art = art_ptr;
+                        sample_fn = fn_ptr;
+                        if (fn_ptr >= 0x10000ULL) {
+                            Dl_info dli{};
+                            if (dladdr((void *)(uintptr_t)fn_ptr, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+                                verified = true;
+                            }
+                        }
+                    }
+                }
+            }
+            env->DeleteLocalRef(m);
+        }
+    }
+    if (sys_methods) env->DeleteLocalRef(sys_methods);
+    if (method_cls) env->DeleteLocalRef(method_cls);
+    if (sys_cls) env->DeleteLocalRef(sys_cls);
+    if (class_cls) env->DeleteLocalRef(class_cls);
+    if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+    if (!verified) {
+        LOGE("art_jni_layout: System native verify failed (sdk=%d size=%zu data_off=%zu art=0x%llx fn=0x%llx)",
+             sdk, method_size, data_offset, (unsigned long long)sample_art, (unsigned long long)sample_fn);
+        return false;
+    }
+
+    g_art_jni.art_method_field = art_field;
+    g_art_jni.data_offset = data_offset;
+    g_art_jni.ready = true;
+    LOGI("art_jni_layout: ready sdk=%d size=%zu data_off=%zu", sdk, method_size, data_offset);
+    return true;
+}
+
+static void append_native_jni_entry(JNIEnv *env, jobject method, std::string &out) {
+    if (!method || !init_art_jni_layout(env)) return;
+    jlong art_raw = env->GetLongField(method, g_art_jni.art_method_field);
+    if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); return; }
+    uint64_t art_ptr = untag_u64((uint64_t)art_raw);
+    if (art_ptr < 0x10000ULL) return;
+    uintptr_t fn_ptr_raw = 0;
+    unsigned long long read_at = (unsigned long long)(art_ptr + g_art_jni.data_offset);
+    if (adh_mem_pread(&fn_ptr_raw, sizeof(fn_ptr_raw), read_at) != (ssize_t)sizeof(fn_ptr_raw)) return;
+    uint64_t fn_ptr = untag_u64((uint64_t)fn_ptr_raw);
+    if (fn_ptr < 0x10000ULL) return;
+
+    char hexbuf[32];
+    snprintf(hexbuf, sizeof(hexbuf), "0x%llx", (unsigned long long)fn_ptr);
+    out += ",\"jniEntry\":\"";
+    out += hexbuf;
+    out += "\"";
+
+    Dl_info dli{};
+    if (dladdr((void *)(uintptr_t)fn_ptr, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+        const char *slash = strrchr(dli.dli_fname, '/');
+        const char *mod = slash ? slash + 1 : dli.dli_fname;
+        bool is_art_shared =
+            strcmp(mod, "libart.so") == 0 ||
+            strcmp(mod, "boot.oat") == 0 ||
+            strcmp(mod, "boot-framework.oat") == 0 ||
+            (strncmp(mod, "boot-", 5) == 0 && strstr(mod, ".oat") != nullptr);
+        bool is_stub = false;
+        if (dli.dli_sname && (strstr(dli.dli_sname, "dlsym_lookup") ||
+                              strstr(dli.dli_sname, "generic_jni") ||
+                              strstr(dli.dli_sname, "jni_trampoline"))) {
+            is_stub = true;
+        } else if (strcmp(mod, "libart.so") == 0 && (!dli.dli_sname || strstr(dli.dli_sname, "art_jni_"))) {
+            is_stub = true;
+        }
+        out += ",\"jniRegistered\":";
+        out += is_stub ? "false" : "true";
+        out += ",\"jniStubKind\":\"";
+        out += is_art_shared ? "art-shared" : "lib";
+        out += "\"";
+        out += ",\"jniModule\":\"" + json_escape(mod) + "\"";
+        if (dli.dli_fbase && fn_ptr >= untag_u64((uint64_t)(uintptr_t)dli.dli_fbase)) {
+            snprintf(hexbuf, sizeof(hexbuf), "0x%llx",
+                     (unsigned long long)(fn_ptr - untag_u64((uint64_t)(uintptr_t)dli.dli_fbase)));
+            out += ",\"jniOffset\":\"";
+            out += hexbuf;
+            out += "\"";
+        }
+        if (dli.dli_sname && dli.dli_sname[0]) {
+            out += ",\"jniSymbol\":\"" + json_escape(dli.dli_sname) + "\"";
+        }
+    } else {
+        out += ",\"jniRegistered\":true";
+    }
+}
 
 
 
@@ -261,6 +473,9 @@ extern "C" int adh_java_enum_json(JNIEnv *env, const char *class_name, char **ou
         out += reflection_result(env, env->CallBooleanMethod(method, method_synthetic), "env->CallBooleanMethod(method, method_synthetic)") ? "true" : "false";
         out += ",\"bridge\":";
         out += reflection_result(env, env->CallBooleanMethod(method, method_bridge), "env->CallBooleanMethod(method, method_bridge)") ? "true" : "false";
+        if ((modifiers & 0x0100) != 0) {
+            append_native_jni_entry(env, method, out);
+        }
         out += "}";
         if (name) env->DeleteLocalRef(name);
         if (return_class) env->DeleteLocalRef(return_class);

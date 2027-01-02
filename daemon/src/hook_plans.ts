@@ -12,27 +12,120 @@ const SHORT=['d','h','s','a','t','e','y'];
 const TOOLS=new Set(['native_hook','java_hook','jni_onload','module_watch','capture_start']);
 export const canonical=(value:any):string=>Array.isArray(value)?'['+value.map(canonical).join(',')+']':value&&typeof value==='object'?'{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}':JSON.stringify(value);
 export const digest=(value:any)=>createHash('sha256').update(canonical(value)).digest('hex');
-const fail=(code:string,message:string):never=>{throw new OperationError(code,message);};
-function object(value:any,keys:string[]){if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!keys.includes(k)))fail('INVALID_PLAN','invalid or unknown plan fields');}
+const PLAN_ALLOWED_FIELDS = ['schemaVersion', 'id', 'title', 'package', 'families', 'steps', 'metadata'] as const;
+const PLAN_REQUIRED_FIELDS = ['schemaVersion', 'id', 'title', 'package', 'families', 'steps'] as const;
+const STEP_ALLOWED_FIELDS = ['id', 'tool', 'arguments', 'waitMs'] as const;
+const STEP_REQUIRED_FIELDS = ['id', 'tool', 'arguments'] as const;
+const FORBIDDEN_STEP_ARG_KEYS = ['session', 'deviceId', 'connectionId', '_operation', 'transport', '__proto__', 'constructor', 'prototype'] as const;
+
+function fail(code:string,message:string,extra?:Record<string,unknown>):never{throw Object.assign(new OperationError(code,message),extra);}
+function assertObjectFields(value:any,allowed:readonly string[],required:readonly string[],label:string){
+  if(!value||typeof value!=='object'||Array.isArray(value)){
+    fail('INVALID_PLAN',`${label} must be a JSON object (requiredFields=[${required.join(', ')}], allowedFields=[${allowed.join(', ')}]; call hook_plans(action="schema") for an example)`,{missingFields:[...required],allowedFields:[...allowed],unknownFields:[]});
+  }
+  const present=Object.keys(value);
+  const unknownFields=present.filter(k=>!allowed.includes(k));
+  const missingFields=required.filter(k=>!Object.hasOwn(value,k)||value[k]===undefined);
+  if(unknownFields.length||missingFields.length){
+    const parts:string[]=[];
+    if(unknownFields.length)parts.push(`unknownFields=[${unknownFields.join(', ')}]`);
+    if(missingFields.length)parts.push(`missingFields=[${missingFields.join(', ')}]`);
+    parts.push(`allowedFields=[${allowed.join(', ')}]`);
+    fail('INVALID_PLAN',`${label} validation failed: ${parts.join(', ')} (call hook_plans(action="schema") for the exact schema and example)`,{unknownFields,missingFields,allowedFields:[...allowed]});
+  }
+}
+
+export function hookPlanSchemaDoc(){
+  return {
+    ok:true,
+    schemaVersion:1,
+    requiredFields:[...PLAN_REQUIRED_FIELDS],
+    allowedFields:[...PLAN_ALLOWED_FIELDS],
+    fieldRules:{
+      schemaVersion:'integer literal 1',
+      id:'lowercase slug matching /^[a-z][a-z0-9_-]{0,63}$/',
+      title:'string with length <= 160',
+      package:'third-party Android package name matching /^[A-Za-z][\\w]*(\\.[\\w]+)+$/ (not com.adh.manager or com.adh.daemon)',
+      families:`object with ALL 7 explicit boolean keys: [${FAMILY_KEYS.join(', ')}]`,
+      steps:'non-empty array (1..32 steps, canonical JSON <= 128 KiB); each step has { id, tool, arguments, waitMs? }',
+      metadata:'optional free-form object preserved verbatim',
+    },
+    familyKeys:[...FAMILY_KEYS],
+    stepRequiredFields:[...STEP_REQUIRED_FIELDS],
+    stepAllowedFields:[...STEP_ALLOWED_FIELDS],
+    allowedTools:{
+      native_hook:{actions:['hook'],note:'for early-stage: mode="got", non-empty module (<=63 chars, <=8 CSV), valid symbol, mem=""|"auto"'},
+      java_hook:{actions:['hook','hookAll']},
+      jni_onload:{actions:['hook']},
+      module_watch:{actions:['start']},
+      capture_start:{actions:[],requiredArguments:['cryptoModule','fileModule','sysModule'],note:'all three module strings must be explicit; for early-stage cryptoModule must be non-empty'},
+    },
+    earlyStageConstraints:{
+      maxSteps:16,
+      waitMsSupported:false,
+      supportedTools:['capture_start','native_hook(mode="got")'],
+    },
+    example:{
+      schemaVersion:1,
+      id:'early-tls-observe',
+      title:'Early TLS GOT observation',
+      package:'com.example.app',
+      families:{digest:false,hmac:false,symmetric:false,asymmetric:false,tls:true,aead:false,system:false},
+      steps:[
+        {id:'got-ssl-write',tool:'native_hook',arguments:{action:'hook',mode:'got',module:'libssl.so',symbol:'SSL_write'}},
+      ],
+    },
+    earlyCaptureExample:{
+      schemaVersion:1,
+      id:'early-capture-tls',
+      title:'Early capture_start on libssl.so',
+      package:'com.example.app',
+      families:{digest:false,hmac:false,symmetric:false,asymmetric:false,tls:true,aead:false,system:false},
+      steps:[
+        {id:'cap-tls',tool:'capture_start',arguments:{cryptoModule:'libssl.so',fileModule:'',sysModule:''}},
+      ],
+    },
+  };
+}
+
 export interface HookPlan {schemaVersion:1;id:string;title:string;package:string;families:Record<string,boolean>;steps:{id:string;tool:string;arguments:any;waitMs?:number}[];metadata?:any}
 export interface PlanTool {inputSchema:any;handler:(args:any)=>Promise<any>}
 type Lookup=(name:string)=>PlanTool|undefined;
 export function validatePlan(value:any,lookup?:Lookup):HookPlan {
-  object(value,['schemaVersion','id','title','package','families','steps','metadata']);
-  if(value.schemaVersion!==1||!/^[a-z][a-z0-9_-]{0,63}$/.test(value.id)||typeof value.title!=='string'||value.title.length>160||!/^[A-Za-z][\w]*(\.[\w]+)+$/.test(value.package)||['com.adh.manager','com.adh.daemon'].includes(value.package))fail('INVALID_PLAN','schema/id/title/package invalid');
-  object(value.families,[...FAMILY_KEYS]);if(!FAMILY_KEYS.every(k=>typeof value.families[k]==='boolean'))fail('INVALID_PLAN','all seven family decisions must be explicit');
-  if(!Array.isArray(value.steps)||!value.steps.length||value.steps.length>32||Buffer.byteLength(canonical(value))>128*1024)fail('INVALID_PLAN','plan must have 1..32 steps and fit 128 KiB');
-  const ids=new Set();for(const step of value.steps){
-    object(step,['id','tool','arguments','waitMs']);if(!/^[a-z][\w-]{0,63}$/.test(step.id)||ids.has(step.id)||!TOOLS.has(step.tool))fail('INVALID_PLAN','step id/tool invalid');ids.add(step.id);
-    if(step.waitMs!==undefined&&(!Number.isInteger(step.waitMs)||step.waitMs<0||step.waitMs>600000))fail('INVALID_PLAN','step wait must be 0..600000 ms');
-    if(!step.arguments||Array.isArray(step.arguments)||typeof step.arguments!=='object'||['session','deviceId','connectionId','_operation','transport','__proto__','constructor','prototype'].some(k=>Object.hasOwn(step.arguments,k)))fail('INVALID_PLAN','step arguments cannot replace scope or authorization');
-    if(step.tool==='capture_start'&&!['cryptoModule','fileModule','sysModule'].every(k=>typeof step.arguments[k]==='string'))fail('INVALID_PLAN','capture modules must all be explicit; empty cryptoModule deliberately scans all');
-    if(step.tool!=='capture_start'&&!['hook','hookAll','start'].includes(step.arguments.action))fail('INVALID_PLAN','plan steps install only; observe and undo are separate actions');
-    if(step.tool==='native_hook'&&step.arguments.action!=='hook'||step.tool==='java_hook'&&!['hook','hookAll'].includes(step.arguments.action)||step.tool==='jni_onload'&&step.arguments.action!=='hook'||step.tool==='module_watch'&&step.arguments.action!=='start')fail('INVALID_PLAN','tool action not supported by this plan version');
-    const schema=lookup?.(step.tool)?.inputSchema;if(lookup&&!schema)fail('UNSUPPORTED_PLAN_TOOL','plan tool is unavailable');
-    if(schema){for(const [key,arg]of Object.entries(step.arguments)){const spec=schema.properties[key];if(!spec)fail('INVALID_PLAN','unknown argument '+key+' for '+step.tool);
-      if(spec.type==='string'&&typeof arg!=='string'||spec.type==='boolean'&&typeof arg!=='boolean'||spec.type==='number'&&typeof arg!=='number'||spec.type==='integer'&&!Number.isInteger(arg)||spec.enum&&!spec.enum.includes(arg))fail('INVALID_PLAN','argument type/enum invalid: '+key);}
-      for(const key of schema.required||[])if(key!=='session'&&!Object.hasOwn(step.arguments,key))fail('INVALID_PLAN','missing argument '+key);
+  assertObjectFields(value,PLAN_ALLOWED_FIELDS,PLAN_REQUIRED_FIELDS,'plan');
+  if(value.schemaVersion!==1)fail('INVALID_PLAN',`plan.schemaVersion must be integer 1 (got ${JSON.stringify(value.schemaVersion)})`);
+  if(typeof value.id!=='string'||!/^[a-z][a-z0-9_-]{0,63}$/.test(value.id))fail('INVALID_PLAN',`plan.id must match /^[a-z][a-z0-9_-]{0,63}$/ (got ${JSON.stringify(value.id)})`);
+  if(typeof value.title!=='string'||value.title.length>160)fail('INVALID_PLAN',`plan.title must be a string with length <= 160 (got ${typeof value.title==='string'?`length ${value.title.length}`:typeof value.title})`);
+  if(typeof value.package!=='string'||!/^[A-Za-z][\w]*(\.[\w]+)+$/.test(value.package)||['com.adh.manager','com.adh.daemon'].includes(value.package))fail('INVALID_PLAN',`plan.package must be a valid third-party Android package name (got ${JSON.stringify(value.package)})`);
+  assertObjectFields(value.families,FAMILY_KEYS,FAMILY_KEYS,'plan.families');
+  const nonBoolFamilies=FAMILY_KEYS.filter(k=>typeof value.families[k]!=='boolean');
+  if(nonBoolFamilies.length)fail('INVALID_PLAN',`plan.families requires explicit boolean values for all 7 keys [${FAMILY_KEYS.join(', ')}]; non-boolean keys=[${nonBoolFamilies.join(', ')}]`);
+  if(!Array.isArray(value.steps)||!value.steps.length||value.steps.length>32)fail('INVALID_PLAN',`plan.steps must be an array of 1..32 steps (got ${Array.isArray(value.steps)?value.steps.length:typeof value.steps})`);
+  const byteSize=Buffer.byteLength(canonical(value));
+  if(byteSize>128*1024)fail('INVALID_PLAN',`plan canonical JSON exceeds 128 KiB limit (got ${byteSize} bytes)`);
+  const ids=new Set<string>();
+  for(let idx=0;idx<value.steps.length;idx++){
+    const step=value.steps[idx];
+    assertObjectFields(step,STEP_ALLOWED_FIELDS,STEP_REQUIRED_FIELDS,`plan.steps[${idx}]`);
+    if(typeof step.id!=='string'||!/^[a-z][\w-]{0,63}$/.test(step.id))fail('INVALID_PLAN',`plan.steps[${idx}].id must match /^[a-z][\\w-]{0,63}$/ (got ${JSON.stringify(step.id)})`);
+    if(ids.has(step.id))fail('INVALID_PLAN',`plan.steps[${idx}].id "${step.id}" is duplicated`);
+    if(!TOOLS.has(step.tool))fail('INVALID_PLAN',`plan.steps[${idx}].tool "${String(step.tool)}" is invalid; allowed tools=[${[...TOOLS].join(', ')}]`);
+    ids.add(step.id);
+    if(step.waitMs!==undefined&&(!Number.isInteger(step.waitMs)||step.waitMs<0||step.waitMs>600000))fail('INVALID_PLAN',`plan.steps[${idx}].waitMs must be integer 0..600000 ms (got ${JSON.stringify(step.waitMs)})`);
+    if(!step.arguments||Array.isArray(step.arguments)||typeof step.arguments!=='object')fail('INVALID_PLAN',`plan.steps[${idx}].arguments must be a JSON object`);
+    const forbidden=FORBIDDEN_STEP_ARG_KEYS.filter(k=>Object.hasOwn(step.arguments,k));
+    if(forbidden.length)fail('INVALID_PLAN',`plan.steps[${idx}].arguments cannot include forbidden scope/control keys [${forbidden.join(', ')}]`);
+    if(step.tool==='capture_start'){
+      const badMods=['cryptoModule','fileModule','sysModule'].filter(k=>typeof step.arguments[k]!=='string');
+      if(badMods.length)fail('INVALID_PLAN',`plan.steps[${idx}] (capture_start) requires explicit string values for [cryptoModule, fileModule, sysModule]; missing/non-string=[${badMods.join(', ')}]`);
+    }
+    if(step.tool!=='capture_start'&&!['hook','hookAll','start'].includes(step.arguments.action))fail('INVALID_PLAN',`plan.steps[${idx}] (${step.tool}) action=${JSON.stringify(step.arguments.action)} is invalid: plan steps install only (native_hook:"hook", java_hook:"hook"|"hookAll", jni_onload:"hook", module_watch:"start")`);
+    if(step.tool==='native_hook'&&step.arguments.action!=='hook'||step.tool==='java_hook'&&!['hook','hookAll'].includes(step.arguments.action)||step.tool==='jni_onload'&&step.arguments.action!=='hook'||step.tool==='module_watch'&&step.arguments.action!=='start')fail('INVALID_PLAN',`plan.steps[${idx}] (${step.tool}) does not support action=${JSON.stringify(step.arguments.action)} (expected ${step.tool==='java_hook'?'"hook" or "hookAll"':step.tool==='module_watch'?'"start"':'"hook"'})`);
+    const schema=lookup?.(step.tool)?.inputSchema;if(lookup&&!schema)fail('UNSUPPORTED_PLAN_TOOL',`plan tool "${step.tool}" is unavailable`);
+    if(schema){for(const [key,arg]of Object.entries(step.arguments)){const spec=schema.properties[key];if(!spec)fail('INVALID_PLAN',`plan.steps[${idx}] (${step.tool}): unknown argument "${key}"; allowedArguments=[${Object.keys(schema.properties||{}).filter(k=>!FORBIDDEN_STEP_ARG_KEYS.includes(k as any)).join(', ')}]`,{unknownFields:[key]});
+      if(spec.type==='string'&&typeof arg!=='string'||spec.type==='boolean'&&typeof arg!=='boolean'||spec.type==='number'&&typeof arg!=='number'||spec.type==='integer'&&!Number.isInteger(arg)||spec.enum&&!spec.enum.includes(arg))fail('INVALID_PLAN',`plan.steps[${idx}] (${step.tool}): argument "${key}" invalid (expected ${spec.enum?`enum[${spec.enum.join('|')}]`:spec.type}, got ${JSON.stringify(arg)})`);}
+      const missingArgs=(schema.required||[]).filter((key:string)=>key!=='session'&&!Object.hasOwn(step.arguments,key));
+      if(missingArgs.length)fail('INVALID_PLAN',`plan.steps[${idx}] (${step.tool}): missing required arguments [${missingArgs.join(', ')}]`,{missingFields:missingArgs});
     }
   }return structuredClone(value);
 }
@@ -105,8 +198,15 @@ export class HookPlans {
   heldSessions(){const dir=join(this.root,'runs');if(!existsSync(dir))return new Set<string>();const held=new Set<string>();
     for(const name of readdirSync(dir)){if(!name.endsWith('.json'))continue;let run:any;try{run=JSON.parse(readFileSync(join(dir,name),'utf8'));}catch{continue;}
       if(run&&run.state!=='undone'&&typeof run.session==='string')held.add(run.session);}return held;}
-  get(hash:string){if(!/^[a-f0-9]{64}$/.test(hash||''))fail('PLAN_VERSION_REQUIRED','select an immutable plan digest');const value=JSON.parse(readFileSync(join(this.root,'versions',hash+'.json'),'utf8'));if(digest(value)!==hash)fail('PLAN_LIBRARY_CORRUPT','plan body digest differs');return {ok:true,digest:hash,plan:validatePlan(value)};}
-  put(value:any,expectedRevision:number,lookup?:Lookup){const plan=validatePlan(value,lookup),index=this.index();if(expectedRevision!==index.revision)throw Object.assign(new OperationError('STALE_PLAN_LIBRARY',`library changed (expected revision ${expectedRevision}, current revision ${index.revision}); preserve draft and re-plan`),{currentRevision:index.revision});
+  get(hash:string){
+    if(!/^[a-f0-9]{64}$/.test(hash||''))fail('PLAN_VERSION_REQUIRED','select an immutable 64-hex SHA-256 plan digest');
+    const file=join(this.root,'versions',hash+'.json');
+    if(!existsSync(file))fail('PLAN_NOT_FOUND',`hook plan digest ${hash} not found in library (call hook_plans(action="list") to view saved digests)`);
+    const value=JSON.parse(readFileSync(file,'utf8'));
+    if(digest(value)!==hash)fail('PLAN_LIBRARY_CORRUPT','plan body digest differs');
+    return {ok:true,digest:hash,plan:validatePlan(value)};
+  }
+  put(value:any,expectedRevision:number,lookup?:Lookup){const plan=validatePlan(value,lookup),index=this.index();if(typeof expectedRevision!=='number'||!Number.isSafeInteger(expectedRevision))throw Object.assign(new OperationError('STALE_PLAN_LIBRARY',`expectedLibraryRevision is required (currentRevision: ${index.revision}; pass expectedLibraryRevision: ${index.revision})`),{currentRevision:index.revision});if(expectedRevision!==index.revision)throw Object.assign(new OperationError('STALE_PLAN_LIBRARY',`library changed (expected revision ${expectedRevision}, current revision ${index.revision}); preserve draft and re-plan`),{currentRevision:index.revision});
     const hash=digest(plan),file=join(this.root,'versions',hash+'.json');
     localEffect(()=>{if(existsSync(file)){if(digest(JSON.parse(readFileSync(file,'utf8')))!==hash)fail('PLAN_LIBRARY_CORRUPT','immutable body differs');}else atomicWriteJson(file,plan);
       index.heads[plan.id]={digest:hash,title:plan.title,package:plan.package,updatedAt:Date.now()};index.revision++;atomicWriteJson(join(this.root,'library.json'),index);},{kind:'host',action:'hook-plan.version.save'});
@@ -167,11 +267,43 @@ export class HookPlans {
   }
 }
 
+export function normalizeLegacyScope(raw:any):any {
+  let cur=raw;
+  for(let depth=0;depth<4;depth++){
+    if(typeof cur==='string'){
+      const trimmed=cur.trim();
+      if(!trimmed)return null;
+      try{cur=JSON.parse(trimmed);}catch{return null;}
+      continue;
+    }
+    if(!cur||typeof cur!=='object'||Array.isArray(cur))return null;
+    if(Array.isArray(cur.packages))return cur;
+    if(typeof cur.scopeRaw==='string'){cur=cur.scopeRaw;continue;}
+    if(cur.document&&typeof cur.document==='object'){cur=cur.document;continue;}
+    if(cur.scope&&typeof cur.scope==='object'||typeof cur.scope==='string'){cur=cur.scope;continue;}
+    if(cur.result&&typeof cur.result==='object'){cur=cur.result;continue;}
+    break;
+  }
+  return cur&&typeof cur==='object'&&!Array.isArray(cur)?cur:null;
+}
+
 export function legacyPlan(scope:any,settings:any,pkg:string,id:string):HookPlan {
-  if(!scope?.packages?.includes(pkg))fail('INVALID_PLAN','legacy package is not in scope');const c=scope.policy?.[pkg]?.c||{},families=Object.fromEntries(FAMILY_KEYS.map((k,n)=>[k,typeof c[SHORT[n]]==='boolean'?c[SHORT[n]]:k!=='system']));
+  const targetPkg=typeof pkg==='string'?pkg.trim():'';
+  if(!targetPkg)fail('INVALID_PLAN','import-legacy requires a non-empty package name');
+  const parsedScope=normalizeLegacyScope(scope);
+  const scopePackages=Array.isArray(parsedScope?.packages)
+    ? parsedScope.packages.map((p:any)=>String(p??'').trim()).filter(Boolean)
+    : [];
+  if(!scopePackages.includes(targetPkg)){
+    const detail=parsedScope
+      ? `parsed package=${JSON.stringify(targetPkg)} not in scope packages=[${scopePackages.join(', ')}]`
+      : `parsed package=${JSON.stringify(targetPkg)}, scope was missing or lacked a packages[] array (pass scope from scope_list, migration-preview, or devices scope.get; or omit scope when a device is connected)`;
+    fail('INVALID_PLAN',`legacy package is not in scope (${detail})`,{package:targetPkg,scopePackages});
+  }
+  const c=parsedScope.policy?.[targetPkg]?.c||{},families=Object.fromEntries(FAMILY_KEYS.map((k,n)=>[k,typeof c[SHORT[n]]==='boolean'?c[SHORT[n]]:k!=='system']));
   const capture=settings?.capture||{},steps:any[]=[];const startup=settings?.startup||{};
-  if(startup.antiDebug&&(!startup.packages?.length||startup.packages.includes(pkg)))for(const symbol of ['ptrace',...(startup.extraTargets||[])])steps.push({id:'startup-'+steps.length,tool:'native_hook',arguments:{action:'hook',mode:'inline',module:startup.module||'libc.so',symbol,skipOriginal:true,returnValue:'-1',errno:13}});
+  if(startup.antiDebug&&(!startup.packages?.length||startup.packages.includes(targetPkg)))for(const symbol of ['ptrace',...(startup.extraTargets||[])])steps.push({id:'startup-'+steps.length,tool:'native_hook',arguments:{action:'hook',mode:'inline',module:startup.module||'libc.so',symbol,skipOriginal:true,returnValue:'-1',errno:13}});
   steps.push({id:'capture',tool:'capture_start',arguments:{cryptoModule:capture.cryptoModule??'',fileModule:capture.fileModule??'',sysModule:capture.sysModule??''}});
-  if(startup.antiDebug&&startup.widenAfterMs>0&&(!startup.packages?.length||startup.packages.includes(pkg)))for(const symbol of startup.widenTargets||[])steps.push({id:'widen-'+steps.length,tool:'native_hook',waitMs:steps.some(x=>x.id.startsWith('widen'))?0:startup.widenAfterMs,arguments:{action:'hook',mode:'inline',module:startup.module||'libc.so',symbol,skipOriginal:true,returnValue:'-1',errno:13}});
-  return validatePlan({schemaVersion:1,id,title:'Migrated '+pkg,package:pkg,families,steps,metadata:{legacy:{scope:structuredClone(scope),settings:structuredClone(settings),scopeDigest:digest(scope)},automaticApply:false,warning:'Snapshot preserves unknown/retired fields; capture output filters and retired bypass are not installed by this plan.'}});
+  if(startup.antiDebug&&startup.widenAfterMs>0&&(!startup.packages?.length||startup.packages.includes(targetPkg)))for(const symbol of startup.widenTargets||[])steps.push({id:'widen-'+steps.length,tool:'native_hook',waitMs:steps.some(x=>x.id.startsWith('widen'))?0:startup.widenAfterMs,arguments:{action:'hook',mode:'inline',module:startup.module||'libc.so',symbol,skipOriginal:true,returnValue:'-1',errno:13}});
+  return validatePlan({schemaVersion:1,id,title:'Migrated '+targetPkg,package:targetPkg,families,steps,metadata:{legacy:{scope:structuredClone(parsedScope),settings:structuredClone(settings),scopeDigest:digest(parsedScope)},automaticApply:false,warning:'Snapshot preserves unknown/retired fields; capture output filters and retired bypass are not installed by this plan.'}});
 }

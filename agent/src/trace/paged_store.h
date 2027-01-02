@@ -49,4 +49,5 @@ int adh_trace_paged_begin(int capacity,char *error,int error_size);
 int adh_trace_paged_begin_ex(int capacity,int record_regs,char *error,int error_size);
 int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *error,int error_size);
 void adh_trace_paged_end(int success);
+void adh_trace_paged_discard_if_id(unsigned long long trace_id);
 #endif

@@ -26,15 +26,15 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 |---|---|
 | runtime_commands.ts | sendCmd、agentCmd、目标选择与命令进度；无 TCP/ADB 降级 |
 | runtime_discovery.ts | 只读发现和接收器挂接，不隐式安装 Hook |
-| memory_service.ts | 有界内存读、确认写入、会话撤销 |
-| capture_service.ts | 采集控制、接收器生命周期、同步 `flushRuntimeCaptures`（供 `live_captures(flush=true)` 即时拉取）、已提交记录投影 |
+| memory_service.ts / memory.ts | 有界内存读（含 `hex` + `b64` 双输出）、确认写入、会话撤销；`resolveTargetAddress` 统一解析 `module+offset` 与 `"module+0xoff"` 供 `memory_read`/`native_hook`/`root_watch`/`trace_session` 复用 |
+| capture_service.ts | 采集控制、接收器生命周期、同步 `flushRuntimeCaptures`（供 `live_captures(flush=true)` 即时拉取；健康态集合覆盖 `RuntimeReceiverHealth.state` 实际值 `idle`/`reading`/`committed` 避免 0-gap 误报）、已提交记录投影 |
 | capture_controls.ts、capture_observation.ts、capture_persist.ts、capture_history.ts | 采集开关投影、只读观察快照、JSONL 归档、SQLite 历史 |
 | hook_plans.ts、hook_plan_host.ts | Hook plan 宿主侧编排与下发 |
 | artifact_service.ts | 缓冲区/流式产物持久化与显式维护 |
 | dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
 | unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
-| root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖（2.0 支持 `mode=profile` 零插桩 CPU 采样、`allThreads:true` 全进程含新建线程自动挂接、`dynamicWatch` 两阶段动态硬件观察点） |
-| trace_store.ts / tracedb_exporter.ts / vmp_trace_analyzer.ts / trace_slicer.ts | 宿主侧 QBDI 轨迹持久化（支持 `full`/`compact`/`edge`、`format:"bin"` 高速分页与 `recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`）、`xdec` 兼容 `TraceDB` 流式导出（含 IDA/Ghidra XREF 脚本）、VMP 流式分发器/LUT/状态区分析与无环叶子层内存感知反向污点切片 `str->ldr` / `diff` |
+| root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖（2.0 支持 `mode=profile` 零插桩 CPU 采样、`allThreads:true` 全进程含新建线程自动挂接 [上限 1024 线程 / 2048 槽位并回报 `totalThreads`/`skippedThreads`/`threadsTruncated`/`attachErrors`]、`dynamicWatch` 两阶段动态硬件观察点） |
+| trace_store.ts / tracedb_exporter.ts / vmp_trace_analyzer.ts / trace_slicer.ts | 宿主侧 QBDI 轨迹持久化（支持非阻塞 `arm`/`collect`/`disarm` 生命周期自动挂/硬卸临时 Hook、`prepare` 自动探测 Zygisk memfd QBDI、`full`/`compact`/`edge`/`heatmap`、`format:"bin"` 高速分页、`recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`/`recordTimeMs`、统计优先 `traceStats` 与洁净 UUID/agentTraceId 区分）、`xdec` 兼容 `TraceDB` 流式导出（含 IDA/Ghidra XREF 脚本）、VMP 流式分发器/LUT/状态区分析与无环叶子层内存感知反向污点切片 `str->ldr` / `diff` |
 
 service.ts 已删除，不通过 re-export 或通用代理恢复全能入口。旧 hello 自动 pre-arm、startup 配置和沙盒专属自动挂钩已删除；自动化使用显式当前 Hook plan。
 

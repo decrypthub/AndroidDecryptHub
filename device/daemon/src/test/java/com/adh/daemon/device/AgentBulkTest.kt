@@ -153,7 +153,11 @@ class AgentBulkTest {
                     val total = 5000
                     val cnt = minOf(lim, total - off)
                     if (command.optString("format") == "bin") {
-                        val recBytes = if (traceMode == "compact") 8 else 24
+                        val recBytes = when (traceMode) {
+                            "compact" -> 8
+                            "heatmap" -> 40
+                            else -> 24
+                        }
                         val raw = ByteArray(cnt * recBytes) { (it and 0xff).toByte() }
                         return JSONObject().put("t", "cmdResult").put("id", id).put("op", "bulk_read").put("ok", true)
                             .put("source", "trace").put("traceId", 7).put("mode", traceMode).put("format", "bin")
@@ -192,9 +196,21 @@ class AgentBulkTest {
         assertEquals(8, cmpBody.getInt("recordBytes"))
         assertEquals(4096 * 8, java.util.Base64.getDecoder().decode(cmpBody.getString("dataB64")).size)
 
+        // 2b. Binary heatmap page (limit=1024, 40B/rec = 40960 raw bytes)
+        traceMode = "heatmap"
+        val hmRes = operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 1024).put("format", "bin"), principal = principal)
+        val hmBody = hmRes.getJSONObject("response")
+        assertEquals("heatmap", hmBody.getString("mode"))
+        assertEquals(40, hmBody.getInt("recordBytes"))
+        assertEquals(1024, hmBody.getInt("count"))
+        assertEquals(1024 * 40, java.util.Base64.getDecoder().decode(hmBody.getString("dataB64")).size)
+
         // 3. Reject limit>128 without format="bin", invalid format, or tampered recordBytes/length
         assertEquals("INVALID_ARGUMENT", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 129), principal = principal) }.exceptionOrNull() as DeviceFault).code)
         assertEquals("INVALID_ARGUMENT", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 64).put("format", "xml"), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+        mutateTrace = { it.put("recordBytes", 24) }
+        assertEquals("AGENT_INVALID_REPLY", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 64).put("format", "bin"), principal = principal) }.exceptionOrNull() as DeviceFault).code)
+        traceMode = "compact"
         mutateTrace = { it.put("recordBytes", 16) }
         assertEquals("AGENT_INVALID_REPLY", (runCatching { operations.read("agent.bulk.read", JSONObject().put("target", target).put("source", "trace").put("dataTicket", ticket).put("traceId", "7").put("offset", "0").put("limit", 64).put("format", "bin"), principal = principal) }.exceptionOrNull() as DeviceFault).code)
     }

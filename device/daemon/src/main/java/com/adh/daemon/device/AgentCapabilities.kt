@@ -189,9 +189,9 @@ internal class AgentCapabilities(
             if (params.optString("format") == "bin") {
                 require(reply.getString("format") == "bin")
                 val mode = reply.getString("mode")
-                require(mode == "compact" || mode == "edge" || mode == "full")
+                require(mode == "compact" || mode == "edge" || mode == "heatmap" || mode == "full")
                 val recBytes = reply.getInt("recordBytes")
-                require((mode == "compact" && recBytes == 8) || (mode == "edge" && recBytes == 24) || (mode == "full" && recBytes == 0))
+                require((mode == "compact" && recBytes == 8) || (mode == "edge" && recBytes == 24) || (mode == "heatmap" && recBytes == 40) || (mode == "full" && recBytes == 0))
                 val cnt = next - offset
                 require(cnt > java.math.BigInteger.ZERO && cnt <= java.math.BigInteger.valueOf(params.getInt("limit").toLong()))
                 require(number(reply.get("count")) == cnt)

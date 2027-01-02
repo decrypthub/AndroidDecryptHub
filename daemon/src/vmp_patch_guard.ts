@@ -6,7 +6,7 @@
 // Gracefully tolerates Android 10-15 Execute-Only Memory (--x XOM) mappings where code reads fail.
 import { sendCmd } from './runtime_commands.ts';
 
-export type VmpPatchKind = 'inline_hook' | 'qbdi_trace';
+export type VmpPatchKind = 'inline_hook' | 'qbdi_trace' | 'trace_session';
 
 export interface VmpHazardVerdict {
   ok: boolean;
@@ -248,6 +248,139 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
     }
   }
 
+  // 6. Mid-function hot-loop / basic-block guard (ONLY for trace_session on unnamed raw offsets/addrs):
+  // If the first 4 instructions contain NO function prologue and read/use callee-saved registers
+  // (x19..x28 / w19..w28) before saving or defining them, inline-hooking that mid-loop PC corrupts
+  // live state and can crash the target process. Normal leaf functions only use x0..x17 and pass.
+  if (kind === 'trace_session') {
+    const checkCount = Math.min(4, n);
+    let hasPrologue = false;
+    for (let i = 0; i < checkCount; i++) {
+      const u = w[i] >>> 0;
+      if (
+        isAdjacentFunctionPrologue(u) ||
+        maskEq(u, 0xffffff3f, 0xd503241f) || // BTI / BTI c / BTI j / BTI jc
+        maskEq(u, 0xffc003e0, 0xa98003e0) || // STP Xt1, Xt2, [sp, #imm]!
+        maskEq(u, 0xffc003e0, 0x6d8003e0) || // STP Dt1, Dt2, [sp, #imm]!
+        maskEq(u, 0xffe00fe0, 0xf8000fe0)    // STR Xt, [sp, #imm]!
+      ) {
+        hasPrologue = true;
+        break;
+      }
+    }
+    if (!hasPrologue) {
+      let savedOrDefinedMask = 0;
+      for (let i = 0; i < checkCount; i++) {
+        const u = w[i] >>> 0;
+        const read: number[] = [];
+        const saved: number[] = [];
+        const written: number[] = [];
+        const rd = u & 0x1f;
+        const rn = (u >>> 5) & 0x1f;
+        const rm = (u >>> 16) & 0x1f;
+        const op0 = (u >>> 25) & 0xf;
+
+        if ((op0 & 0xe) === 0x8) {
+          // Data Processing — Immediate
+          if (maskEq(u, 0x1f000000, 0x11000000)) {
+            read.push(rn);
+            if (!(((u >>> 29) & 1) === 1 && rd === 31)) written.push(rd);
+          } else if (maskEq(u, 0x1f800000, 0x12000000)) {
+            read.push(rn);
+            written.push(rd);
+          } else if (maskEq(u, 0x1f800000, 0x12800000)) {
+            if (((u >>> 29) & 3) === 3) read.push(rd); // MOVK reads Rd
+            written.push(rd);
+          } else if (maskEq(u, 0x1f800000, 0x13000000)) {
+            read.push(rn);
+            if (((u >>> 29) & 3) === 1) read.push(rd); // BFM reads Rd
+            written.push(rd);
+          } else if (maskEq(u, 0x1f800000, 0x13800000)) {
+            read.push(rn, rm);
+            written.push(rd);
+          }
+        } else if ((op0 & 0xe) === 0xa) {
+          // Branches
+          if (maskEq(u, 0x7e000000, 0x34000000) || maskEq(u, 0x7e000000, 0x36000000)) {
+            read.push(rd); // CBZ/CBNZ/TBZ/TBNZ Rt
+          } else if (maskEq(u, 0xfe000000, 0xd6000000)) {
+            read.push(rn); // BR/BLR/RET Rn
+          }
+        } else if ((op0 & 0x5) === 0x4) {
+          // Loads and Stores
+          if (((u >>> 27) & 7) === 2) {
+            // Load/Store pair (STP/LDP/STNP/LDNP)
+            const isSimd = ((u >>> 26) & 1) === 1;
+            const isLoad = ((u >>> 22) & 1) === 1;
+            const rt2 = (u >>> 10) & 0x1f;
+            if (!isLoad && !isSimd && rn === 31) {
+              saved.push(rd, rt2);
+            } else if (!isLoad && !isSimd) {
+              read.push(rn, rd, rt2);
+            } else if (!isLoad && isSimd) {
+              read.push(rn);
+            } else {
+              read.push(rn);
+              if (!isSimd) written.push(rd, rt2);
+            }
+          } else if (((u >>> 24) & 0x3b) === 0x38) {
+            // Load/Store single register (unsigned imm, unscaled, pre/post, reg-offset)
+            const isSimd = ((u >>> 26) & 1) === 1;
+            const opc = (u >>> 22) & 3;
+            const isStore = !isSimd && opc === 0;
+            const isRegOff = ((u >>> 24) & 1) === 0 && ((u >>> 21) & 1) === 1 && ((u >>> 10) & 3) === 2;
+            if (isStore && rn === 31) {
+              saved.push(rd);
+              if (isRegOff) read.push(rm);
+            } else if (isStore) {
+              read.push(rn, rd);
+              if (isRegOff) read.push(rm);
+            } else {
+              read.push(rn);
+              if (isRegOff) read.push(rm);
+              if (!isSimd && opc !== 0) written.push(rd);
+            }
+          }
+        } else if ((op0 & 0x7) === 0x5) {
+          // Data Processing — Register
+          if (maskEq(u, 0x1f000000, 0x0a000000) || maskEq(u, 0x1f000000, 0x0b000000)) {
+            read.push(rn, rm);
+            written.push(rd);
+          } else if (maskEq(u, 0x1f000000, 0x1b000000)) {
+            const ra = (u >>> 10) & 0x1f;
+            read.push(rn, rm, ra);
+            written.push(rd);
+          } else if (maskEq(u, 0x1fe00000, 0x1a000000) || maskEq(u, 0x1fe00000, 0x1a800000) || maskEq(u, 0x5fe00000, 0x1ac00000)) {
+            read.push(rn, rm);
+            written.push(rd);
+          } else if (maskEq(u, 0x1fe00000, 0x1a400000)) {
+            read.push(rn);
+            if (((u >>> 11) & 1) === 0) read.push(rm);
+          } else if (maskEq(u, 0x5fe00000, 0x5ac00000)) {
+            read.push(rn);
+            written.push(rd);
+          }
+        }
+
+        for (const r of read) {
+          if (r >= 19 && r <= 28 && (savedOrDefinedMask & (1 << r)) === 0) {
+            return {
+              ok: false,
+              inspected: true,
+              code: 'VMP_PATCH_HAZARD',
+              hazardKind: 'mid-function-callee-saved-use',
+              offsetBytes: i * 4,
+              error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} reads callee-saved register x${r}/w${r} without a function prologue`,
+              hint: 'target looks like a mid-function block (uses callee-saved registers without prologue); inline-hooking a mid-loop PC corrupts live state and can crash the process — arm the enclosing function entry instead (locate via .eh_frame / vmp_analyze_binary) and narrow with skipInsns/pcRanges, or pass allowVmpHazard:true to override.',
+            };
+          }
+        }
+        for (const r of saved) if (r >= 19 && r <= 28) savedOrDefinedMask |= (1 << r);
+        for (const r of written) if (r >= 19 && r <= 28) savedOrDefinedMask |= (1 << r);
+      }
+    }
+  }
+
   return { ok: true, inspected: true };
 }
 
@@ -257,6 +390,7 @@ export async function checkLiveVmpHazard(
   readFn: (session: string, op: string, args: Record<string, unknown>, timeout?: number) => Promise<any> = sendCmd,
 ): Promise<VmpHazardVerdict> {
   let addr = typeof opts.addr === 'string' ? opts.addr.trim() : '';
+  const isNamedSymbol = Boolean(opts.symbol && opts.symbol.trim());
   if (!addr && opts.module && opts.symbol) {
     try {
       const { resolveLiveSymbolAddress } = await import('./module_symbols.ts');
@@ -281,7 +415,8 @@ export async function checkLiveVmpHazard(
   if (buf.length < 16) {
     return { ok: true, inspected: false, skippedReason: 'short-read-or-execute-only-mapping' };
   }
-  const verdict = inspectArm64PatchWindow(buf, opts.kind ?? 'inline_hook');
+  const effectiveKind: VmpPatchKind = opts.kind === 'trace_session' && isNamedSymbol ? 'qbdi_trace' : (opts.kind ?? 'inline_hook');
+  const verdict = inspectArm64PatchWindow(buf, effectiveKind);
   if (!verdict.ok && opts.allowVmpHazard === true) {
     return {
       ok: true,

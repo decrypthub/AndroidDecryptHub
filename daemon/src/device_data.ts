@@ -16,7 +16,7 @@ export async function callDeviceDataCapability(method:string,params:any,base:Dev
     return await c.rpc.request(method,params,{deviceId:c.peer.deviceId,bootId:c.peer.bootId,daemonInstanceId:c.peer.daemonInstanceId},undefined,Math.max(1,Math.min(60000,Math.floor(budgetMs))));
   }catch(error){
     const code=(error as {code?:string})?.code;
-    if(code==='DEVICE_RPC_TIMEOUT'||code==='RPC_BACKPRESSURE'||code==='INVALID_FRAME'){
+    if(code==='DEVICE_RPC_TIMEOUT'||code==='RPC_BACKPRESSURE'||code==='INVALID_FRAME'||code==='DEVICE_DISCONNECTED'||c.rpc.closedReason||c.rpc.stream.destroyed){
       const {getDevices}=await import('./device_host.ts');
       getDevices().invalidateDataConnection(base,c);
     }

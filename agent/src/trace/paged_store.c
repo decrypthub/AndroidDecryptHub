@@ -50,7 +50,9 @@ int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *out,i
     }
     if(capacity<1||capacity>max_cap||!adh_controller_install_permitted(adh_controller_current_epoch())||
        !adh_controller_resource_allowed("trace",NULL,adh_controller_current_epoch())){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_NOT_OWNED\"");return -1;}
+    if(adh_qbdi_armed_busy()){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     if(pthread_mutex_trylock(&paged_lock)){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
+    if(adh_qbdi_armed_busy()){pthread_mutex_unlock(&paged_lock);snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     if(adh_trace_paged_id==ULLONG_MAX){pthread_mutex_unlock(&paged_lock);snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_ID_EXHAUSTED\"");return -1;}
 
     struct QInsn *next_rec = NULL;
@@ -101,11 +103,25 @@ void adh_trace_paged_end(int success) {
     pthread_mutex_unlock(&paged_lock);
 }
 
+void adh_trace_paged_discard_if_id(unsigned long long trace_id) {
+    if (!trace_id) return;
+    pthread_mutex_lock(&paged_lock);
+    if (paged_has_active_buffer() && adh_trace_paged_id == trace_id) {
+        paged_free_buffers();
+        char id[32];
+        snprintf(id, sizeof(id), "%llu", trace_id);
+        adh_controller_resource_done("trace", id, paged_epoch, 1);
+    }
+    pthread_mutex_unlock(&paged_lock);
+}
+
 int adh_qbdi_read_ex(unsigned long long trace_id,int offset,int limit,int release,int binary_format,char*out,int outsz) {
     char id[32];snprintf(id,sizeof(id),"%llu",trace_id);
     if(!adh_controller_resource_allowed("trace",id,adh_controller_current_epoch())){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_NOT_OWNED\"");return -1;}
+    if(adh_qbdi_armed_busy()){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     if(pthread_mutex_trylock(&paged_lock)){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");return -1;}
     int result=-1;
+    if(adh_qbdi_armed_busy()){snprintf(out,outsz,"\"ok\":false,\"error\":\"TRACE_BUSY\"");goto done;}
     if(!paged_has_active_buffer()||!trace_id||trace_id!=adh_trace_paged_id||paged_epoch!=adh_controller_current_epoch()){snprintf(out,outsz,"\"ok\":false,\"error\":\"trace expired, released, replaced or not owned; do not join runs\"");goto done;}
     if(release){paged_free_buffers();adh_controller_resource_done("trace",id,paged_epoch,1);result=snprintf(out,outsz,"\"ok\":true,\"released\":true,\"traceId\":%llu",trace_id);goto done;}
 

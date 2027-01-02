@@ -155,6 +155,54 @@ export function resolveModule(modules: any[], name: string): any {
 
 const findModule = resolveModule;   // kept for the existing call sites in this module
 
+export interface ResolvedTargetAddress {
+  addr: string;
+  resolvedFrom?: string;
+  module?: string;
+  path?: string;
+  moduleBase?: string;
+  moduleOffset?: string;
+}
+
+/**
+ * Resolve either an absolute hex address, a `"module+offset"` string in `addr`, or separate
+ * `{ module, offset }` arguments against the session's live `/proc/self/maps`.
+ */
+export async function resolveTargetAddress(
+  sid: string,
+  opts: { addr?: string | number | null; module?: string | null; offset?: string | number | null },
+  cmdFn?: (op: string, args?: Record<string, unknown>, timeoutMs?: number) => Promise<any>,
+): Promise<ResolvedTargetAddress | null> {
+  const addrText = opts.addr === undefined || opts.addr === null ? '' : String(opts.addr).trim();
+  const plusMatch = addrText ? /^([^+\s]+)\s*\+\s*([+-]?(?:0x[0-9a-f]+|[0-9]+))$/i.exec(addrText) : null;
+  const hasModOff = Boolean(opts.module && opts.offset !== undefined && opts.offset !== null && String(opts.offset).trim() !== '');
+  if (plusMatch || hasModOff) {
+    const modName = plusMatch ? plusMatch[1] : String(opts.module).trim();
+    const relOff = parseSignedOffset(plusMatch ? plusMatch[2] : opts.offset!, 'offset');
+    const regions = await fetchAllMaps(sid, { timeoutMs: 15_000 }, cmdFn);
+    const mod = findModule(modulesFromMaps(regions as any), modName);
+    if (!mod) throw new Error(`module not found: ${modName}`);
+    const base = BigInt(`0x${String(mod.base).replace(/^0x/i, '')}`);
+    const resolved = base + relOff;
+    if (resolved <= 0n) throw new Error(`resolved address out of range: ${resolved}`);
+    const offStr = relOff < 0n ? `-0x${(-relOff).toString(16)}` : hexAddress(relOff);
+    return {
+      addr: hexAddress(resolved),
+      resolvedFrom: `${mod.name}+${offStr}`,
+      module: mod.name,
+      path: mod.path,
+      moduleBase: hexAddress(base),
+      moduleOffset: offStr,
+    };
+  }
+  if (addrText) {
+    const parsed = parseAddress(addrText, true);
+    if (parsed <= 0n) throw new Error(`address must be positive: ${addrText}`);
+    return { addr: hexAddress(parsed) };
+  }
+  return null;
+}
+
 /**
  * Read target memory and disassemble it with Capstone on the host.
  * `addr` is an absolute address; alternatively `module` + `offset` resolves the module

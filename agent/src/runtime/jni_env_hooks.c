@@ -4,6 +4,7 @@
 
 #include "jni_env_hooks_internal.h"
 #include "../bootstrap/runtime_control.h"
+#include <dlfcn.h>
 #include <sys/prctl.h>
 
  struct EnvHookSlot g_env_hooks[] = {
@@ -72,6 +73,22 @@ static unsigned long long g_env_hook_table = 0;
     return __atomic_load_n(&g_env_hooks[index].active, __ATOMIC_ACQUIRE)&&
        adh_controller_epoch_active(__atomic_load_n(&g_env_hooks[index].controller_epoch,__ATOMIC_ACQUIRE));
 }
+// Per-thread tiny ring recording the caller LR captured in slot_active_caller() so env_note()
+// can attach lr/callerModule/callerOffset across all 228 JNIEnv wrappers without drifting on
+// early returns or nested Java->JNI callbacks across different slots.
+struct EnvLrEntry { int index; uintptr_t lr; };
+static __thread struct EnvLrEntry g_env_lr_ring[8];
+static __thread unsigned int g_env_lr_pos = 0;
+
+static uintptr_t env_last_caller_lr(int index) {
+    unsigned int pos = g_env_lr_pos;
+    for (unsigned int step = 1; step <= 8 && step <= pos; step++) {
+        unsigned int slot = (pos - step) & 7u;
+        if (g_env_lr_ring[slot].index == index) return g_env_lr_ring[slot].lr;
+    }
+    return 0;
+}
+
  int slot_active_caller(int index, uintptr_t caller_pc) {
     if (!slot_active_raw(index)) return 0;
     int tf = __atomic_load_n(&g_env_hooks[index].tid_filter, __ATOMIC_RELAXED);
@@ -88,6 +105,9 @@ static unsigned long long g_env_hook_table = 0;
             return 0;
         }
     }
+    unsigned int slot = g_env_lr_pos++ & 7u;
+    g_env_lr_ring[slot].index = index;
+    g_env_lr_ring[slot].lr = caller_pc;
     return 1;
 }
 // True while the slot may still emit a record - the gate for all expensive detail work.
@@ -111,10 +131,29 @@ static unsigned long long g_env_hook_table = 0;
     if (prctl(PR_GET_NAME, (unsigned long)tname, 0UL, 0UL, 0UL) != 0) tname[0] = 0;
     tname[sizeof(tname) - 1] = 0;
     if (tname[0]) json_escape(tname, tnamej, sizeof(tnamej));
-    char valuej[1024], json[1440];
+    char caller_extra[288] = "";
+    uintptr_t lr = env_last_caller_lr(index);
+    if (lr != 0) {
+        Dl_info dli;
+        memset(&dli, 0, sizeof(dli));
+        if (dladdr((void *)lr, &dli) && dli.dli_fname && dli.dli_fname[0] && dli.dli_fbase) {
+            const char *slash = strrchr(dli.dli_fname, '/');
+            const char *mod = slash ? slash + 1 : dli.dli_fname;
+            char modj[160];
+            json_escape(mod, modj, sizeof(modj));
+            uintptr_t base = (uintptr_t)dli.dli_fbase;
+            unsigned long long off = lr >= base ? (unsigned long long)(lr - base) : 0ULL;
+            snprintf(caller_extra, sizeof(caller_extra),
+                     ",\"lr\":\"0x%llx\",\"callerModule\":\"%s\",\"callerOffset\":\"0x%llx\"",
+                     (unsigned long long)lr, modj, off);
+        } else {
+            snprintf(caller_extra, sizeof(caller_extra), ",\"lr\":\"0x%llx\"", (unsigned long long)lr);
+        }
+    }
+    char valuej[1024], json[1792];
     json_escape(value ? value : "", valuej, sizeof(valuej));
-    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"tid\":%d,\"thread\":\"%s\",\"value\":\"%s\",\"ok\":%s}",
-             g_env_hooks[index].name, (int)gettid(), tnamej, valuej, ok ? "true" : "false");
+    snprintf(json, sizeof(json), "{\"function\":\"%s\",\"tid\":%d,\"thread\":\"%s\"%s,\"value\":\"%s\",\"ok\":%s}",
+             g_env_hooks[index].name, (int)gettid(), tnamej, caller_extra, valuej, ok ? "true" : "false");
     adh_capture_push_text("JNI_ENV", json);
 }
 
@@ -575,7 +614,7 @@ static int env_filter_match(const struct EnvNameFilter *f, const char *name) {
 // is what lets a verifier prove the table (not just a flag) was patched and restored.
 static void send_env_result(int fd, const char *id, const char *action, const char *function,
                             int ok, int applied, int failed, const char *error) {
-    char idj[64], actionj[32], functionj[96], errorj[384];
+    char idj[64], actionj[32], functionj[576], errorj[384];
     json_escape(id, idj, sizeof(idj));
     json_escape(action ? action : "", actionj, sizeof(actionj));
     json_escape(function ? function : "", functionj, sizeof(functionj));
@@ -638,7 +677,7 @@ static void send_env_result(int fd, const char *id, const char *action, const ch
 // worse than no list at all: a verifier would read "not installed" out of a missing entry.
 static void send_env_status(int fd, const char *id, const char *function, const struct EnvNameFilter *filter) {
     static char out[128 * 1024];              // command handling is serial; agent frames carry up to FRAME_MAX
-    char idj[64], functionj[96];
+    char idj[64], functionj[576];
     json_escape(id, idj, sizeof(idj));
     json_escape(function ? function : "", functionj, sizeof(functionj));
     char table_perms[8] = "";
@@ -1119,24 +1158,90 @@ void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char
         return;
     }
 
-    // Wildcards so dozens of table entries stay operable in one call:
+    // Wildcards and comma-separated lists so multiple slots or families stay operable in one call:
     //   "*" / "all"   every slot
     //   "Call*"       prefix   (all three forms of a Call family)
     //   "*Field"      suffix   (the 36 field accessors in one call)
     //   "*Field*"     contains (the field ID lookups AND the accessors - what the field digest needs)
+    //   "A,B,Call*"   comma-separated list of exact names and/or wildcard patterns
     // Reports how many were applied and the first failure, never a silent skip.
+    int is_csv = (strchr(function, ',') != NULL);
     struct EnvNameFilter filter;
-    env_filter_parse(function, &filter);
-    int wildcard = filter.wildcard;
-    if (filter.installed_only) {
-        send_env_result(fd, id, action, function, 0, 0, 0,
-                        "\"installed\" is a status filter; install/uninstall need a slot name or pattern");
-        return;
-    }
-
-    if (override_active && wildcard) {
-        send_env_result(fd, id, action, function, 0, 0, 0, "setValue needs a single Set<Type>Field slot (no wildcard pattern)");
-        return;
+    memset(&filter, 0, sizeof(filter));
+    int wildcard = 0;
+    uint8_t selected[ENV_HOOK_MAX];
+    memset(selected, 0, sizeof(selected));
+    int selected_count = 0;
+    if (is_csv) {
+        if (override_active) {
+            send_env_result(fd, id, action, function, 0, 0, 0,
+                            "setValue needs a single Set<Type>Field slot (no comma-separated list)");
+            return;
+        }
+        const char *p = function;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && *p != ',') p++;
+            const char *end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            size_t tlen = (size_t)(end - start);
+            if (tlen == 0) continue;
+            if (tlen >= 64) {
+                send_env_result(fd, id, action, function, 0, 0, 0, "JNIEnv function name token too long");
+                return;
+            }
+            char tok[64];
+            memcpy(tok, start, tlen);
+            tok[tlen] = 0;
+            struct EnvNameFilter tf;
+            env_filter_parse(tok, &tf);
+            if (tf.installed_only) {
+                send_env_result(fd, id, action, function, 0, 0, 0,
+                                "\"installed\" is a status filter; install/uninstall need slot names or patterns");
+                return;
+            }
+            if (!tf.wildcard) {
+                int idx = env_hook_index(tok);
+                if (idx < 0) {
+                    char uerr[160];
+                    snprintf(uerr, sizeof(uerr), "unsupported JNIEnv function: %s", tok);
+                    send_env_result(fd, id, action, function, 0, 0, 0, uerr);
+                    return;
+                }
+                if (!selected[idx]) { selected[idx] = 1; selected_count++; }
+            } else {
+                int tok_matches = 0;
+                for (int i = 0; i < ENV_HOOK_MAX; i++) {
+                    if (!env_filter_match(&tf, g_env_hooks[i].name)) continue;
+                    tok_matches++;
+                    if (!selected[i]) { selected[i] = 1; selected_count++; }
+                }
+                if (tok_matches == 0) {
+                    char uerr[160];
+                    snprintf(uerr, sizeof(uerr), "no JNIEnv function matches pattern: %s", tok);
+                    send_env_result(fd, id, action, function, 0, 0, 0, uerr);
+                    return;
+                }
+            }
+        }
+        if (selected_count == 0) {
+            send_env_result(fd, id, action, function, 0, 0, 0, "jni_env_hook requires function");
+            return;
+        }
+    } else {
+        env_filter_parse(function, &filter);
+        wildcard = filter.wildcard;
+        if (filter.installed_only) {
+            send_env_result(fd, id, action, function, 0, 0, 0,
+                            "\"installed\" is a status filter; install/uninstall need a slot name or pattern");
+            return;
+        }
+        if (override_active && wildcard) {
+            send_env_result(fd, id, action, function, 0, 0, 0, "setValue needs a single Set<Type>Field slot (no wildcard pattern)");
+            return;
+        }
     }
     int applying = strcmp(action, "install") == 0;
     uint64_t caller_lo = 0, caller_hi = 0;
@@ -1191,7 +1296,21 @@ void adh_cmd_jni_env_hook(int fd, const char *id, const char *action, const char
     }
     int applied = 0, failed = 0, matched = 0;
     char first_error[320] = "";
-    if (!wildcard) {
+    if (is_csv) {
+        for (int i = 0; i < ENV_HOOK_MAX; i++) {
+            if (!selected[i]) continue;
+            matched++;
+            char error[320] = "";
+            int ok = applying ? env_hook_install_index(i, 0, 0, 0,
+                                                       tid_filter, caller_lo, caller_hi, caller_mod_canon, error, sizeof(error))
+                              : env_hook_uninstall_index(i, error, sizeof(error));
+            if (ok) applied++;
+            else {
+                failed++;
+                if (!first_error[0]) snprintf(first_error, sizeof(first_error), "%s", error);
+            }
+        }
+    } else if (!wildcard) {
         int index = env_hook_index(function);
         if (index < 0) {
             send_env_result(fd, id, action, function, 0, 0, 0, "unsupported JNIEnv function");

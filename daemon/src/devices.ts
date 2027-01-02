@@ -190,7 +190,12 @@ export class Devices {
   hasConnectionHistory(selector:{serial:string}){return [...this.connections.values()].some(c=>c.serial===selector.serial);}
   /** Independently authenticated read/data stream, intentionally not a selectable control handle. */
   async openDataConnection(selector:{deviceId:string;connectionId:string}):Promise<DeviceConnection> {
-    const base=this.connectionFor(selector);let job=this.dataChannels.get(base);
+    const base=this.connectionFor(selector);
+    const existingPeer=this.dataPeers.get(base);
+    if(existingPeer&&(existingPeer.rpc.stream.destroyed||existingPeer.rpc.closedReason)){
+      this.invalidateDataConnection(base,existingPeer);
+    }
+    let job=this.dataChannels.get(base);
     if(this.baseClosing.has(base))deviceFail('DEVICE_OFFLINE','the selected base is closing; no replacement data stream was opened');
     if(!job){
       job=this.openFreshDataConnection(base);this.dataChannels.set(base,job);
@@ -199,15 +204,16 @@ export class Devices {
         const onBaseClose=()=>{void detached(()=>this.closeData(data)).catch(()=>{});if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);};
         const onDataClose=()=>{base.rpc.stream.off('close',onBaseClose);if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);if(this.dataPeers.get(base)===data)this.dataPeers.delete(base);void detached(()=>this.closeData(data)).catch(()=>{});};
         data.rpc.stream.once('close',onDataClose);
+        data.rpc.stream.once('end',onDataClose);
         // A peer-initiated socket event can run in the already-completed connect/read ALS
         // context. Exact owned transport cleanup is lifecycle work, not a new business effect;
         // do not poison its cached Promise with that old operation's checkpoint failure.
         base.rpc.stream.once('close',onBaseClose);
-        if(data.rpc.stream.destroyed)onDataClose();
+        if(data.rpc.stream.destroyed||data.rpc.closedReason)onDataClose();
         if(base.rpc.stream.destroyed||this.baseClosing.has(base))void detached(()=>this.closeData(data)).catch(()=>{});
       },()=>{if(this.dataChannels.get(base)===job)this.dataChannels.delete(base);});
     }
-    const data=await job;if(data.rpc.stream.destroyed)deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');return data;
+    const data=await job;if(data.rpc.stream.destroyed||data.rpc.closedReason){this.invalidateDataConnection(base,data);deviceFail('DEVICE_OFFLINE','pinned independent data stream closed; this read was not replayed');}return data;
   }
   /** Tear down a wedged read-only data stream (e.g. after DEVICE_RPC_TIMEOUT) so the next read opens a fresh channel without disturbing the control connection. */
   invalidateDataConnection(base:DeviceConnection,data:DeviceConnection){

@@ -317,6 +317,31 @@ def host_status(port: int | None = None, *, timeout: float = 2.0) -> dict[str, A
     }
 
 
+def _read_env_local_value(daemon_dir: Path, key: str) -> str | None:
+    env_file = daemon_dir / ".env.local"
+    if not env_file.is_file():
+        return None
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() != key:
+                continue
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return val or None
+    except OSError:
+        return None
+    return None
+
+
 def start_host(
     *,
     port: int = DEFAULT_PORT,
@@ -347,14 +372,29 @@ def start_host(
             "or download the portable Host bundle from https://github.com/decrypthub/AndroidDecryptHub/releases/latest",
         }
 
-    resolved_data = Path(data_dir).expanduser() if data_dir else default_data_dir()
+    env = os.environ.copy()
+    env_local_data = _read_env_local_value(layout.daemon_dir, "ADH_DATA_DIR")
+    env_override_data = (env.get("ADH_DATA_DIR") or "").strip()
+    if data_dir:
+        resolved_data = Path(data_dir).expanduser()
+        env["ADH_DATA_DIR"] = str(resolved_data)
+    elif env_override_data:
+        resolved_data = Path(env_override_data).expanduser()
+        env["ADH_DATA_DIR"] = str(resolved_data)
+    elif env_local_data:
+        # Respect daemon/.env.local's ADH_DATA_DIR (loaded by node --env-file-if-exists=.env.local)
+        # so traces/ and captures/ stay unified instead of splitting across C: and the repo data dir.
+        candidate = Path(env_local_data).expanduser()
+        resolved_data = candidate if candidate.is_absolute() else (layout.daemon_dir / candidate).resolve()
+        env.pop("ADH_DATA_DIR", None)
+    else:
+        resolved_data = default_data_dir()
+        env["ADH_DATA_DIR"] = str(resolved_data)
     resolved_data.mkdir(parents=True, exist_ok=True)
     log_file = host_log_path()
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
     env["ADH_HTTP_PORT"] = str(port)
-    env["ADH_DATA_DIR"] = str(resolved_data)
     if lan_only:
         env["ADH_LAN_ONLY"] = "1"
     if layout.adb_dir:

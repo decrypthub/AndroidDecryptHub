@@ -71,12 +71,12 @@ export function classifyError(input: unknown): ErrorCode {
 export function errorHint(code: string, message = ''): string | undefined {
   switch (code) {
     case 'CONTROL_REQUIRED':
-      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
+      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or from CLI use `adh call <tool> --auto-control` or `adh run <tool>`.';
     case 'STALE_CONTROL':
       if (/old runtime handle|before bulk authorization/i.test(message)) {
         return 'Host control epoch changed after takeover/release, so the cached runtime handle cannot be silently reused. Call capture_controls(action="recover", session=..., disposition="retain") (or `adh control recover --session <sid> --disposition retain`) to establish a fresh controller epoch while keeping existing hooks, or disposition="cleanup" to remove prior hooks.';
       }
-      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or submit writes via `adh run`.';
+      return 'Call operations(action="snapshot", session=...) first, then pass _operation:{expectedRevision, controlEpoch, hostEpoch}; or from CLI use `adh call <tool> --auto-control` or `adh run <tool>`.';
     case 'CONTROL_HELD': {
       const heldMatch = /\[held:\s*([^;\]]+)/i.exec(message);
       const heldResources = heldMatch
@@ -138,11 +138,36 @@ export function errorHint(code: string, message = ''): string | undefined {
     case 'NO_HOOKS_INSTALLED':
       return '0 native capture hooks matched loaded modules (target may use private/static TLS). For managed capture configuration use capture_controls(action="discover"|"apply"); for private TLS/app logic inspect modules with maps_query/native_symbols or hook Java via java_hook.';
     case 'STALE_CAPTURE_RUNTIME':
-      return 'Call capture_controls(action="discover"|"get", session=...) first, then pass both expectedRevision (from revision) and runtimeToken (from runtime.token) into capture_controls(action="apply").';
+      return 'Call capture_controls(action="discover"|"get", session=...) first, then pass both expectedRevision (from revision) and runtimeToken (from runtimeToken or runtime.token) into capture_controls(action="apply").';
     case 'STALE_CAPTURE_CONFIG':
       return 'Call capture_controls(action="get", session=...) to read the latest revision, then retry save/apply with expectedRevision set to that revision.';
+    case 'CAPTURE_CONFIRM_REQUIRED':
+      return 'Native capture methods (e.g. TLS SSL_write/SSL_read, file, system) patch target GOT slots; retry capture_controls(action="apply", ...) with confirmRisk:true.';
+    case 'INVALID_CAPTURE_CONFIG':
+      return 'Pass `patch: {features:{...}}` for partial updates, or include `schemaVersion: 1` with complete features/modules for a full config.';
+    case 'PLAN_NOT_FOUND':
+      return 'Call hook_plans(action="list") to inspect saved plan digests, or hook_plans(action="put") to save a plan first.';
+    case 'INVALID_PLAN':
+      return 'Call hook_plans(action="schema") to inspect the exact required/allowed fields and a minimal copy-pasteable plan example.';
+    case 'PATCH_NO_EFFECT':
+    case 'PATCH_INVALID_PATH':
+      return 'Check the recorded oracle args shape and pass a path that mutates an existing element (e.g. "args[0]", "[0]", or "args[1][0].$bytesHex") with a value different from baseline.';
+    case 'CONFIRMATION_REQUIRED':
+      return 'This operation installs/invokes target instrumentation or mutates target state; retry with confirm:true to confirm.';
+    case 'TARGET_DENIED': {
+      const pkgMatch = /\b([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){2,})\b/.exec(message);
+      const pkg = pkgMatch ? pkgMatch[1] : '<pkg>';
+      if (/allowlist|scope|作用域|not allowed|not in/i.test(message)) {
+        return `Target package is not in the device injection allowlist (scope.json). Call analyze_app(package="${pkg}", autoScope=true) (or scope_set(add=["${pkg}"]) and cold-restart the app) to add it.`;
+      }
+      return `Target package is denied by device scope/policy. For third-party apps call analyze_app(package="${pkg}", autoScope=true) (or scope_set); system packages and ADH Manager cannot be injected.`;
+    }
     case 'DEVICE_OPERATION_FAILED':
       return 'Check runtime_diagnostics(session=...) or operations(action="get", id=...) for the underlying device/agent rejection details.';
+    case 'LOCAL_FS_UNSUPPORTED_TYPE':
+      return 'fs_read only reads regular files; if the path is a directory, call fs_list(session=..., path=...) instead.';
+    case 'LOCAL_FS_UNSUPPORTED_FILESYSTEM':
+      return 'fs_read does not read pseudo-filesystems such as /proc, /sys, or /dev; use maps_query or process_list instead.';
     default:
       if (/perf_event_open failed|perf_event_paranoid/i.test(message)) {
         return 'App-domain hw_watch is denied by Android SELinux or kernel.perf_event_paranoid. Switch to root-side root_watch(action="prepare") + root_watch(action="start", backend="perf"|"ebpf_uprobe", ...), or use native_hook(..., traceInsns=..., traceWatch=...) for in-process write tracking.';

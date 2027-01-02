@@ -61,8 +61,15 @@ int adh_qbdi_read_ex(unsigned long long trace_id, int offset, int limit, int rel
 
 // One-shot hook-triggered paged trace (ADH-03): arms a target address so the next real hitting
 // thread runs directly into paged_store with its live JNI/TLS/callee-saved context, then disarms.
-int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int capacity,
-                                  const adh_trace_filter_t *filter, char *out, int out_size);
+// Non-blocking arm/poll/disarm avoids holding command/inflight locks while waiting for target hits.
+int adh_qbdi_armed_busy(void);
+int adh_qbdi_status(char *out, int out_size);
+int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int record_time_ms,
+                                  int capacity, const adh_trace_filter_t *filter, char *out, int out_size);
+int adh_qbdi_arm_next_hit_paged(uint64_t target_addr, int budget, int record_time_ms, int capacity,
+                                const adh_trace_filter_t *filter, char *out, int out_size);
+int adh_qbdi_poll_next_hit_paged(int wait_ms, char *out, int out_size);
+int adh_qbdi_disarm_next_hit_paged(char *out, int out_size);
 int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
                                  const uint64_t gpr[24]);
 

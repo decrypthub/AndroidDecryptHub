@@ -129,7 +129,64 @@ static std::string normalize_type(std::string type) {
     return out;
 }
 
+static std::vector<std::string> split_jvm_descriptor_params(const std::string &desc) {
+    std::vector<std::string> out;
+    size_t close = desc.find(')');
+    if (close == std::string::npos) {
+        out.push_back(desc);
+        return out;
+    }
+    size_t i = 1;
+    while (i < close) {
+        while (i < close && (desc[i] == ' ' || desc[i] == '\t' || desc[i] == '\r' || desc[i] == '\n')) i++;
+        if (i >= close) break;
+        size_t dims = 0;
+        while (i < close && desc[i] == '[') { dims++; i++; }
+        if (i >= close) { out.push_back("<invalid-descriptor>"); break; }
+        char c = desc[i++];
+        if (c == 'Z' || c == 'B' || c == 'C' || c == 'S' ||
+            c == 'I' || c == 'J' || c == 'F' || c == 'D' || c == 'V') {
+            if (dims > 0) {
+                std::string arr(dims, '[');
+                arr.push_back(c);
+                out.push_back(arr);
+            } else {
+                switch (c) {
+                    case 'Z': out.push_back("boolean"); break;
+                    case 'B': out.push_back("byte"); break;
+                    case 'C': out.push_back("char"); break;
+                    case 'S': out.push_back("short"); break;
+                    case 'I': out.push_back("int"); break;
+                    case 'J': out.push_back("long"); break;
+                    case 'F': out.push_back("float"); break;
+                    case 'D': out.push_back("double"); break;
+                    case 'V': out.push_back("void"); break;
+                }
+            }
+        } else if (c == 'L') {
+            size_t semi = desc.find(';', i);
+            if (semi == std::string::npos || semi >= close) {
+                out.push_back("<invalid-descriptor>");
+                break;
+            }
+            std::string cls = desc.substr(i, semi - i);
+            for (char &ch : cls) if (ch == '/') ch = '.';
+            i = semi + 1;
+            if (dims > 0) out.push_back(std::string(dims, '[') + "L" + cls + ";");
+            else out.push_back(cls);
+        } else {
+            out.push_back("<invalid-descriptor>");
+            break;
+        }
+    }
+    return out;
+}
+
 static std::vector<std::string> split_params(const std::string &params) {
+    std::string trimmed = trim_ascii(params);
+    if (!trimmed.empty() && trimmed[0] == '(') {
+        return split_jvm_descriptor_params(trimmed);
+    }
     std::vector<std::string> out;
     std::string current;
     for (char c : params) {
@@ -843,7 +900,21 @@ static jobject scan_declared_members(JNIEnv *env, jclass cls, jmethodID collect,
                                      const std::vector<std::string> &wanted, int *matches) {
     jobjectArray members = (jobjectArray)env->CallObjectMethod(cls, collect);
     if (!members) { if (adh_jni_exception_check(env)) adh_jni_exception_clear(env); return nullptr; }
-    jobject found = nullptr;
+    jmethodID method_is_bridge = nullptr;
+    jmethodID method_is_synthetic = nullptr;
+    if (member_get_name) {
+        jclass mcls = env->FindClass("java/lang/reflect/Method");
+        if (mcls) {
+            method_is_bridge = env->GetMethodID(mcls, "isBridge", "()Z");
+            method_is_synthetic = env->GetMethodID(mcls, "isSynthetic", "()Z");
+            env->DeleteLocalRef(mcls);
+        }
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+    }
+    jobject concrete_found = nullptr;
+    int concrete_matches = 0;
+    jobject bridge_found = nullptr;
+    int bridge_matches = 0;
     jsize count = env->GetArrayLength(members);
     for (jsize i = 0; i < count; i++) {
         jobject member = env->GetObjectArrayElement(members, i);
@@ -873,13 +944,33 @@ static jobject scan_declared_members(JNIEnv *env, jclass cls, jmethodID collect,
         if (params_ok) {
             if (set_accessible) env->CallVoidMethod(member, set_accessible, JNI_TRUE);
             if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
-            if (!found) found = (jobject)env->NewLocalRef(member);
-            (*matches)++;
+            bool is_bridge = false;
+            if (method_is_bridge) {
+                is_bridge = env->CallBooleanMethod(member, method_is_bridge) == JNI_TRUE;
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); is_bridge = false; }
+            }
+            if (!is_bridge && method_is_synthetic) {
+                is_bridge = env->CallBooleanMethod(member, method_is_synthetic) == JNI_TRUE;
+                if (adh_jni_exception_check(env)) { adh_jni_exception_clear(env); is_bridge = false; }
+            }
+            if (is_bridge) {
+                if (!bridge_found) bridge_found = (jobject)env->NewLocalRef(member);
+                bridge_matches++;
+            } else {
+                if (!concrete_found) concrete_found = (jobject)env->NewLocalRef(member);
+                concrete_matches++;
+            }
         }
         env->DeleteLocalRef(member);
     }
     env->DeleteLocalRef(members);
-    return found;
+    if (concrete_matches > 0) {
+        if (bridge_found) env->DeleteLocalRef(bridge_found);
+        *matches += concrete_matches;
+        return concrete_found;
+    }
+    *matches += bridge_matches;
+    return bridge_found;
 }
 static jobject find_target_method(JNIEnv *env, jclass target_class, const std::string &class_name,
                                   const std::string &method_name, const std::string &params,

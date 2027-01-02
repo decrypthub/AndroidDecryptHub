@@ -102,7 +102,16 @@ export async function readDeviceFile(session: string, path: string, opts: FileRe
   if (!p) throw new Error('need path');
   if(opts.mode==='artifact')return readRuntimeFileArtifact(session,p,opts);
   const r = await deps.send(session, 'read_file', { path: p }, 25_000);
-  if (!r?.ok) throw new Error(`read_file ${p} failed: ${r?.error ?? 'unknown error'}`);
+  if (!r?.ok) {
+    const rawErr = String(r?.error ?? 'unknown error');
+    if (rawErr === 'LOCAL_FS_UNSUPPORTED_TYPE') {
+      throw Object.assign(new Error(`LOCAL_FS_UNSUPPORTED_TYPE: ${p} is a directory or non-regular file (use fs_list to browse directories)`), { code: 'LOCAL_FS_UNSUPPORTED_TYPE' });
+    }
+    if (rawErr === 'LOCAL_FS_UNSUPPORTED_FILESYSTEM') {
+      throw Object.assign(new Error(`LOCAL_FS_UNSUPPORTED_FILESYSTEM: ${p} is on a pseudo-filesystem (/proc, /sys, /dev) not supported by fs_read (use maps_query or process_list instead)`), { code: 'LOCAL_FS_UNSUPPORTED_FILESYSTEM' });
+    }
+    throw new Error(`read_file ${p} failed: ${rawErr}`);
+  }
   if (typeof r.b64 !== 'string' || r.b64.length % 4 !== 0) throw new Error(`read_file ${p} returned a malformed base64 payload`);
   const runtime=sessions.get(session)?.route?.kind==='device-runtime';
   if(runtime&&r.b64.length>4*Math.ceil(65536/3))throw new Error('Runtime preview exceeds the 65536 byte cap; use fs_read mode:artifact');

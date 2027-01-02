@@ -248,10 +248,42 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
 }
 
 
+export const ALL_THREADS_ZERO_SAMPLES_NOTE =
+  'allThreads scans /proc/<pid>/task periodically (~5ms) and can miss short-lived newly spawned threads (including java_call command workers). For immediate coverage of newly created threads, use perCpu:true (or backend:"ebpf_uprobe" for mode:"x").';
+
+export const EBPF_UPROBE_SCOPE_NOTE =
+  'process-wide kernel uprobe; attachedThreads=0 is normal';
+
+export const ARM64_REG_ORDER: readonly string[] = Object.freeze([
+  ...Array.from({ length: 31 }, (_, i) => `x${i}`),
+  'sp',
+  'pc',
+]);
+
+export function annotateRootWatchStatus<T extends Record<string, any>>(
+  state: T,
+  spec?: { allThreads?: boolean; backend?: string },
+): T & { note?: string; scopeNote?: string } {
+  let out: any = state;
+  const isAllThreads = spec?.allThreads === true || state?.allThreads === true;
+  const samples = typeof state?.samples === 'number' ? state.samples : Number(state?.committedSeq ?? 0);
+  if (isAllThreads && samples === 0 && !out?.note) {
+    out = { ...out, note: ALL_THREADS_ZERO_SAMPLES_NOTE };
+  }
+  const isEbpf = spec?.backend === 'ebpf_uprobe' || state?.backend === 'ebpf_uprobe';
+  if (isEbpf && !out?.scopeNote) {
+    out = { ...out, scopeNote: EBPF_UPROBE_SCOPE_NOTE };
+  }
+  return out;
+}
+
 export function projectRootSample(record: any, a: Record<string, any>) {
   const { regs, stack, ...event } = record;
   if (Array.isArray(record.mem)) event.mem = record.mem.map((window: any) => projectMemoryWindow(window, regs, stack));
-  if (a.registers === true) event.regs = regs;
+  if (a.registers === true) {
+    event.regs = regs;
+    if (Array.isArray(regs)) event.regOrder = [...ARM64_REG_ORDER];
+  }
   const size = integer(a.stackSize, 0, 0, 2048, 'stackSize');
   event.stack = { addr: stack.addr, requested: stack.requested, got: stack.got, short: stack.got < stack.requested };
   if (size) {

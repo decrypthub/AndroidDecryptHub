@@ -51,16 +51,21 @@ export function getPath(value: Json, path: string): unknown {
 
 /** Immutable deep set: returns a copy with `path` replaced (arrays are grown with nulls as needed). */
 export function setPath(value: Json, path: string, next: unknown): Json {
-  const keys = splitPath(path);
+  let keys = splitPath(path.trim());
+  if (Array.isArray(value) && keys[0] === 'args') keys = keys.slice(1);
   if (!keys.length) return next;
   const root: Json = Array.isArray(value) ? value.slice() : (value && typeof value === 'object' ? { ...(value as object) } : {});
   let cur: any = root;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     const last = i === keys.length - 1;
-    const wantArray = !last ? /^\d+$/.test(keys[i + 1]) : /^\d+$/.test(key);
+    const isIndex = /^\d+$/.test(key);
+    if (Array.isArray(cur) && !isIndex) {
+      throw new Error(`cannot index array with non-integer key "${key}" in path "${path}"`);
+    }
+    const wantArray = !last ? /^\d+$/.test(keys[i + 1]) : isIndex;
     if (last) {
-      if (Array.isArray(cur) && /^\d+$/.test(key)) cur[Number(key)] = next;
+      if (Array.isArray(cur)) cur[Number(key)] = next;
       else if (cur && typeof cur === 'object') cur[key] = next;
       break;
     }
@@ -78,11 +83,111 @@ export function setPath(value: Json, path: string, next: unknown): Json {
 }
 
 export interface Patch { path: string; value: unknown }
-export interface Variant { label: string; patches: Patch[] }
+export interface Variant { label?: string; name?: string; patches: Patch[] }
 
 /** Deep clone that keeps byte payload wrappers (`{$bytesHex}`) intact (they are plain JSON). */
 export function cloneJson<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
+}
+
+function summarizeArgs(args: unknown[]): string {
+  const raw = JSON.stringify(args);
+  return raw.length <= 256 ? raw : `${raw.slice(0, 253)}...`;
+}
+
+function describeArgsShape(args: unknown[]): string {
+  const types = args.map((a, i) => {
+    if (a === null) return `[${i}]:null`;
+    if (Array.isArray(a)) return `[${i}]:array(${a.length})`;
+    if (typeof a === 'object') return `[${i}]:{${Object.keys(a as object).slice(0, 4).join(',')}}`;
+    return `[${i}]:${typeof a}`;
+  });
+  return `length=${args.length} (${types.join(', ')})`;
+}
+
+/** Apply patches to a deep clone of recorded args. Normalizes leading `args` prefix (`args[0]`,
+ * `args.0`, `[0]`, `0`) and rejects invalid paths or zero-effect no-op patches instead of
+ * silently replaying unpatched args. */
+export function applyArgsPatches(
+  baseArgs: unknown[],
+  patches: Patch[],
+): { ok: boolean; args?: unknown[]; patched?: boolean; argsSummary?: string; code?: string; error?: string } {
+  const base = cloneJson(baseArgs);
+  if (!patches.length) {
+    return { ok: true, args: base, patched: false, argsSummary: summarizeArgs(base) };
+  }
+  const baselineJson = JSON.stringify(base);
+  let cur: unknown = base;
+  for (const p of patches) {
+    if (!p || typeof p.path !== 'string' || !p.path.trim()) {
+      return {
+        ok: false,
+        code: 'INVALID_PATCH',
+        error: 'each patch must be { path, value } with a non-empty path (e.g. "args[0]", "[0]", or "args[1][0].$bytesHex")',
+      };
+    }
+    const rawPath = p.path.trim();
+    let keys = splitPath(rawPath);
+    if (keys[0] === 'args') keys = keys.slice(1);
+    if (!keys.length && !Array.isArray(p.value)) {
+      return {
+        ok: false,
+        code: 'PATCH_INVALID_PATH',
+        error: `patch path "${rawPath}" resolves to the root args array and requires an array value (recorded args: ${describeArgsShape(baseArgs)})`,
+      };
+    }
+    if (keys.length && Array.isArray(cur)) {
+      if (!/^\d+$/.test(keys[0])) {
+        return {
+          ok: false,
+          code: 'PATCH_INVALID_PATH',
+          error: `patch path "${rawPath}" has non-integer root index "${keys[0]}" for recorded args (${describeArgsShape(baseArgs)}); use "args[0]" or "[0]"`,
+        };
+      }
+      const idx = Number(keys[0]);
+      if (idx < 0 || idx >= cur.length) {
+        return {
+          ok: false,
+          code: 'PATCH_INVALID_PATH',
+          error: `patch path "${rawPath}" index ${idx} is out of bounds for recorded args (${describeArgsShape(baseArgs)})`,
+        };
+      }
+    }
+    const beforeJson = JSON.stringify(cur);
+    let next: unknown;
+    try {
+      next = setPath(cur, rawPath, p.value);
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'PATCH_INVALID_PATH',
+        error: `patch "${rawPath}" failed on recorded args (${describeArgsShape(baseArgs)}): ${(err as Error).message}`,
+      };
+    }
+    if (!Array.isArray(next)) {
+      return {
+        ok: false,
+        code: 'PATCH_INVALID_PATH',
+        error: `patch "${rawPath}" replaced root args with non-array (${typeof next})`,
+      };
+    }
+    if (JSON.stringify(next) === beforeJson) {
+      return {
+        ok: false,
+        code: 'PATCH_NO_EFFECT',
+        error: `patch "${rawPath}" had zero effect on recorded args (${describeArgsShape(baseArgs)}; patched args unchanged: ${summarizeArgs(next)})`,
+      };
+    }
+    cur = next;
+  }
+  if (!Array.isArray(cur) || JSON.stringify(cur) === baselineJson) {
+    return {
+      ok: false,
+      code: 'PATCH_NO_EFFECT',
+      error: `patches [${patches.map((p) => p.path).join(', ')}] produced zero net change vs baseline recorded args (${describeArgsShape(baseArgs)})`,
+    };
+  }
+  return { ok: true, args: cur, patched: true, argsSummary: summarizeArgs(cur) };
 }
 
 export interface DiffRow {
@@ -90,6 +195,8 @@ export interface DiffRow {
   value: unknown;
   same: boolean;
   changedPaths: string[];
+  patched: boolean;
+  argsSummary?: string;
 }
 
 export interface DiffResult {
@@ -107,13 +214,18 @@ export interface DiffResult {
  * in a variant whose output changed; with several patches per variant this stays conservative (it only
  * reports paths that were alone in some changing variant).
  */
-export function summarizeDiff(baseline: unknown, rows: { label: string; patches: Patch[]; value: unknown }[]): DiffResult {
+export function summarizeDiff(
+  baseline: unknown,
+  rows: { label: string; patches: Patch[]; value: unknown; patched?: boolean; argsSummary?: string }[],
+): DiffResult {
   const base = JSON.stringify(baseline);
   const out: DiffRow[] = rows.map((r) => ({
     label: r.label,
     value: r.value,
     same: JSON.stringify(r.value) === base,
     changedPaths: r.patches.map((p) => p.path),
+    patched: r.patched ?? r.patches.length > 0,
+    ...(r.argsSummary !== undefined ? { argsSummary: r.argsSummary } : {}),
   }));
   const sensitive = new Set<string>();
   const insensitive = new Set<string>();
@@ -219,15 +331,24 @@ export async function oracleReplay(
   session: string,
   opts: { id: number; patches?: Patch[]; timeoutMs?: number },
   deps: OracleDeps = defaultDeps,
-): Promise<{ ok: boolean; id?: number; value?: unknown; changed?: boolean; patches?: Patch[]; error?: string }> {
+): Promise<{ ok: boolean; id?: number; value?: unknown; changed?: boolean; patched?: boolean; argsSummary?: string; patches?: Patch[]; code?: string; error?: string }> {
   const t = templates.get(Number(opts.id));
   if (!t) return { ok: false, error: `unknown oracle id ${opts.id} (record one first)` };
-  let args: unknown = cloneJson(t.args);
-  for (const p of opts.patches ?? []) args = setPath(args, p.path, p.value);
-  const reply = await invoke(session, t, args as unknown[], opts.timeoutMs ?? 20_000, deps);
+  const patches = Array.isArray(opts.patches) ? opts.patches : [];
+  const applied = applyArgsPatches(t.args, patches);
+  if (!applied.ok || !applied.args) return { ok: false, code: applied.code, error: applied.error };
+  const reply = await invoke(session, t, applied.args, opts.timeoutMs ?? 20_000, deps);
   if (!reply?.ok) return { ok: false, error: String(reply?.error ?? 'call failed') };
   const value = getPath(reply, t.extract);
-  return { ok: true, id: t.id, value, changed: JSON.stringify(value) !== JSON.stringify(t.baseline), patches: opts.patches ?? [] };
+  return {
+    ok: true,
+    id: t.id,
+    value,
+    changed: JSON.stringify(value) !== JSON.stringify(t.baseline),
+    patched: applied.patched,
+    argsSummary: applied.argsSummary,
+    patches,
+  };
 }
 
 /**
@@ -238,16 +359,18 @@ export async function oracleDiff(
   session: string,
   opts: { id: number; variants: Variant[]; timeoutMs?: number },
   deps: OracleDeps = defaultDeps,
-): Promise<{ ok: boolean; id?: number; extract?: string; diff?: DiffResult; error?: string }> {
+): Promise<{ ok: boolean; id?: number; extract?: string; diff?: DiffResult; code?: string; error?: string }> {
   const t = templates.get(Number(opts.id));
   if (!t) return { ok: false, error: `unknown oracle id ${opts.id} (record one first)` };
   const variants = Array.isArray(opts.variants) ? opts.variants : [];
-  if (!variants.length) return { ok: false, error: 'diff needs at least one variant' };
-  const rows: { label: string; patches: Patch[]; value: unknown }[] = [];
+  if (!variants.length) return { ok: false, error: 'diff needs at least one variant (pass variants:[{label, patches:[{path, value}]}]; note: patches top-level is for action:"replay")' };
+  const rows: { label: string; patches: Patch[]; value: unknown; patched?: boolean; argsSummary?: string }[] = [];
   for (const v of variants) {
-    const r = await oracleReplay(session, { id: t.id, patches: v.patches ?? [], timeoutMs: opts.timeoutMs }, deps);
-    if (!r.ok) return { ok: false, error: `variant ${v.label}: ${r.error}` };
-    rows.push({ label: String(v.label ?? rows.length), patches: v.patches ?? [], value: r.value });
+    const label = String(v?.label ?? v?.name ?? rows.length);
+    const vPatches = Array.isArray(v?.patches) ? v.patches : [];
+    const r = await oracleReplay(session, { id: t.id, patches: vPatches, timeoutMs: opts.timeoutMs }, deps);
+    if (!r.ok) return { ok: false, ...(r.code ? { code: r.code } : {}), error: `variant ${label}: ${r.error}` };
+    rows.push({ label, patches: vPatches, value: r.value, patched: r.patched === true, argsSummary: r.argsSummary });
   }
   return { ok: true, id: t.id, extract: t.extract, diff: summarizeDiff(t.baseline, rows) };
 }

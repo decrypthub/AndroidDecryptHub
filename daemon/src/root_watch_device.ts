@@ -6,13 +6,65 @@ import {callDeviceDataCapability} from './device_data.ts';
 import {withDeviceScope,independentDeviceScope} from './agent_scope.ts';
 import {detached} from './execution_context.ts';
 import {scanJsonlSync} from './jsonl_stream.ts';
-import {normalizeRootWatch, projectRootSample, type RootWatchTarget} from "./root_watch_model.ts";
+import {normalizeRootWatch, projectRootSample, annotateRootWatchStatus, EBPF_UPROBE_SCOPE_NOTE, type RootWatchTarget} from "./root_watch_model.ts";
+import {resolveTargetAddress} from './memory.ts';
 import type {DeviceConnection} from './transport/device_transport.ts';
 import {atomicWriteJson} from './storage.ts';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 
-interface DeviceRun {id:string;sid:string;base:DeviceConnection;target:Readonly<RuntimeAgentTarget>;file:string;afterSeq:number;status:any;ticket?:string;ticketExpires?:number;pending?:Promise<void>;timer?:ReturnType<typeof setInterval>;archiveError?:string;sha256?:string}
+/** Resolve top-level `module`+`offset` / `"module+0xoff"` AND per-entry `breakpoints[]` `module`+`offset`. */
+export async function resolveRootWatchAddresses(
+  sid: string,
+  args: Record<string, any>,
+  cmdFn?: (op: string, args?: Record<string, unknown>, timeoutMs?: number) => Promise<any>,
+): Promise<Record<string, any>> {
+  let out = args;
+  // If caller supplied breakpoints[] without top-level addr/module (non-profile), promote breakpoints[0] to primary slot.
+  if (
+    !out.addr &&
+    !(out.module && out.offset !== undefined) &&
+    out.mode !== 'profile' &&
+    Array.isArray(out.breakpoints) &&
+    out.breakpoints.length > 0 &&
+    out.breakpoints[0] &&
+    typeof out.breakpoints[0] === 'object'
+  ) {
+    const [first, ...rest] = out.breakpoints;
+    out = {
+      ...out,
+      ...(first.addr !== undefined ? { addr: first.addr } : {}),
+      ...(first.module !== undefined ? { module: first.module } : {}),
+      ...(first.offset !== undefined ? { offset: first.offset } : {}),
+      ...(out.mode === undefined && first.mode !== undefined ? { mode: first.mode } : {}),
+      ...(out.width === undefined && first.width !== undefined ? { width: first.width } : {}),
+      breakpoints: rest,
+    };
+  }
+  if ((typeof out.addr === 'string' && out.addr.includes('+')) || (out.module && out.offset !== undefined)) {
+    const resolved = await resolveTargetAddress(sid, { addr: out.addr, module: out.module, offset: out.offset }, cmdFn);
+    if (resolved) out = { ...out, addr: resolved.addr };
+  }
+  if (Array.isArray(out.breakpoints) && out.breakpoints.length > 0) {
+    let changed = false;
+    const nextBps = await Promise.all(out.breakpoints.map(async (bp: any) => {
+      if (!bp || typeof bp !== 'object') return bp;
+      if ((typeof bp.addr === 'string' && bp.addr.includes('+')) || (bp.module && bp.offset !== undefined)) {
+        const resolved = await resolveTargetAddress(sid, { addr: bp.addr, module: bp.module, offset: bp.offset }, cmdFn);
+        if (resolved) {
+          changed = true;
+          const { module: _m, offset: _o, ...rest } = bp;
+          return { ...rest, addr: resolved.addr };
+        }
+      }
+      return bp;
+    }));
+    if (changed) out = { ...out, breakpoints: nextBps };
+  }
+  return out;
+}
+
+interface DeviceRun {id:string;sid:string;base:DeviceConnection;target:Readonly<RuntimeAgentTarget>;spec:ReturnType<typeof normalizeRootWatch>;file:string;afterSeq:number;status:any;ticket?:string;ticketExpires?:number;pending?:Promise<void>;timer?:ReturnType<typeof setInterval>;archiveError?:string;sha256?:string}
 const runs=new Map<string,DeviceRun>();
 const scope=(r:DeviceRun)=>({deviceId:r.base.peer.deviceId,connectionId:r.base.id,package:String(r.target.package),session:r.sid,...(r.base.serial?{serial:r.base.serial}:{})});
 const ordinary=(r:DeviceRun,fn:()=>Promise<any>)=>detached(()=>independentDeviceScope(scope(r),fn));
@@ -28,18 +80,19 @@ export async function prepareDeviceRootWatch(serial?:string){
  });
 }
 export async function startDeviceRootWatch(target:RootWatchTarget,args:Record<string,any>,dataDir:string){
- const spec=normalizeRootWatch(args);const {getRuntimeControllerDelegation,callRuntimeOwnedDevice}=await import('./runtime_gateway.ts');
+ const resolvedArgs=await resolveRootWatchAddresses(target.sessionId,args);
+ const spec=normalizeRootWatch(resolvedArgs);const {getRuntimeControllerDelegation,callRuntimeOwnedDevice}=await import('./runtime_gateway.ts');
  const delegation=await getRuntimeControllerDelegation(target.sessionId);
  const value=observed(await callRuntimeOwnedDevice('rootWatch.start',{spec},target.sessionId,15000));
  if(!/^[a-f0-9-]{36}$/.test(value.id??'')||Object.entries(delegation.target).some(([key,expected])=>value.target?.[key]!==expected))throw new DeviceError('INVALID_REPLY','collector acknowledgement target/id mismatch',true);
  const file=join(resolve(dataDir),'root-watch',value.id+'.jsonl');mkdirSync(dirname(file),{recursive:true});
  // A new run never truncates an existing retained artifact.
  const fd=openSync(file,'wx',0o600);fsyncSync(fd);closeSync(fd);
- const run:DeviceRun={id:value.id,sid:target.sessionId,base:delegation.base,target:delegation.target,file,afterSeq:0,status:value};runs.set(run.id,run);
+ const run:DeviceRun={id:value.id,sid:target.sessionId,base:delegation.base,target:delegation.target,spec,file,afterSeq:0,status:value};runs.set(run.id,run);
  atomicWriteJson(file+'.provenance.json',{schemaVersion:1,id:run.id,target:run.target,deviceId:run.base.peer.deviceId,bootId:run.base.peer.bootId,source:'rootWatch',createdAt:Date.now(),complete:false});
  const tick=()=>ordinary(run,()=>sync(run)).catch(error=>{run.archiveError=String(error?.message||error);if(run.timer)clearInterval(run.timer);});
  run.timer=setInterval(()=>{void tick();},50);run.timer.unref();void tick();
- return {...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector',...spec};
+ return {...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector',...spec,...(spec.backend==='ebpf_uprobe'?{scopeNote:EBPF_UPROBE_SCOPE_NOTE}:{})};
 }
 async function sync(run:DeviceRun):Promise<void>{
  if(run.pending)return run.pending;
@@ -86,7 +139,7 @@ async function sync(run:DeviceRun):Promise<void>{
 }
 export async function statusDeviceRootWatch(id:string){
  const run=get(id);try{await ordinary(run,()=>sync(run));}catch{ /* preserve committed PC data, explicitly incomplete */ }
- return {...run.status,output:run.file,sha256:run.sha256,committedSeq:run.afterSeq,via:'device',complete:run.status?.complete===true&&!run.archiveError,...(run.archiveError?{archiveError:run.archiveError,complete:false}:{}),deviceId:run.base.peer.deviceId};
+ return annotateRootWatchStatus({...run.status,output:run.file,sha256:run.sha256,committedSeq:run.afterSeq,via:'device',...(run.spec.allThreads?{allThreads:true}:{}),complete:run.status?.complete===true&&!run.archiveError,...(run.archiveError?{archiveError:run.archiveError,complete:false}:{}),deviceId:run.base.peer.deviceId},run.spec);
 }
 export async function readDeviceRootWatch(id:string,args:Record<string,any>){
  const run=get(id),state=await statusDeviceRootWatch(id);const after=args.afterSeq??0,limit=args.limit??8;

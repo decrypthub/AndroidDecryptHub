@@ -12,7 +12,7 @@ import { withDeviceScope } from './agent_scope.ts';
 import { coldStartPackage, mayLaunchPackage, waitForFreshSessions } from './app_launch.ts';
 import { getDevices } from './device_host.ts';
 import { preferMainProcess } from './dump_inventory.ts';
-import { runRecipe } from './recipes.ts';
+import { runRecipe, type RecipeResult } from './recipes.ts';
 import { mergeScope, packageInstalled, readScopeFile, writeScopePackages } from './scope_list.ts';
 import {onlineSessionsForPackage, runUnpackBundle} from "./unpack_service.ts";
 
@@ -43,7 +43,48 @@ export interface AnalyzeOptions {
   settleMs?: number;
 }
 
-type Phase = { ok: boolean; detail?: unknown; error?: string };
+type Phase = { ok: boolean; detail?: unknown; error?: string; captureSkipped?: boolean; note?: string };
+
+const ZERO_CAPTURE_HOOKS_RE = /0(?:\/\d+)? capture hooks installed|no requested hook families|no hooks installed/i;
+
+/**
+ * On fresh P5 targets all capture families default to off, so triage's legacy `capture_on`
+ * step reports "0 capture hooks installed". Keep `analyze_app` honest and successful when the
+ * session attached cleanly and only `capture_on` skipped due to inactive P5 families.
+ */
+export function classifyTriagePhase(triage: RecipeResult, session: string): { phase: Phase; nextStep?: string } {
+  const failedSteps = triage.steps
+    .filter((s) => !s.ok)
+    .map((s) => ({ step: s.step, error: s.error }));
+  const onlyInactiveCapture =
+    failedSteps.length > 0 &&
+    failedSteps.every((s) => s.step === 'capture_on' && ZERO_CAPTURE_HOOKS_RE.test(String(s.error ?? '')));
+  if (onlyInactiveCapture) {
+    return {
+      phase: {
+        ok: true,
+        captureSkipped: true,
+        note: 'Default P5 capture policy has 0 active families enabled (0 capture hooks installed); session attached and triage recon completed.',
+        detail: {
+          summary: triage.summary,
+          captureSkipped: true,
+          captureSkipReason: failedSteps[0]?.error,
+          failedSteps: [],
+        },
+      },
+      nextStep: `Enable TLS/crypto capture via capture_controls(action="get", session="${session}") then capture_controls(action="apply", session="${session}", expectedRevision=<rev>, runtimeToken=<token>, patch={features:{tls:{enabled:true}}}, confirmRisk=true).`,
+    };
+  }
+  return {
+    phase: {
+      ok: triage.ok,
+      detail: {
+        summary: triage.summary,
+        failedSteps,
+      },
+    },
+  };
+}
 
 /** The main process (no ':') is the one a caller means by "the app"; fall back to the newest. */
 export function pickAnalysisSession<T extends { process: string; package: string; online: boolean }>(rows: readonly T[]): T | null {
@@ -173,16 +214,13 @@ async function runAnalyzePackage(
   const sid = main.sessionId;
 
   // 3) triage — the "what is this app doing" answer. A failed step is listed, not hidden.
+  let triageNextStep: string | undefined;
   if (opts.triage !== false) {
     try {
       const triage = await runRecipe('triage', sid, { captureMs: opts.captureMs ?? 3000 });
-      phases.triage = {
-        ok: triage.ok,
-        detail: {
-          summary: triage.summary,
-          failedSteps: triage.steps.filter((s) => !s.ok).map((s) => ({ step: s.step, error: s.error })),
-        },
-      };
+      const classified = classifyTriagePhase(triage, sid);
+      phases.triage = classified.phase;
+      triageNextStep = classified.nextStep;
     } catch (e) {
       phases.triage = { ok: false, error: (e as Error).message };
     }
@@ -242,8 +280,11 @@ async function runAnalyzePackage(
     elapsedMs: Date.now() - started,
     processes: rows.map((r) => ({ process: r.process, pid: r.pid, session: r.sessionId })),
     phases,
+    ...(triageNextStep ? { nextStep: triageNextStep } : {}),
     hint: opts.triage === false
       ? 'triage was skipped (triage:false); run recipe(name="triage") or capture_controls when ready'
-      : 'counts grow only while capture is armed; pass httpCaptureMs for a traffic window and unpack:true for all DEX',
+      : triageNextStep
+        ? 'session attached cleanly; P5 default capture has 0 active families enabled — follow nextStep to arm TLS/crypto via capture_controls'
+        : 'counts grow only while capture is armed; pass httpCaptureMs for a traffic window and unpack:true for all DEX',
   };
 }

@@ -35,6 +35,7 @@ const char *adh_early_status_json(void) { return "{}"; }
 // empty ownership backend; all other unexercised backends still abort on use.
 int adh_capture_got_restore(void *wrapper) { (void)wrapper; return 0; }
 unsigned adh_capture_got_pending(void) { return 0; }
+int adh_qbdi_armed_busy(void) { return 0; }
 static pthread_mutex_t *first_trylock;
 static pthread_mutex_t *second_trylock;
 static pthread_mutex_t dispatch_pause_lock=PTHREAD_MUTEX_INITIALIZER;

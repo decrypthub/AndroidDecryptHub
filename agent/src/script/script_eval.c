@@ -5,7 +5,8 @@
 // - Enforces hard memory limit (1..32 MiB, default 8 MiB), stack limit (512 KiB), wall-clock
 //   interrupt deadline (50..10000 ms, default 2000 ms), and bounded JSON output (<= 48 KiB).
 // - No libc/os/filesystem/subprocess modules; exposes only controlled in-process inspection
-//   primitives under global `adh` (`mem`, `mod`, `ptr`, `java`, `args`, `emit`) plus `console.log`.
+//   primitives under global `adh` (`mem`, `mod`, `ptr`, `java`, `args`, `emit`) plus top-level
+//   `emit(...)` and `console.log(...)`.
 // - Memory writes are disabled by default and require explicit `allowWrite:1` from Host.
 
 #include "script_eval.h"
@@ -111,7 +112,7 @@ static int script_interrupt_cb(JSRuntime *rt, void *opaque) {
     return 0;
 }
 
-static int parse_js_u64(JSContext *ctx, JSValueConst val, uint64_t *out) {
+static int parse_js_u64_scalar(JSContext *ctx, JSValueConst val, uint64_t *out) {
     if (JS_IsNumber(val)) {
         double d = 0;
         if (JS_ToFloat64(ctx, &d, val) < 0 || d < 0) return 0;
@@ -137,6 +138,24 @@ static int parse_js_u64(JSContext *ctx, JSValueConst val, uint64_t *out) {
     if (!ok) return 0;
     *out = (uint64_t)v;
     return 1;
+}
+
+static int parse_js_u64(JSContext *ctx, JSValueConst val, uint64_t *out) {
+    if (JS_IsObject(val) && !JS_IsNull(val)) {
+        JSValue base_prop = JS_GetPropertyStr(ctx, val, "base");
+        if (JS_IsException(base_prop)) {
+            JSValue ex = JS_GetException(ctx);
+            JS_FreeValue(ctx, ex);
+            return 0;
+        }
+        if (!JS_IsUndefined(base_prop) && !JS_IsNull(base_prop)) {
+            int ok = parse_js_u64_scalar(ctx, base_prop, out);
+            JS_FreeValue(ctx, base_prop);
+            return ok;
+        }
+        JS_FreeValue(ctx, base_prop);
+    }
+    return parse_js_u64_scalar(ctx, val, out);
 }
 
 static int parse_js_i64(JSContext *ctx, JSValueConst val, int64_t *out) {
@@ -820,6 +839,7 @@ static void register_adh_bindings(JSContext *ctx, const char *args_json, size_t 
     JS_SetPropertyStr(ctx, adh_obj, "args", JS_DupValue(ctx, parsed_args));
     JS_SetPropertyStr(ctx, global, "ARGS", parsed_args);
     JS_SetPropertyStr(ctx, global, "adh", adh_obj);
+    JS_SetPropertyStr(ctx, global, "emit", JS_NewCFunction(ctx, js_adh_emit, "emit", 1));
 
     JSValue console_obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, console_obj, "log", JS_NewCFunction(ctx, js_adh_emit, "log", 1));
