@@ -53,6 +53,11 @@ hostpath() {
   fi
 }
 echo ">> configuring agent ($ABI) with $CMAKE_BIN"
+# Keep vendored LSPlant patches in sync with tools/fetch_lsplant.sh whenever the checkout exists
+# (offline-safe & idempotent). Prevents compiling stale headers after new ART compatibility patches land.
+if [ -f "$ROOT/agent/third_party/lsplant/lsplant/src/main/jni/lsplant.cc" ]; then
+  bash "$ROOT/tools/fetch_lsplant.sh"
+fi
 echo ">> runtime transport: authenticated Device control and independent bulk UDS"
 "$CMAKE_BIN" -S "$(hostpath "$ROOT/agent")" -B "$(hostpath "$BUILD_DIR")" -G Ninja \
   -DCMAKE_MAKE_PROGRAM="$(hostpath "$NINJA_BIN")" \

@@ -121,7 +121,9 @@ export async function runUnpackBundle(opts: {
   const seenSha = new Set<string>();
   const processes: {
     session: string; process: string; pid: number; folder: string;
-    dumped: number; failed: number; realDexCount: number; carrierCount: number; error?: string;
+    dumped: number; failed: number; realDexCount: number; carrierCount: number;
+    totalDexFiles?: number; truncated?: boolean; truncationReason?: string | null; nextStartIndex?: number | null;
+    error?: string;
   }[] = [];
   let dumped = 0, failed = 0, realDexCount = 0, carrierCount = 0;
   let seq = 0;
@@ -182,6 +184,8 @@ export async function runUnpackBundle(opts: {
       session: sess.sessionId, process: sess.process, pid: sess.pid, folder,
       dumped: Number(report.dumped) || 0, failed: Number(report.failed) || 0,
       realDexCount: Number(report.realDexCount) || 0, carrierCount: Number(report.carrierCount) || 0,
+      ...(report.totalDexFiles !== undefined ? { totalDexFiles: report.totalDexFiles } : {}),
+      ...(report.truncated ? { truncated: true, truncationReason: report.truncationReason, nextStartIndex: report.nextStartIndex } : {}),
     });
   }
 

@@ -125,3 +125,18 @@ test('unknown topics fail explicitly and callers cannot mutate stored workflows'
   assert.equal(analysisGuide().topic, 'start');
   assert.equal(MCP_TOOLS.filter(t => t.name === 'analysis_guide').length, 1);
 });
+
+test('trace guide includes the prepare -> arm -> trigger -> collect next_hit workflow alongside active-call record', () => {
+  const guide = analysisGuide('trace');
+  const actions = guide.steps.map(s => `${s.tool}:${String(s.arguments.action ?? '')}`);
+  const iPrepare = actions.indexOf('trace_session:prepare');
+  const iArm = actions.indexOf('trace_session:arm');
+  const iTrigger = actions.indexOf('java_call:');
+  const iCollect = actions.indexOf('trace_session:collect');
+  const iRecord = actions.indexOf('trace_session:record');
+  assert.ok(iPrepare >= 0 && iArm > iPrepare && iTrigger > iArm && iCollect > iTrigger,
+    `expected ordered prepare -> arm -> trigger -> collect next_hit steps, got ${actions.join(', ')}`);
+  assert.ok(iRecord > iCollect, 'active-call record alternative must remain available');
+  assert.equal(guide.steps[iTrigger].arguments.detach, true, 'next_hit trigger template must pass detach:true');
+  assert.match(guide.title, /next_hit/);
+});

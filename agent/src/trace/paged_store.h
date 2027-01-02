@@ -49,5 +49,9 @@ int adh_trace_paged_begin(int capacity,char *error,int error_size);
 int adh_trace_paged_begin_ex(int capacity,int record_regs,char *error,int error_size);
 int adh_trace_paged_begin_mode(int mode,int capacity,int record_regs,char *error,int error_size);
 void adh_trace_paged_end(int success);
+void adh_trace_paged_end_abandoned(int free_buffers);
 void adh_trace_paged_discard_if_id(unsigned long long trace_id);
+/* Detach an abandoned/wedged armed trace from paged_store so future traces are unblocked.
+ * Pass free_buffers=0 whenever the worker thread may still be alive (prevents use-after-free). */
+void adh_trace_paged_abandon_if_id(unsigned long long trace_id, int free_buffers);
 #endif

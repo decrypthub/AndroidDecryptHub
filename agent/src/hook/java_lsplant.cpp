@@ -247,6 +247,9 @@ static void set_init_error(const char *message) {
     g_init_error[sizeof(g_init_error) - 1] = 0;
 }
 
+// Defined at the end of vendored lsplant.cc (fetch_lsplant.sh patch 12).
+extern "C" const char *adh_art_init_fail_stage(void);
+
 static void do_init(JNIEnv *env) {
     if (!env) {
         set_init_error("no JavaVM/JNIEnv available");
@@ -281,7 +284,19 @@ static void do_init(JNIEnv *env) {
         g_init_error[0] = 0;
         LLOGI("java hook backend init -> ok");
     } else {
-        if (!g_init_error[0]) set_init_error("java hook backend init returned false (check logcat tag rt.java)");
+        if (!g_init_error[0]) {
+            const char *stage = adh_art_init_fail_stage();
+            int api = android_get_device_api_level();
+            if (stage && stage[0]) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "java hook backend init failed at %s (api=%d, check logcat tag rt.java)",
+                         stage, api);
+                set_init_error(msg);
+            } else {
+                set_init_error("java hook backend init returned false (check logcat tag rt.java)");
+            }
+        }
         LLOGE("java hook backend init -> FAIL: %s", g_init_error);
     }
 }

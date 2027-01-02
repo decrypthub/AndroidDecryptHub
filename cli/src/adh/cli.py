@@ -30,7 +30,12 @@ from .selfupdate import (
     mcp_update_notice,
     run_upgrade,
 )
-from .stdio import TransparentProxy, configure_stdio_utf8, serve_stdio
+from .stdio import (
+    TransparentProxy,
+    _vmp_core_runtime_info,
+    configure_stdio_utf8,
+    serve_stdio,
+)
 from .status import inventory
 from decrypthub_vmp_core.mcp_tools import VMP_TOOL_NAMES, vmp_tool_definitions
 
@@ -39,38 +44,46 @@ DEFAULT_CONNECT = f"127.0.0.1:{DEFAULT_PORT}"
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # Disable argparse prefix abbreviation (`allow_abbrev=False`) across root and every subparser:
+    # otherwise `--host http://127.0.0.1:18088` silently abbreviates to `--host-dir=...` on `adh mcp`
+    # and falls back to the default `:8088` endpoint!
     parser = argparse.ArgumentParser(
         prog="adh",
         description="AndroidDecryptHub connection & MCP gateway for Host ADH Daemon",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"adh {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    connect = sub.add_parser("connect", help="save and probe a Host ADH Daemon address")
+    def add_sub(name: str, **kwargs: object) -> argparse.ArgumentParser:
+        kwargs.setdefault("allow_abbrev", False)
+        return sub.add_parser(name, **kwargs)
+
+    connect = add_sub("connect", help="save and probe a Host ADH Daemon address")
     connect.add_argument("endpoint", nargs="?", default=DEFAULT_CONNECT, help=f"host address (default {DEFAULT_CONNECT})")
     connect.add_argument("--timeout", type=float, default=PROBE_TIMEOUT)
     connect.add_argument("--force", action="store_true", help="save even when unreachable")
     connect.add_argument("--json", action="store_true")
 
-    disconnect = sub.add_parser("disconnect", help="remove a saved Host address")
+    disconnect = add_sub("disconnect", help="remove a saved Host address")
     disconnect.add_argument("endpoint", nargs="?")
     disconnect.add_argument("--all", action="store_true")
 
-    devices = sub.add_parser("devices", help="list saved Host daemons")
+    devices = add_sub("devices", help="list saved Host daemons")
     devices.add_argument("--json", action="store_true")
-    devices.add_argument("--endpoint", action="append", default=[])
+    devices.add_argument("--endpoint", "--host", dest="endpoint", action="append", default=[])
 
-    status = sub.add_parser("status", help="read-only service and target inventory for desktop Agents")
-    status.add_argument("--endpoint", action="append", default=[])
+    status = add_sub("status", help="read-only service and target inventory for desktop Agents")
+    status.add_argument("--endpoint", "--host", dest="endpoint", action="append", default=[])
     status.add_argument("--timeout", type=float, default=PROBE_TIMEOUT)
     status.add_argument("--json", action="store_true")
 
-    tools = sub.add_parser("tools", help="list the Host's real MCP tools and argument schemas")
-    tools.add_argument("--endpoint")
+    tools = add_sub("tools", help="list the Host's real MCP tools and argument schemas")
+    tools.add_argument("--endpoint", "--host", dest="endpoint")
     tools.add_argument("--json", action="store_true")
 
-    mcp = sub.add_parser("mcp", help="stdio MCP proxy to Host POST /mcp")
-    mcp.add_argument("--endpoint", help="override saved address for this run")
+    mcp = add_sub("mcp", help="stdio MCP proxy to Host POST /mcp")
+    mcp.add_argument("--endpoint", "--host", dest="endpoint", help="override saved Host address for this run")
     mcp.add_argument("--auto-start", action="store_true", help="start a local Host ADH Daemon automatically if unreachable")
     mcp.add_argument("--host-dir", help="explicit Host directory when using --auto-start")
     mcp.add_argument("--data-dir", help="explicit ADH_DATA_DIR when using --auto-start")
@@ -80,12 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--no-auto-control", action="store_true", help="disable automatic single-agent snapshot injection on CONTROL_REQUIRED")
     mcp.add_argument("--no-auto-update", action="store_true", help="skip background PyPI/mirror update check during MCP startup")
 
-    update_p = sub.add_parser("update", help="check or upgrade adh CLI and decrypthub-vmp-core via PyPI/mirrors")
+    update_p = add_sub("update", help="check or upgrade adh CLI and decrypthub-vmp-core via PyPI/mirrors")
     update_p.add_argument("--check-only", action="store_true", help="only check for newer versions without installing")
     update_p.add_argument("--yes", "-y", action="store_true", help="upgrade without interactive confirmation")
     update_p.add_argument("--json", action="store_true")
 
-    host = sub.add_parser("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target/update)")
+    host = add_sub("host", help="manage a local Host ADH Daemon (start/stop/status/logs/restart-target/update)")
     host.add_argument("action", choices=["start", "stop", "status", "logs", "restart-target", "update"])
     host.add_argument("--check", action="store_true", help="for `host update`, only check for a newer Host release")
     host.add_argument("--no-restart", action="store_true", help="for `host update`, stage the new Host without restarting")
@@ -99,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     host.add_argument("--device-id", dest="device_id", metavar="UUID", help="for `host restart-target`, pin target authenticated deviceId (fail-closed on multi-device hosts)")
     host.add_argument("--connection-id", dest="connection_id", metavar="ID", help="for `host restart-target`, pin target active connectionId")
     host.add_argument("--serial", metavar="SERIAL", help="for `host restart-target`, pin target connected ADB serial (fail-closed on multi-device hosts)")
-    host.add_argument("--endpoint", help="for `host restart-target`, override saved Host endpoint")
+    host.add_argument("--endpoint", "--host", dest="endpoint", help="for `host restart-target`, override saved Host endpoint")
     host.add_argument("--operator", action="store_true", help="for `host restart-target`, send ADH_OPERATOR_TOKEN")
     host.add_argument("--release", action="store_true", help="for `host restart-target --operator`, release host control back to AI after restart (before --claim)")
     host.add_argument("--claim", action="store_true", help="for `host restart-target`, also claim Runtime controller on the fresh session")
@@ -107,8 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     host.add_argument("--lines", type=int, default=50, help="log lines for `host logs`")
     host.add_argument("--json", action="store_true")
 
-    doctor = sub.add_parser("doctor", help="check local Host, CLI, updates, and print ready-to-paste MCP client config")
-    doctor.add_argument("--endpoint", action="append", default=[])
+    doctor = add_sub("doctor", help="check local Host, CLI, updates, and print ready-to-paste MCP client config")
+    doctor.add_argument("--endpoint", "--host", dest="endpoint", action="append", default=[])
     doctor.add_argument("--port", type=int, default=DEFAULT_PORT)
     doctor.add_argument("--host-dir", help="explicit Host directory to inspect")
     doctor.add_argument("--mcp-config", action="store_true", help="print only the ready-to-paste mcpServers JSON")
@@ -116,27 +129,27 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--focused", action="store_true", help="include --focused in generated MCP config for compact core tool listing")
     doctor.add_argument("--json", action="store_true")
 
-    call = sub.add_parser("call", help="call one Host MCP tool")
+    call = add_sub("call", help="call one Host MCP tool")
     call.add_argument("tool_name")
     call.add_argument("--arguments", default="{}", metavar="JSON")
-    call.add_argument("--endpoint")
+    call.add_argument("--endpoint", "--host", dest="endpoint")
     call.add_argument("--json", action="store_true")
     call.add_argument("--unwrap", "-u", action="store_true", help="unwrap MCP content[0].text and print the parsed tool JSON directly")
     call.add_argument("--operation", help="explicit operation control metadata as JSON")
     call.add_argument("--auto-control", action="store_true", help="fetch current control snapshot once and attach _operation automatically for write tools")
     call.add_argument("--operator", action="store_true", help="use ADH_OPERATOR_TOKEN explicitly")
 
-    run = sub.add_parser("run", help="observe current control once and submit a durable tool operation")
+    run = add_sub("run", help="observe current control once and submit a durable tool operation")
     run.add_argument("tool_name")
     run.add_argument("--arguments", default="{}")
     run.add_argument("--task-id")
     run.add_argument("--idempotency-key")
     run.add_argument("--timeout-ms", type=int, default=120000)
-    run.add_argument("--endpoint")
+    run.add_argument("--endpoint", "--host", dest="endpoint")
     run.add_argument("--operator", action="store_true")
     run.add_argument("--json", action="store_true")
 
-    tasks = sub.add_parser("tasks", help="query/control persistent Host tasks and operations")
+    tasks = add_sub("tasks", help="query/control persistent Host tasks and operations")
     tasks.add_argument("action", choices=["create", "list", "get", "pause", "resume", "cancel", "complete"])
     tasks.add_argument("id", nargs="?")
     tasks.add_argument("--task-id")
@@ -144,11 +157,11 @@ def build_parser() -> argparse.ArgumentParser:
     tasks.add_argument("--include-result", action="store_true")
     tasks.add_argument("--limit", type=int, default=50)
     tasks.add_argument("--offset", type=int, default=0)
-    tasks.add_argument("--endpoint")
+    tasks.add_argument("--endpoint", "--host", dest="endpoint")
     tasks.add_argument("--operator", action="store_true")
     tasks.add_argument("--json", action="store_true")
 
-    control = sub.add_parser("control", help="read state versions, recover an expired Runtime lease, or transfer operator control")
+    control = add_sub("control", help="read state versions, recover an expired Runtime lease, or transfer operator control")
     control.add_argument("action", choices=["snapshot", "takeover", "release", "resolve", "hold", "recover"])
     control.add_argument("--session")
     control.add_argument("--resource")
@@ -160,17 +173,17 @@ def build_parser() -> argparse.ArgumentParser:
     control.add_argument("--epoch", type=int)
     control.add_argument("--host-epoch", type=int)
     control.add_argument("--acknowledge", action="store_true")
-    control.add_argument("--endpoint")
+    control.add_argument("--endpoint", "--host", dest="endpoint")
     control.add_argument("--operator", action="store_true")
     control.add_argument("--release", action="store_true",
                          help="for `control recover --operator`: after recover completes, release target control back to AI and establish a fresh AI recover lease (avoids CONTROL_HELD then STALE_CONTROL)")
     control.add_argument("--json", action="store_true")
 
-    analyze_bin = sub.add_parser("analyze-binary", help="run local PC-side offline ELF/Mach-O VMP & crypto static indexer (x30 dispatchers, white-box LUTs, syscalls)")
+    analyze_bin = add_sub("analyze-binary", help="run local PC-side offline ELF/Mach-O VMP & crypto static indexer (x30 dispatchers, white-box LUTs, syscalls)")
     analyze_bin.add_argument("path", help="local ELF (.so) or Mach-O ARM64 binary path")
     analyze_bin.add_argument("--json", action="store_true")
 
-    analyze_trace = sub.add_parser("analyze-trace", help="run local PC-side VMP trace analysis (dispatcher/LUT folding, memory-aware backward slice, or diff)")
+    analyze_trace = add_sub("analyze-trace", help="run local PC-side VMP trace analysis (dispatcher/LUT folding, memory-aware backward slice, or diff)")
     analyze_trace.add_argument("path", help="local JSONL/JSON trace path")
     analyze_trace.add_argument("--mode", choices=["vmp", "slice", "diff"], default="vmp")
     analyze_trace.add_argument("--other", dest="other_path", help="second trace path for --mode diff")
@@ -183,11 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_trace.add_argument("--track-simd", action="store_true", help="track NEON/ARMv8-crypto vector registers in --mode slice")
     analyze_trace.add_argument("--json", action="store_true")
 
-    emu_run = sub.add_parser("emu-run", help="execute an ARM64 function offline in Unicorn with optional VMP trace & live AES key-schedule scanning")
+    emu_run = add_sub("emu-run", help="execute an ARM64 function offline in Unicorn with optional VMP trace & live AES key-schedule scanning")
     emu_run.add_argument("path", help="local ELF (.so) or Mach-O ARM64 binary path")
     emu_run.add_argument("target", help="symbol name or hex address to invoke")
     emu_run.add_argument("--args", default="[]", help="JSON list of integer register args x0..x7")
     emu_run.add_argument("--max-insns", type=int, default=2000000)
+    emu_run.add_argument("--va-space", choices=["auto", "runtime", "file"], default="auto",
+                         help="address space for hex target when imageSlide != 0 (default: auto)")
     emu_run.add_argument("--trace-out", help="optional JSONL output path for recorded instructions")
     emu_run.add_argument("--record-mem", action="store_true", help="record memory reads/writes in --trace-out")
     emu_run.add_argument("--tracer-pid", type=int, default=0)
@@ -316,11 +331,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
             print("adh: invalid tools/list response", file=sys.stderr)
             return 1
-        host_tools = list(result["tools"])
-        existing_names = {str(t.get("name", "")) for t in host_tools if isinstance(t, dict)}
-        for vdef in vmp_tool_definitions(platform="android"):
-            if vdef.get("name") not in existing_names:
-                host_tools.append(vdef)
+        host_tools = TransparentProxy._merge_vmp_tools(list(result["tools"]))
         merged = {**result, "tools": host_tools}
         print(json.dumps(merged, ensure_ascii=False, indent=2))
         return 0
@@ -680,9 +691,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         host_latest=host_upd.get("latest") if host_upd.get("available") else None,
         host_release_url=host_upd.get("releaseUrl"),
     )
+    vmp_info = _vmp_core_runtime_info()
     report = {
         "cliVersion": __version__,
         "vmpCoreVersion": current_vmp_core_version(),
+        "vmpCore": {
+            "coreSourceDir": vmp_info["coreSourceDir"],
+            "coreVersion": vmp_info["coreVersion"],
+            "nativeAvailable": vmp_info["nativeAvailable"],
+            **({"nativeLibPath": vmp_info["nativeLibPath"]} if vmp_info.get("nativeLibPath") else {}),
+            **({"nativeHint": vmp_info["nativeHint"]} if vmp_info.get("nativeHint") else {}),
+        },
         "cliUpdate": cli_upd,
         **({"updateNotice": upd_notice} if upd_notice is not None else {}),
         "configFile": str(config_path()),
@@ -732,21 +751,29 @@ def _cmd_call(args: argparse.Namespace) -> int:
     if not isinstance(arguments, dict):
         print("adh: --arguments must be a JSON object", file=sys.stderr)
         return 2
-    if args.tool_name in VMP_TOOL_NAMES:
+    has_local_batch = (
+        args.tool_name == "batch_ops"
+        and isinstance(arguments.get("steps"), list)
+        and any(
+            isinstance(st, dict)
+            and isinstance(st.get("tool"), str)
+            and (st["tool"].strip() in VMP_TOOL_NAMES or st["tool"].strip() == "adh_find_tools")
+            for st in arguments["steps"]
+        )
+    )
+    if args.tool_name in VMP_TOOL_NAMES or has_local_batch:
         try:
             endpoint = _resolve_saved(args.endpoint)
         except SystemExit:
             endpoint = HostEndpoint.from_url(DEFAULT_CONNECT)
         proxy = TransparentProxy(endpoint, auto_control=True)
-        response = proxy._handle_vmp_tool(
-            {
-                "jsonrpc": "2.0",
-                "id": "adh-call",
-                "method": "tools/call",
-                "params": {"name": args.tool_name, "arguments": arguments},
-            },
-            args.tool_name,
-        )
+        req_msg = {
+            "jsonrpc": "2.0",
+            "id": "adh-call",
+            "method": "tools/call",
+            "params": {"name": args.tool_name, "arguments": arguments},
+        }
+        response = proxy._handle_vmp_tool(req_msg, args.tool_name) if args.tool_name in VMP_TOOL_NAMES else proxy.handle(req_msg)
         result = response.get("result") if isinstance(response, dict) else None
         if getattr(args, "unwrap", False):
             unwrapped: object = result.get("structuredContent") if isinstance(result, dict) and "structuredContent" in result else result
@@ -1423,18 +1450,24 @@ def _cmd_analyze_trace(args: argparse.Namespace) -> int:
 
 def _cmd_emu_run(args: argparse.Namespace) -> int:
     try:
+        import inspect
         from pathlib import Path
         from .emu_workbench import Arm64EmuWorkbench
         parsed_args = json.loads(args.args)
         if not isinstance(parsed_args, list):
             raise ValueError("--args must be a JSON array of integers")
         emu = Arm64EmuWorkbench(args.path, tracer_pid=args.tracer_pid)
+        run_kwargs: dict[str, object] = {
+            "max_insns": args.max_insns,
+            "record_trace": bool(args.trace_out),
+            "record_mem": bool(args.record_mem),
+        }
+        if "va_space" in inspect.signature(emu.run_call).parameters:
+            run_kwargs["va_space"] = getattr(args, "va_space", "auto")
         res = emu.run_call(
             args.target,
             [int(x, 0) if isinstance(x, str) else int(x) for x in parsed_args],
-            max_insns=args.max_insns,
-            record_trace=bool(args.trace_out),
-            record_mem=bool(args.record_mem),
+            **run_kwargs,
         )
         rows = res.pop("traceRows", [])
         if args.trace_out:
@@ -1443,10 +1476,25 @@ def _cmd_emu_run(args: argparse.Namespace) -> int:
             out_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
             res["tracePath"] = str(out_p)
             res["traceCount"] = len(rows)
-        print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2 if args.json else None))
+        vmp_info = _vmp_core_runtime_info()
+        out_obj: dict[str, object] = {
+            "ok": True,
+            "coreSourceDir": vmp_info["coreSourceDir"],
+            "coreVersion": vmp_info["coreVersion"],
+            **({"nativeHint": vmp_info["nativeHint"]} if vmp_info.get("nativeHint") else {}),
+            **res,
+        }
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2 if args.json else None))
         return 0
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        vmp_info = _vmp_core_runtime_info()
+        print(json.dumps({
+            "ok": False,
+            "error": str(exc),
+            "coreSourceDir": vmp_info["coreSourceDir"],
+            "coreVersion": vmp_info["coreVersion"],
+            **({"nativeHint": vmp_info["nativeHint"]} if vmp_info.get("nativeHint") else {}),
+        }, ensure_ascii=False, indent=2))
         return 1
 
 

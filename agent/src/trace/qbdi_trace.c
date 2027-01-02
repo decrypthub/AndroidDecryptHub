@@ -385,6 +385,10 @@ static size_t compute_real_guest_stack_size(uintptr_t cur_sp) {
 // a clipped histogram would silently attribute the remainder to nobody.
 #define QTRACE_MNEM_SLOTS 32
 
+// Atomic generation token for the active armed next_hit trace. Clearing it (0) or advancing it
+// lets disarm/cancel interrupt QBDI callbacks immediately without touching a wedged worker's memory.
+static unsigned long long g_armed_live_gen = 0;
+
 struct RunCtx {
     const struct QbdiApi *api;
     struct ExecMap *map;
@@ -393,11 +397,12 @@ struct RunCtx {
     unsigned long long stop_pc;          // PAC-stripped "the function returned here" (0 = none)
     unsigned long long raw_stop_pc;      // raw caller x30 before PAC strip (0 = none)
     uintptr_t guest_stack_lo;            // lowest valid byte of guest stack slice (0 = unchecked)
+    unsigned long long cancel_gen;       // non-zero for armed next_hit runs: stop if g_armed_live_gen != cancel_gen
     unsigned long long seen;
     unsigned long long last_pc;
     unsigned long long runaway_pc;
     unsigned long long left_pc;
-    int budget_hit, time_hit, runaway, returned, left_range, capped, cap_hit, text_clipped;
+    int budget_hit, time_hit, runaway, returned, left_range, cancelled, capped, cap_hit, text_clipped;
     // Standalone sink.
     int trace_mode;
     struct QInsn *insns;
@@ -518,6 +523,10 @@ static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmSt
     (void)vm; (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c || !vmState) return QBDI_STOP;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     if (c->seen >= (unsigned long long)c->budget) {
         c->budget_hit = 1;
         return QBDI_STOP;
@@ -587,6 +596,10 @@ static VMAction qbdi_bb_guard_cb(VMInstanceRef vm, const VMState *vmState,
     (void)vm; (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c || !vmState) return QBDI_STOP;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     if (c->seen >= (unsigned long long)c->budget) {
         c->budget_hit = 1;
         return QBDI_STOP;
@@ -630,6 +643,10 @@ static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
     (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c) return QBDI_STOP;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     unsigned long long pc = gpr ? (unsigned long long)gpr->pc : 0ULL;
     if (c->seen < c->skip_insns) {
         c->skipped++;
@@ -681,6 +698,10 @@ static VMAction qbdi_only_pc_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
 static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
     if (!c) return QBDI_STOP;
     c->last_rec_idx = -1;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     // Instruction budget. `seen` counts instructions actually EXECUTED, so a stop at the budget
     // reports exactly the budget instead of "budget + 1".
     if (c->seen >= (unsigned long long)c->budget) {
@@ -846,6 +867,10 @@ static VMAction qbdi_post_mem_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr,
     (void)gpr; (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c || c->last_rec_idx < 0 || !c->insns || !c->api || !c->api->getInstMemoryAccess) return QBDI_CONTINUE;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     int idx = c->last_rec_idx;
     c->last_rec_idx = -1;
     struct QInsn *r = &c->insns[idx];
@@ -888,6 +913,10 @@ static VMAction qbdi_post_mem_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr,
 // to QBDI and wedges the calling/command thread in inflight=1 permanently).
 static VMAction qbdi_exec_transfer_step(struct RunCtx *c, const VMState *vmState, GPRState *gpr) {
     if (!c) return QBDI_STOP;
+    if (c->cancel_gen && __atomic_load_n(&g_armed_live_gen, __ATOMIC_ACQUIRE) != c->cancel_gen) {
+        c->cancelled = 1;
+        return QBDI_STOP;
+    }
     uint64_t dst = vmState ? (uint64_t)vmState->basicBlockStart : 0ULL;
     uint64_t gpc = gpr ? (uint64_t)gpr->pc : 0ULL;
     uint64_t dst_clean = strip_pac_addr(dst ? dst : gpc);
@@ -1852,10 +1881,22 @@ int adh_qbdi_trace_paged(void *func, const unsigned long long *args, int argc,
 // ---- ADH-03: One-shot armed hook-triggered paged trace -----------------------------------
 // Captures real JNI/TLS/callee-saved live thread state directly into paged_store on the next
 // hit of `target_addr` so million-scale VMP traces work on stateful functions without synthetic calls.
+//
+// Wedge-resilience (Wave-7C): if a traced target blocks inside an uninstrumented syscall/mutex or
+// crash handler past `recordTimeMs`, QBDI callbacks stop firing. Tracking `started_ms`, `worker_tid`,
+// and a per-run `generation` under `g_armed_meta_lock` lets `disarm(force=true)` (or automatic stale
+// recovery after `recordTimeMs + ADH_QTRACE_STALE_GRACE_MS` / dead worker thread) cancel callbacks
+// via `g_armed_live_gen` and detach abandoned buffers via `adh_trace_paged_abandon_if_id` with ZERO
+// use-after-free and ZERO permanent bricking of the process's QBDI subsystem.
+#define ADH_QTRACE_STALE_GRACE_MS 30000ULL
+
 struct ArmedPagedTrace {
     int state; // 0=idle, 1=armed, 2=running, 3=done
     uint64_t target_addr;
     unsigned long long trace_id;
+    unsigned long long generation;
+    unsigned long long started_ms;
+    int worker_tid;
     int budget;
     int time_ms;
     int capacity;
@@ -1864,7 +1905,29 @@ struct ArmedPagedTrace {
     int count;
     char receipt[1024];
 };
+struct ArmedRunSnap {
+    unsigned long long trace_id;
+    unsigned long long generation;
+    int budget;
+    int time_ms;
+    int capacity;
+    adh_trace_filter_t filter;
+    struct QInsn *insns;
+    struct QRegs *regs_out;
+    uint64_t *compact_out;
+    struct QEdge *edges_out;
+    struct QHeatmapEntry *heatmap_out;
+};
 static struct ArmedPagedTrace g_armed_paged;
+static pthread_mutex_t g_armed_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long g_armed_gen_seq = 0;
+static unsigned int g_armed_abandoned_count = 0;
+
+static int armed_worker_alive(int tid) {
+    if (tid <= 0) return 0;
+    if (syscall(__NR_tgkill, getpid(), tid, 0) == 0) return 1;
+    return errno != ESRCH;
+}
 
 int adh_qbdi_armed_busy(void) {
     int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
@@ -1877,29 +1940,52 @@ int adh_qbdi_status(char *out, int outsz) {
     int loaded = (h != NULL) ? 1 : 0;
     if (h) (void)dlclose(h);
     int ready = (has_fd || loaded) ? 1 : 0;
-    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_armed_meta_lock);
+    int st = g_armed_paged.state;
+    unsigned long long tid = st ? g_armed_paged.trace_id : 0ULL;
+    uint64_t target = st ? g_armed_paged.target_addr : 0ULL;
+    unsigned long long started_ms = (st == 2) ? g_armed_paged.started_ms : 0ULL;
+    int tbudget = (st == 2) ? g_armed_paged.time_ms : 0;
+    int wtid = (st == 2) ? g_armed_paged.worker_tid : 0;
+    unsigned int abandoned = g_armed_abandoned_count;
+    pthread_mutex_unlock(&g_armed_meta_lock);
     const char *st_name = st == 1 ? "armed" : st == 2 ? "running" : st == 3 ? "ready" : "idle";
     const char *src = loaded ? "already-loaded" : has_fd ? "zygisk-memfd" : "unavailable";
+    unsigned long long now = monotonic_ms();
+    unsigned long long elapsed = (st == 2 && started_ms > 0 && now >= started_ms) ? (now - started_ms) : 0ULL;
     snprintf(out, (size_t)outsz,
              "\"ok\":true,\"qbdiReady\":%s,\"hasSourceFd\":%s,\"alreadyLoaded\":%s,\"source\":\"%s\","
-             "\"armedState\":\"%s\",\"armedTraceId\":%llu,\"armedTarget\":\"0x%llx\"",
+             "\"armedState\":\"%s\",\"armedTraceId\":%llu,\"armedTarget\":\"0x%llx\","
+             "\"armedElapsedMs\":%llu,\"armedTimeBudgetMs\":%d,\"armedWorkerTid\":%d,\"abandonedCount\":%u",
              ready ? "true" : "false", has_fd ? "true" : "false", loaded ? "true" : "false", src,
-             st_name, st ? g_armed_paged.trace_id : 0ULL,
-             st ? (unsigned long long)g_armed_paged.target_addr : 0ULL);
+             st_name, tid, (unsigned long long)target, elapsed, tbudget, wtid, abandoned);
     return ready;
+}
+
+static void publish_armed_result(unsigned long long gen, int ok, int count, const char *receipt_text) {
+    pthread_mutex_lock(&g_armed_meta_lock);
+    if (g_armed_paged.state == 2 && g_armed_paged.generation == gen) {
+        g_paged_count = count;
+        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt), "%s", receipt_text ? receipt_text : "");
+        g_armed_paged.count = count;
+        g_armed_paged.ok = ok;
+        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_armed_meta_lock);
 }
 
 __attribute__((noinline))
 static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uint64_t gpr[24],
+                                const struct ArmedRunSnap *snap,
                                 uint8_t *real_guest_area, size_t guest_area_sz) {
     char apierr[128] = "";
+    char receipt_buf[1024] = "";
     const struct QbdiApi *api = shared_tv_api(apierr, sizeof(apierr));
     struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for((unsigned long long)pc);
     if (!api || !map || map->n == 0) {
-        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+        snprintf(receipt_buf, sizeof(receipt_buf),
                  "\"ok\":false,\"error\":\"%s\"", apierr[0] ? apierr : "exec map unavailable");
-        g_armed_paged.ok = 0;
-        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        publish_armed_result(snap->generation, 0, 0, receipt_buf);
         return 1;
     }
     VMInstanceRef vm = NULL;
@@ -1910,10 +1996,9 @@ static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uin
     if (!vm || !st || (!used_real_stack && (!api->allocateVirtualStack(st, 0x100000, &stack) || !stack))) {
         if (stack) api->alignedFree(stack);
         if (vm) api->terminateVM(vm);
-        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+        snprintf(receipt_buf, sizeof(receipt_buf),
                  "\"ok\":false,\"error\":\"armed paged trace VM init failed\"");
-        g_armed_paged.ok = 0;
-        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        publish_armed_result(snap->generation, 0, 0, receipt_buf);
         return 1;
     }
     if (used_real_stack) {
@@ -1921,10 +2006,10 @@ static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uin
     }
     instrument_addr_or_range(api, vm, map, pc);
     if (instrument_hint && instrument_hint != pc) instrument_addr_or_range(api, vm, map, instrument_hint);
-    for (int i = 0; i < g_armed_paged.filter.instrument_range_count && i < ADH_QTRACE_MAX_PC_RANGES; i++) {
-        if (g_armed_paged.filter.instrument_ranges[i].hi > g_armed_paged.filter.instrument_ranges[i].lo) {
-            api->addInstrumentedRange(vm, (rword)g_armed_paged.filter.instrument_ranges[i].lo,
-                                      (rword)g_armed_paged.filter.instrument_ranges[i].hi);
+    for (int i = 0; i < snap->filter.instrument_range_count && i < ADH_QTRACE_MAX_PC_RANGES; i++) {
+        if (snap->filter.instrument_ranges[i].hi > snap->filter.instrument_ranges[i].lo) {
+            api->addInstrumentedRange(vm, (rword)snap->filter.instrument_ranges[i].lo,
+                                      (rword)snap->filter.instrument_ranges[i].hi);
         }
     }
     // Seed live GPRs and copy bounded stack frame with full x0..x28 stack-pointer relocation (ADH-04)
@@ -1962,26 +2047,27 @@ static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uin
     memset(&ctx, 0, sizeof(ctx));
     ctx.api = api;
     ctx.map = map;
-    ctx.budget = g_armed_paged.budget;
+    ctx.budget = snap->budget;
     ctx.raw_stop_pc = (unsigned long long)gpr[10];
     ctx.stop_pc = (unsigned long long)strip_pac_addr(gpr[10]);
     ctx.guest_stack_lo = used_real_stack ? (uintptr_t)real_guest_area : (uintptr_t)stack;
-    ctx.deadline_ms = monotonic_ms() + (unsigned long long)g_armed_paged.time_ms;
-    ctx.trace_mode = g_armed_paged.filter.trace_mode;
-    ctx.insns = g_paged;
-    ctx.regs_out = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_regs) ? adh_trace_paged_regs : NULL;
-    ctx.compact_out = (ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? adh_trace_paged_compact : NULL;
-    ctx.edges_out = (ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? adh_trace_paged_edges : NULL;
-    ctx.heatmap_out = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) ? adh_trace_paged_heatmap : NULL;
-    ctx.max_insns = g_armed_paged.capacity;
+    ctx.cancel_gen = snap->generation;
+    ctx.deadline_ms = monotonic_ms() + (unsigned long long)snap->time_ms;
+    ctx.trace_mode = snap->filter.trace_mode;
+    ctx.insns = snap->insns;
+    ctx.regs_out = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && snap->filter.record_regs) ? snap->regs_out : NULL;
+    ctx.compact_out = (ctx.trace_mode == ADH_QTRACE_MODE_COMPACT) ? snap->compact_out : NULL;
+    ctx.edges_out = (ctx.trace_mode == ADH_QTRACE_MODE_EDGE) ? snap->edges_out : NULL;
+    ctx.heatmap_out = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) ? snap->heatmap_out : NULL;
+    ctx.max_insns = snap->capacity;
     ctx.last_rec_idx = -1;
-    ctx.record_mem = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && g_armed_paged.filter.record_mem) ? 1 : 0;
+    ctx.record_mem = (ctx.trace_mode == ADH_QTRACE_MODE_FULL && snap->filter.record_mem) ? 1 : 0;
     ctx.record_regs = (ctx.regs_out != NULL) ? 1 : 0;
-    ctx.skip_insns = g_armed_paged.filter.skip_insns;
-    ctx.only_pc_count = g_armed_paged.filter.only_pc_count;
-    if (ctx.only_pc_count > 0) memcpy(ctx.only_pcs, g_armed_paged.filter.only_pcs, (size_t)ctx.only_pc_count * sizeof(ctx.only_pcs[0]));
-    ctx.pc_range_count = g_armed_paged.filter.pc_range_count;
-    if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, g_armed_paged.filter.pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
+    ctx.skip_insns = snap->filter.skip_insns;
+    ctx.only_pc_count = snap->filter.only_pc_count;
+    if (ctx.only_pc_count > 0) memcpy(ctx.only_pcs, snap->filter.only_pcs, (size_t)ctx.only_pc_count * sizeof(ctx.only_pcs[0]));
+    ctx.pc_range_count = snap->filter.pc_range_count;
+    if (ctx.pc_range_count > 0) memcpy(ctx.pc_ranges, snap->filter.pc_ranges, (size_t)ctx.pc_range_count * sizeof(ctx.pc_ranges[0]));
 
     int cb_ok = 0;
     if ((ctx.trace_mode == ADH_QTRACE_MODE_EDGE || ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) &&
@@ -2019,13 +2105,13 @@ static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uin
     api->terminateVM(vm);
 
     int n = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP && ctx.heatmap_out)
-          ? heatmap_compact_and_sort(ctx.heatmap_out, g_armed_paged.capacity)
+          ? heatmap_compact_and_sort(ctx.heatmap_out, snap->capacity)
           : ctx.n_insns;
-    g_paged_count = n;
     const char *mode_str = ctx.trace_mode == ADH_QTRACE_MODE_COMPACT ? "compact"
                          : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge"
                          : ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP ? "heatmap" : "full";
-    const char *stop_reason = ctx.runaway ? "ran-away"
+    const char *stop_reason = ctx.cancelled ? "cancelled"
+                             : ctx.runaway ? "ran-away"
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
                              : ctx.cap_hit ? "record-cap"
@@ -2033,42 +2119,55 @@ static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uin
                              : !ran || ctx.seen == 0 ? "did-not-run"
                              : ctx.capped ? "completed-truncated"
                              : "completed";
-    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit && !ctx.left_range;
-    snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+    int retval_valid = ran && ctx.seen > 0 && !ctx.cancelled && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit && !ctx.left_range;
+    snprintf(receipt_buf, sizeof(receipt_buf),
         "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"next-hit-hook\",\"virtualStack\":%s,\"realStack\":%s,"
         "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
         "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
         "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
         "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
-        ctx.seen ? "true" : "false", g_paged_id, mode_str,
+        ctx.seen ? "true" : "false", snap->trace_id, mode_str,
         used_real_stack ? "false" : "true", used_real_stack ? "true" : "false",
         retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
         (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
         ctx.runaway ? ctx.runaway_pc : ctx.left_range ? ctx.left_pc : ctx.returned ? ctx.stop_pc : ctx.last_pc,
-        g_armed_paged.budget, g_armed_paged.time_ms, n, ctx.seen,
+        snap->budget, snap->time_ms, n, ctx.seen,
         ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
-        g_armed_paged.capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
-    g_armed_paged.count = n;
-    g_armed_paged.ok = ctx.seen > 0 ? 1 : 0;
-    __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        snap->capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
+    publish_armed_result(snap->generation, ctx.seen > 0 ? 1 : 0, n, receipt_buf);
     return 1;
 }
 
 int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
                                  const uint64_t gpr[24]) {
     if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) != 1) return 0;
-    if (g_armed_paged.target_addr != 0 && g_armed_paged.target_addr != hook_target && g_armed_paged.target_addr != pc) {
+    pthread_mutex_lock(&g_armed_meta_lock);
+    if (g_armed_paged.state != 1 ||
+        (g_armed_paged.target_addr != 0 && g_armed_paged.target_addr != hook_target && g_armed_paged.target_addr != pc)) {
+        pthread_mutex_unlock(&g_armed_meta_lock);
         return 0;
     }
-    int expected = 1;
-    if (!__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        return 0;
-    }
+    struct ArmedRunSnap snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.trace_id = g_armed_paged.trace_id;
+    snap.generation = g_armed_paged.generation;
+    snap.budget = g_armed_paged.budget;
+    snap.time_ms = g_armed_paged.time_ms;
+    snap.capacity = g_armed_paged.capacity;
+    snap.filter = g_armed_paged.filter;
+    snap.insns = g_paged;
+    snap.regs_out = adh_trace_paged_regs;
+    snap.compact_out = adh_trace_paged_compact;
+    snap.edges_out = adh_trace_paged_edges;
+    snap.heatmap_out = adh_trace_paged_heatmap;
+    g_armed_paged.started_ms = monotonic_ms();
+    g_armed_paged.worker_tid = (int)syscall(__NR_gettid);
+    __atomic_store_n(&g_armed_paged.state, 2, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_armed_meta_lock);
+
     if (t_qbdi_depth || !gpr || !pc) {
-        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
-                 "\"ok\":false,\"error\":\"armed paged trace skipped (reentrant or invalid context)\"");
-        g_armed_paged.ok = 0;
-        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        publish_armed_result(snap.generation, 0, 0,
+                             "\"ok\":false,\"error\":\"armed paged trace skipped (reentrant or invalid context)\"");
         return 1;
     }
     volatile uintptr_t anchor = 0;
@@ -2076,11 +2175,11 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     if (guest_area_sz > 0) {
         uint8_t *real_guest_area = (uint8_t *)alloca(guest_area_sz);
         __asm__ volatile("" : "+r"(real_guest_area) :: "memory");
-        int rv = run_armed_paged_impl(pc, instrument_hint, gpr, real_guest_area, guest_area_sz);
+        int rv = run_armed_paged_impl(pc, instrument_hint, gpr, &snap, real_guest_area, guest_area_sz);
         __asm__ volatile("" : "+r"(rv) :: "memory");
         return rv;
     }
-    return run_armed_paged_impl(pc, instrument_hint, gpr, NULL, 0);
+    return run_armed_paged_impl(pc, instrument_hint, gpr, &snap, NULL, 0);
 }
 
 static int validate_and_begin_armed_paged(uint64_t target_addr, int budget, int record_time_ms,
@@ -2130,17 +2229,32 @@ static int validate_and_begin_armed_paged(uint64_t target_addr, int budget, int 
 
 int adh_qbdi_arm_next_hit_paged(uint64_t target_addr, int budget, int record_time_ms, int capacity,
                                 const adh_trace_filter_t *filter, char *out, int outsz) {
-    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
-    if (st == 1 || st == 2) {
+    pthread_mutex_lock(&g_armed_meta_lock);
+    int st = g_armed_paged.state;
+    unsigned long long cur_tid = g_armed_paged.trace_id;
+    unsigned long long started_ms = g_armed_paged.started_ms;
+    int cur_budget_ms = g_armed_paged.time_ms;
+    int wtid = g_armed_paged.worker_tid;
+    pthread_mutex_unlock(&g_armed_meta_lock);
+    if (st == 1) {
         snprintf(out, (size_t)outsz,
-                 "\"ok\":false,\"error\":\"next_hit trace already %s (traceId=%llu); collect or disarm first\"",
-                 st == 1 ? "armed" : "running", g_armed_paged.trace_id);
+                 "\"ok\":false,\"error\":\"next_hit trace already armed (traceId=%llu); collect or disarm first\"",
+                 cur_tid);
+        return -1;
+    }
+    if (st == 2) {
+        unsigned long long now = monotonic_ms();
+        unsigned long long elapsed = (started_ms > 0 && now >= started_ms) ? (now - started_ms) : 0ULL;
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"state\":\"running\",\"traceId\":%llu,\"workerTid\":%d,\"elapsedMs\":%llu,\"timeBudgetMs\":%d,"
+                 "\"error\":\"next_hit trace already running (traceId=%llu, tid=%d, elapsed=%llums, budget=%dms); collect or call trace_session(action=\\\"disarm\\\", force=true) to detach wedged trace\"",
+                 cur_tid, wtid, elapsed, cur_budget_ms, cur_tid, wtid, elapsed, cur_budget_ms);
         return -1;
     }
     if (st == 3) {
         snprintf(out, (size_t)outsz,
                  "\"ok\":false,\"error\":\"previous next_hit trace is ready (traceId=%llu); collect or disarm first\"",
-                 g_armed_paged.trace_id);
+                 cur_tid);
         return -1;
     }
     int eff_budget = 0, eff_record_ms = 0, eff_cap = 0;
@@ -2149,21 +2263,28 @@ int adh_qbdi_arm_next_hit_paged(uint64_t target_addr, int budget, int record_tim
                                        &eff_budget, &eff_record_ms, &eff_cap, &mode_name, out, outsz)) {
         return -1;
     }
+    pthread_mutex_lock(&g_armed_meta_lock);
     memset(&g_armed_paged, 0, sizeof(g_armed_paged));
+    unsigned long long gen = ++g_armed_gen_seq;
+    if (gen == 0) gen = ++g_armed_gen_seq;
     g_armed_paged.target_addr = target_addr;
     g_armed_paged.trace_id = g_paged_id;
+    g_armed_paged.generation = gen;
     g_armed_paged.budget = eff_budget;
     g_armed_paged.time_ms = eff_record_ms;
     g_armed_paged.capacity = eff_cap;
     if (filter) g_armed_paged.filter = *filter;
+    __atomic_store_n(&g_armed_live_gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_armed_paged.state, 1, __ATOMIC_RELEASE);
+    unsigned long long armed_tid = g_armed_paged.trace_id;
+    pthread_mutex_unlock(&g_armed_meta_lock);
     // Keep the allocated paged store alive and unlock paged_lock; adh_qbdi_armed_busy() protects
     // the active buffers while state is armed(1) or running(2) so commands/java_call never deadlock.
     adh_trace_paged_end(1);
     snprintf(out, (size_t)outsz,
              "\"ok\":true,\"armed\":true,\"state\":\"armed\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\","
              "\"mode\":\"%s\",\"budget\":%d,\"recordTimeMs\":%d,\"capacity\":%d",
-             g_armed_paged.trace_id, (unsigned long long)target_addr,
+             armed_tid, (unsigned long long)target_addr,
              mode_name, eff_budget, eff_record_ms, eff_cap);
     return 0;
 }
@@ -2180,60 +2301,122 @@ int adh_qbdi_poll_next_hit_paged(int wait_ms, char *out, int outsz) {
             nanosleep(&ts, NULL);
         }
     }
-    int st = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_armed_meta_lock);
+    int st = g_armed_paged.state;
     if (st == 0) {
+        pthread_mutex_unlock(&g_armed_meta_lock);
         snprintf(out, (size_t)outsz, "\"ok\":true,\"ready\":false,\"state\":\"idle\"");
         return 0;
     }
-    if (st == 1 || st == 2) {
+    if (st == 1) {
+        unsigned long long tid = g_armed_paged.trace_id;
+        uint64_t taddr = g_armed_paged.target_addr;
+        pthread_mutex_unlock(&g_armed_meta_lock);
         snprintf(out, (size_t)outsz,
-                 "\"ok\":true,\"ready\":false,\"state\":\"%s\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\"",
-                 st == 1 ? "armed" : "running", g_armed_paged.trace_id,
-                 (unsigned long long)g_armed_paged.target_addr);
+                 "\"ok\":true,\"ready\":false,\"state\":\"armed\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\"",
+                 tid, (unsigned long long)taddr);
+        return 0;
+    }
+    if (st == 2) {
+        unsigned long long tid = g_armed_paged.trace_id;
+        uint64_t taddr = g_armed_paged.target_addr;
+        unsigned long long started_ms = g_armed_paged.started_ms;
+        int tbudget = g_armed_paged.time_ms;
+        int wtid = g_armed_paged.worker_tid;
+        pthread_mutex_unlock(&g_armed_meta_lock);
+        unsigned long long now = monotonic_ms();
+        unsigned long long elapsed = (started_ms > 0 && now >= started_ms) ? (now - started_ms) : 0ULL;
+        int alive = armed_worker_alive(wtid);
+        int stalled = (!alive || elapsed > (unsigned long long)tbudget + 5000ULL) ? 1 : 0;
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":true,\"ready\":false,\"state\":\"running\",\"traceId\":%llu,\"targetAddr\":\"0x%llx\","
+                 "\"workerTid\":%d,\"workerAlive\":%s,\"elapsedMs\":%llu,\"timeBudgetMs\":%d,\"stalled\":%s",
+                 tid, (unsigned long long)taddr, wtid, alive ? "true" : "false",
+                 elapsed, tbudget, stalled ? "true" : "false");
         return 0;
     }
     int ok = g_armed_paged.ok;
     int cnt = g_armed_paged.count;
     unsigned long long tid = g_armed_paged.trace_id;
-    snprintf(out, (size_t)outsz, "%s,\"ready\":true,\"state\":\"ready\"", g_armed_paged.receipt);
+    char receipt_copy[1024];
+    snprintf(receipt_copy, sizeof(receipt_copy), "%s", g_armed_paged.receipt);
+    __atomic_store_n(&g_armed_live_gen, 0ULL, __ATOMIC_RELEASE);
+    g_armed_paged.generation = 0;
     __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_armed_meta_lock);
+    snprintf(out, (size_t)outsz, "%s,\"ready\":true,\"state\":\"ready\"", receipt_copy);
     if (!ok) adh_trace_paged_discard_if_id(tid);
     return ok ? cnt : -1;
 }
 
-int adh_qbdi_disarm_next_hit_paged(char *out, int outsz) {
-    int expected = 1;
-    if (__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        unsigned long long tid = g_armed_paged.trace_id;
-        adh_trace_paged_discard_if_id(tid);
-        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"traceId\":%llu", tid);
-        return 0;
-    }
-    if (expected == 2) {
-        unsigned long long deadline = monotonic_ms() + 5000ULL;
+int adh_qbdi_disarm_next_hit_paged_ex(int force, char *out, int outsz) {
+    // Immediately signal any active QBDI callback on the target thread to stop cleanly.
+    __atomic_store_n(&g_armed_live_gen, 0ULL, __ATOMIC_RELEASE);
+    int cur = __atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE);
+    if (cur == 2) {
+        unsigned long long wait_lim = force ? 1000ULL : 5000ULL;
+        unsigned long long deadline = monotonic_ms() + wait_lim;
         while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2 && monotonic_ms() < deadline) {
             struct timespec ts = { 0, 5000000 };
             nanosleep(&ts, NULL);
         }
-        if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2) {
-            snprintf(out, (size_t)outsz, "\"ok\":false,\"error\":\"armed trace is still executing on target thread\"");
-            return -1;
-        }
-        unsigned long long tid = g_armed_paged.trace_id;
-        __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
-        adh_trace_paged_discard_if_id(tid);
-        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"wasRunning\":true,\"traceId\":%llu", tid);
+    }
+    pthread_mutex_lock(&g_armed_meta_lock);
+    int st = g_armed_paged.state;
+    if (st == 0) {
+        pthread_mutex_unlock(&g_armed_meta_lock);
+        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":false,\"state\":\"idle\"");
         return 0;
     }
-    if (expected == 3) {
+    if (st == 1 || st == 3) {
         unsigned long long tid = g_armed_paged.trace_id;
+        int was_ready = (st == 3) ? 1 : 0;
+        g_armed_paged.generation = 0;
+        g_armed_paged.worker_tid = 0;
+        g_armed_paged.started_ms = 0;
         __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_armed_meta_lock);
         adh_trace_paged_discard_if_id(tid);
-        snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":true,\"state\":\"idle\",\"wasReady\":true,\"traceId\":%llu", tid);
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":true,\"disarmed\":true,\"state\":\"idle\"%s,\"traceId\":%llu",
+                 was_ready ? ",\"wasReady\":true" : "", tid);
         return 0;
     }
-    snprintf(out, (size_t)outsz, "\"ok\":true,\"disarmed\":false,\"state\":\"idle\"");
+    // st == 2: still running after cancellation wait.
+    unsigned long long tid = g_armed_paged.trace_id;
+    unsigned long long started_ms = g_armed_paged.started_ms;
+    int tbudget = g_armed_paged.time_ms;
+    int wtid = g_armed_paged.worker_tid;
+    unsigned long long now = monotonic_ms();
+    unsigned long long elapsed = (started_ms > 0 && now >= started_ms) ? (now - started_ms) : 0ULL;
+    int alive = armed_worker_alive(wtid);
+    int stale = (!alive || elapsed >= (unsigned long long)tbudget + ADH_QTRACE_STALE_GRACE_MS) ? 1 : 0;
+    if (!force && !stale) {
+        pthread_mutex_unlock(&g_armed_meta_lock);
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"state\":\"running\",\"traceId\":%llu,\"workerTid\":%d,\"elapsedMs\":%llu,\"timeBudgetMs\":%d,"
+                 "\"error\":\"armed trace is still executing on target thread (tid=%d, elapsed=%llums, budget=%dms); retry with force:true to detach and recover QBDI\"",
+                 tid, wtid, elapsed, tbudget, wtid, elapsed, tbudget);
+        return -1;
+    }
+    g_armed_paged.generation = 0;
+    g_armed_paged.worker_tid = 0;
+    g_armed_paged.started_ms = 0;
+    g_armed_abandoned_count++;
+    __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_armed_meta_lock);
+    // Free buffers ONLY when worker thread is provably dead (ESRCH); otherwise detach without UAF.
+    adh_trace_paged_abandon_if_id(tid, !alive);
+    snprintf(out, (size_t)outsz,
+             "\"ok\":true,\"disarmed\":true,\"forced\":%s,\"staleAutoRecovered\":%s,\"abandoned\":true,"
+             "\"workerAlive\":%s,\"state\":\"idle\",\"wasRunning\":true,\"traceId\":%llu,\"workerTid\":%d,\"elapsedMs\":%llu,\"timeBudgetMs\":%d",
+             force ? "true" : "false", (!force && stale) ? "true" : "false",
+             alive ? "true" : "false", tid, wtid, elapsed, tbudget);
     return 0;
+}
+
+int adh_qbdi_disarm_next_hit_paged(char *out, int outsz) {
+    return adh_qbdi_disarm_next_hit_paged_ex(0, out, outsz);
 }
 
 int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms, int record_time_ms,
@@ -2251,14 +2434,20 @@ int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms,
         return -1;
     }
     (void)mode_name;
+    pthread_mutex_lock(&g_armed_meta_lock);
     memset(&g_armed_paged, 0, sizeof(g_armed_paged));
+    unsigned long long gen = ++g_armed_gen_seq;
+    if (gen == 0) gen = ++g_armed_gen_seq;
     g_armed_paged.target_addr = target_addr;
     g_armed_paged.trace_id = g_paged_id;
+    g_armed_paged.generation = gen;
     g_armed_paged.budget = eff_budget;
     g_armed_paged.time_ms = eff_record_ms;
     g_armed_paged.capacity = eff_cap;
     if (filter) g_armed_paged.filter = *filter;
+    __atomic_store_n(&g_armed_live_gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_armed_paged.state, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_armed_meta_lock);
 
     // Wait up to `time_ms` for an already-installed native hook on `target_addr` to fire once.
     unsigned long long deadline = monotonic_ms() + (unsigned long long)time_ms;
@@ -2267,23 +2456,64 @@ int adh_qbdi_trace_next_hit_paged(uint64_t target_addr, int budget, int time_ms,
         struct timespec ts = { 0, 5000000 }; // 5ms poll
         nanosleep(&ts, NULL);
     }
-    // Disarm safely: if still armed (1), transition to 0; if currently running (2), wait to finish.
-    int expected = 1;
-    if (__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    // Disarm safely under g_armed_meta_lock.
+    pthread_mutex_lock(&g_armed_meta_lock);
+    if (g_armed_paged.state == 1) {
+        __atomic_store_n(&g_armed_live_gen, 0ULL, __ATOMIC_RELEASE);
+        g_armed_paged.generation = 0;
+        __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_armed_meta_lock);
         adh_trace_paged_end(0);
         snprintf(out, (size_t)outsz,
                  "\"ok\":false,\"error\":\"trigger=next_hit timed out after %dms waiting for hook hit at 0x%llx (install native_hook on target first or use non-blocking trace_session action=arm -> trigger -> action=collect)\"",
                  time_ms, (unsigned long long)target_addr);
         return -1;
     }
-    while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2) {
+    pthread_mutex_unlock(&g_armed_meta_lock);
+
+    // Bounded wait if currently running (state == 2): never spin forever on the command thread!
+    unsigned long long run_deadline = monotonic_ms() + (unsigned long long)eff_record_ms + 5000ULL;
+    while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2 && monotonic_ms() < run_deadline) {
         struct timespec ts = { 0, 5000000 };
         nanosleep(&ts, NULL);
     }
+    if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2) {
+        __atomic_store_n(&g_armed_live_gen, 0ULL, __ATOMIC_RELEASE);
+        unsigned long long cancel_deadline = monotonic_ms() + 1000ULL;
+        while (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) == 2 && monotonic_ms() < cancel_deadline) {
+            struct timespec ts = { 0, 5000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    pthread_mutex_lock(&g_armed_meta_lock);
+    if (g_armed_paged.state == 2) {
+        int wtid = g_armed_paged.worker_tid;
+        unsigned long long started_ms = g_armed_paged.started_ms;
+        unsigned long long now = monotonic_ms();
+        unsigned long long elapsed = (started_ms > 0 && now >= started_ms) ? (now - started_ms) : 0ULL;
+        int alive = armed_worker_alive(wtid);
+        g_armed_paged.generation = 0;
+        g_armed_paged.worker_tid = 0;
+        g_armed_paged.started_ms = 0;
+        g_armed_abandoned_count++;
+        __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_armed_meta_lock);
+        adh_trace_paged_end_abandoned(!alive);
+        snprintf(out, (size_t)outsz,
+                 "\"ok\":false,\"abandoned\":true,\"workerTid\":%d,\"elapsedMs\":%llu,\"timeBudgetMs\":%d,"
+                 "\"error\":\"trigger=next_hit worker thread (tid=%d) did not return within %llums (budget %dms); detached safely so QBDI remains usable\"",
+                 wtid, elapsed, eff_record_ms, wtid, elapsed, eff_record_ms);
+        return -1;
+    }
     int ok = g_armed_paged.ok;
     int cnt = g_armed_paged.count;
-    snprintf(out, (size_t)outsz, "%s", g_armed_paged.receipt);
+    char receipt_copy[1024];
+    snprintf(receipt_copy, sizeof(receipt_copy), "%s", g_armed_paged.receipt);
+    __atomic_store_n(&g_armed_live_gen, 0ULL, __ATOMIC_RELEASE);
+    g_armed_paged.generation = 0;
     __atomic_store_n(&g_armed_paged.state, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_armed_meta_lock);
+    snprintf(out, (size_t)outsz, "%s", receipt_copy);
     adh_trace_paged_end(ok ? 1 : 0);
     return ok ? cnt : -1;
 }

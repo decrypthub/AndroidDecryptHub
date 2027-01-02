@@ -71,6 +71,9 @@ test('real RootWatch Host workflow shares its controller, fsyncs independent DAT
     const args={action:'start',session:sid,tid:71,addr:'0x1000',width:8,durationMs:1000,maxEvents:8,stackBytes:8};
     const started=await execute(args,()=>startRootWatch(session,args,root));assert.equal(started.id,ids[0]);assert.equal(started.via,'device');
     const first=await readRootWatch(started.id,{afterSeq:0,limit:1,registers:true,stackSize:4});assert.equal(first.events[0].seq,1);assert.deepEqual(first.events[0].regs,['0x1001','0x0']);assert.equal(first.events[0].mem[0].hex,'6566');assert.equal(first.events[0].mem[0].source,'kernel-stack-sample');assert.equal(first.events[0].mem[0].snapshotConsistent,true);
+    // Wave-7C: limit > 32 clamps cleanly to 32 with limitClamped metadata instead of throwing INVALID_ARGUMENT
+    const clamped:any=await readRootWatch(started.id,{afterSeq:0,limit:96});assert.equal(clamped.limitClamped,true);assert.equal(clamped.requestedLimit,96);assert.equal(clamped.appliedLimit,32);assert.match(String(clamped.hint),/clamped requested limit=96 to 32/);
+    await assert.rejects(()=>readRootWatch(started.id,{afterSeq:0,limit:0}),(e:any)=>e?.code==='INVALID_ARGUMENT');
     await readRootWatch(started.id,{afterSeq:1,limit:1});assert.equal(synced.get(started.output),2);
     assert.equal(frames.filter(row=>row.frame.method==='rootWatch.start').length,1);assert.equal(frames.filter(row=>row.frame.method==='rootWatch.prepare').length,1);assert.equal(tickets,2,'expired ticket renews only the READ authorization');
     const stopped=await execute({action:'stop',id:started.id},()=>stopRootWatch(started.id));assert.equal(stopped.running,false);assert.equal(stopped.complete,true);assert.equal(stopped.committedSeq,2);

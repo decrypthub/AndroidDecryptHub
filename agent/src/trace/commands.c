@@ -77,7 +77,7 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
                         int record_mem, int record_regs, unsigned long long skip_insns,
                         const char *only_pcs_csv, const char *pc_ranges_csv,
                         const char *trace_mode, const char *instrument_ranges_csv,
-                        const char *trigger_mode) {
+                        const char *trigger_mode, int force) {
     // The caller names either a library+symbol, or an absolute ADDRESS. A fixture name must never
     // be baked in here: the agent runs in arbitrary targets, so a hardcoded module/symbol is a
     // coupling bug AND a signature the target can read straight out of our own memory. The address
@@ -96,7 +96,7 @@ void adh_cmd_qbdi_trace(int fd, const char *id, const char *symbol_library,
         } else if (strcmp(trigger_mode, "poll_next_hit") == 0) {
             adh_qbdi_poll_next_hit_paged(time_ms > 0 ? time_ms : 0, body, sizeof(body));
         } else {
-            adh_qbdi_disarm_next_hit_paged(body, sizeof(body));
+            adh_qbdi_disarm_next_hit_paged_ex(force, body, sizeof(body));
         }
         char msg[2304];
         snprintf(msg, sizeof(msg), "{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"qbdi_trace\",%s}\n", idj, body);

@@ -70,6 +70,7 @@ int adh_qbdi_arm_next_hit_paged(uint64_t target_addr, int budget, int record_tim
                                 const adh_trace_filter_t *filter, char *out, int out_size);
 int adh_qbdi_poll_next_hit_paged(int wait_ms, char *out, int out_size);
 int adh_qbdi_disarm_next_hit_paged(char *out, int out_size);
+int adh_qbdi_disarm_next_hit_paged_ex(int force, char *out, int out_size);
 int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
                                  const uint64_t gpr[24]);
 

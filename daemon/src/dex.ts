@@ -189,9 +189,11 @@ export function parseDexClassQuery(classPat: string): NormalizedDexClassQuery {
 /**
  * Score how well a DEX JNI class descriptor (e.g. "Lhs/a;", "Lcom/foo/Bar;") matches a parsed query:
  *   3 = exact descriptor match
- *   2 = package/class boundary match (suffix "/Bar;", inner class "Lhs/a$1;", or "/hs/a;")
+ *   2 = package/class boundary suffix match (e.g. "Bar" -> "Lcom/foo/Bar;", "security.KSecurity" -> "Lcom/kuaishou/android/security/KSecurity;")
+ *       NOTE: inner classes ("Foo$Bar") are intentionally NOT matched as Tier 2 for outer class "Foo"
+ *       so `dex_method_code` never mislabels an inner class as the requested target class.
  *   1 = general substring match (only for unqualified tokens like "Probe" or package prefixes like "/")
- *   0 = no match (prevents ProGuard short names like "hs.a" from matching "Lcom/jd/auths/api;")
+ *   0 = no match (prevents ProGuard short names like "hs.a" from matching "Lcom/jd/auths/api;" or "Foo$Inner")
  */
 export function matchDexClassTier(descriptor: string, q: NormalizedDexClassQuery): 0 | 1 | 2 | 3 {
   if (!q.raw) return 1;
@@ -201,11 +203,7 @@ export function matchDexClassTier(descriptor: string, q: NormalizedDexClassQuery
   }
   if (q.explicitDescriptor) return 0;
   if (q.normPath && !q.normPath.endsWith('/')) {
-    if (
-      descLow.endsWith(`/${q.normPath};`) ||
-      descLow.startsWith(`l${q.normPath}$`) ||
-      descLow.includes(`/${q.normPath}$`)
-    ) {
+    if (descLow.endsWith(`/${q.normPath};`)) {
       return 2;
     }
   }
@@ -214,6 +212,17 @@ export function matchDexClassTier(descriptor: string, q: NormalizedDexClassQuery
     return 1;
   }
   return 0;
+}
+
+/**
+ * True when `descriptor` is an inner class (`Outer$Inner`) of the queried class `q`,
+ * rather than the queried class itself. Used to surface `relatedInnerClasses` honestly
+ * without misclaiming an inner class is the target class.
+ */
+export function isInnerClassOfQuery(descriptor: string, q: NormalizedDexClassQuery): boolean {
+  if (!q.normPath || q.normPath.endsWith('/')) return false;
+  const descLow = descriptor.toLowerCase();
+  return descLow.startsWith(`l${q.normPath}$`) || descLow.includes(`/${q.normPath}$`);
 }
 
 /**

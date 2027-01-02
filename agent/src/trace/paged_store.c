@@ -103,11 +103,53 @@ void adh_trace_paged_end(int success) {
     pthread_mutex_unlock(&paged_lock);
 }
 
+void adh_trace_paged_end_abandoned(int free_buffers) {
+    if (free_buffers) {
+        paged_free_buffers();
+    } else {
+        adh_trace_paged_records = NULL;
+        adh_trace_paged_regs = NULL;
+        adh_trace_paged_compact = NULL;
+        adh_trace_paged_edges = NULL;
+        adh_trace_paged_heatmap = NULL;
+        adh_trace_paged_count = 0;
+        adh_trace_paged_mode = ADH_QTRACE_MODE_FULL;
+    }
+    char id[32];
+    snprintf(id, sizeof(id), "%llu", adh_trace_paged_id);
+    adh_controller_resource_done("trace", id, paged_epoch, 1);
+    pthread_mutex_unlock(&paged_lock);
+}
+
 void adh_trace_paged_discard_if_id(unsigned long long trace_id) {
     if (!trace_id) return;
     pthread_mutex_lock(&paged_lock);
     if (paged_has_active_buffer() && adh_trace_paged_id == trace_id) {
         paged_free_buffers();
+        char id[32];
+        snprintf(id, sizeof(id), "%llu", trace_id);
+        adh_controller_resource_done("trace", id, paged_epoch, 1);
+    }
+    pthread_mutex_unlock(&paged_lock);
+}
+
+void adh_trace_paged_abandon_if_id(unsigned long long trace_id, int free_buffers) {
+    if (!trace_id) return;
+    pthread_mutex_lock(&paged_lock);
+    if (paged_has_active_buffer() && adh_trace_paged_id == trace_id) {
+        if (free_buffers) {
+            paged_free_buffers();
+        } else {
+            // Detach global pointers WITHOUT calling free() while a wedged worker thread may still
+            // hold pointers inside RunCtx: prevents use-after-free if the blocked thread wakes later.
+            adh_trace_paged_records = NULL;
+            adh_trace_paged_regs = NULL;
+            adh_trace_paged_compact = NULL;
+            adh_trace_paged_edges = NULL;
+            adh_trace_paged_heatmap = NULL;
+            adh_trace_paged_count = 0;
+            adh_trace_paged_mode = ADH_QTRACE_MODE_FULL;
+        }
         char id[32];
         snprintf(id, sizeof(id), "%llu", trace_id);
         adh_controller_resource_done("trace", id, paged_epoch, 1);

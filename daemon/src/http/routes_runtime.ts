@@ -663,8 +663,8 @@ export function runtimeRoutes({ req, url, send }: RouteContext): Route[] {
       const body = JSON.parse((await readBody(req)) || '{}');
       const sid = pickSid(body.session);
       if (!sid) return send(400, { error: 'no session' });
-      try { return send(200, await dumpAllDex(sid)); }
-      catch (e) { return send(504, { error: (e as Error).message }); }
+      try { return send(200, await dumpAllDex(sid, { startIndex: body.startIndex, maxDexes: body.maxDexes })); }
+      catch (e: any) { return send(e.status ?? 504, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/unpack/run', handler: async () => {
       const body = JSON.parse((await readBody(req)) || '{}');

@@ -7,10 +7,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { CAPTURES } from '../src/host_environment.ts';
 import { dumps } from '../src/artifact_store.ts';
 import { sessions } from '../src/session_store.ts';
-import { DEX_INDEX_FILE, ensureDexIndex, deleteDexDocument, searchDexIndex, searchDexIndexMulti } from '../src/dex_index.ts';
+import {
+  DEX_INDEX_FILE,
+  DEX_INDEX_SCHEMA_VERSION,
+  ensureDexIndex,
+  deleteDexDocument,
+  isDexIndexed,
+  parseDexProto,
+  searchDexIndex,
+  searchDexIndexMulti,
+  drainBackgroundDexIndex,
+  backgroundDexIndexStatus,
+} from '../src/dex_index.ts';
 import { verifyDexLayout, parseDex, listDexClassDefs } from '../src/dex.ts';
 import { findDexdump } from '../src/dalvik.ts';
 import { MAX_MULTI_DEX_FANOUT, runDexIndexSearch, runDexMethodCode, runDexMethodCodeHttp } from '../src/dex_multi.ts';
+import { dumpAllDex, clearObservedArtDex, recordObservedArtDex } from '../src/dump_service.ts';
+import { OperationError } from '../src/execution_context.ts';
 import { MCP_MAP, MCP_TOOLS } from '../src/mcp.ts';
 import { TOOL_POLICIES, describeTool } from '../src/operation_registry.ts';
 import type { AgentSession, DumpMeta } from '../src/host_types.ts';
@@ -430,15 +443,16 @@ test('Wave-5 JD hs.a scenario: multi-DEX dex_index_search, sibling definedInOthe
     cleanupShas, cleanupFiles,
   );
 
-  // 1. Single-SHA dex_index_search remains 100% backward-compatible
+  // 1. Single-SHA dex_index_search remains backward-compatible and separates defined methods vs external methodRefs
   const singleSearch: any = runDexIndexSearch({ sha: dexCaller.sha, query: 'hs.a' });
   assert.equal(singleSearch.sha, dexCaller.sha);
   assert.equal(singleSearch.mode, undefined);
   assert.equal(singleSearch.classes.length, 0, 'DEX 1 does not define Lhs/a; and must not falsely match Lcom/jd/auths/api;');
-  assert.ok(singleSearch.methods.some((m: any) => m.cls === 'Lhs/a;' && m.name === 'b'));
+  assert.equal(singleSearch.methods.length, 0, 'DEX 1 only references Lhs/a;->b, so defined methods must be empty');
+  assert.ok(singleSearch.methodRefs.some((m: any) => m.cls === 'Lhs/a;' && m.name === 'b' && m.defined === false));
   assert.ok(singleSearch.callers.some((c: any) => c.calleeClass === 'Lhs/a;' && c.callerClass === 'Lcom/jd/SignEntry;'));
 
-  // 2. Multi-DEX dex_index_search with sha:"all" + package isolates JD, finds Lhs/a; in DEX 2, reports unindexed DEX 3
+  // 2. Multi-DEX dex_index_search with sha:"all" + package isolates JD, finds Lhs/a; in DEX 2, omits dexesSearched by default
   const multiSearch: any = runDexIndexSearch({ sha: 'all', package: JD_PKG, query: 'hs.a' });
   assert.equal(multiSearch.mode, 'multi');
   assert.equal(multiSearch.searchedDexCount, 2);
@@ -446,7 +460,14 @@ test('Wave-5 JD hs.a scenario: multi-DEX dex_index_search, sibling definedInOthe
   assert.equal(multiSearch.unindexedDexCount, 1);
   assert.deepEqual(multiSearch.unindexedDexShas, [dexUnindexed.sha]);
   assert.match(multiSearch.hint ?? '', /dex_index/);
-  assert.equal(multiSearch.dexesSearched.length, 2);
+  assert.equal(multiSearch.dexesSearched, undefined, 'dexesSearched must be omitted by default to keep responses compact');
+  // verbose:true explicitly opts into full dexesSearched metadata
+  const multiVerbose: any = runDexIndexSearch({ sha: 'all', package: JD_PKG, query: 'hs.a', verbose: true });
+  assert.equal(multiVerbose.dexesSearched.length, 2);
+  // Only DEX 2 defines Lhs/a; methods; DEX 1 only appears in methodRefs
+  assert.ok(multiSearch.methods.every((m: any) => m.sha === dexTarget.sha && m.defined === true));
+  assert.ok(multiSearch.methods.some((m: any) => m.cls === 'Lhs/a;' && m.name === 'b'));
+  assert.ok(multiSearch.methodRefs.some((m: any) => m.sha === dexCaller.sha && m.cls === 'Lhs/a;' && m.name === 'b' && m.defined === false));
   // Only JD's DEX 2 defines Lhs/a; (other package DEX 4 excluded; decoy Lcom/jd/auths/api; excluded)
   assert.equal(multiSearch.classes.length, 1);
   assert.equal(multiSearch.classes[0].sha, dexTarget.sha);
@@ -556,7 +577,7 @@ test('Wave-5 JD hs.a scenario: multi-DEX dex_index_search, sibling definedInOthe
   assert.equal(batchReply.results[1].result.resolvedSha, dexTarget.sha);
 });
 
-test('multi-DEX dex_index_search enforces MAX_MULTI_DEX_FANOUT (64) and honors total limit', (t) => {
+test(`multi-DEX dex_index_search enforces MAX_MULTI_DEX_FANOUT (${MAX_MULTI_DEX_FANOUT}) and honors total limit`, (t) => {
   const cleanupShas: string[] = [];
   const cleanupFiles: string[] = [];
   t.after(() => {
@@ -770,38 +791,480 @@ test('SQLite callers & stringCallers: fast path (!truncated), fallback path (tru
   assert.equal(emptyMulti.callers.length, 0);
   assert.equal(emptyMulti.stringCallers.length, 0);
 
-  // 5. Verify SQLite EXPLAIN QUERY PLAN directly against DEX_INDEX_FILE:
-  //    - Fast per-key probe uses dex_callers_by_callee (sha=? AND callee_idx=?) and dex_string_uses PK (sha=? AND string_idx=?)
-  //    - Fallback CROSS JOIN queries drive dex_methods callee / dex_strings s first, NEVER scanning dex_calls/dex_string_uses by sha alone!
+  // 5. Verify SQLite EXPLAIN QUERY PLAN directly against DEX_INDEX_FILE (compact v3 doc_id + WITHOUT ROWID):
+  //    - Fast per-key probe uses dex_callers_by_callee (doc_id=? AND callee_idx=?) and dex_string_uses PK (doc_id=? AND string_idx=?)
+  //    - Fallback CROSS JOIN queries drive dex_methods callee / dex_strings s first, NEVER scanning dex_calls/dex_string_uses by doc_id alone!
   const ro = new DatabaseSync(DEX_INDEX_FILE, { readOnly: true });
   try {
+    const docIdOf = (sha: string) => Number((ro.prepare('SELECT doc_id FROM dex_documents WHERE sha = ?').get(sha) as { doc_id: number }).doc_id);
+    const idA = docIdOf(dexA.sha);
+    const idB = docIdOf(dexB.sha);
     const planText = (sql: string, params: any[]) =>
       (ro.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
 
     const fastCallPlan = planText(
-      `SELECT caller.method_idx FROM dex_calls c INDEXED BY dex_callers_by_callee CROSS JOIN dex_methods caller ON caller.sha=c.sha AND caller.method_idx=c.caller_idx WHERE c.sha=? AND c.callee_idx=? LIMIT ?`,
-      [dexA.sha, 0, 10],
+      `SELECT caller.method_idx FROM dex_calls c INDEXED BY dex_callers_by_callee CROSS JOIN dex_methods caller ON caller.doc_id=c.doc_id AND caller.method_idx=c.caller_idx WHERE c.doc_id=? AND c.callee_idx=? LIMIT ?`,
+      [idA, 0, 10],
     );
-    assert.match(fastCallPlan, /dex_callers_by_callee \(sha=\? AND callee_idx=\?\)/i, `unexpected fast call plan: ${fastCallPlan}`);
+    assert.match(fastCallPlan, /dex_callers_by_callee \(doc_id=\? AND callee_idx=\?\)/i, `unexpected fast call plan: ${fastCallPlan}`);
 
     const fastStrPlan = planText(
-      `SELECT m.method_idx FROM dex_string_uses u CROSS JOIN dex_methods m ON m.sha=u.sha AND m.method_idx=u.caller_idx WHERE u.sha=? AND u.string_idx=? LIMIT ?`,
-      [dexA.sha, 0, 10],
+      `SELECT m.method_idx FROM dex_string_uses u CROSS JOIN dex_methods m ON m.doc_id=u.doc_id AND m.method_idx=u.caller_idx WHERE u.doc_id=? AND u.string_idx=? LIMIT ?`,
+      [idA, 0, 10],
     );
-    assert.match(fastStrPlan, /dex_string_uses.*\(sha=\? AND string_idx=\?\)/i, `unexpected fast string plan: ${fastStrPlan}`);
+    assert.match(fastStrPlan, /SEARCH u USING PRIMARY KEY \(doc_id=\? AND string_idx=\?\)/i, `unexpected fast string plan: ${fastStrPlan}`);
 
     const fallbackCallPlan = planText(
-      `SELECT callee.sha, caller.method_idx FROM dex_methods callee CROSS JOIN dex_calls c INDEXED BY dex_callers_by_callee ON c.sha=callee.sha AND c.callee_idx=callee.method_idx CROSS JOIN dex_methods caller ON caller.sha=c.sha AND caller.method_idx=c.caller_idx WHERE callee.sha IN (?,?) AND callee.name LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT ?`,
-      [dexA.sha, dexB.sha, '%genSign%', 5],
+      `SELECT callee.doc_id, caller.method_idx FROM dex_methods callee CROSS JOIN dex_calls c INDEXED BY dex_callers_by_callee ON c.doc_id=callee.doc_id AND c.callee_idx=callee.method_idx CROSS JOIN dex_methods caller ON caller.doc_id=c.doc_id AND caller.method_idx=c.caller_idx WHERE callee.doc_id IN (?,?) AND callee.name LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT ?`,
+      [idA, idB, '%genSign%', 5],
     );
-    assert.match(fallbackCallPlan, /SEARCH c USING.*dex_callers_by_callee \(sha=\? AND callee_idx=\?\)/i, `fallback callers must probe dex_callers_by_callee: ${fallbackCallPlan}`);
+    assert.match(fallbackCallPlan, /SEARCH c USING.*dex_callers_by_callee \(doc_id=\? AND callee_idx=\?\)/i, `fallback callers must probe dex_callers_by_callee: ${fallbackCallPlan}`);
 
     const fallbackStrPlan = planText(
-      `SELECT s.sha, m.method_idx FROM dex_strings s CROSS JOIN dex_string_uses u ON u.sha=s.sha AND u.string_idx=s.string_idx CROSS JOIN dex_methods m ON m.sha=u.sha AND m.method_idx=u.caller_idx WHERE s.sha IN (?,?) AND s.value LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT ?`,
-      [dexA.sha, dexB.sha, '%genSign%', 5],
+      `SELECT s.doc_id, m.method_idx FROM dex_strings s CROSS JOIN dex_string_uses u ON u.doc_id=s.doc_id AND u.string_idx=s.string_idx CROSS JOIN dex_methods m ON m.doc_id=u.doc_id AND m.method_idx=u.caller_idx WHERE s.doc_id IN (?,?) AND s.value LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT ?`,
+      [idA, idB, '%genSign%', 5],
     );
-    assert.match(fallbackStrPlan, /SEARCH u USING.*\(sha=\? AND string_idx=\?\)/i, `fallback stringCallers must probe dex_string_uses by (sha, string_idx): ${fallbackStrPlan}`);
+    assert.match(fallbackStrPlan, /SEARCH u USING.*\(doc_id=\? AND string_idx=\?\)/i, `fallback stringCallers must probe dex_string_uses by (doc_id, string_idx): ${fallbackStrPlan}`);
+
+    const definedExistsPlan = planText(
+      `SELECT m.doc_id, m.method_idx FROM dex_methods m WHERE m.doc_id IN (?,?) AND m.name LIKE ? ESCAPE '\\' COLLATE NOCASE AND EXISTS (SELECT 1 FROM dex_classes c WHERE c.doc_id = m.doc_id AND c.name = m.class_name COLLATE NOCASE AND c.name = m.class_name) LIMIT ?`,
+      [idA, idB, '%genSign%', 50],
+    );
+    assert.match(definedExistsPlan, /dex_classes_name \(doc_id=\? AND name=\?\)/i, `defined-method EXISTS must hit covering index dex_classes_name: ${definedExistsPlan}`);
   } finally {
     ro.close();
   }
+});
+
+test('Wave-6C #1: dump_all_dex never silently truncates, supports startIndex/maxDexes/time_budget, and surfaces ART count gap in dex_index_search', async (t) => {
+  const cleanupShas: string[] = [];
+  const cleanupFiles: string[] = [];
+  const cleanupSessions: string[] = [];
+  t.after(() => {
+    clearObservedArtDex();
+    for (const s of cleanupShas) { dumps.delete(s); deleteDexDocument(s); }
+    for (const f of cleanupFiles) { try { unlinkSync(f); } catch {} }
+    for (const sid of cleanupSessions) sessions.delete(sid);
+  });
+
+  const KS_PKG = 'com.smile.gifmaker.wave6test';
+  const SID = 'sess-ks-69';
+  sessions.set(SID, fakeSession(SID, KS_PKG));
+  cleanupSessions.push(SID);
+
+  // Build 69 mock ART DexFile entries mapped in one contiguous readable region
+  const totalDexes = 69;
+  const baseAddr = 0x71000000n;
+  const dexSize = 0x1000;
+  const mockList = Array.from({ length: totalDexes }, (_, i) => ({
+    begin: (baseAddr + BigInt(i * dexSize)).toString(16),
+    size: dexSize,
+    format: 'dex',
+    version: 35,
+    confidence: 100,
+  }));
+  const mockRegions = [{
+    start: baseAddr.toString(16),
+    end: (baseAddr + BigInt(totalDexes * dexSize)).toString(16),
+    perms: 'r--p',
+    offset: '0',
+    path: '/data/app/ks/base.apk',
+  }];
+  const fakeUnpack = async (_sid: string, begin: string, size: number) => ({
+    begin, size, readable: size, saved: true, dedup: false,
+    sha256: createHash('sha256').update(`${begin}:${size}`).digest('hex'),
+    bytes: size, path: `/tmp/${begin}.dex.bin`, format: 'dex',
+    carrier: false, classes: 10, methods: 50,
+  });
+
+  // 1. Explicit pagination with maxDexes=19 -> never silent; reports 19/69 dumped, 50 skipped/remaining, nextStartIndex=19
+  const page1 = await dumpAllDex(SID, {
+    maxDexes: 19,
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: fakeUnpack,
+  });
+  assert.equal(page1.totalDexFiles, 69);
+  assert.equal(page1.startIndex, 0);
+  assert.equal(page1.dumpedCount, 19);
+  assert.equal(page1.dumped, 19);
+  assert.equal(page1.failed, 0);
+  assert.equal(page1.remainingCount, 50);
+  assert.equal(page1.skippedCount, 50);
+  assert.equal(page1.truncated, true);
+  assert.equal(page1.truncationReason, 'max_dexes');
+  assert.equal(page1.nextStartIndex, 19);
+  assert.match(page1.hint ?? '', /startIndex=19/);
+
+  // 2. Resume page 2 (startIndex=19, maxDexes=30) and final page 3 (startIndex=49, maxDexes=30)
+  const page2 = await dumpAllDex(SID, {
+    startIndex: 19, maxDexes: 30,
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: fakeUnpack,
+  });
+  assert.equal(page2.dumpedCount, 30);
+  assert.equal(page2.remainingCount, 20);
+  assert.equal(page2.truncated, true);
+  assert.equal(page2.nextStartIndex, 49);
+
+  const page3 = await dumpAllDex(SID, {
+    startIndex: 49, maxDexes: 30,
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: fakeUnpack,
+  });
+  assert.equal(page3.dumpedCount, 20);
+  assert.equal(page3.skippedCount, 0);
+  assert.equal(page3.remainingCount, 0);
+  assert.equal(page3.truncated, false);
+  assert.equal(page3.truncationReason, null);
+  assert.equal(page3.nextStartIndex, null);
+
+  // 3. Proactive time_budget stop before hitting DEADLINE_EXCEEDED
+  let ticks = 0;
+  const timed = await dumpAllDex(SID, {
+    deadlineMarginMs: 15_000,
+    remainingMs: () => (ticks++ < 4 ? 60_000 : 10_000),
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: fakeUnpack,
+  });
+  assert.equal(timed.dumpedCount, 5);
+  assert.equal(timed.truncated, true);
+  assert.equal(timed.truncationReason, 'time_budget');
+  assert.equal(timed.nextStartIndex, 5);
+  assert.equal(timed.failed, 0, 'time_budget must stop cleanly without turning remaining DEXes into fake failures');
+
+  // 4. Mid-loop OperationError(DEADLINE_EXCEEDED) stops cleanly instead of looping 66 fake failures
+  let callNum = 0;
+  const caughtDeadline = await dumpAllDex(SID, {
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: async (s, b, sz) => {
+      if (callNum++ >= 3) throw new OperationError('DEADLINE_EXCEEDED', 'operation deadline expired');
+      return fakeUnpack(s, b, sz);
+    },
+  });
+  assert.equal(caughtDeadline.dumpedCount, 3);
+  assert.equal(caughtDeadline.failed, 0);
+  assert.equal(caughtDeadline.truncated, true);
+  assert.equal(caughtDeadline.truncationReason, 'time_budget');
+  assert.equal(caughtDeadline.nextStartIndex, 3);
+
+  // 5. Partial short-mapped DEXes report failedByReason + skippedCount honestly
+  const partialRegions = [{
+    start: baseAddr.toString(16),
+    end: (baseAddr + BigInt(10 * dexSize)).toString(16),
+    perms: 'r--p', offset: '0', path: '/data/app/ks/base.apk',
+  }];
+  const shortRun = await dumpAllDex(SID, {
+    listDexFiles: async () => ({ ok: true, count: totalDexes, total: totalDexes, dexfiles: mockList }),
+    loadRegions: async () => partialRegions as any,
+    unpackOne: fakeUnpack,
+  });
+  assert.equal(shortRun.dumpedCount, 10);
+  assert.equal(shortRun.failed, 59);
+  assert.equal(shortRun.skippedCount, 59);
+  assert.equal(shortRun.failedByReason?.short, 59);
+  assert.equal(shortRun.truncated, false);
+  assert.match(shortRun.hint ?? '', /short:59/);
+
+  // 6. dex_index_search surfaces observedArtDexCount gap instead of misleading unindexedDexCount:0
+  recordObservedArtDex(SID, KS_PKG, 69, 69);
+  stageDexArtifact(
+    buildSyntheticDex([{ descriptor: 'Lcom/ks/OnlyOne;', methods: [{ name: 'run', retType: 'V' }] }]),
+    { sessionId: SID, package: KS_PKG },
+    cleanupShas, cleanupFiles,
+  );
+  const searchGap: any = runDexIndexSearch({ sha: 'all', package: KS_PKG, query: 'absentMethod' });
+  assert.equal(searchGap.unindexedDexCount, 0);
+  assert.equal(searchGap.observedArtDexCount, 69);
+  assert.equal(searchGap.undumpedDexCount, 68);
+  assert.match(searchGap.hint ?? '', /1\/69 ART-loaded DEXes are indexed/);
+  assert.match(searchGap.hint ?? '', /dump_all_dex/);
+});
+
+test('Wave-6C #2 & #3: Kuaishou method_ref vs defined methods, case sensitivity, compact dexesSearched, and exact definedInOtherDex vs relatedInnerClasses', async (t) => {
+  const cleanupShas: string[] = [];
+  const cleanupFiles: string[] = [];
+  const cleanupSessions: string[] = [];
+  t.after(() => {
+    clearObservedArtDex();
+    for (const s of cleanupShas) { dumps.delete(s); deleteDexDocument(s); }
+    for (const f of cleanupFiles) { try { unlinkSync(f); } catch {} }
+    for (const sid of cleanupSessions) sessions.delete(sid);
+  });
+
+  const KS_PKG = 'com.kuaishou.wave6test';
+  const SID = 'sess-ks-inner';
+  sessions.set(SID, fakeSession(SID, KS_PKG));
+  cleanupSessions.push(SID);
+
+  // DEX 1 (1ba04706-style): references Lnbn/g;->f() and KSecurity->atlasSign(), and defines Lnbn/G; (uppercase G!) to verify case-sensitive defined check
+  const dexRefOnly = stageDexArtifact(
+    buildSyntheticDex([
+      {
+        descriptor: 'Lcom/ks/Caller;',
+        methods: [
+          { name: 'callNbn', retType: 'V', invokeStatic: { cls: 'Lnbn/g;', name: 'f', retType: 'Ljava/lang/String;' } },
+          { name: 'callAtlas', retType: 'V', invokeStatic: { cls: 'Lcom/kuaishou/android/security/KSecurity;', name: 'atlasSign', retType: 'Ljava/lang/String;' } },
+        ],
+      },
+      {
+        descriptor: 'Lnbn/G;',
+        methods: [{ name: 'other', retType: 'V' }],
+      },
+    ]),
+    { sessionId: SID, package: KS_PKG, capturedAt: 1000 },
+    cleanupShas, cleanupFiles,
+  );
+
+  // DEX 2 (1624078e-style): defines Lnbn/g;->f() AND inner class KSecurity$ENV (NOT outer KSecurity!)
+  const dexWithInner = stageDexArtifact(
+    buildSyntheticDex([
+      {
+        descriptor: 'Lnbn/g;',
+        methods: [{ name: 'f', retType: 'Ljava/lang/String;', constString: 'real_nbn_g_body' }],
+      },
+      {
+        descriptor: 'Lcom/kuaishou/android/security/KSecurity$ENV;',
+        methods: [{ name: 'values', retType: 'Ljava/lang/String;', constString: 'env_enum' }],
+      },
+    ]),
+    { sessionId: SID, package: KS_PKG, capturedAt: 2000 },
+    cleanupShas, cleanupFiles,
+  );
+
+  // #2a: Searching for nbn.g separates DEX 2's defined Lnbn/g;->f (defined:true in methods) from DEX 1's
+  // external method_ref Lnbn/g;->f (defined:false in methodRefs), even though DEX 1 defines uppercase Lnbn/G;!
+  const nbnSearch: any = runDexIndexSearch({ sha: 'all', package: KS_PKG, query: 'nbn.g' });
+  assert.equal(nbnSearch.dexesSearched, undefined, 'dexesSearched omitted by default');
+  assert.equal(nbnSearch.searchedDexCount, 2);
+  const lowerMethods = nbnSearch.methods.filter((m: any) => m.cls === 'Lnbn/g;');
+  assert.equal(lowerMethods.length, 1);
+  assert.equal(lowerMethods[0].sha, dexWithInner.sha);
+  assert.equal(lowerMethods[0].name, 'f');
+  assert.equal(lowerMethods[0].defined, true);
+  assert.ok(nbnSearch.methods.every((m: any) => m.defined === true));
+  assert.ok(nbnSearch.methods.some((m: any) => m.sha === dexRefOnly.sha && m.cls === 'Lnbn/G;' && m.name === 'other'));
+  assert.equal(nbnSearch.methodRefs.length, 1);
+  assert.equal(nbnSearch.methodRefs[0].sha, dexRefOnly.sha);
+  assert.equal(nbnSearch.methodRefs[0].cls, 'Lnbn/g;');
+  assert.equal(nbnSearch.methodRefs[0].name, 'f');
+  assert.equal(nbnSearch.methodRefs[0].defined, false);
+  // Caller in DEX 1 invoking Lnbn/g;->f() still resolves via cross-DEX methodRefs!
+  assert.ok(nbnSearch.callers.some((c: any) => c.sha === dexRefOnly.sha && c.callerName === 'callNbn'));
+
+  // #2b: Searching for atlasSign (not defined in ANY dumped DEX, only referenced in DEX 1) -> methods:[], methodRefs:[DEX 1] + honest hint
+  const atlasSearch: any = runDexIndexSearch({ sha: 'all', package: KS_PKG, query: 'atlasSign' });
+  assert.equal(atlasSearch.methods.length, 0);
+  assert.equal(atlasSearch.methodRefs.length, 1);
+  assert.equal(atlasSearch.methodRefs[0].sha, dexRefOnly.sha);
+  assert.equal(atlasSearch.methodRefs[0].defined, false);
+  assert.equal(atlasSearch.callers.length, 1);
+  assert.match(atlasSearch.hint ?? '', /external method_ref hit\(s\) in methodRefs only/);
+
+  // #2c: verbose:true re-enables dexesSearched array
+  const verboseSearch: any = runDexIndexSearch({ sha: 'all', package: KS_PKG, query: 'atlasSign', verbose: true });
+  assert.equal(verboseSearch.dexesSearched.length, 2);
+
+  // #3a: Single-SHA dex_method_code for outer KSecurity on DEX 1 MUST NOT put KSecurity$ENV in definedInOtherDex!
+  const ksSingle: any = await runDexMethodCode({
+    sha: dexRefOnly.sha,
+    class: 'com.kuaishou.android.security.KSecurity',
+    method: 'atlasSign',
+  });
+  assert.deepEqual(ksSingle.definedInOtherDex, [], 'inner class KSecurity$ENV must NEVER appear in definedInOtherDex');
+  assert.equal(ksSingle.relatedInnerClasses.length, 1);
+  assert.equal(ksSingle.relatedInnerClasses[0].sha, dexWithInner.sha);
+  assert.equal(ksSingle.relatedInnerClasses[0].className, 'Lcom/kuaishou/android/security/KSecurity$ENV;');
+  assert.match(ksSingle.hint, /Exact class 'com\.kuaishou\.android\.security\.KSecurity' is not defined/);
+  assert.match(ksSingle.hint, /related inner class/i);
+
+  // #3b: Same honesty for disasm:true and HTTP adapter
+  const ksDisasm: any = await runDexMethodCode({
+    sha: dexRefOnly.sha,
+    class: 'com.kuaishou.android.security.KSecurity',
+    method: 'atlasSign',
+    disasm: true,
+  });
+  assert.deepEqual(ksDisasm.definedInOtherDex, []);
+  assert.equal(ksDisasm.relatedInnerClasses[0].className, 'Lcom/kuaishou/android/security/KSecurity$ENV;');
+
+  const ksHttp: any = await runDexMethodCodeHttp({
+    sha: dexRefOnly.sha,
+    class: 'com.kuaishou.android.security.KSecurity',
+    method: 'atlasSign',
+  });
+  assert.deepEqual(ksHttp.definedInOtherDex, []);
+  assert.equal(ksHttp.relatedInnerClasses[0].className, 'Lcom/kuaishou/android/security/KSecurity$ENV;');
+
+  // #3c: Multi-DEX dex_method_code(sha="all") for outer KSecurity MUST NOT silently return KSecurity$ENV methods!
+  const ksMulti: any = await runDexMethodCode({
+    sha: 'all',
+    package: KS_PKG,
+    class: 'com.kuaishou.android.security.KSecurity',
+  });
+  assert.equal(ksMulti.resolvedSha, null);
+  assert.deepEqual(ksMulti.code, []);
+  assert.equal(ksMulti.relatedInnerClasses.length, 1);
+  assert.equal(ksMulti.relatedInnerClasses[0].className, 'Lcom/kuaishou/android/security/KSecurity$ENV;');
+  assert.match(ksMulti.hint ?? '', /Do not treat an inner class as/);
+
+  // #3d: Explicitly requesting KSecurity$ENV resolves and extracts its bytecode cleanly!
+  const ksInnerExplicit: any = await runDexMethodCode({
+    sha: 'all',
+    package: KS_PKG,
+    class: 'com.kuaishou.android.security.KSecurity$ENV',
+  });
+  assert.equal(ksInnerExplicit.resolvedSha, dexWithInner.sha);
+  assert.equal(ksInnerExplicit.code.length, 1);
+  assert.equal(ksInnerExplicit.code[0].method, 'Lcom/kuaishou/android/security/KSecurity$ENV;->values');
+});
+
+test('Wave-8D: compact SQLite v3 schema (doc_id + WITHOUT ROWID, no dead indexes), dedup, parseDexProto, and dump_all_dex indexMode auto/skip/background', async (t) => {
+  const cleanupShas: string[] = [];
+  const cleanupFiles: string[] = [];
+  const cleanupSessions: string[] = [];
+  t.after(async () => {
+    await drainBackgroundDexIndex();
+    clearObservedArtDex();
+    for (const s of cleanupShas) { dumps.delete(s); deleteDexDocument(s); }
+    for (const f of cleanupFiles) { try { unlinkSync(f); } catch {} }
+    for (const sid of cleanupSessions) sessions.delete(sid);
+  });
+
+  // 1. parseDexProto handles primitives, object refs, multi-dim arrays, and empty/malformed protos
+  assert.deepEqual(parseDexProto('()V'), { returnType: 'V', params: [] });
+  assert.deepEqual(
+    parseDexProto('(ILjava/lang/String;[B[[Lcom/taobao/MtopSign;Z)Ljava/util/Map;'),
+    { returnType: 'Ljava/util/Map;', params: ['I', 'Ljava/lang/String;', '[B', '[[Lcom/taobao/MtopSign;', 'Z'] },
+  );
+  assert.deepEqual(parseDexProto(''), { returnType: '', params: [] });
+
+  // 2. Verify compact v3 schema invariants directly in SQLite (user_version=3, WITHOUT ROWID, dead indexes removed)
+  const dex0 = buildSyntheticDex([{ descriptor: 'Lcom/taobao/Alpha;', methods: [{ name: 'sign', retType: 'Ljava/lang/String;', constString: 'tb_alpha' }] }]);
+  const doc0 = ensureDexIndex(dex0);
+  cleanupShas.push(doc0.sha);
+  assert.equal(doc0.cached, false);
+  // Deduplication: re-indexing identical DEX returns cached:true immediately without re-inserting
+  const doc0Again = ensureDexIndex(dex0);
+  assert.equal(doc0Again.cached, true);
+  assert.equal(doc0Again.sha, doc0.sha);
+
+  const ro = new DatabaseSync(DEX_INDEX_FILE, { readOnly: true });
+  try {
+    const uv = (ro.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    assert.equal(uv, DEX_INDEX_SCHEMA_VERSION);
+    const indexes = (ro.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as Array<{ name: string }>).map((r) => r.name);
+    for (const dead of ['dex_strings_value', 'dex_fields_name', 'dex_field_callers', 'dex_string_callers']) {
+      assert.ok(!indexes.includes(dead), `dead/redundant index ${dead} must not exist in schema v3`);
+    }
+    const tables = ro.prepare("SELECT name, sql FROM sqlite_master WHERE type='table'").all() as Array<{ name: string; sql: string }>;
+    const byName = new Map(tables.map((r) => [r.name, r.sql]));
+    for (const tbl of ['dex_strings', 'dex_classes', 'dex_methods', 'dex_fields', 'dex_field_uses', 'dex_string_uses', 'dex_calls', 'dex_reflections']) {
+      assert.match(byName.get(tbl) ?? '', /WITHOUT ROWID/i, `${tbl} must use WITHOUT ROWID`);
+      assert.match(byName.get(tbl) ?? '', /\bdoc_id\s+INTEGER/i, `${tbl} must use integer doc_id instead of 64-byte sha TEXT`);
+    }
+  } finally {
+    ro.close();
+  }
+
+  // 3. dumpAllDex with indexMode='auto' & tight syncIndexBudgetMs: indexes initial batch synchronously,
+  //    dumps ALL remaining DEXes without stalling, queues them for background indexing, and drains cleanly!
+  const TB_PKG = 'com.taobao.wave8dtest';
+  const SID = 'sess-tb-70';
+  sessions.set(SID, fakeSession(SID, TB_PKG));
+  cleanupSessions.push(SID);
+
+  mkdirSync(CAPTURES, { recursive: true });
+  const synthDexes = Array.from({ length: 6 }, (_, i) => {
+    const buf = buildSyntheticDex([{
+      descriptor: `Lcom/taobao/Mod${i};`,
+      methods: [{ name: `sign${i}`, retType: 'Ljava/lang/String;', constString: `tb_secret_${i}` }],
+    }]);
+    const sha = createHash('sha256').update(buf).digest('hex');
+    const filePath = join(CAPTURES, `wave8d-${sha.slice(0, 12)}.dex.bin`);
+    writeFileSync(filePath, buf);
+    cleanupShas.push(sha);
+    cleanupFiles.push(filePath);
+    return { buf, sha, filePath };
+  });
+
+  const baseAddr = 0x72000000n;
+  const stride = 0x10000;
+  const mockList = synthDexes.map((d, i) => ({
+    begin: (baseAddr + BigInt(i * stride)).toString(16),
+    size: d.buf.length,
+    format: 'dex',
+    version: 35,
+    confidence: 100,
+  }));
+  const mockRegions = [{
+    start: baseAddr.toString(16),
+    end: (baseAddr + BigInt(synthDexes.length * stride)).toString(16),
+    perms: 'r--p', offset: '0', path: '/data/app/tb/base.apk',
+  }];
+
+  const unpackStub = async (_sid: string, begin: string, _size: number, uopts?: { skipIndex?: boolean }) => {
+    const idx = Number((BigInt('0x' + begin) - baseAddr) / BigInt(stride));
+    const item = synthDexes[idx];
+    if (uopts?.skipIndex) {
+      const already = isDexIndexed(item.sha);
+      return {
+        begin, size: item.buf.length, readable: item.buf.length, saved: true, dedup: false,
+        sha256: item.sha, bytes: item.buf.length, path: item.filePath, format: 'dex',
+        carrier: false, classes: 1, methods: 2, indexed: already, indexCached: already, indexElapsedMs: 0,
+      };
+    }
+    const doc = ensureDexIndex(item.buf, { sha: item.sha });
+    return {
+      begin, size: item.buf.length, readable: item.buf.length, saved: true, dedup: false,
+      sha256: item.sha, bytes: item.buf.length, path: item.filePath, format: 'dex',
+      carrier: false, classes: 1, methods: 2, indexed: true, indexCached: doc.cached,
+      // Simulate 30ms per sync index so a 50ms budget finishes first 2 DEXes synchronously and defers remaining 4
+      indexElapsedMs: 30,
+    };
+  };
+
+  // 3a. indexMode='skip' saves all 6 DEXes without indexing any
+  const skipRun = await dumpAllDex(SID, {
+    indexMode: 'skip',
+    listDexFiles: async () => ({ ok: true, count: 6, total: 6, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: unpackStub,
+  });
+  assert.equal(skipRun.dumpedCount, 6);
+  assert.equal(skipRun.indexMode, 'skip');
+  assert.equal(skipRun.indexingPending, 0);
+  assert.equal(skipRun.index.skipped, 6);
+  assert.equal(skipRun.index.built, 0);
+  assert.ok(synthDexes.every((d) => !isDexIndexed(d.sha)));
+
+  // 3b. indexMode='auto' with syncIndexBudgetMs=50 indexes 2 synchronously & queues 4 to background!
+  const autoRun = await dumpAllDex(SID, {
+    indexMode: 'auto',
+    syncIndexBudgetMs: 50,
+    listDexFiles: async () => ({ ok: true, count: 6, total: 6, dexfiles: mockList }),
+    loadRegions: async () => mockRegions as any,
+    unpackOne: unpackStub,
+  });
+  assert.equal(autoRun.dumpedCount, 6);
+  assert.equal(autoRun.indexMode, 'auto');
+  assert.equal(autoRun.index.built, 2);
+  assert.equal(autoRun.index.pending, 4);
+  assert.equal(autoRun.indexingPending, 4);
+  assert.ok(autoRun.backgroundIndexQueue && autoRun.backgroundIndexQueue.pending <= 4);
+  assert.match(autoRun.hint ?? '', /background indexing/i);
+
+  // Wait for non-blocking background queue to finish all 4 deferred DEXes!
+  await drainBackgroundDexIndex();
+  assert.equal(backgroundDexIndexStatus().pending, 0);
+  for (let i = 0; i < synthDexes.length; i++) {
+    assert.equal(isDexIndexed(synthDexes[i].sha), true, `background queue must index DEX ${i}`);
+  }
+  const bgSearch = searchDexIndexMulti(synthDexes.map((d) => d.sha), 'tb_secret_5');
+  assert.equal(bgSearch.strings.length, 1);
+  assert.equal(bgSearch.strings[0].sha, synthDexes[5].sha);
 });

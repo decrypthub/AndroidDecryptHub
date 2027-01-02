@@ -962,7 +962,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             // ADH-18: enlarged buffers so full Android .so paths (85-130B), C++ mangled symbols,
             // and 16-entry onlyAtPcs / 8-entry pcRanges & instrumentRanges are never silently truncated.
             char sl[384] = "", sy[256] = "", targs[256] = "", taddr[40] = "";
-            char paged[8] = "", recmem[8] = "", recregs[8] = "", tmode[16] = "", trigger[32] = "";
+            char paged[8] = "", recmem[8] = "", recregs[8] = "", tmode[16] = "", trigger[32] = "", force_s[8] = "";
             char onlypcs[2048] = "", pcranges[1024] = "", instrranges[1024] = "";
             json_get_str(line, "symLib", sl, sizeof(sl));
             json_get_str(line, "symbol", sy, sizeof(sy));
@@ -971,6 +971,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "paged", paged, sizeof(paged));
             json_get_str(line, "mode", tmode, sizeof(tmode));
             json_get_str(line, "trigger", trigger, sizeof(trigger));
+            json_get_str(line, "force", force_s, sizeof(force_s));
             json_get_str(line, "recordMem", recmem, sizeof(recmem));
             json_get_str(line, "recordRegs", recregs, sizeof(recregs));
             json_get_str(line, "onlyAtPcs", onlypcs, sizeof(onlypcs));
@@ -978,6 +979,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             json_get_str(line, "instrumentRanges", instrranges, sizeof(instrranges));
             int rec_mem_flag = (strcmp(recmem, "true") == 0 || strcmp(recmem, "1") == 0 || strstr(line, "\"recordMem\":true") != NULL) ? 1 : 0;
             int rec_regs_flag = (strcmp(recregs, "true") == 0 || strcmp(recregs, "1") == 0 || strstr(line, "\"recordRegs\":true") != NULL) ? 1 : 0;
+            int force_flag = (strcmp(force_s, "true") == 0 || strcmp(force_s, "1") == 0 || strstr(line, "\"force\":true") != NULL) ? 1 : 0;
             long long skip_raw = json_get_num(line, "skipInsns");
             unsigned long long skip_insns = skip_raw > 0 ? (unsigned long long)skip_raw : 0ULL;
             long long rec_ms_raw = json_get_num(line, "recordTimeMs");
@@ -985,7 +987,7 @@ static int dispatch_unlocked(int fd, const char *line) {
             adh_cmd_qbdi_trace(fd, id, sl, sy, targs, taddr,
                 strcmp(paged, "true") == 0, (int)json_get_num(line, "budget"),
                 (int)json_get_num(line, "timeMs"), rec_time_ms, (int)json_get_num(line, "capacity"),
-                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode, instrranges, trigger);
+                rec_mem_flag, rec_regs_flag, skip_insns, onlypcs, pcranges, tmode, instrranges, trigger, force_flag);
         } else if (strcmp(op, "qbdi_read") == 0) {
             char release[8] = "", fmt[16] = "";
             json_get_str(line, "release", release, sizeof(release));

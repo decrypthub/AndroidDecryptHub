@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import base64
+import copy
+import dataclasses
+import inspect
 import io
 import json
 import math
 import os
 import posixpath
 import re
+import struct
 import sys
+import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
@@ -37,6 +43,76 @@ _MAPS_PAGE_LIMIT = 512
 _MAPS_MAX_PAGES = 32
 _ARTIFACT_READ_CHUNK = 262144
 _ARTIFACT_MAX_BYTES = 64 * 1024 * 1024
+_DEFAULT_MCP_MAX_INLINE_BYTES = 48 * 1024
+_SPILL_SMALL_META_KEYS: tuple[str, ...] = (
+    "code",
+    "error",
+    "sha",
+    "mode",
+    "query",
+    "counts",
+    "searchedDexCount",
+    "matchedDexCount",
+    "total",
+    "count",
+    "truncatedCategories",
+    "resolvedSha",
+    "hint",
+)
+
+
+def mcp_max_inline_bytes() -> int:
+    raw = os.environ.get("ADH_MCP_MAX_INLINE_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MCP_MAX_INLINE_BYTES
+    try:
+        val = int(raw)
+    except ValueError:
+        return _DEFAULT_MCP_MAX_INLINE_BYTES
+    if val <= 0:
+        return 0
+    return max(256, val)
+
+
+def _compact_preview(value: Any, *, max_chars: int = 240) -> str:
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            text = str(value)
+    text = " ".join(text.split())
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3] + "..."
+
+
+def _write_mcp_spill_file(tool_name: str, payload_text: str) -> Path | None:
+    safe_tool = re.sub(r"[^a-zA-Z0-9_.-]+", "_", tool_name or "tool").strip("._")[:48] or "tool"
+    ts_ms = int(time.time() * 1000)
+    pid = os.getpid()
+    candidates = [
+        Path.cwd() / ".adh" / "spills",
+        Path(tempfile.gettempdir()) / "adh_mcp_spills",
+    ]
+    for spill_dir in candidates:
+        try:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            for seq in range(64):
+                suffix = "" if seq == 0 else f"_{seq}"
+                dest = spill_dir / f"{safe_tool}_{ts_ms}_{pid}{suffix}.json"
+                try:
+                    with open(dest, "x", encoding="utf-8") as fp:
+                        fp.write(payload_text)
+                    return dest.resolve()
+                except FileExistsError:
+                    continue
+        except OSError:
+            continue
+    return None
 _ANDROID_SYSROOT_CACHE_LIBS: frozenset[str] = frozenset({
     "libc.so",
     "libm.so",
@@ -48,6 +124,24 @@ _ANDROID_SYSROOT_CACHE_LIBS: frozenset[str] = frozenset({
     "libandroid.so",
     "libnativewindow.so",
 })
+_ANDROID_EMU_CORE_LIBC_SYMBOLS: tuple[str, ...] = (
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "memcpy",
+    "memmove",
+    "memset",
+    "strlen",
+    "strcmp",
+    "pthread_mutex_lock",
+    "pthread_mutex_unlock",
+    "gettimeofday",
+    "clock_gettime",
+    "getrandom",
+)
+_ANDROID_EMU_CORE_LIBC_SYMBOLS_SET: frozenset[str] = frozenset(_ANDROID_EMU_CORE_LIBC_SYMBOLS)
+_ARM64_ALWAYS_ADDR_REGS: frozenset[str] = frozenset({"sp", "pc", "lr", "fp", "x29", "x30", "tpidr_el0"})
 _JNI_PRIM_MAP: dict[str, str] = {
     "Z": "boolean",
     "B": "byte",
@@ -405,6 +499,229 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
             pass
 
 
+def _parse_int_addr(val: Any, default: int = 0) -> int:
+    if type(val) is int:
+        return val
+    if isinstance(val, str) and val.strip():
+        try:
+            return int(val.strip(), 0)
+        except ValueError:
+            return default
+    return default
+
+
+def _strip_arm64_tbi(addr: int) -> int:
+    """Strip Android ARM64 TBI / MTE top tag byte (bits 56..63, e.g. 0xb4...) from user pointers.
+
+    Preserves kernel-space addresses (top byte 0xff) and non-pointer 64-bit bit patterns
+    whose bits 48..55 are non-zero.
+    """
+    if addr <= 0:
+        return addr
+    top_byte = (addr >> 56) & 0xFF
+    if top_byte != 0 and top_byte != 0xFF:
+        low = addr & 0x00FFFFFFFFFFFFFF
+        if low != 0 and (low >> 48) == 0:
+            return low
+    return addr
+
+
+def _strip_arm64_tbi_reg_value(reg_name: str, val: int) -> int:
+    """Strip Android ARM64 TBI / MTE tag byte from a register value when it is a user pointer."""
+    if val <= 0:
+        return val
+    low = _strip_arm64_tbi(val)
+    if low == val:
+        return val
+    rname = reg_name.strip().lower()
+    if rname in _ARM64_ALWAYS_ADDR_REGS:
+        return low if low >= 0x10000 else val
+    # For general-purpose registers (x0..x28), only untag plausible Android user-space pointers
+    if 0x10000000 <= low < 0x0000800000000000:
+        return low
+    return val
+
+
+def _apply_restore_patches_to_bytes(
+    va: int,
+    data: bytes | None,
+    patches: list[tuple[int, bytes]],
+) -> bytes | None:
+    """Overlay saved pre-hook original prologue bytes onto any overlapping memory read."""
+    if not data or not patches:
+        return data
+    end = va + len(data)
+    buf: bytearray | None = None
+    for patch_va, orig_bytes in patches:
+        patch_end = patch_va + len(orig_bytes)
+        if patch_end <= va or patch_va >= end:
+            continue
+        ov_start = max(va, patch_va)
+        ov_end = min(end, patch_end)
+        if buf is None:
+            buf = bytearray(data)
+        buf[ov_start - va : ov_end - va] = orig_bytes[ov_start - patch_va : ov_end - patch_va]
+    return bytes(buf) if buf is not None else data
+
+
+def _read_elf_clean_bytes(
+    image_path: str | Path | None,
+    image_base: int,
+    va: int,
+    size: int = 24,
+) -> bytes | None:
+    """Read clean pre-hook bytes for `va` from a local 64-bit little-endian ELF image via PT_LOAD."""
+    if not image_path or image_base < 0x10000 or va < image_base or size <= 0:
+        return None
+    p = Path(image_path).expanduser()
+    if not p.is_file():
+        return None
+    rva = va - image_base
+    try:
+        with open(p, "rb") as fp:
+            ehdr = fp.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2 or ehdr[5] != 1:
+                return None
+            e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+            if e_phentsize < 56 or e_phnum == 0 or e_phnum > 512:
+                return None
+            fp.seek(e_phoff)
+            ph_table = fp.read(e_phentsize * e_phnum)
+            for idx in range(e_phnum):
+                off = idx * e_phentsize
+                if off + 56 > len(ph_table):
+                    break
+                p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz = struct.unpack_from(
+                    "<IIQQQQQ", ph_table, off
+                )
+                if p_type != 1 or p_filesz == 0:
+                    continue
+                if p_vaddr <= rva and (rva - p_vaddr) + size <= p_filesz:
+                    fp.seek(p_offset + (rva - p_vaddr))
+                    raw = fp.read(size)
+                    return raw if len(raw) == size else None
+    except OSError:
+        return None
+    return None
+
+
+def _vmp_snapshot_core_params() -> frozenset[str]:
+    """Inspect VMP-Core's live snapshot helper signature for optional parameters."""
+    try:
+        from decrypthub_vmp_core import emu_bundle as _eb
+
+        fn = getattr(_eb, "capture_live_snapshot", None) or getattr(_eb, "snapshot_bundle_via_reader", None)
+        if callable(fn):
+            return frozenset(inspect.signature(fn).parameters.keys())
+    except Exception:
+        pass
+    return frozenset()
+
+
+def _vmp_core_runtime_info() -> dict[str, Any]:
+    """Return resolved decrypthub_vmp_core source path, version, and native accelerator status."""
+    core_dir = ""
+    core_ver = "unknown"
+    try:
+        import decrypthub_vmp_core as _vmp_mod
+
+        mod_file = getattr(_vmp_mod, "__file__", None)
+        if isinstance(mod_file, str) and mod_file:
+            core_dir = str(Path(mod_file).resolve().parent)
+        core_ver = str(getattr(_vmp_mod, "__version__", "unknown") or "unknown")
+    except Exception:
+        pass
+
+    native_available = False
+    native_reason: str | None = None
+    native_lib_path: str | None = None
+    try:
+        from decrypthub_vmp_core.native_bridge import get_native_status
+
+        st = get_native_status()
+        if isinstance(st, dict):
+            native_available = bool(st.get("available"))
+            if isinstance(st.get("reason"), str) and st["reason"].strip():
+                native_reason = st["reason"].strip()
+            if isinstance(st.get("nativeLibPath"), str) and st["nativeLibPath"].strip():
+                native_lib_path = st["nativeLibPath"].strip()
+    except Exception as exc:
+        native_reason = str(exc)
+
+    native_hint: str | None = None
+    if not native_available:
+        detail = f" ({native_reason})" if native_reason else ""
+        native_hint = (
+            f"dh_vmp_native accelerator is unavailable in coreSourceDir='{core_dir or 'unknown'}' "
+            f"(decrypthub-vmp-core {core_ver}){detail}. "
+            "If MCP and `adh` CLI resolve different Python environments, align PYTHONPATH or reinstall "
+            "matching decrypthub-vmp-core / dh_vmp_native (`adh update` or `pip install -U decrypthub-vmp-core`)."
+        )
+    return {
+        "coreSourceDir": core_dir,
+        "coreVersion": core_ver,
+        "nativeAvailable": native_available,
+        "nativeReason": native_reason,
+        "nativeLibPath": native_lib_path,
+        "nativeHint": native_hint,
+    }
+
+
+def _attach_vmp_core_telemetry(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach coreSourceDir, coreVersion, and actionable nativeHint to vmp_emu_run / vmp_probe_crypto."""
+    if tool_name not in ("vmp_emu_run", "vmp_probe_crypto") or not isinstance(payload, dict):
+        return payload
+    info = _vmp_core_runtime_info()
+    out = dict(payload)
+    if info["coreSourceDir"] and not out.get("coreSourceDir"):
+        out["coreSourceDir"] = info["coreSourceDir"]
+    if info["coreVersion"] and not out.get("coreVersion"):
+        out["coreVersion"] = info["coreVersion"]
+
+    diag = out.get("diagnostics")
+    diag_native_unavailable = False
+    if isinstance(diag, dict):
+        diag_copy = dict(diag)
+        if info["coreSourceDir"] and not diag_copy.get("coreSourceDir"):
+            diag_copy["coreSourceDir"] = info["coreSourceDir"]
+        if info["coreVersion"] and not diag_copy.get("coreVersion"):
+            diag_copy["coreVersion"] = info["coreVersion"]
+        nb = diag_copy.get("nativeBackend")
+        if isinstance(nb, dict) and nb.get("available") is False:
+            diag_native_unavailable = True
+        out["diagnostics"] = diag_copy
+
+    dfa = out.get("dfa")
+    dfa_native_unavailable = False
+    if isinstance(dfa, dict) and dfa.get("ok") is False:
+        err_low = str(dfa.get("error") or "").lower()
+        if "dh_vmp_native" in err_low or "unavailable" in err_low:
+            dfa_native_unavailable = True
+
+    fb_low = str(out.get("nativeFallbackReason") or "").lower()
+    fb_native_unavailable = "dh_vmp_native" in fb_low or ("native" in fb_low and "unavailable" in fb_low)
+
+    if not info["nativeAvailable"] or diag_native_unavailable or dfa_native_unavailable or fb_native_unavailable:
+        hint = info["nativeHint"] or (
+            f"dh_vmp_native accelerator is unavailable in coreSourceDir='{info['coreSourceDir'] or 'unknown'}' "
+            f"(decrypthub-vmp-core {info['coreVersion']}). Align MCP and CLI Python environments / PYTHONPATH "
+            "or reinstall decrypthub-vmp-core (`adh update` or `pip install -U decrypthub-vmp-core`)."
+        )
+        if not out.get("nativeHint"):
+            out["nativeHint"] = hint
+        if dfa_native_unavailable and isinstance(dfa, dict):
+            dfa_copy = dict(dfa)
+            if not dfa_copy.get("nativeHint"):
+                dfa_copy["nativeHint"] = hint
+            if info["coreSourceDir"] and not dfa_copy.get("coreSourceDir"):
+                dfa_copy["coreSourceDir"] = info["coreSourceDir"]
+            if info["coreVersion"] and not dfa_copy.get("coreVersion"):
+                dfa_copy["coreVersion"] = info["coreVersion"]
+            out["dfa"] = dfa_copy
+    return out
+
+
 def _request_id(message: Any) -> Any:
     value = message.get("id") if isinstance(message, dict) else None
     if type(value) in (str, int) or value is None:
@@ -500,6 +817,8 @@ class TransparentProxy:
         self._profile = profile
         self._tools_lock = Lock()
         self._cached_tools: list[dict[str, Any]] | None = None
+        self._live_symbols_lock = Lock()
+        self._live_symbols_cache: dict[str, dict[str, int]] = {}
 
     @staticmethod
     def _compact_description(name: str, text: str, limit: int = 280) -> str:
@@ -550,7 +869,75 @@ class TransparentProxy:
     def _merge_vmp_tools(host_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         existing = {t.get("name") for t in host_tools if isinstance(t, dict)}
         out = list(host_tools)
-        for vtool in vmp_tool_definitions(platform="android"):
+        for vtool in copy.deepcopy(vmp_tool_definitions(platform="android")):
+            if vtool["name"] == "vmp_snapshot_for_emu":
+                props = vtool.get("inputSchema", {}).get("properties")
+                if isinstance(props, dict):
+                    if "restore_patches" not in props:
+                        props["restore_patches"] = {
+                            "type": "array",
+                            "description": (
+                                "Optional [{va, bytes_hex}] pre-hook prologue patches to restore over live memory "
+                                "(auto-populated from active/soft-unhooked native_hook inline slots on Android)."
+                            ),
+                            "items": {
+                                "type": "object",
+                                "required": ["va", "bytes_hex"],
+                                "properties": {
+                                    "va": {"type": ["string", "integer"]},
+                                    "bytes_hex": {"type": "string"},
+                                },
+                            },
+                        }
+                    if "live_symbols" not in props:
+                        props["live_symbols"] = {
+                            "type": "object",
+                            "description": (
+                                "Optional symbol->address map for emulator stubs "
+                                "(core Android libc.so malloc/mem/pthread/time/getrandom symbols are auto-resolved and cached per session)."
+                            ),
+                        }
+                    if "hit_buffers" not in props:
+                        props["hit_buffers"] = {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "va": {"type": ["string", "integer"]},
+                                    "address": {"type": ["string", "integer"]},
+                                    "hex": {"type": "string"},
+                                    "bytes_hex": {"type": "string"},
+                                    "base64": {"type": "string"},
+                                    "label": {"type": "string"},
+                                },
+                            },
+                            "description": (
+                                "Optional hit-time memory buffers (e.g. from root_watch / native_hook mem windows) "
+                                "overlaid into page-aligned snapshot segments overriding stale post-return live reads."
+                            ),
+                        }
+                    if "stack_hex" not in props:
+                        props["stack_hex"] = {
+                            "type": "string",
+                            "description": "Optional hit-time stack bytes as hex (overlaid at stack_addr or regs['sp']).",
+                        }
+                    if "stack_addr" not in props:
+                        props["stack_addr"] = {
+                            "type": ["string", "integer"],
+                            "description": "Optional base VA for stack_hex (defaults to regs['sp']).",
+                        }
+            elif vtool["name"] == "vmp_emu_run":
+                props = vtool.get("inputSchema", {}).get("properties")
+                if isinstance(props, dict) and "va_space" not in props:
+                    props["va_space"] = {
+                        "type": "string",
+                        "enum": ["auto", "runtime", "file"],
+                        "description": (
+                            "Address space for hex `symbol` when `imageSlide != 0`: 'auto' (default), "
+                            "'file' (always add imageSlide), or 'runtime' (use exact runtime VA without adding slide)."
+                        ),
+                    }
             if vtool["name"] not in existing:
                 out.append(vtool)
         return out
@@ -561,7 +948,344 @@ class TransparentProxy:
         rel = api_path if api_path.startswith("/") else f"/{api_path}"
         return f"{self._endpoint.base_url}{prefix}{rel}"
 
-    def _build_live_bridge(self, tool_args: dict[str, Any]) -> LiveBridge:
+    def _call_host_tool_once(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        session: str | None = None,
+        req_id: str | None = None,
+        allow_auto_control: bool = False,
+    ) -> tuple[bool, dict[str, Any] | None, Any]:
+        call_args = dict(arguments)
+        if session and "session" not in call_args:
+            call_args["session"] = session
+        req = {
+            "jsonrpc": "2.0",
+            "id": req_id or f"adh-vmp-host-{tool_name}",
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": call_args},
+        }
+        try:
+            resp = self._client.send(req)
+            if allow_auto_control and resp is not None:
+                resp = self._try_auto_control(req, resp)
+        except Exception:
+            return False, None, None
+        if not isinstance(resp, dict) or "error" in resp:
+            return False, None, resp
+        res_obj = resp.get("result")
+        is_err = isinstance(res_obj, dict) and res_obj.get("isError") is True
+        payload = self._parse_tool_payload(resp)
+        if is_err or payload is None or payload.get("ok") is False:
+            return False, payload, resp
+        return True, payload, resp
+
+    def _collect_inline_restore_patches(
+        self,
+        tool_args: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], list[tuple[int, bytes]]]:
+        """Collect pre-hook original prologue bytes from active/soft-unhooked inline native hooks + caller overrides."""
+        raw_sid = tool_args.get("session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        image_path = tool_args.get("image_path")
+        image_base = _strip_arm64_tbi(_parse_int_addr(tool_args.get("image_base"), 0))
+
+        by_va: dict[int, tuple[bytes, int | None, str | None]] = {}
+        ok, payload, _ = self._call_host_tool_once(
+            "native_hook",
+            {"action": "status"},
+            session=sid,
+            req_id="adh-vmp-hook-status",
+        )
+        if ok and isinstance(payload, dict):
+            status_obj = payload.get("status") if isinstance(payload.get("status"), dict) else payload
+            active_hooks = status_obj.get("hooks") if isinstance(status_obj.get("hooks"), list) else []
+            inactive_hooks = status_obj.get("inactive") if isinstance(status_obj.get("inactive"), list) else []
+
+            candidates: list[tuple[dict[str, Any], bool]] = []
+            for h in active_hooks:
+                if isinstance(h, dict):
+                    candidates.append((h, True))
+            for h in inactive_hooks:
+                if isinstance(h, dict):
+                    candidates.append((h, False))
+
+            for h, is_active in candidates:
+                if str(h.get("mode") or "").strip().lower() != "inline":
+                    continue
+                if is_active:
+                    if h.get("patched") is False:
+                        continue
+                else:
+                    # Only soft-unhooked / still-patched inline hooks retain trampolines in code memory
+                    if h.get("patched") is not True or h.get("patchesRestored") is True or h.get("state") == "retired":
+                        continue
+                va = _strip_arm64_tbi(_parse_int_addr(h.get("target") or h.get("address"), 0))
+                if va < 0x10000:
+                    continue
+                orig_hex = (
+                    h.get("origBytesHex")
+                    or h.get("orig_bytes_hex")
+                    or h.get("bytes_hex")
+                    or h.get("bytesHex")
+                )
+                raw: bytes | None = None
+                if isinstance(orig_hex, str) and orig_hex.strip():
+                    cleaned = orig_hex.replace(" ", "").strip()
+                    if cleaned.lower().startswith("0x"):
+                        cleaned = cleaned[2:]
+                    try:
+                        raw = bytes.fromhex(cleaned)
+                    except ValueError:
+                        raw = None
+                if not raw and image_path and image_base >= 0x10000:
+                    raw = _read_elf_clean_bytes(image_path, image_base, va, 24)
+                if raw:
+                    hook_id = h.get("id") if type(h.get("id")) is int else None
+                    sym = str(h.get("symbol") or "").strip() or None
+                    by_va[va] = (raw, hook_id, sym)
+
+        # Merge caller-supplied explicit restore_patches (caller wins on exact VA match)
+        explicit_patches = tool_args.get("restore_patches")
+        if isinstance(explicit_patches, list):
+            for item in explicit_patches:
+                if not isinstance(item, dict):
+                    continue
+                va = _strip_arm64_tbi(_parse_int_addr(item.get("va") or item.get("address"), 0))
+                hx = (
+                    item.get("bytes_hex")
+                    or item.get("bytesHex")
+                    or item.get("origBytesHex")
+                    or item.get("orig_bytes_hex")
+                    or item.get("hex")
+                )
+                if va < 0x10000:
+                    continue
+                raw_caller: bytes | None = None
+                if isinstance(hx, (bytes, bytearray)):
+                    raw_caller = bytes(hx)
+                elif isinstance(hx, str) and hx.strip():
+                    cleaned = hx.replace(" ", "").strip()
+                    if cleaned.lower().startswith("0x"):
+                        cleaned = cleaned[2:]
+                    try:
+                        raw_caller = bytes.fromhex(cleaned)
+                    except ValueError:
+                        raw_caller = None
+                if raw_caller:
+                    by_va[va] = (raw_caller, None, str(item.get("symbol") or "").strip() or None)
+
+        patch_dicts: list[dict[str, Any]] = []
+        patch_tuples: list[tuple[int, bytes]] = []
+        for va in sorted(by_va):
+            raw, hook_id, sym = by_va[va]
+            entry: dict[str, Any] = {"va": hex(va), "bytes_hex": raw.hex()}
+            if hook_id is not None:
+                entry["hookId"] = hook_id
+            if sym:
+                entry["symbol"] = sym
+            patch_dicts.append(entry)
+            patch_tuples.append((va, raw))
+        return patch_dicts, patch_tuples
+
+    def _resolve_android_live_symbols(self, tool_args: dict[str, Any]) -> dict[str, int]:
+        """Resolve and cache core Android libc.so runtime symbol addresses per session."""
+        raw_sid = tool_args.get("session")
+        sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+
+        resolved: dict[str, int] = {}
+        cached_hit = False
+        if sid:
+            with self._live_symbols_lock:
+                cached = self._live_symbols_cache.get(sid)
+                if cached is not None:
+                    resolved = dict(cached)
+                    cached_hit = True
+
+        if not cached_hit:
+            offset = 0
+            for page in range(4):
+                ok, payload, _ = self._call_host_tool_once(
+                    "native_symbols",
+                    {"module": "libc.so", "kind": "func", "limit": 5000, "offset": offset},
+                    session=sid,
+                    req_id=f"adh-vmp-libc-syms-{page}",
+                )
+                if not ok or not isinstance(payload, dict):
+                    break
+                base = _strip_arm64_tbi(_parse_int_addr(payload.get("base"), 0))
+                rows = payload.get("symbols")
+                if base < 0x10000 or not isinstance(rows, list):
+                    break
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sname = str(row.get("name") or "").strip()
+                    if sname not in _ANDROID_EMU_CORE_LIBC_SYMBOLS_SET or sname in resolved:
+                        continue
+                    off_val = _parse_int_addr(row.get("offset"), -1)
+                    if off_val >= 0:
+                        resolved[sname] = base + off_val
+                if len(resolved) >= len(_ANDROID_EMU_CORE_LIBC_SYMBOLS_SET):
+                    break
+                next_off = payload.get("nextOffset")
+                if isinstance(next_off, int) and next_off > offset:
+                    offset = next_off
+                else:
+                    break
+            if sid and resolved:
+                with self._live_symbols_lock:
+                    self._live_symbols_cache[sid] = dict(resolved)
+
+        caller_syms = tool_args.get("live_symbols")
+        if isinstance(caller_syms, dict):
+            for sym, raw_addr in caller_syms.items():
+                if not isinstance(sym, str) or not sym.strip():
+                    continue
+                addr = _strip_arm64_tbi(_parse_int_addr(raw_addr, 0))
+                if addr >= 0x10000:
+                    resolved[sym.strip()] = addr
+        return resolved
+
+    def _dispatch_vmp_snapshot_for_emu(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Strip Android ARM64 TBI tags, auto-restore inline hook prologues, and populate core libc live_symbols."""
+        norm_args = dict(args)
+        stripped_tbi_regs: dict[str, dict[str, str]] = {}
+
+        raw_regs = args.get("regs")
+        if isinstance(raw_regs, dict):
+            cleaned_regs: dict[str, Any] = {}
+            for k, v in raw_regs.items():
+                k_str = str(k)
+                if isinstance(v, (int, str)) and not isinstance(v, bool):
+                    raw_int = _parse_int_addr(v, -1)
+                    if raw_int >= 0:
+                        clean_int = _strip_arm64_tbi_reg_value(k_str, raw_int)
+                        if clean_int != raw_int:
+                            stripped_tbi_regs[k_str.lower()] = {"raw": hex(raw_int), "clean": hex(clean_int)}
+                            cleaned_regs[k_str] = hex(clean_int)
+                            continue
+                cleaned_regs[k_str] = v
+            norm_args["regs"] = cleaned_regs
+
+        if "image_base" in args and args["image_base"] is not None:
+            raw_base = _parse_int_addr(args["image_base"], -1)
+            if raw_base >= 0:
+                clean_base = _strip_arm64_tbi(raw_base)
+                if clean_base != raw_base:
+                    norm_args["image_base"] = hex(clean_base)
+
+        raw_extras = args.get("extra_ranges")
+        if isinstance(raw_extras, list):
+            cleaned_extras: list[Any] = []
+            for item in raw_extras:
+                if isinstance(item, dict) and item.get("va") is not None:
+                    raw_va = _parse_int_addr(item["va"], -1)
+                    if raw_va >= 0:
+                        clean_va = _strip_arm64_tbi(raw_va)
+                        if clean_va != raw_va:
+                            cleaned_extras.append({**item, "va": hex(clean_va)})
+                            continue
+                cleaned_extras.append(item)
+            norm_args["extra_ranges"] = cleaned_extras
+
+        if "stack_addr" in args and args["stack_addr"] is not None:
+            raw_sa = _parse_int_addr(args["stack_addr"], -1)
+            if raw_sa >= 0:
+                clean_sa = _strip_arm64_tbi(raw_sa)
+                if clean_sa != raw_sa:
+                    norm_args["stack_addr"] = hex(clean_sa)
+
+        raw_hit_bufs = args.get("hit_buffers")
+        if isinstance(raw_hit_bufs, list):
+            cleaned_hit_bufs: list[Any] = []
+            for item in raw_hit_bufs:
+                if isinstance(item, dict):
+                    va_key = "va" if item.get("va") is not None else ("address" if item.get("address") is not None else None)
+                    if va_key is not None:
+                        raw_hb_va = _parse_int_addr(item[va_key], -1)
+                        if raw_hb_va >= 0:
+                            clean_hb_va = _strip_arm64_tbi(raw_hb_va)
+                            if clean_hb_va != raw_hb_va:
+                                cleaned_hit_bufs.append({**item, va_key: hex(clean_hb_va)})
+                                continue
+                cleaned_hit_bufs.append(item)
+            norm_args["hit_buffers"] = cleaned_hit_bufs
+
+        patch_dicts, patch_tuples = self._collect_inline_restore_patches(norm_args)
+        live_syms = self._resolve_android_live_symbols(norm_args)
+        live_syms_hex = {k: hex(v) for k, v in live_syms.items()}
+
+        bridge = self._build_live_bridge(
+            norm_args,
+            restore_patches=patch_tuples,
+            live_symbols=live_syms,
+        )
+        vmp_args = dict(norm_args)
+        core_params = _vmp_snapshot_core_params()
+        if patch_dicts and (not core_params or "restore_patches" in core_params or "restore_patches" in args):
+            vmp_args["restore_patches"] = patch_dicts
+        if live_syms_hex and (not core_params or "live_symbols" in core_params or "live_symbols" in args):
+            vmp_args["live_symbols"] = live_syms_hex
+
+        payload = dispatch_vmp_tool("vmp_snapshot_for_emu", vmp_args, bridge=bridge)
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            out_dir = payload.get("bundleDir") or norm_args.get("output_dir")
+            if isinstance(out_dir, str) and out_dir and (live_syms_hex or patch_dicts or stripped_tbi_regs):
+                manifest_path = Path(out_dir).resolve() / "manifest.json"
+                if manifest_path.is_file():
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        if isinstance(manifest, dict):
+                            changed = False
+                            meta = manifest.get("meta")
+                            if not isinstance(meta, dict):
+                                meta = {}
+                                manifest["meta"] = meta
+                            if live_syms_hex:
+                                if not isinstance(manifest.get("liveSymbols"), dict) or not manifest["liveSymbols"]:
+                                    manifest["liveSymbols"] = live_syms_hex
+                                    changed = True
+                                if not isinstance(meta.get("liveSymbols"), dict) or not meta["liveSymbols"]:
+                                    meta["liveSymbols"] = live_syms_hex
+                                    changed = True
+                            if patch_dicts:
+                                if not isinstance(meta.get("restorePatches"), list) or not meta["restorePatches"]:
+                                    meta["restorePatches"] = patch_dicts
+                                    changed = True
+                            if stripped_tbi_regs:
+                                if not isinstance(meta.get("strippedTbiRegs"), dict) or not meta["strippedTbiRegs"]:
+                                    meta["strippedTbiRegs"] = stripped_tbi_regs
+                                    changed = True
+                            if changed:
+                                _atomic_write_bytes(
+                                    manifest_path,
+                                    (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                                )
+                    except Exception:
+                        pass
+            payload = {
+                **payload,
+                "restoredHookPatches": len(patch_dicts),
+                "liveSymbolsCount": len(live_syms_hex),
+            }
+            if patch_dicts:
+                payload["restorePatches"] = patch_dicts
+            if live_syms_hex:
+                payload["liveSymbols"] = live_syms_hex
+            if stripped_tbi_regs:
+                payload["strippedTbiRegs"] = stripped_tbi_regs
+        return payload
+
+    def _build_live_bridge(
+        self,
+        tool_args: dict[str, Any],
+        *,
+        restore_patches: list[tuple[int, bytes]] | None = None,
+        live_symbols: dict[str, int] | None = None,
+    ) -> LiveBridge:
+        active_patches: list[tuple[int, bytes]] = list(restore_patches or [])
         session_id = tool_args.get("session")
         sid = session_id if isinstance(session_id, str) and session_id else None
         req_seq = [0]
@@ -577,34 +1301,18 @@ class TransparentProxy:
             req_id: str | None = None,
             allow_auto_control: bool = False,
         ) -> tuple[bool, dict[str, Any] | None, Any]:
-            call_args = dict(arguments)
-            if sid and "session" not in call_args:
-                call_args["session"] = sid
-            req = {
-                "jsonrpc": "2.0",
-                "id": req_id or _next_id(tool_name),
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": call_args},
-            }
-            try:
-                resp = self._client.send(req)
-                if allow_auto_control and resp is not None:
-                    resp = self._try_auto_control(req, resp)
-            except Exception:
-                return False, None, None
-            if not isinstance(resp, dict) or "error" in resp:
-                return False, None, resp
-            res_obj = resp.get("result")
-            is_err = isinstance(res_obj, dict) and res_obj.get("isError") is True
-            payload = self._parse_tool_payload(resp)
-            if is_err or payload is None or payload.get("ok") is False:
-                return False, payload, resp
-            return True, payload, resp
+            return self._call_host_tool_once(
+                tool_name,
+                arguments,
+                session=sid,
+                req_id=req_id or _next_id(tool_name),
+                allow_auto_control=allow_auto_control,
+            )
 
         def _read_mem_oop(va: int, size: int) -> bytes | None:
             parts: list[bytes] = []
             remaining = size
-            cur = va
+            cur = _strip_arm64_tbi(va)
             while remaining > 0:
                 chunk = min(_OOP_READ_CHUNK_MAX, remaining)
                 oop_args: dict[str, Any] = {
@@ -630,7 +1338,7 @@ class TransparentProxy:
             return b"".join(parts) if parts else None
 
         def _read_mem(va: int, size: int) -> bytes | None:
-            va_i = int(va, 0) if isinstance(va, str) else int(va)
+            va_i = _strip_arm64_tbi(int(va, 0) if isinstance(va, str) else int(va))
             size_i = int(size)
             if size_i < 0:
                 return None
@@ -644,9 +1352,9 @@ class TransparentProxy:
             if ok:
                 data = _decode_mem_bytes(payload)
                 if data:
-                    return data
+                    return _apply_restore_patches_to_bytes(va_i, data, active_patches)
             # Automatic Mode-0 fallback when injected memory_read fails or is unavailable
-            return _read_mem_oop(va_i, size_i)
+            return _apply_restore_patches_to_bytes(va_i, _read_mem_oop(va_i, size_i), active_patches)
 
         def _read_mem_batch(ranges: list[tuple[int, int]]) -> list[bytes | None]:
             if not ranges:
@@ -655,7 +1363,7 @@ class TransparentProxy:
             valid: list[tuple[int, int, int]] = []
             for idx, item in enumerate(ranges):
                 raw_va, raw_sz = item
-                va_i = int(raw_va, 0) if isinstance(raw_va, str) else int(raw_va)
+                va_i = _strip_arm64_tbi(int(raw_va, 0) if isinstance(raw_va, str) else int(raw_va))
                 sz_i = int(raw_sz)
                 if sz_i == 0:
                     results[idx] = b""
@@ -1346,15 +2054,23 @@ class TransparentProxy:
             if oracle_symbol and (oracle_module or (oracle_sym_addr is not None and oracle_sym_addr >= 0x100000000)):
                 live_oracle_fn = _live_oracle
 
-        return LiveBridge(
-            platform="android",
-            read_mem=_read_mem,
-            read_mem_batch=_read_mem_batch,
-            list_maps=_list_maps,
-            live_oracle=live_oracle_fn,
-            rpc_call=_rpc_call,
-            pull_module=_pull_module,
-        )
+        bridge_kwargs: dict[str, Any] = {
+            "platform": "android",
+            "read_mem": _read_mem,
+            "read_mem_batch": _read_mem_batch,
+            "list_maps": _list_maps,
+            "live_oracle": live_oracle_fn,
+            "rpc_call": _rpc_call,
+            "pull_module": _pull_module,
+        }
+        bridge_field_names = {f.name for f in dataclasses.fields(LiveBridge)}
+        if "live_symbols" in bridge_field_names and live_symbols:
+            bridge_kwargs["live_symbols"] = dict(live_symbols)
+        if "restore_patches" in bridge_field_names and active_patches:
+            bridge_kwargs["restore_patches"] = [
+                {"va": hex(p_va), "bytes_hex": p_bytes.hex()} for p_va, p_bytes in active_patches
+            ]
+        return LiveBridge(**bridge_kwargs)
 
     def _handle_vmp_tool(self, message: dict[str, Any], name: str) -> dict[str, Any]:
         args = message.get("params", {}).get("arguments") or {}
@@ -1365,7 +2081,21 @@ class TransparentProxy:
                 "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": "arguments must be an object"})}], "isError": True},
             }
         try:
-            payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
+            if name == "vmp_snapshot_for_emu":
+                payload = self._dispatch_vmp_snapshot_for_emu(args)
+            elif name == "vmp_emu_run" and args.get("lazy_live_fetch"):
+                patch_dicts, patch_tuples = self._collect_inline_restore_patches(args)
+                emu_args = dict(args)
+                if patch_dicts:
+                    emu_args["restore_patches"] = patch_dicts
+                bridge = self._build_live_bridge(emu_args, restore_patches=patch_tuples)
+                payload = dispatch_vmp_tool(name, emu_args, bridge=bridge)
+                if patch_dicts and isinstance(payload, dict):
+                    payload = {**payload, "activeRestorePatches": len(patch_dicts)}
+            else:
+                payload = dispatch_vmp_tool(name, args, bridge=self._build_live_bridge(args))
+            if isinstance(payload, dict):
+                payload = _attach_vmp_core_telemetry(name, payload)
             is_err = payload.get("ok") is False
             compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             text = compact if len(compact) > 4096 else json.dumps(payload, ensure_ascii=False, indent=2)
@@ -1379,7 +2109,8 @@ class TransparentProxy:
                 },
             }
         except Exception as exc:
-            err_payload = {"ok": False, "error": str(exc)}
+            err_payload: dict[str, Any] = {"ok": False, "error": str(exc)}
+            err_payload = _attach_vmp_core_telemetry(name, err_payload)
             return {
                 "jsonrpc": "2.0",
                 "id": _request_id(message),
@@ -1550,6 +2281,335 @@ class TransparentProxy:
             result["structuredContent"] = updated
         return {**response, "result": result}
 
+    @classmethod
+    def _maybe_spill_mcp_response(cls, tool_name: str, response: Any) -> Any:
+        """Spill oversized MCP tool responses (>48 KiB default) to a local file with a compact summary."""
+        budget = mcp_max_inline_bytes()
+        if budget <= 0 or not isinstance(response, dict):
+            return response
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return response
+        content = result.get("content")
+        if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+            return response
+        first_item = content[0]
+        if first_item.get("type") != "text" or not isinstance(first_item.get("text"), str):
+            return response
+        text = first_item["text"]
+        raw_bytes = text.encode("utf-8")
+        total_bytes = len(raw_bytes)
+        if total_bytes <= budget:
+            return response
+
+        spill_path = _write_mcp_spill_file(tool_name, text)
+        if spill_path is None:
+            return response
+
+        parsed: Any = None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+
+        is_err = result.get("isError") is True
+        ok_val = parsed.get("ok", not is_err) if isinstance(parsed, dict) else (not is_err)
+        preview_chars = min(1500, max(120, budget // 4))
+        envelope: dict[str, Any] = {
+            "ok": bool(ok_val),
+            "spilled": True,
+            "truncated": True,
+            "tool": tool_name,
+            "spilledPath": str(spill_path),
+            "totalBytes": total_bytes,
+            "budgetBytes": budget,
+            "preview": _compact_preview(text, max_chars=preview_chars),
+            "hint": (
+                f"Response ({total_bytes} bytes) exceeded {budget}-byte MCP inline budget; "
+                "full JSON written to spilledPath. Inspect spilledPath locally or narrow query/limit parameters."
+            ),
+        }
+
+        if tool_name == "batch_ops" and isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+            for k in ("total", "executed", "succeeded", "failed", "stoppedEarly"):
+                if k in parsed:
+                    envelope[k] = parsed[k]
+            step_summaries: list[dict[str, Any]] = []
+            for idx, step in enumerate(parsed["results"]):
+                if not isinstance(step, dict):
+                    step_json = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
+                    step_summaries.append({
+                        "index": idx,
+                        "tool": "",
+                        "ok": False,
+                        "byteSize": len(step_json.encode("utf-8")),
+                        "preview": _compact_preview(step, max_chars=200),
+                    })
+                    continue
+                step_json = json.dumps(step, ensure_ascii=False, separators=(",", ":"))
+                preview_src = step["result"] if "result" in step else step.get("error", step)
+                entry: dict[str, Any] = {
+                    "index": step.get("index", idx),
+                    "tool": str(step.get("tool") or ""),
+                    "ok": bool(step.get("ok", False)),
+                    "byteSize": len(step_json.encode("utf-8")),
+                    "preview": _compact_preview(preview_src, max_chars=200),
+                }
+                if isinstance(step.get("code"), str) and step["code"]:
+                    entry["code"] = step["code"]
+                if step.get("error") is not None:
+                    entry["error"] = _compact_preview(step["error"], max_chars=200)
+                step_summaries.append(entry)
+            envelope["steps"] = step_summaries
+        elif isinstance(parsed, dict):
+            for key in _SPILL_SMALL_META_KEYS:
+                if key in parsed and key not in envelope:
+                    val = parsed[key]
+                    try:
+                        val_bytes = len(json.dumps(val, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    except Exception:
+                        val_bytes = 9999
+                    if val_bytes <= 512:
+                        envelope[key] = val
+
+        envelope_text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+        if len(envelope_text.encode("utf-8")) > budget:
+            envelope["preview"] = _compact_preview(text, max_chars=120)
+            if isinstance(envelope.get("steps"), list):
+                for entry in envelope["steps"]:
+                    if isinstance(entry, dict) and isinstance(entry.get("preview"), str):
+                        entry["preview"] = _compact_preview(entry["preview"], max_chars=64)
+            envelope_text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+            if len(envelope_text.encode("utf-8")) > budget and "steps" in envelope:
+                envelope["stepsCount"] = len(envelope["steps"])
+                envelope["steps"] = envelope["steps"][:8]
+                envelope_text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
+        new_content = [{**first_item, "text": envelope_text}, *content[1:]]
+        new_result = {**result, "content": new_content}
+        if "structuredContent" in new_result:
+            new_result["structuredContent"] = envelope
+        return {**response, "result": new_result}
+
+    def _maybe_handle_local_batch_ops(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Intercept batch_ops when any step invokes a local Python tool (vmp_* / adh_find_tools)."""
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return None
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            return None
+        steps = args.get("steps")
+        if not isinstance(steps, list):
+            return None
+        local_names = set(VMP_TOOL_NAMES) | {"adh_find_tools"}
+        has_local = any(
+            isinstance(st, dict)
+            and isinstance(st.get("tool"), str)
+            and st["tool"].strip() in local_names
+            for st in steps
+        )
+        if not has_local:
+            return None
+
+        req_id = _request_id(message)
+        if len(steps) < 1 or len(steps) > 16:
+            err_payload = {"ok": False, "code": "INVALID_ARGUMENT", "error": "steps must contain 1..16 items"}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                    "structuredContent": err_payload,
+                    "isError": True,
+                },
+            }
+
+        stop_on_error = args.get("stopOnError") is not False
+        raw_top_session = args.get("session")
+        explicit_top_session = (
+            raw_top_session.strip()
+            if isinstance(raw_top_session, str) and raw_top_session.strip()
+            else None
+        )
+        step_sessions: set[str] = set()
+        for st in steps:
+            if isinstance(st, dict) and isinstance(st.get("arguments"), dict):
+                s = st["arguments"].get("session")
+                if isinstance(s, str) and s.strip():
+                    step_sessions.add(s.strip())
+        shared_session = explicit_top_session or (next(iter(step_sessions)) if len(step_sessions) == 1 else None)
+
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        stopped_early = False
+        top_operation = args.get("_operation") if isinstance(args.get("_operation"), dict) else None
+        used_top_operation = False
+
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict) or not isinstance(step.get("tool"), str) or not step["tool"].strip():
+                err_payload = {
+                    "ok": False,
+                    "code": "INVALID_ARGUMENT",
+                    "error": f"steps[{idx}].tool must be a non-empty string",
+                }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                }
+            tool_name = step["tool"].strip()
+            if tool_name in ("batch_ops", "operations"):
+                err_payload = {
+                    "ok": False,
+                    "code": "INVALID_ARGUMENT",
+                    "error": f"steps[{idx}]: cannot invoke {tool_name} inside batch_ops",
+                }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                }
+
+            raw_step_args = step.get("arguments")
+            step_args: dict[str, Any] = dict(raw_step_args) if isinstance(raw_step_args, dict) else {}
+            step_args.pop("_operation", None)
+            if shared_session and step_args.get("session") is None:
+                step_args["session"] = shared_session
+
+            step_req: dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "id": f"{req_id}-step-{idx}",
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": step_args},
+            }
+
+            if tool_name in VMP_TOOL_NAMES:
+                step_resp = self._handle_vmp_tool(step_req, tool_name)
+            elif tool_name == "adh_find_tools":
+                step_resp = self._handle_find_tools(step_req)
+            else:
+                if top_operation is not None and not used_top_operation and not self._auto_control:
+                    step_args["_operation"] = dict(top_operation)
+                    used_top_operation = True
+                try:
+                    step_resp = self._client.send(step_req)
+                    if self._auto_control and step_resp is not None:
+                        step_resp = self._try_auto_control(step_req, step_resp)
+                except MCPTransportError as exc:
+                    failed += 1
+                    results.append({
+                        "index": idx,
+                        "tool": tool_name,
+                        "ok": False,
+                        "error": str(exc),
+                        "code": "TRANSPORT_ERROR",
+                    })
+                    if stop_on_error:
+                        stopped_early = idx < len(steps) - 1
+                        break
+                    continue
+
+            if not isinstance(step_resp, dict):
+                failed += 1
+                results.append({
+                    "index": idx,
+                    "tool": tool_name,
+                    "ok": False,
+                    "error": "empty or invalid tool response",
+                    "code": "OPERATION_FAILED",
+                })
+                if stop_on_error:
+                    stopped_early = idx < len(steps) - 1
+                    break
+                continue
+
+            if "error" in step_resp:
+                err_obj = step_resp["error"]
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                failed += 1
+                results.append({
+                    "index": idx,
+                    "tool": tool_name,
+                    "ok": False,
+                    "error": err_msg or "tool call rejected",
+                    "code": "MCP_ERROR",
+                })
+                if stop_on_error:
+                    stopped_early = idx < len(steps) - 1
+                    break
+                continue
+
+            res_obj = step_resp.get("result") if isinstance(step_resp.get("result"), dict) else {}
+            payload = (
+                res_obj["structuredContent"]
+                if "structuredContent" in res_obj
+                else self._parse_tool_payload(step_resp)
+            )
+            if payload is None:
+                content = res_obj.get("content")
+                if isinstance(content, list) and content and isinstance(content[0], dict):
+                    payload = content[0].get("text")
+            step_failed = bool(
+                res_obj.get("isError") is True
+                or (isinstance(payload, dict) and payload.get("ok") is False)
+            )
+            if step_failed:
+                failed += 1
+                entry: dict[str, Any] = {
+                    "index": idx,
+                    "tool": tool_name,
+                    "ok": False,
+                    "result": payload,
+                }
+                if isinstance(payload, dict):
+                    if isinstance(payload.get("error"), str) and payload["error"]:
+                        entry["error"] = payload["error"]
+                    if isinstance(payload.get("code"), str) and payload["code"]:
+                        entry["code"] = payload["code"]
+                results.append(entry)
+                if stop_on_error:
+                    stopped_early = idx < len(steps) - 1
+                    break
+            else:
+                succeeded += 1
+                results.append({
+                    "index": idx,
+                    "tool": tool_name,
+                    "ok": True,
+                    "result": payload,
+                })
+
+        batch_payload: dict[str, Any] = {
+            "ok": failed == 0,
+            "total": len(steps),
+            "executed": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "stoppedEarly": stopped_early,
+            "results": results,
+        }
+        compact = json.dumps(batch_payload, ensure_ascii=False, separators=(",", ":"))
+        text = compact if len(compact) > 4096 else json.dumps(batch_payload, ensure_ascii=False, indent=2)
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": batch_payload,
+                "isError": failed > 0,
+            },
+        }
+
     def handle(self, message: Any) -> Any | None:
         try:
             if isinstance(message, dict):
@@ -1557,9 +2617,13 @@ class TransparentProxy:
                 if method == "tools/call" and isinstance(message.get("params"), dict):
                     tname = message["params"].get("name")
                     if tname == "adh_find_tools":
-                        return self._handle_find_tools(message)
+                        return self._maybe_spill_mcp_response(tname, self._handle_find_tools(message))
                     if isinstance(tname, str) and tname in VMP_TOOL_NAMES:
-                        return self._handle_vmp_tool(message, tname)
+                        return self._maybe_spill_mcp_response(tname, self._handle_vmp_tool(message, tname))
+                    if tname == "batch_ops":
+                        local_batch = self._maybe_handle_local_batch_ops(message)
+                        if local_batch is not None:
+                            return self._maybe_spill_mcp_response("batch_ops", local_batch)
                 try:
                     response = self._client.send(message)
                 except MCPTransportError:
@@ -1637,6 +2701,8 @@ class TransparentProxy:
                         and isinstance(response, dict)
                     ):
                         response = self._augment_quick_triage_update_notice(response)
+                    if isinstance(message.get("params"), dict) and isinstance(message["params"].get("name"), str):
+                        response = self._maybe_spill_mcp_response(message["params"]["name"], response)
                     return response
                 return response
             return self._client.send(message)

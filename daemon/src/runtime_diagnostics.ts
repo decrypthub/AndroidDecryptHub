@@ -164,9 +164,17 @@ export async function readOopMaps(target: RuntimeTarget, a: Record<string, any> 
 export async function readOopMemory(target: RuntimeTarget, a: Record<string, any> = {}) {
   assertRequestedTarget(a.serial);
   const t = targetDescriptor(target);
-  if (typeof a.addr !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(a.addr)) throw new Error('addr must be a hex address');
+  const rawAddrText = typeof a.addr === 'string' ? a.addr.trim() : '';
+  if (!/^0x[0-9a-f]{1,16}$/i.test(rawAddrText)) throw new Error('addr must be a hex address');
+  let cleanAddr = `0x${rawAddrText.slice(2)}`;
+  const rawVal = BigInt(cleanAddr);
+  const topByte = rawVal >> 56n;
+  if (rawVal !== 0n && topByte !== 0n && topByte !== 0xffn) {
+    const low = rawVal & 0x00ffffffffffffffn;
+    if (low !== 0n && (low >> 48n) === 0n) cleanAddr = `0x${low.toString(16)}`;
+  }
   const size = int(a.size, 64, 1, 65536, 'size');
-  const raw = await callDeviceCapability('runtime.oopMemoryRead', { target: t, addr: a.addr, size }, a.serial);
+  const raw = await callDeviceCapability('runtime.oopMemoryRead', { target: t, addr: cleanAddr, size }, a.serial);
   const buf = typeof raw?.base64 === 'string' ? Buffer.from(raw.base64, 'base64') : Buffer.alloc(0);
   return { session: target.sessionId, via: 'device-oop', ...raw, hex: buf.toString('hex') };
 }

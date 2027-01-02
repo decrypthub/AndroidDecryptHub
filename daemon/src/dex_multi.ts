@@ -6,17 +6,18 @@ import { dumps } from './artifact_store.ts';
 import { dumpBuf } from './artifact_service.ts';
 import { disassembleDex, type DalvikResult } from './dalvik.ts';
 import {
-  extractMethodCode, listDexClassDefs, matchDexClassTier, parseDex, parseDexClassQuery,
+  extractMethodCode, isInnerClassOfQuery, listDexClassDefs, matchDexClassTier, parseDex, parseDexClassQuery,
   type MethodCode,
 } from './dex.ts';
 import {
-  findClassDefsInIndex, findIndexedDexByPrefix, isDexIndexed, listIndexedDexDocuments,
+  findClassDefsInIndex, findIndexedDexByPrefix, findInnerClassDefsInIndex, isDexIndexed, listIndexedDexDocuments,
   searchDexIndex, searchDexIndexMulti, type IndexedDexSummary,
 } from './dex_index.ts';
+import { getObservedArtDexCount } from './dump_service.ts';
 import { type DumpMeta } from './host_types.ts';
 import { sessions } from './session_store.ts';
 
-export const MAX_MULTI_DEX_FANOUT = 64;
+export const MAX_MULTI_DEX_FANOUT = 128;
 
 export interface DexScopeArgs {
   session?: string;
@@ -28,6 +29,7 @@ export interface DexSearchArgs extends DexScopeArgs {
   sha?: string;
   query: string;
   limit?: number;
+  verbose?: boolean;
 }
 
 export interface DexMethodCodeArgs extends DexScopeArgs {
@@ -96,6 +98,7 @@ function resolveSingleIndexedSha(rawSha: string): string {
 interface ResolvedDexScope {
   hasScope: boolean;
   appliedScope: { session?: string; package?: string; deviceId?: string };
+  resolvedPackage: string;
   scopeSummary: string;
   indexedShas: string[];
   allIndexedShas: string[];
@@ -104,6 +107,7 @@ interface ResolvedDexScope {
   dexListTruncated: boolean;
   unindexedShas: string[];
   allDumpedDexesCount: number;
+  cdexDumpsCount: number;
   dexNames: Map<string, string>;
 }
 
@@ -142,15 +146,23 @@ function resolveDexScope(args: DexScopeArgs): ResolvedDexScope {
   }
 
   const dexDumps: DumpMeta[] = [];
+  let cdexDumpsCount = 0;
   for (const m of dumps.values()) {
-    if (m.kind !== 'dex') continue;
+    if (m.kind !== 'dex' && m.kind !== 'cdex') continue;
     if (hasScope) {
       const matchesSession = !session || m.sessionId === session || (sessionPkg !== '' && m.package === sessionPkg);
       const matchesPkg = !pkg || m.package === pkg;
       const matchesDevice = !deviceId || devSessionIds.has(m.sessionId) || (m.package !== '' && devPackages.has(m.package));
       if (!matchesSession || !matchesPkg || !matchesDevice) continue;
     }
+    if (m.kind === 'cdex') { cdexDumpsCount++; continue; }
     dexDumps.push(m);
+  }
+
+  let resolvedPackage = pkg || sessionPkg;
+  if (!resolvedPackage && dexDumps.length > 0) {
+    const pkgsInDumps = new Set(dexDumps.map((m) => m.package).filter((p) => p && p !== '?'));
+    if (pkgsInDumps.size === 1) resolvedPackage = [...pkgsInDumps][0];
   }
 
   const dexNames = new Map<string, string>();
@@ -214,6 +226,7 @@ function resolveDexScope(args: DexScopeArgs): ResolvedDexScope {
   return {
     hasScope,
     appliedScope,
+    resolvedPackage,
     scopeSummary: scopeParts.join(', '),
     indexedShas,
     allIndexedShas,
@@ -222,16 +235,19 @@ function resolveDexScope(args: DexScopeArgs): ResolvedDexScope {
     dexListTruncated: allIndexedShas.length > MAX_MULTI_DEX_FANOUT,
     unindexedShas,
     allDumpedDexesCount: dexDumps.length,
+    cdexDumpsCount,
     dexNames,
   };
 }
 
 /**
  * Unified `dex_index_search` handler:
- * - Single concrete SHA -> exact backward-compatible `searchDexIndex` response.
+ * - Single concrete SHA -> exact backward-compatible `searchDexIndex` response (with `methods` vs `methodRefs`).
  * - `sha: "all" | "*"` or omitted -> multi-DEX fan-out scoped by `session` / `package` / `deviceId`
- *   (capped at `MAX_MULTI_DEX_FANOUT`), annotating every hit with `sha` + `dexName` and reporting
- *   `searchedDexCount`, `matchedDexCount`, `dexesSearched`, `unindexedDexCount`, and actionable `hint`.
+ *   (capped at `MAX_MULTI_DEX_FANOUT`), annotating every hit with `sha` + `dexName`, separating
+ *   defined `methods` (`defined:true`) from external `methodRefs` (`defined:false`), omitting verbose
+ *   `dexesSearched` unless `verbose:true`, and surfacing `observedArtDexCount` / `undumpedDexCount`
+ *   when live `art_dexfiles` reported more DEXes than are currently indexed.
  */
 export function runDexIndexSearch(args: DexSearchArgs) {
   if (args.query === undefined || args.query === null || String(args.query) === '') {
@@ -257,22 +273,42 @@ export function runDexIndexSearch(args: DexSearchArgs) {
     dexNames: scope.dexNames,
   });
 
-  const totalHits =
-    multi.counts.strings + multi.counts.classes + multi.counts.methods + multi.counts.fields +
-    multi.counts.callers + multi.counts.stringCallers + multi.counts.reflections;
+  const observedArt = getObservedArtDexCount({
+    session: scope.appliedScope.session,
+    package: scope.appliedScope.package || scope.resolvedPackage,
+  });
+  const artGap = observedArt && observedArt.total > scope.totalIndexedCount
+    ? observedArt.total - scope.totalIndexedCount
+    : 0;
+  const undumpedDexCount = observedArt
+    ? Math.max(0, observedArt.total - scope.allDumpedDexesCount - scope.cdexDumpsCount)
+    : 0;
 
-  let hint: string | undefined;
+  const totalHits =
+    multi.counts.strings + multi.counts.classes + multi.counts.methods + multi.counts.methodRefs +
+    multi.counts.fields + multi.counts.callers + multi.counts.stringCallers + multi.counts.reflections;
+
+  const hints: string[] = [];
   if (scope.indexedShas.length === 0 && scope.unindexedShas.length > 0) {
-    hint = `No indexed DEXes matched the scope, but ${scope.unindexedShas.length} dumped DEX artifact(s) exist on disk (e.g. ${scope.unindexedShas[0]}). Run dex_index(sha=...) to build the SQLite index (dump_all_dex indexes standard DEXes automatically).`;
+    hints.push(`No indexed DEXes matched the scope, but ${scope.unindexedShas.length} dumped DEX artifact(s) exist on disk (e.g. ${scope.unindexedShas[0]}). Run dex_index(sha=...) to build the SQLite index (dump_all_dex indexes standard DEXes automatically).`);
   } else if (scope.indexedShas.length === 0 && scope.hasScope && scope.globalIndexedCount > 0) {
-    hint = `No dumped DEX artifacts matched ${scope.scopeSummary}, though ${scope.globalIndexedCount} DEX(es) exist in the global index without matching metadata. Omit session/package/deviceId or pass sha='all' alone to search all indexed DEXes, or run dump_all_dex.`;
+    hints.push(`No dumped DEX artifacts matched ${scope.scopeSummary}, though ${scope.globalIndexedCount} DEX(es) exist in the global index without matching metadata. Omit session/package/deviceId or pass sha='all' alone to search all indexed DEXes, or run dump_all_dex.`);
   } else if (scope.indexedShas.length === 0) {
-    hint = 'No indexed or dumped DEX artifacts found in scope. Run dump_all_dex(session=...) or dex_index(sha=...) first.';
+    hints.push('No indexed or dumped DEX artifacts found in scope. Run dump_all_dex(session=...) or dex_index(sha=...) first.');
   } else if (scope.unindexedShas.length > 0) {
-    hint = `${scope.unindexedShas.length} additional dumped DEX artifact(s) in scope are not yet indexed (e.g. ${scope.unindexedShas[0]}). Run dex_index(sha=...) if expected symbols are missing.`;
-  } else if (totalHits === 0) {
-    hint = `No matches across ${scope.indexedShas.length} indexed DEX(es). Verify spelling or run dump_all_dex if additional dynamic DEXes were loaded.`;
+    hints.push(`${scope.unindexedShas.length} additional dumped DEX artifact(s) in scope are not yet indexed (e.g. ${scope.unindexedShas[0]}). Run dex_index(sha=...) if expected symbols are missing.`);
   }
+  if (artGap > 0 && observedArt) {
+    const cdexNote = scope.cdexDumpsCount > 0 ? `, including ${scope.cdexDumpsCount} unindexable compact cdex` : '';
+    hints.push(`Only ${scope.totalIndexedCount}/${observedArt.total} ART-loaded DEXes are indexed (${artGap} DEX(es) missing from index${cdexNote}). Run dump_all_dex(session=..., startIndex=...) to capture remaining DEXes before concluding a symbol is absent.`);
+  }
+  if (scope.indexedShas.length > 0 && multi.counts.classes === 0 && multi.counts.methods === 0 && multi.counts.methodRefs > 0) {
+    hints.push(`Matched 0 defined class/method in indexed DEXes (${multi.counts.methodRefs} external method_ref hit(s) in methodRefs only); those DEXes only invoke/reference the target and do not define its bytecode.`);
+  }
+  if (scope.indexedShas.length > 0 && totalHits === 0 && hints.length === 0) {
+    hints.push(`No matches across ${scope.indexedShas.length} indexed DEX(es). Verify spelling or run dump_all_dex if additional dynamic DEXes were loaded.`);
+  }
+  const hint = hints.length > 0 ? hints.join(' ') : undefined;
 
   return {
     mode: 'multi' as const,
@@ -283,20 +319,28 @@ export function runDexIndexSearch(args: DexSearchArgs) {
     totalIndexedDexCount: scope.totalIndexedCount,
     matchedDexCount: multi.matchedDexCount,
     ...(scope.dexListTruncated ? { dexListTruncated: true, maxDexes: MAX_MULTI_DEX_FANOUT } : {}),
-    dexesSearched: scope.indexedShas.map((s) => {
-      const meta = dumps.get(s);
-      return {
-        sha: s,
-        dexName: scope.dexNames.get(s) ?? `${s.slice(0, 16)}.dex`,
-        ...(meta?.package ? { package: meta.package } : {}),
-        ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
-      };
-    }),
+    ...(args.verbose === true ? {
+      dexesSearched: scope.indexedShas.map((s) => {
+        const meta = dumps.get(s);
+        return {
+          sha: s,
+          dexName: scope.dexNames.get(s) ?? `${s.slice(0, 16)}.dex`,
+          ...(meta?.package ? { package: meta.package } : {}),
+          ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+        };
+      }),
+    } : {}),
     unindexedDexCount: scope.unindexedShas.length,
     ...(scope.unindexedShas.length > 0 ? { unindexedDexShas: scope.unindexedShas.slice(0, 16) } : {}),
+    ...(observedArt && artGap > 0 ? {
+      observedArtDexCount: observedArt.total,
+      undumpedDexCount,
+      ...(scope.cdexDumpsCount > 0 ? { cdexDumpsCount: scope.cdexDumpsCount } : {}),
+    } : {}),
     strings: multi.strings,
     classes: multi.classes,
     methods: multi.methods,
+    methodRefs: multi.methodRefs,
     fields: multi.fields,
     callers: multi.callers,
     stringCallers: multi.stringCallers,
@@ -311,25 +355,38 @@ export function runDexIndexSearch(args: DexSearchArgs) {
 /**
  * Sub-millisecond SQLite lookup for sibling DEXes that DEFINE `classPat` when a single-SHA
  * `dex_method_code` call returned 0 matches.
+ *
+ * Strictly separates exact/target class definitions (`definedInOtherDex`) from related `$Inner`
+ * classes (`relatedInnerClasses`) so querying `com.foo.KSecurity` never falsely claims `KSecurity$ENV`
+ * is `KSecurity`.
  */
 export function findSiblingDexDefinitions(
   classPat: string,
   excludeSha: string,
   scopeArgs: DexScopeArgs,
   method?: string,
-): { definedInOtherDex: SiblingDexDef[]; hint?: string } {
+): { definedInOtherDex: SiblingDexDef[]; relatedInnerClasses: SiblingDexDef[]; hint?: string } {
   let siblingShas: string[] | undefined;
-  const hasExplicitScope = Boolean(cleanStr(scopeArgs.session) || cleanStr(scopeArgs.package) || cleanStr(scopeArgs.deviceId));
+  let allScopedShas: string[] | undefined;
+  let resolvedPkg = cleanStr(scopeArgs.package);
+  let resolvedSid = cleanStr(scopeArgs.session);
+  const hasExplicitScope = Boolean(resolvedSid || resolvedPkg || cleanStr(scopeArgs.deviceId));
   if (hasExplicitScope) {
     const scope = resolveDexScope(scopeArgs);
+    allScopedShas = scope.allIndexedShas;
     siblingShas = scope.allIndexedShas.filter((s) => s !== excludeSha);
+    if (!resolvedPkg) resolvedPkg = scope.resolvedPackage;
   } else {
     const meta = dumps.get(excludeSha);
     if (meta?.package && meta.package !== '?') {
+      resolvedPkg = meta.package;
       const scope = resolveDexScope({ package: meta.package });
+      allScopedShas = scope.allIndexedShas;
       siblingShas = scope.allIndexedShas.filter((s) => s !== excludeSha);
     } else if (meta?.sessionId) {
+      resolvedSid = meta.sessionId;
       const scope = resolveDexScope({ session: meta.sessionId });
+      allScopedShas = scope.allIndexedShas;
       siblingShas = scope.allIndexedShas.filter((s) => s !== excludeSha);
     }
     // When no dump provenance exists, leave siblingShas undefined so findClassDefsInIndex searches all other indexed DEXes.
@@ -341,19 +398,45 @@ export function findSiblingDexDefinitions(
     method,
     limit: 16,
   });
-  if (hits.length === 0) return { definedInOtherDex: [] };
+  if (hits.length > 0) {
+    const definedInOtherDex: SiblingDexDef[] = hits.map((h) => ({
+      sha: h.sha,
+      dexName: dexNameOf(h.sha, dumps.get(h.sha)),
+      className: h.className,
+      methodCount: h.methodCount,
+      ...(h.matchingMethodCount !== undefined ? { matchingMethodCount: h.matchingMethodCount } : {}),
+    }));
+    const top = definedInOtherDex[0];
+    const extra = definedInOtherDex.length > 1 ? ` (+${definedInOtherDex.length - 1} more sibling DEX(es))` : '';
+    const hint = `Class '${classPat}' is not defined in ${excludeSha}, but is defined in sibling DEX ${top.sha} (${top.className}, ${top.methodCount} method(s))${extra}. Call dex_method_code with sha='${top.sha}' or sha='all'.`;
+    return { definedInOtherDex, relatedInnerClasses: [], hint };
+  }
 
-  const definedInOtherDex: SiblingDexDef[] = hits.map((h) => ({
+  // Exact target class was not found in any indexed sibling DEX — check if related `$Inner` classes exist,
+  // and report them separately in `relatedInnerClasses` without ever misclaiming they ARE the target class.
+  const innerHits = findInnerClassDefsInIndex(classPat, {
+    ...(allScopedShas !== undefined ? { shas: allScopedShas } : {}),
+    method,
+    limit: 16,
+  });
+  if (innerHits.length === 0) return { definedInOtherDex: [], relatedInnerClasses: [] };
+
+  const relatedInnerClasses: SiblingDexDef[] = innerHits.map((h) => ({
     sha: h.sha,
     dexName: dexNameOf(h.sha, dumps.get(h.sha)),
     className: h.className,
     methodCount: h.methodCount,
     ...(h.matchingMethodCount !== undefined ? { matchingMethodCount: h.matchingMethodCount } : {}),
   }));
-  const top = definedInOtherDex[0];
-  const extra = definedInOtherDex.length > 1 ? ` (+${definedInOtherDex.length - 1} more sibling DEX(es))` : '';
-  const hint = `Class '${classPat}' is not defined in ${excludeSha}, but is defined in sibling DEX ${top.sha} (${top.className}, ${top.methodCount} method(s))${extra}. Call dex_method_code with sha='${top.sha}' or sha='all'.`;
-  return { definedInOtherDex, hint };
+  const topInner = relatedInnerClasses[0];
+  const extra = relatedInnerClasses.length > 1 ? ` (+${relatedInnerClasses.length - 1} more)` : '';
+  const observedArt = getObservedArtDexCount({ session: resolvedSid, package: resolvedPkg });
+  const indexedCount = allScopedShas ? allScopedShas.length : undefined;
+  const artGapNote = observedArt && indexedCount !== undefined && observedArt.total > indexedCount
+    ? ` Only ${indexedCount}/${observedArt.total} ART-loaded DEXes are indexed; run dump_all_dex(startIndex=...) to capture remaining DEXes.`
+    : '';
+  const hint = `Exact class '${classPat}' is not defined in ${excludeSha} or any indexed sibling DEX; only related inner class(es) exist (e.g. ${topInner.className} in ${topInner.sha}${extra}). Do not treat an inner class as '${classPat}' — the outer class may live in an undumped/unindexed DEX.${artGapNote}`;
+  return { definedInOtherDex: [], relatedInnerClasses, hint };
 }
 
 interface MultiDexCandidate {
@@ -377,6 +460,7 @@ interface MultiDexMethodResolution {
   disasm?: DalvikResult;
   otherMatchingDexes?: SiblingDexDef[];
   classDefinedIn?: SiblingDexDef[];
+  relatedInnerClasses?: SiblingDexDef[];
   unindexedDexesScanned?: number;
   scope?: { session?: string; package?: string; deviceId?: string };
   hint?: string;
@@ -422,6 +506,7 @@ async function resolveMethodCodeMultiDex(
 
   // If no exact match was found in indexed DEXes, fast-scan unindexed dumped DEXes (class_defs only).
   let unindexedScannedCount = 0;
+  const diskRelatedInner: SiblingDexDef[] = [];
   const hasExactIndexHit = candidates.some((c) => c.matchTier === 3 && (!method || (c.matchingMethodCount ?? 0) > 0));
   if (!hasExactIndexHit && unindexedWithFile.length > 0) {
     const remainingBudget = Math.max(0, MAX_MULTI_DEX_FANOUT - indexedWithFile.length);
@@ -439,6 +524,9 @@ async function resolveMethodCodeMultiDex(
       for (const desc of defs) {
         const t = matchDexClassTier(desc, parsedQuery);
         if (t > bestTier) { bestTier = t; bestDesc = desc; if (t === 3) break; }
+        else if (t === 0 && diskRelatedInner.length < 16 && isInnerClassOfQuery(desc, parsedQuery)) {
+          diskRelatedInner.push({ sha, dexName: dexNameOf(sha, meta), className: desc, methodCount: 0 });
+        }
       }
       if (bestTier !== 0) {
         const key = `${sha}:${bestDesc}`;
@@ -558,6 +646,42 @@ async function resolveMethodCodeMultiDex(
     ? findClassDefsInIndex(cls, { shas: indexedWithoutFile, method, limit: 8 })
     : [];
 
+  // When exact target class wasn't found anywhere, surface related `$Inner` classes separately
+  // without misclaiming they are the target class.
+  let relatedInnerClasses: SiblingDexDef[] = [];
+  if (classDefinedNoMethod.length === 0 && indexOnlyHits.length === 0) {
+    const seenInner = new Set<string>();
+    const idxInner = indexedWithFile.length > 0
+      ? findInnerClassDefsInIndex(cls, { shas: indexedWithFile, method, limit: 16 })
+      : [];
+    for (const h of idxInner) {
+      const key = `${h.sha}:${h.className}`;
+      if (seenInner.has(key)) continue;
+      seenInner.add(key);
+      relatedInnerClasses.push({
+        sha: h.sha,
+        dexName: dexNameOf(h.sha, dumps.get(h.sha)),
+        className: h.className,
+        methodCount: h.methodCount,
+        ...(h.matchingMethodCount !== undefined ? { matchingMethodCount: h.matchingMethodCount } : {}),
+      });
+    }
+    for (const d of diskRelatedInner) {
+      const key = `${d.sha}:${d.className}`;
+      if (seenInner.has(key) || relatedInnerClasses.length >= 16) continue;
+      seenInner.add(key);
+      relatedInnerClasses.push(d);
+    }
+  }
+
+  const observedArt = getObservedArtDexCount({
+    session: scope.appliedScope.session,
+    package: scope.appliedScope.package || scope.resolvedPackage,
+  });
+  const artGapNote = observedArt && observedArt.total > scope.totalIndexedCount
+    ? ` Only ${scope.totalIndexedCount}/${observedArt.total} ART-loaded DEXes are indexed; run dump_all_dex(startIndex=...) to capture remaining DEXes.`
+    : '';
+
   let hint: string;
   if (classDefinedNoMethod.length > 0 && method) {
     const top = classDefinedNoMethod[0];
@@ -565,12 +689,16 @@ async function resolveMethodCodeMultiDex(
   } else if (indexOnlyHits.length > 0) {
     const top = indexOnlyHits[0];
     hint = `Class '${cls}' is indexed in ${top.sha} (${top.className}), but its raw DEX bytes are not stored as a dump artifact on disk (it was indexed via b64). Pass b64 directly or run dump_all_dex(session=...) to persist the DEX.`;
+  } else if (relatedInnerClasses.length > 0) {
+    const topInner = relatedInnerClasses[0];
+    const extra = relatedInnerClasses.length > 1 ? ` (+${relatedInnerClasses.length - 1} more)` : '';
+    hint = `Exact class '${cls}' was not found in any of ${searchedDexCount} searched DEX(es); only related inner class(es) exist (e.g. ${topInner.className} in ${topInner.sha}${extra}). Do not treat an inner class as '${cls}' — pass the inner class name explicitly if you want it, or check undumped DEXes.${artGapNote}`;
   } else if (searchedDexCount === 0) {
     hint = scope.hasScope
       ? `No dumped DEX artifacts matched ${scope.scopeSummary}. Run dump_all_dex(session=...) or omit the scope filter.`
       : 'No dumped DEX artifacts are currently loaded. Run dump_all_dex(session=...) first.';
   } else {
-    hint = `Class '${cls}'${method ? ` / method '${method}'` : ''} was not found in any of ${searchedDexCount} searched DEX(es). It may be an Android framework class, dynamically loaded later, or obfuscated under another name (try dex_index_search with sha='all').`;
+    hint = `Class '${cls}'${method ? ` / method '${method}'` : ''} was not found in any of ${searchedDexCount} searched DEX(es). It may be an Android framework class, dynamically loaded later, or obfuscated under another name (try dex_index_search with sha='all').${artGapNote}`;
   }
 
   return {
@@ -591,6 +719,7 @@ async function resolveMethodCodeMultiDex(
       },
     } : {}),
     ...(classDefinedNoMethod.length > 0 ? { classDefinedIn: classDefinedNoMethod.slice(0, 8) } : {}),
+    ...(relatedInnerClasses.length > 0 ? { relatedInnerClasses: relatedInnerClasses.slice(0, 16) } : {}),
     ...(unindexedScannedCount > 0 ? { unindexedDexesScanned: unindexedScannedCount } : {}),
     ...(scope.hasScope ? { scope: scope.appliedScope } : {}),
     hint,
@@ -601,8 +730,8 @@ async function resolveMethodCodeMultiDex(
  * Unified MCP `dex_method_code` handler:
  * - `b64` -> 100% backward-compatible single-buffer extraction (+ optional disasm).
  * - Explicit single `sha` -> backward-compatible extraction (+ optional disasm), AND when
- *   `methodMatches === 0`, performs sub-millisecond SQLite lookup to populate `definedInOtherDex`
- *   and an actionable `hint` pointing to the sibling DEX.
+ *   `methodMatches === 0`, performs sub-millisecond SQLite lookup to populate exact `definedInOtherDex`
+ *   (or separate `relatedInnerClasses` when only `$Inner` classes exist) + actionable `hint`.
  * - `sha: "all" | "*"` or omitted `sha` -> multi-DEX resolution across indexed & dumped DEXes.
  */
 export async function runDexMethodCode(args: DexMethodCodeArgs) {
@@ -635,6 +764,14 @@ export async function runDexMethodCode(args: DexMethodCodeArgs) {
       if (sibling.definedInOtherDex.length > 0) {
         return { code, disasm, sha: resolvedSha, definedInOtherDex: sibling.definedInOtherDex, hint: sibling.hint };
       }
+      if (sibling.relatedInnerClasses.length > 0) {
+        return {
+          code, disasm, sha: resolvedSha,
+          definedInOtherDex: [],
+          relatedInnerClasses: sibling.relatedInnerClasses,
+          hint: sibling.hint,
+        };
+      }
     }
     return { code, disasm };
   }
@@ -649,6 +786,18 @@ export async function runDexMethodCode(args: DexMethodCodeArgs) {
         code,
         methodMatches: 0,
         definedInOtherDex: sibling.definedInOtherDex,
+        hint: sibling.hint,
+      };
+    }
+    if (sibling.relatedInnerClasses.length > 0) {
+      return {
+        sha: resolvedSha,
+        class: cls,
+        method: method ?? null,
+        code,
+        methodMatches: 0,
+        definedInOtherDex: [],
+        relatedInnerClasses: sibling.relatedInnerClasses,
         hint: sibling.hint,
       };
     }
@@ -693,7 +842,7 @@ export async function runDexMethodCodeHttp(args: DexMethodCodeArgs) {
   const unresolvable = codes.filter((c) => c.unresolvable).length;
   const sibling = (!args.b64 && codes.length === 0 && resolvedSha)
     ? findSiblingDexDefinitions(cls, resolvedSha, args, method)
-    : { definedInOtherDex: [] };
+    : { definedInOtherDex: [], relatedInnerClasses: [] };
   return {
     class: cls,
     method: method ?? null,
@@ -703,5 +852,8 @@ export async function runDexMethodCodeHttp(args: DexMethodCodeArgs) {
     unresolvable,
     methods: codes.slice(0, lim),
     ...(sibling.definedInOtherDex.length > 0 ? { definedInOtherDex: sibling.definedInOtherDex, hint: sibling.hint } : {}),
+    ...(sibling.definedInOtherDex.length === 0 && sibling.relatedInnerClasses.length > 0
+      ? { definedInOtherDex: [], relatedInnerClasses: sibling.relatedInnerClasses, hint: sibling.hint }
+      : {}),
   };
 }

@@ -19,6 +19,19 @@ export interface OperationMeta {
   expectedTaskRevision?: number;
 }
 const terminal = new Set(['succeeded','failed','cancelled','unknown']);
+const LONG_OPERATION_TIMEOUT_TOOLS = new Set([
+  'dump_all_dex', 'unpack_package', 'dex_recover', 'so_dump', 'module_dump',
+]);
+const MEDIUM_OPERATION_TIMEOUT_TOOLS = new Set([
+  'trace_session', 'batch_ops', 'memory_search', 'memory_scan_magic', 'memory_dump',
+  'dex_index', 'dex_index_search', 'dex_search', 'dex_method_code', 'dex_xref',
+  'qbdi_trace', 'analyze_app',
+]);
+export function defaultOperationTimeoutMs(toolName: string): number {
+  if (LONG_OPERATION_TIMEOUT_TOOLS.has(toolName)) return 300_000;
+  if (MEDIUM_OPERATION_TIMEOUT_TOOLS.has(toolName)) return 180_000;
+  return 120_000;
+}
 function canonical(value: any): string {
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
   if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical(value[k])).join(',') + '}';
@@ -251,7 +264,7 @@ export class Operations {
         task = { id: randomUUID(), title: spec.name, owner: principal.role, state: 'active', createdAt: Date.now(), updatedAt: Date.now(), implicit: true,revision:0,createdBy:principal.id,source:principal.source };
         data.tasks[task.id] = task;
       }
-      const timeout = meta.timeoutMs ?? 120000;
+      const timeout = meta.timeoutMs ?? defaultOperationTimeoutMs(spec.name);
       if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 600000) fail('INVALID_DEADLINE', 'timeoutMs must be 1..600000');
       const op: Operation = { id: randomUUID(), taskId: task.id, name: spec.name, resource, mode: spec.mode, owner: principal.role,
         actorId: principal.id, source: principal.source, host: this.host, state: 'queued', createdAt: Date.now(), updatedAt: Date.now(),

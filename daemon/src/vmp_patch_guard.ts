@@ -77,8 +77,71 @@ function localBranchTargetsWindow(words: readonly number[], endExclusive: number
   return false;
 }
 
+function isInterFunctionBoundary(w: number): boolean {
+  const u = w >>> 0;
+  return (
+    isUnconditionalExit(u) ||            // RET / RETAA / RETAB / B / BR
+    maskEq(u, 0xfc000000, 0x94000000) || // BL imm26 (noreturn calls like abort/__stack_chk_fail)
+    maskEq(u, 0xfffffc1f, 0xd63f0000) || // BLR Xn
+    u === 0xd503201f ||                  // NOP (alignment padding)
+    maskEq(u, 0xffe0001f, 0xd4200000) || // BRK #imm
+    maskEq(u, 0xffe0001f, 0xd4400000) || // HLT #imm
+    maskEq(u, 0xffe0001f, 0xd4000001) || // SVC #imm (noreturn exit syscall)
+    maskEq(u, 0xffff0000, 0x00000000)    // UDF / zero padding
+  );
+}
+
+function readsNzcvFlags(w: number): boolean {
+  const u = w >>> 0;
+  // B.cond (exclude AL=14, NV=15)
+  if (maskEq(u, 0xff000010, 0x54000000)) {
+    const cond = u & 0xf;
+    return cond !== 14 && cond !== 15;
+  }
+  // CSEL / CSINC / CSINV / CSNEG (exclude AL=14, NV=15)
+  if (maskEq(u, 0x1fe00800, 0x1a800000)) {
+    const cond = (u >>> 12) & 0xf;
+    return cond !== 14 && cond !== 15;
+  }
+  // CCMP / CCMN (register or immediate)
+  if (maskEq(u, 0x3fe00000, 0x3a400000)) return true;
+  // ADC / ADCS / SBC / SBCS
+  if (maskEq(u, 0x1fe0fc00, 0x1a000000)) return true;
+  return false;
+}
+
+function setsNzcvFlags(w: number): boolean {
+  const u = w >>> 0;
+  return (
+    maskEq(u, 0x3f000000, 0x31000000) || // ADDS / SUBS / CMP / CMN (imm)
+    maskEq(u, 0x7f800000, 0x72000000) || // ANDS / TST (imm)
+    maskEq(u, 0x3f000000, 0x2b000000) || // ADDS / SUBS / CMP / CMN (shifted/ext reg)
+    maskEq(u, 0x7f000000, 0x6a000000) || // ANDS / BICS / TST (shifted reg)
+    maskEq(u, 0x3fe00000, 0x3a400000) || // CCMP / CCMN
+    maskEq(u, 0x3fe0fc00, 0x3a000000) || // ADCS / SBCS
+    maskEq(u, 0x5f203c00, 0x1e202000)    // FCMP / FCMPE
+  );
+}
+
+function isStackEpilogueInsn(w: number): boolean {
+  const u = w >>> 0;
+  // ADD sp, sp, #imm (positive stack deallocation: sf=1, op=0, S=0, op0=10001, Rn=31, Rd=31, imm12!=0)
+  if (maskEq(u, 0xff8003ff, 0x910003ff) && ((u >>> 10) & 0xfff) !== 0) return true;
+  // LDP x29, x30, [sp, ...] (signed-offset / post-index / pre-index load pair of fp+lr from sp)
+  if (maskEq(u, 0xfe407fff, 0xa8407bfd)) return true;
+  // Post-index LDP Xt1, Xt2, [sp], #imm (restoring registers & popping stack)
+  if (maskEq(u, 0xffc003e0, 0xa8c003e0)) return true;
+  // Post-index LDR x30, [sp], #imm
+  if (maskEq(u, 0xffe00fff, 0xf84007fe)) return true;
+  return false;
+}
+
 /** Pure AArch64 instruction window analyzer (expects up to 48 bytes starting at target entry). */
-export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inline_hook'): VmpHazardVerdict {
+export function inspectArm64PatchWindow(
+  buf: Buffer,
+  kind: VmpPatchKind = 'inline_hook',
+  opts?: { prevInsn?: number },
+): VmpHazardVerdict {
   if (!Buffer.isBuffer(buf) || buf.length < 16) {
     return { ok: true, inspected: false, skippedReason: 'short-or-unreadable-window' };
   }
@@ -248,14 +311,15 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
     }
   }
 
-  // 6. Mid-function hot-loop / basic-block guard (ONLY for trace_session on unnamed raw offsets/addrs):
-  // If the first 4 instructions contain NO function prologue and read/use callee-saved registers
-  // (x19..x28 / w19..w28) before saving or defining them, inline-hooking that mid-loop PC corrupts
-  // live state and can crash the target process. Normal leaf functions only use x0..x17 and pass.
+  // 6. Mid-function basic-block / hot-loop guard (ONLY for trace_session on unnamed raw offsets/addrs):
+  // QBDI next_hit executes on a fresh/copied stack slice and does NOT preserve live x10..x17,
+  // NZCV flags, or mid-function stack/FP invariants. Arming a mid-function block (e.g. an inner
+  // loop or post-branch block) can fault or deadlock inside an uninstrumented crash/mutex handler.
+  // Normal leaf functions (only using x0..x8/x16..x18 and starting after a boundary instruction) pass.
   if (kind === 'trace_session') {
-    const checkCount = Math.min(4, n);
+    const prologueWindow = Math.min(4, n);
     let hasPrologue = false;
-    for (let i = 0; i < checkCount; i++) {
+    for (let i = 0; i < prologueWindow; i++) {
       const u = w[i] >>> 0;
       if (
         isAdjacentFunctionPrologue(u) ||
@@ -269,12 +333,45 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
       }
     }
     if (!hasPrologue) {
+      const midHint = 'target looks like a mid-function block (no function prologue); QBDI next_hit requires a callable function entry point — arm the enclosing function entry instead (locate via .eh_frame / vmp_analyze_binary) and narrow with skipInsns/pcRanges, or use zero-patch root_watch(backend="ebpf_uprobe"|"perf", mode="x") for mid-function observation, or pass allowMidFunction:true / allowVmpHazard:true to override.';
       let savedOrDefinedMask = 0;
+      let fpDefined = false;
+      let flagsDefined = false;
+      const checkCount = Math.min(8, n);
       for (let i = 0; i < checkCount; i++) {
         const u = w[i] >>> 0;
+
+        // Check NZCV flag use BEFORE any flag-setting instruction (NZCV is undefined at function entry).
+        if (!flagsDefined && readsNzcvFlags(u)) {
+          return {
+            ok: false,
+            inspected: true,
+            code: 'VMP_PATCH_HAZARD',
+            hazardKind: 'mid-function-flag-use',
+            offsetBytes: i * 4,
+            error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} reads NZCV condition flags before any flag-setting instruction (no function prologue)`,
+            hint: midHint,
+          };
+        }
+        if (setsNzcvFlags(u)) flagsDefined = true;
+
+        // Check stack epilogue without a preceding prologue (e.g. `add sp, sp, #imm` or `ldp x29, x30, [sp, ...]`).
+        if (isStackEpilogueInsn(u)) {
+          return {
+            ok: false,
+            inspected: true,
+            code: 'VMP_PATCH_HAZARD',
+            hazardKind: 'mid-function-epilogue',
+            offsetBytes: i * 4,
+            error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} is a stack epilogue/restore without a function prologue`,
+            hint: midHint,
+          };
+        }
+
         const read: number[] = [];
         const saved: number[] = [];
         const written: number[] = [];
+        const derefBases: number[] = [];
         const rd = u & 0x1f;
         const rn = (u >>> 5) & 0x1f;
         const rm = (u >>> 16) & 0x1f;
@@ -284,6 +381,7 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
           // Data Processing — Immediate
           if (maskEq(u, 0x1f000000, 0x11000000)) {
             read.push(rn);
+            if (rn === 29 && rd !== 29) derefBases.push(29);
             if (!(((u >>> 29) & 1) === 1 && rd === 31)) written.push(rd);
           } else if (maskEq(u, 0x1f800000, 0x12000000)) {
             read.push(rn);
@@ -313,6 +411,7 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
             const isSimd = ((u >>> 26) & 1) === 1;
             const isLoad = ((u >>> 22) & 1) === 1;
             const rt2 = (u >>> 10) & 0x1f;
+            derefBases.push(rn);
             if (!isLoad && !isSimd && rn === 31) {
               saved.push(rd, rt2);
             } else if (!isLoad && !isSimd) {
@@ -329,6 +428,7 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
             const opc = (u >>> 22) & 3;
             const isStore = !isSimd && opc === 0;
             const isRegOff = ((u >>> 24) & 1) === 0 && ((u >>> 21) & 1) === 1 && ((u >>> 10) & 3) === 2;
+            derefBases.push(rn);
             if (isStore && rn === 31) {
               saved.push(rd);
               if (isRegOff) read.push(rm);
@@ -362,6 +462,20 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
           }
         }
 
+        // Dereferencing frame pointer x29 before setting up x29 (e.g. `ldr x0, [x29, #-0x18]`):
+        // at a real function entry x29 belongs to the caller's frame and is only saved to [sp].
+        if (!fpDefined && derefBases.includes(29)) {
+          return {
+            ok: false,
+            inspected: true,
+            code: 'VMP_PATCH_HAZARD',
+            hazardKind: 'mid-function-fp-deref',
+            offsetBytes: i * 4,
+            error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} dereferences frame pointer x29 without a function prologue`,
+            hint: midHint,
+          };
+        }
+
         for (const r of read) {
           if (r >= 19 && r <= 28 && (savedOrDefinedMask & (1 << r)) === 0) {
             return {
@@ -371,12 +485,46 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
               hazardKind: 'mid-function-callee-saved-use',
               offsetBytes: i * 4,
               error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} reads callee-saved register x${r}/w${r} without a function prologue`,
-              hint: 'target looks like a mid-function block (uses callee-saved registers without prologue); inline-hooking a mid-loop PC corrupts live state and can crash the process — arm the enclosing function entry instead (locate via .eh_frame / vmp_analyze_binary) and narrow with skipInsns/pcRanges, or pass allowVmpHazard:true to override.',
+              hint: midHint,
+            };
+          }
+          // AAPCS64 temporary scratch registers x9..x15 are never live-in at function entry (and
+          // x10..x15 are zeroed in QBDI next_hit entry state); reading one before writing proves mid-function.
+          if (r >= 9 && r <= 15 && (savedOrDefinedMask & (1 << r)) === 0) {
+            return {
+              ok: false,
+              inspected: true,
+              code: 'VMP_PATCH_HAZARD',
+              hazardKind: 'mid-function-scratch-reg-use',
+              offsetBytes: i * 4,
+              error: `refusing trace_session on raw address: instruction at +0x${(i * 4).toString(16)} reads undefined caller-saved temporary x${r}/w${r} before defining it (no function prologue)`,
+              hint: midHint,
             };
           }
         }
-        for (const r of saved) if (r >= 19 && r <= 28) savedOrDefinedMask |= (1 << r);
-        for (const r of written) if (r >= 19 && r <= 28) savedOrDefinedMask |= (1 << r);
+        for (const r of saved) if ((r >= 9 && r <= 15) || (r >= 19 && r <= 28)) savedOrDefinedMask |= (1 << r);
+        for (const r of written) {
+          if ((r >= 9 && r <= 15) || (r >= 19 && r <= 28)) savedOrDefinedMask |= (1 << r);
+          if (r === 29) fpDefined = true;
+        }
+        // Stop live-in tracking at the first branch, call, or return so code after a control-flow
+        // transfer cannot trigger false positives on entry state.
+        if ((op0 & 0xe) === 0xa) break;
+      }
+
+      // Check immediately preceding instruction [addr - 4] when supplied: a real function without a
+      // prologue (leaf function) sits after a terminator/call/NOP/UDF boundary, never immediately
+      // after a fall-through ALU/load/store/conditional-branch instruction inside another function.
+      if (opts?.prevInsn !== undefined && !isInterFunctionBoundary(opts.prevInsn)) {
+        return {
+          ok: false,
+          inspected: true,
+          code: 'VMP_PATCH_HAZARD',
+          hazardKind: 'mid-function-fallthrough-entry',
+          offsetBytes: 0,
+          error: `refusing trace_session on raw address: no function prologue and preceding instruction [addr-4] (0x${(opts.prevInsn >>> 0).toString(16).padStart(8, '0')}) falls straight through into this block`,
+          hint: midHint,
+        };
       }
     }
   }
@@ -386,7 +534,7 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
 
 export async function checkLiveVmpHazard(
   sid: string,
-  opts: { addr?: string; module?: string; symbol?: string; kind?: VmpPatchKind; allowVmpHazard?: boolean },
+  opts: { addr?: string; module?: string; symbol?: string; kind?: VmpPatchKind; allowVmpHazard?: boolean; allowMidFunction?: boolean },
   readFn: (session: string, op: string, args: Record<string, unknown>, timeout?: number) => Promise<any> = sendCmd,
 ): Promise<VmpHazardVerdict> {
   let addr = typeof opts.addr === 'string' ? opts.addr.trim() : '';
@@ -416,8 +564,23 @@ export async function checkLiveVmpHazard(
     return { ok: true, inspected: false, skippedReason: 'short-read-or-execute-only-mapping' };
   }
   const effectiveKind: VmpPatchKind = opts.kind === 'trace_session' && isNamedSymbol ? 'qbdi_trace' : (opts.kind ?? 'inline_hook');
-  const verdict = inspectArm64PatchWindow(buf, effectiveKind);
-  if (!verdict.ok && opts.allowVmpHazard === true) {
+  let prevInsn: number | undefined;
+  if (effectiveKind === 'trace_session' && /^(?:0x)?[0-9a-f]+$/i.test(addr)) {
+    const addrBig = BigInt(/^0x/i.test(addr) ? addr : `0x${addr}`);
+    // Stay within the same 4 KiB page so reading [addr - 4] can never cross into an unmapped guard page.
+    if ((addrBig & 0xfffn) >= 4n) {
+      try {
+        const prevReply = await readFn(sid, 'read', { addr: `0x${(addrBig - 4n).toString(16)}`, size: 4 }, 3_000);
+        if (prevReply && prevReply.ok !== false && typeof prevReply.b64 === 'string') {
+          const prevBuf = Buffer.from(prevReply.b64, 'base64');
+          if (prevBuf.length === 4) prevInsn = prevBuf.readUInt32LE(0) >>> 0;
+        }
+      } catch { /* best-effort predecessor check */ }
+    }
+  }
+  const verdict = inspectArm64PatchWindow(buf, effectiveKind, prevInsn !== undefined ? { prevInsn } : undefined);
+  const isMidHazard = Boolean(verdict.hazardKind && verdict.hazardKind.startsWith('mid-function-'));
+  if (!verdict.ok && (opts.allowVmpHazard === true || (isMidHazard && opts.allowMidFunction === true))) {
     return {
       ok: true,
       inspected: true,

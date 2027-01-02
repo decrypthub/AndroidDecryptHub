@@ -633,6 +633,13 @@ export async function collectTrace(root: string, session: string, opts: Record<s
         error: 'no armed next_hit trace active on this session; call trace_session(action="arm") first',
       };
     }
+    const stalled = raw.stalled === true || (
+      raw.state === 'running' &&
+      Number.isFinite(Number(raw.elapsedMs)) &&
+      Number.isFinite(Number(raw.timeBudgetMs)) &&
+      Number(raw.timeBudgetMs) > 0 &&
+      Number(raw.elapsedMs) > Number(raw.timeBudgetMs) + 5000
+    );
     return {
       ok: true,
       ready: false,
@@ -640,8 +647,15 @@ export async function collectTrace(root: string, session: string, opts: Record<s
       session,
       ...(raw.traceId !== undefined ? { agentTraceId: raw.traceId } : {}),
       ...(raw.targetAddr ? { targetAddr: raw.targetAddr } : {}),
+      ...(raw.workerTid !== undefined ? { workerTid: raw.workerTid } : {}),
+      ...(raw.workerAlive !== undefined ? { workerAlive: raw.workerAlive } : {}),
+      ...(raw.elapsedMs !== undefined ? { elapsedMs: raw.elapsedMs } : {}),
+      ...(raw.timeBudgetMs !== undefined ? { timeBudgetMs: raw.timeBudgetMs } : {}),
+      ...(stalled ? { stalled: true } : {}),
       ...(tracked?.autoHookId ? { autoHookId: tracked.autoHookId } : {}),
-      hint: 'Armed trace has not finished yet; trigger the target and call trace_session(action="collect") again, or call action="disarm" to cancel.',
+      hint: stalled
+        ? `Armed trace appears stalled in state="running" (elapsed ${raw.elapsedMs ?? '?'}ms vs recordTimeMs ${raw.timeBudgetMs ?? '?'}ms, workerTid=${raw.workerTid ?? '?'}) — target thread is likely blocked in an uninstrumented call/lock or faulted on a mid-function block. Call trace_session(action="disarm", session="${session}", force=true) to cancel/detach and recover QBDI safely.`
+        : 'Armed trace has not finished yet; trigger the target and call trace_session(action="collect") again, or call action="disarm" to cancel.',
     };
   }
   const cfg = tracked ?? {
@@ -672,20 +686,40 @@ export async function collectTrace(root: string, session: string, opts: Record<s
   };
 }
 
-/** Cancel an armed next_hit trace and clean up any auto-installed temporary hook. */
-export async function disarmTrace(session: string, cmd: Command) {
+/** Cancel an armed next_hit trace and clean up any auto-installed temporary hook.
+ *  Pass `{ force: true }` to cancel/detach a wedged running trace and un-wedge QBDI safely. */
+export async function disarmTrace(session: string, cmd: Command, opts: { force?: boolean } = {}) {
   const tracked = armedTraces.get(session);
-  const raw = await cmd('qbdi_trace', { paged: 'true', trigger: 'disarm_next_hit' }, 10000);
+  const force = opts.force === true;
+  let raw: any;
+  let disarmErr: unknown;
+  try {
+    raw = await cmd('qbdi_trace', {
+      paged: 'true',
+      trigger: 'disarm_next_hit',
+      ...(force ? { force: 'true' } : {}),
+    }, 10000);
+  } catch (err) {
+    disarmErr = err;
+    // On force:true, still soft-unhook any tracked temporary autoHook so new threads stop hitting a wedged block.
+    if (force && tracked?.autoHookId) {
+      try { await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: 'false' }, 8000); } catch { /* best-effort */ }
+    }
+    throw disarmErr;
+  }
   let autoHookRemoved: boolean | undefined;
   if (tracked?.autoHookId) {
+    // When detaching an abandoned live thread, prefer soft-unhook (hard:'false') so we never tear
+    // down trampoline bytes while the parked thread's frame is still inside the hook wrapper.
+    const hardFlag = raw?.abandoned === true && raw?.workerAlive !== false ? 'false' : 'true';
     try {
-      const uh = await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: 'true' }, 8000);
+      const uh = await cmd('native_hook', { action: 'unhook', hookId: tracked.autoHookId, hard: hardFlag }, 8000);
       autoHookRemoved = uh?.ok !== false;
     } catch {
       autoHookRemoved = false;
     }
   }
-  armedTraces.delete(session);
+  if (raw?.ok !== false) armedTraces.delete(session);
   const { t: _t, op: _op, id: _rawId, traceId: agentTraceId, ...rest } = raw ?? {};
   return {
     ...rest,

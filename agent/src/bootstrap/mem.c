@@ -412,7 +412,8 @@ void cmd_read(int fd, const char *id, const char *addr_hex, long long size, cons
     int direct = (via && strcmp(via, "direct") == 0);
     const char *route = direct ? "direct" : adh_mem_backend_name();
     // Canonical echo: the caller may have sent 0x-prefixed or a tagged pointer, and both errors and
-    // the success reply must state the address that was actually used.
+    // the success reply must state the canonical address that was actually used.
+    addr = adh_untag(addr);
     char addr_text[24];
     snprintf(addr_text, sizeof(addr_text), "%llx", addr);
     unsigned char *raw = (unsigned char *)malloc((size_t)size);
@@ -454,6 +455,7 @@ void adh_cmd_bulk_memory(int fd,const char *id,const char *addr_hex,size_t size)
     if(!size||size>65536||!parse_mem_addr(addr_hex,&addr)) {
         snprintf(out,sizeof(out),"{\"t\":\"cmdResult\",\"id\":\"%s\",\"op\":\"bulk_read\",\"ok\":false,\"error\":\"INVALID_MEMORY_RANGE: addr=%s size=%zu (expected hex addr and 1..65536 bytes)\"}",idj,addrj,size);send_line(fd,out);return;
     }
+    addr=adh_untag(addr);
     unsigned char *raw=malloc(size);char *encoded=malloc(size*4/3+8);
     if(!raw||!encoded){free(raw);free(encoded);send_oom(fd,idj,"bulk_read");return;}
     /* Reuse the shipping checked reader, but never acquire/release the shared

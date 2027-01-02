@@ -1335,10 +1335,16 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                 char mod_esc[256], sym_esc[256];
                 json_escape(ctx.module, mod_esc, sizeof(mod_esc));
                 json_escape(ctx.symbol, sym_esc, sizeof(sym_esc));
-                char item[1536];
+                char origbuf[96] = "";
+                if (ctx.mode == 1 && ctx.patched && ctx.prologue_len > 0 && ctx.prologue_len <= (int)sizeof(ctx.prologue)) {
+                    char orig_hex[64];
+                    hex_encode(ctx.prologue, ctx.prologue_len, orig_hex);
+                    snprintf(origbuf, sizeof(origbuf), ",\"origBytesHex\":\"%s\"", orig_hex);
+                }
+                char item[1664];
                 int item_len = snprintf(item, sizeof(item),
                          "%s{\"id\":%d,\"mode\":\"%s\",\"module\":\"%s\",\"symbol\":\"%s\","
-                         "\"address\":\"0x%llx\",\"target\":\"0x%llx\",\"patched\":%s,"
+                         "\"address\":\"0x%llx\",\"target\":\"0x%llx\",\"patched\":%s%s,"
                          "\"mem\":\"%s\",\"memAfter\":\"%s\",\"filter\":\"%s\","
                          "\"traceInsns\":%d,\"traceFrom\":\"%s\",\"traceWatch\":\"%s\",\"state\":\"%s\",\"inFlight\":%llu,"
                          "\"patchesRestored\":%s,\"resourcesReclaimed\":false,\"retiredPages\":%d,\"retiredBytes\":%d}",
@@ -1348,7 +1354,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                          mod_esc, sym_esc,
                          (unsigned long long)ctx.address,
                          (unsigned long long)(uintptr_t)ctx.target,
-                         ctx.patched ? "true" : "false",
+                         ctx.patched ? "true" : "false", origbuf,
                          ctx.mem_spec, ctx.after_spec, ctx.filter_spec,
                          ctx.trace_insns, ctx.trace_from, ctx.watch_spec,
                          ctx.unhook_pending ? "unhook-pending" : ctx.retired ? "retired" : ctx.patched ? "soft-unhooked" : "reserved",
@@ -1474,6 +1480,12 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
         if (ctx.write_len > 0) {
             snprintf(writebuf, sizeof(writebuf), "x%d+%d:%d", ctx.write_arg, ctx.write_off, ctx.write_len);
         }
+        char origbuf[96] = "";
+        if (ctx.mode == 1 && ctx.prologue_len > 0 && ctx.prologue_len <= (int)sizeof(ctx.prologue)) {
+            char orig_hex[64];
+            hex_encode(ctx.prologue, ctx.prologue_len, orig_hex);
+            snprintf(origbuf, sizeof(origbuf), ",\"origBytesHex\":\"%s\"", orig_hex);
+        }
         char mod_esc[256], sym_esc[256];
         json_escape(ctx.module, mod_esc, sizeof(mod_esc));
         json_escape(ctx.symbol, sym_esc, sizeof(sym_esc));
@@ -1483,7 +1495,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                  "\"address\":\"0x%llx\",\"target\":\"0x%llx\",\"original\":\"0x%llx\","
                  "\"replacement\":\"0x%llx\",\"hits\":%llu,\"argIndex\":%d,\"argValue\":\"0x%llx\",\"skipOriginal\":%s,\"returnSet\":%s,\"returnValue\":\"0x%llx\",\"backtrace\":%s,\"throttleMs\":%d,\"throttled\":%llu,\"mem\":\"%s\",\"memAfter\":\"%s\",\"afterActive\":%s,\"filter\":\"%s\",\"write\":\"%s\",\"errno\":%d,\"traceInsns\":%d,\"traceFrom\":\"%s\",\"traceWatch\":\"%s\""
                  ",\"slotsPatched\":%d,\"installedAtMs\":%llu,\"firstHitMs\":%llu,\"verdict\":\"%s\""
-                 "%s%s%s}",
+                 "%s%s%s%s}",
                  count ? "," : "",
                  ctx.id, ctx.mode == 0 ? "got" : (ctx.mode == 1 ? "inline" : (ctx.mode == 2 ? "sites" : "vtable")), mod_esc, sym_esc,
                  (unsigned long long)ctx.address, (unsigned long long)(uintptr_t)ctx.target,
@@ -1495,7 +1507,7 @@ extern "C" int adh_native_hook_status_json(char *out, size_t out_size) {
                  ctx.after_spec, ctx.after_len > 0 ? "true" : "false", ctx.filter_spec, writebuf, ctx.errno_set,
                  ctx.trace_insns, ctx.trace_from, ctx.watch_spec,
                  slots_patched, (unsigned long long)ctx.installed_at_ms, (unsigned long long)first_hit,
-                 verdict, gotbuf, sitebuf, budgetbuf);
+                 verdict, origbuf, gotbuf, sitebuf, budgetbuf);
         if (item_len > 0 && (size_t)item_len < sizeof(item) && hooks.size() + dormant.size() + (size_t)item_len < json_budget) {
             hooks += item;
             count++;

@@ -26,6 +26,8 @@ const httpServer = http.createServer((req, res) => {
   try { withDeviceScope(httpDeviceScope(req.headers),()=>handleHttp(req,res)).catch(error=>sendHttpError(req,res,error)); }
   catch(error){void sendHttpError(req,res,error); }
 });
+// Keep server request timeout comfortably above the 300s heavy-tool tier (dump_all_dex / unpack_package).
+httpServer.requestTimeout = 360_000;
 
 httpServer.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url ?? '/', 'http://localhost');

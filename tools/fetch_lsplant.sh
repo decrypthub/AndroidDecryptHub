@@ -18,6 +18,12 @@
 #   7. API 31+ class-init backup uses kInitialized (14). 15 is kVisiblyInitialized.
 #   8. ClassLinker::FixupStaticTrampolines may be inlined on Android 17+ (API 37);
 #      treat it as optional (matching upstream LSPlant commit 9e7f95f) instead of failing Init.
+#   9. Android 16/17 debuggable apps use Instrumentation::ReinitializeMethodsCode (1/2 args);
+#      add both overloads (upstream 16205e7/28e739d) and degrade cleanly if stripped on API 36+.
+#  10. mirror::Class::GetDescriptor is unused (upstream f32cf21); do not abort Class::Init().
+#  11. Android 17 EncodeGenericId(Handle<Class>, ...) (upstream d8b5d1d) and Android 13+
+#      kAccMemorySharedMethod guard (upstream 43fbc87).
+#  12. Record the exact failing Init stage for agent diagnostics (adh_art_init_fail_stage).
 #
 # The script is idempotent and fail-loud. Dobby is fetched through the existing script.
 set -euo pipefail
@@ -188,6 +194,73 @@ if ! grep -q 'FixupStaticTrampolines absent' "$LINKER_HPP"; then
   perl -0777 -pi -e 's/if \(!HookSyms\(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,\s*\n\s*FixupStaticTrampolinesRaw\)\) \{\s*\n\s*return false;\s*\n\s*\}/if (!HookSyms(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,\n                      FixupStaticTrampolinesRaw)) {\n            LOGW("ClassLinker::FixupStaticTrampolines absent (inlined on API %d) - continuing", sdk_int);\n        }/s' "$LINKER_HPP"
 fi
 grep -q 'FixupStaticTrampolines absent' "$LINKER_HPP" || { echo "!! LSPlant FixupStaticTrampolines optional patch did not apply"; exit 1; }
+
+# ---- patch 9: Android 16/17 Instrumentation::ReinitializeMethodsCode --------------
+# On Android 16+ (API 36+) debuggable apps, ART replaced InitializeMethodsCode /
+# UpdateMethodsCodeToInterpreterEntryPoint with ReinitializeMethodsCode(ArtMethod*)
+# (upstream LSPlant 16205e7) and ReinitializeMethodsCode(ArtMethod*, bool) on API 37+
+# (upstream LSPlant 28e739d). On stripped API 36+ ROMs where none are exported in .dynsym,
+# log a warning and continue instead of aborting Init().
+INSTR_HPP="$LSP/lsplant/src/main/jni/art/runtime/instrumentation.hpp"
+if ! grep -q 'ReinitializeMethodsCodeWithFrameCheck' "$INSTR_HPP"; then
+  perl -0777 -pi -e 's/\r?\npublic:\r?\n    static bool Init/\n    CREATE_MEM_HOOK_STUB_ENTRY(\n        "_ZN3art15instrumentation15Instrumentation23ReinitializeMethodsCodeEPNS_9ArtMethodE", void,\n        ReinitializeMethodsCode,\n        (Instrumentation * thiz, ArtMethod *art_method), {\n            if (IsDeoptimized(art_method)) {\n                LOGV("skip update entrypoint on deoptimized method %s",\n                     art_method->PrettyMethod(true).c_str());\n                return;\n            }\n            backup(thiz, MaybeUseBackupMethod(art_method, nullptr));\n        });\n\n    CREATE_MEM_HOOK_STUB_ENTRY(\n        "_ZN3art15instrumentation15Instrumentation23ReinitializeMethodsCodeEPNS_9ArtMethodEb", void,\n        ReinitializeMethodsCodeWithFrameCheck,\n        (Instrumentation * thiz, ArtMethod *art_method, bool check_nterp_frame_size), {\n            if (IsDeoptimized(art_method)) {\n                LOGV("skip update entrypoint on deoptimized method %s",\n                     art_method->PrettyMethod(true).c_str());\n                return;\n            }\n            backup(thiz, MaybeUseBackupMethod(art_method, nullptr), check_nterp_frame_size);\n        });\n\npublic:\n    static bool Init/s' "$INSTR_HPP"
+  perl -0777 -pi -e 's/if \(!HookSyms\(handler, InitializeMethodsCode,\s*\n\s*UpdateMethodsCodeToInterpreterEntryPoint\)\) \{\s*\n\s*return false;\s*\n\s*\}/if (!HookSyms(handler, ReinitializeMethodsCodeWithFrameCheck, ReinitializeMethodsCode,\n                          InitializeMethodsCode, UpdateMethodsCodeToInterpreterEntryPoint)) {\n                if (sdk_int >= 36) {\n                    LOGW("Instrumentation::ReinitializeMethodsCode absent on API %d - continuing", sdk_int);\n                } else {\n                    return false;\n                }\n            }/s' "$INSTR_HPP"
+fi
+grep -q 'ReinitializeMethodsCodeWithFrameCheck' "$INSTR_HPP" || { echo "!! LSPlant ReinitializeMethodsCode patch did not apply"; exit 1; }
+grep -q 'Instrumentation::ReinitializeMethodsCode absent' "$INSTR_HPP" || { echo "!! LSPlant Instrumentation Init patch did not apply"; exit 1; }
+
+# ---- patch 10: mirror::Class::GetDescriptor is unused (upstream LSPlant f32cf21) --
+# LSPlant never calls Class::GetDescriptor; requiring it in Class::Init() causes avoidable
+# failures if a newer ART/libc++ ROM strips or re-mangles the symbol.
+if grep -q 'if (!RETRIEVE_MEM_FUNC_SYMBOL(GetDescriptor,' "$CLASS_HPP"; then
+  perl -0777 -pi -e 's/if \(!RETRIEVE_MEM_FUNC_SYMBOL\(GetDescriptor,\s*\n\s*"_ZN3art6mirror5Class13GetDescriptorEPNSt3__112"\s*\n\s*"basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE"\)\) \{\s*\n\s*return false;\s*\n\s*\}/RETRIEVE_MEM_FUNC_SYMBOL(GetDescriptor,\n                                 "_ZN3art6mirror5Class13GetDescriptorEPNSt3__112"\n                                 "basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE");/s' "$CLASS_HPP"
+fi
+if grep -q 'if (!RETRIEVE_MEM_FUNC_SYMBOL(GetDescriptor,' "$CLASS_HPP"; then
+  echo "!! LSPlant Class::GetDescriptor optional patch did not apply"; exit 1
+fi
+
+# ---- patch 11: Android 17 EncodeGenericId + Android 13+ kAccMemorySharedMethod ----
+# Upstream LSPlant d8b5d1d adds the Handle<mirror::Class> overload of EncodeGenericId for
+# Android 17 debuggable apps; upstream 43fbc87 stops clearing 0x40000000 on API 33+ where
+# ART repurposed that bit as kAccMemorySharedMethod.
+JNI_ID_H="$LSP/lsplant/src/main/jni/art/runtime/jni/jni_id_manager.h"
+if ! grep -q 'EncodeGenericIdWithClass' "$JNI_ID_H"; then
+  perl -0777 -pi -e 's/#include "art\/runtime\/reflective_handle\.hpp"/#include "art\/mirror\/class.hpp"\n#include "art\/runtime\/handle.hpp"\n#include "art\/runtime\/reflective_handle.hpp"/' "$JNI_ID_H"
+  perl -0777 -pi -e 's/\r?\npublic:\r?\n    static bool Init/\n    CREATE_MEM_HOOK_STUB_ENTRY(\n        LP_SELECT(\n            "_ZN3art3jni12JniIdManager15EncodeGenericIdINS_9ArtMethodEEEjNS_6HandleINS_6mirror5ClassEEENS_16ReflectiveHandleIT_EE",\n            "_ZN3art3jni12JniIdManager15EncodeGenericIdINS_9ArtMethodEEEmNS_6HandleINS_6mirror5ClassEEENS_16ReflectiveHandleIT_EE"),\n        uintptr_t, EncodeGenericIdWithClass,\n        (JniIdManager * thiz, Handle<mirror::Class> klass, ReflectiveHandle<ArtMethod> method), {\n            if (auto target = IsBackup(method.Get()); target) {\n                LOGD("get generic id for %s", method.Get()->PrettyMethod().c_str());\n                method.Set(target);\n            }\n            return backup(thiz, klass, method);\n        });\n\npublic:\n    static bool Init/s' "$JNI_ID_H"
+  perl -0777 -pi -e 's/!HookSyms\(handler, EncodeGenericId\)/!HookSyms(handler, EncodeGenericIdWithClass, EncodeGenericId)/' "$JNI_ID_H"
+fi
+grep -q 'EncodeGenericIdWithClass' "$JNI_ID_H" || { echo "!! LSPlant EncodeGenericIdWithClass patch did not apply"; exit 1; }
+if grep -q 'if (sdk_int < __ANDROID_API_Q__) kAccFastInterpreterToInterpreterInvoke = 0;' "$AM"; then
+  perl -0777 -pi -e 's/if \(sdk_int < __ANDROID_API_Q__\) kAccFastInterpreterToInterpreterInvoke = 0;/if (sdk_int < __ANDROID_API_Q__ || sdk_int >= __ANDROID_API_T__) kAccFastInterpreterToInterpreterInvoke = 0;/' "$AM"
+fi
+grep -q 'sdk_int >= __ANDROID_API_T__' "$AM" || { echo "!! LSPlant kAccFastInterpreterToInterpreterInvoke patch did not apply"; exit 1; }
+
+# ---- patch 12: record exact failing Init stage for agent error reporting ----------
+# Keeps error diagnostics actionable without needing adb logcat on Android 17+ ROMs.
+if ! grep -q 'adh_art_init_fail_stage' "$LSC2"; then
+  perl -0777 -pi -e 's/namespace lsplant \{/namespace lsplant {\ninline const char *g_adh_init_fail_stage = "";/' "$LSC2"
+  perl -0777 -pi -e 's/if \(!handler\.inline_hooker \|\| !handler\.inline_unhooker \|\| !handler\.art_symbol_resolver\) \{\s*\n\s*return false;\s*\n\s*\}/if (!handler.inline_hooker || !handler.inline_unhooker || !handler.art_symbol_resolver) {\n        g_adh_init_fail_stage = "HookHandler";\n        return false;\n    }/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init art method"\);\s*\n\s*return false;/LOGE("Failed to init art method");\n        g_adh_init_fail_stage = "ArtMethod::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init thread"\);\s*\n\s*return false;/LOGE("Failed to init thread");\n        g_adh_init_fail_stage = "Thread::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init class linker"\);\s*\n\s*return false;/LOGE("Failed to init class linker");\n        g_adh_init_fail_stage = "ClassLinker::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init mirror class"\);\s*\n\s*return false;/LOGE("Failed to init mirror class");\n        g_adh_init_fail_stage = "Class::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init scoped suspend all"\);\s*\n\s*return false;/LOGE("Failed to init scoped suspend all");\n        g_adh_init_fail_stage = "ScopedSuspendAll::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init scoped gc critical section"\);\s*\n\s*return false;/LOGE("Failed to init scoped gc critical section");\n        g_adh_init_fail_stage = "ScopedGCCriticalSection::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init dex file"\);\s*\n\s*return false;/LOGE("Failed to init dex file");\n        g_adh_init_fail_stage = "DexFile::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init instrumentation"\);\s*\n\s*return false;/LOGE("Failed to init instrumentation");\n        g_adh_init_fail_stage = "Instrumentation::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init jni id manager"\);\s*\n\s*return false;/LOGE("Failed to init jni id manager");\n        g_adh_init_fail_stage = "JniIdManager::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/LOGE\("Failed to init runtime"\);\s*\n\s*return false;/LOGE("Failed to init runtime");\n        g_adh_init_fail_stage = "Runtime::Init";\n        return false;/s' "$LSC2"
+  perl -0777 -pi -e 's/bool static kInit = InitConfig\(info\) && InitJNI\(env\) && InitNative\(env, info\);/bool static kInit = [&]() {\n        g_adh_init_fail_stage = "";\n        if (!InitConfig(info)) { g_adh_init_fail_stage = "InitConfig"; return false; }\n        if (!InitJNI(env)) { g_adh_init_fail_stage = "InitJNI"; return false; }\n        return InitNative(env, info);\n    }();/s' "$LSC2"
+  cat >> "$LSC2" <<'ADH_INIT_STAGE_ACCESSOR'
+
+// ADH patch 12: init failure stage accessor for tools/fetch_lsplant.sh.
+extern "C" const char *adh_art_init_fail_stage(void) {
+    return lsplant::g_adh_init_fail_stage;
+}
+ADH_INIT_STAGE_ACCESSOR
+fi
+grep -q 'adh_art_init_fail_stage' "$LSC2" || { echo "!! LSPlant init-stage accessor patch did not apply"; exit 1; }
+grep -q 'g_adh_init_fail_stage = "Runtime::Init";' "$LSC2" || { echo "!! LSPlant init-stage tracking patch did not apply"; exit 1; }
 
 # ---- Dobby: the statically linked inline-hook backend LSPlant uses -----------------
 bash "$ROOT/tools/fetch_dobby.sh"

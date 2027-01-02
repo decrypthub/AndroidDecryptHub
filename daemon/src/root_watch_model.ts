@@ -266,6 +266,149 @@ export const ARM64_REG_ORDER: readonly string[] = Object.freeze([
   'pc',
 ]);
 
+function untagArm64Addr(raw: bigint): bigint {
+  if (raw <= 0n) return raw;
+  const topByte = (raw >> 56n) & 0xffn;
+  if (topByte !== 0n && topByte !== 0xffn) {
+    const low = raw & 0x00ffffffffffffffn;
+    if (low !== 0n && (low >> 48n) === 0n) return low;
+  }
+  return raw;
+}
+
+function parseOptionalHexAddr(value: unknown): bigint | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^0x[0-9a-f]{1,16}$/i.test(trimmed)) return null;
+  return untagArm64Addr(BigInt(trimmed));
+}
+
+function isPlausibleArm64CodeAddr(addr: bigint | null): addr is bigint {
+  return addr !== null && addr >= 0x10000n && (addr >> 48n) === 0n && (addr & 3n) === 0n;
+}
+
+export interface UnwoundEbpfChain {
+  chain: string[];
+  truncated: boolean;
+  source: 'ebpf-fp-stack-unwind' | 'ebpf-pc-lr-only';
+  stopReason: string;
+  note?: string;
+}
+
+/**
+ * Recover an ARM64 caller chain for `ebpf_uprobe` events (whose kernel template does not emit
+ * `bpf_get_stackid` callchains directly) by walking `x29` (FP) frame records `[next_fp, saved_lr]`
+ * inside the synchronously captured in-kernel `stack` snapshot, seeded from hit registers `[pc, x30]`.
+ */
+export function unwindArm64FpChainFromSample(
+  regs: unknown,
+  stack: unknown,
+  ip?: unknown,
+  maxFrames = 32,
+): UnwoundEbpfChain {
+  const cap = Math.max(2, Math.min(64, Math.floor(maxFrames)));
+  const regArr = Array.isArray(regs) ? regs : [];
+  const pc = parseOptionalHexAddr(regArr[32]) ?? parseOptionalHexAddr(ip);
+  const lr = parseOptionalHexAddr(regArr[30]);
+  const fp = parseOptionalHexAddr(regArr[29]);
+
+  const chain: string[] = [];
+  if (isPlausibleArm64CodeAddr(pc)) chain.push('0x' + pc.toString(16));
+  if (isPlausibleArm64CodeAddr(lr) && lr !== pc) chain.push('0x' + lr.toString(16));
+
+  const stackObj = stack && typeof stack === 'object' ? (stack as Record<string, any>) : null;
+  const stackBase = parseOptionalHexAddr(stackObj?.addr);
+  const stackHex = typeof stackObj?.hex === 'string' ? stackObj.hex : '';
+  const stackGot = Number(stackObj?.got) || 0;
+  if (stackBase === null || !stackHex || stackGot < 16) {
+    return {
+      chain,
+      truncated: false,
+      source: 'ebpf-pc-lr-only',
+      stopReason: 'no-stack-snapshot',
+      note: 'eBPF uprobe does not emit kernel callchains directly; chain contains [pc, x30] from hit registers. Pass stackBytes=4096..16384 to enable host-side ARM64 x29 frame-pointer unwinding.',
+    };
+  }
+
+  const buf = Buffer.from(stackHex, 'hex');
+  const avail = Math.min(buf.length, stackGot);
+  if (avail < 16) {
+    return {
+      chain,
+      truncated: false,
+      source: 'ebpf-pc-lr-only',
+      stopReason: 'no-stack-snapshot',
+      note: 'Captured stack snapshot is smaller than one 16-byte ARM64 frame record; chain contains [pc, x30] only. Increase stackBytes (4096..16384) for x29 unwinding.',
+    };
+  }
+  const stackEnd = stackBase + BigInt(avail);
+
+  if (fp === null || fp === 0n || (fp & 7n) !== 0n || fp < stackBase || fp + 16n > stackEnd) {
+    const beyondWindow = fp !== null && (fp & 7n) === 0n && fp >= stackEnd && (fp - stackBase) <= 0x100000n;
+    const stopReason = beyondWindow ? 'stack-snapshot-exhausted' : 'frame-pointer-omitted';
+    const note = beyondWindow
+      ? `Initial x29 (0x${fp!.toString(16)}) lies above the captured ${avail}-byte stack snapshot; increase stackBytes (up to 16384) to unwind deeper callers.`
+      : 'Target frame omitted standard ARM64 x29 frame pointer (or x29 lay outside the captured stackBytes window); chain falls back to [pc, x30]. Use backend="perf" or native_hook(backtrace=true) when full kernel/DWARF unwinding is required.';
+    return { chain, truncated: false, source: 'ebpf-pc-lr-only', stopReason, note };
+  }
+
+  let curFp = fp;
+  let unwoundFromStack = 0;
+  let stopReason = 'chain-end';
+  let truncated = false;
+
+  while (chain.length < cap) {
+    const off = Number(curFp - stackBase);
+    if (off < 0 || off + 16 > avail) {
+      stopReason = 'stack-snapshot-exhausted';
+      break;
+    }
+    const nextFp = untagArm64Addr(buf.readBigUInt64LE(off));
+    const savedLr = untagArm64Addr(buf.readBigUInt64LE(off + 8));
+    if (!isPlausibleArm64CodeAddr(savedLr)) {
+      stopReason = savedLr === 0n ? 'chain-end' : 'invalid-saved-lr';
+      break;
+    }
+    const savedLrHex = '0x' + savedLr.toString(16);
+    if (chain.length === 0 || chain[chain.length - 1] !== savedLrHex) {
+      chain.push(savedLrHex);
+    }
+    unwoundFromStack++;
+    if (chain.length >= cap) {
+      truncated = nextFp !== 0n && nextFp > curFp;
+      stopReason = 'max-depth';
+      break;
+    }
+    if (nextFp === 0n) {
+      stopReason = 'chain-end';
+      break;
+    }
+    if ((nextFp & 7n) !== 0n || nextFp <= curFp || (nextFp - curFp) > 0x100000n) {
+      stopReason = 'non-ascending-fp';
+      break;
+    }
+    if (nextFp < stackBase || nextFp + 16n > stackEnd) {
+      stopReason = 'stack-snapshot-exhausted';
+      break;
+    }
+    curFp = nextFp;
+  }
+
+  if (unwoundFromStack > 0) {
+    const note = stopReason === 'stack-snapshot-exhausted'
+      ? `Unwound ${chain.length} frame(s) via ARM64 x29/x30 + ${avail}-byte captured stack before FP exceeded stackBytes (increase stackBytes up to 16384 for deeper callers).`
+      : undefined;
+    return { chain, truncated, source: 'ebpf-fp-stack-unwind', stopReason, ...(note ? { note } : {}) };
+  }
+  return {
+    chain,
+    truncated: false,
+    source: 'ebpf-pc-lr-only',
+    stopReason,
+    note: 'Could not read a valid ARM64 [next_fp, saved_lr] frame record at x29 (likely frame-pointer omission); chain contains [pc, x30] only.',
+  };
+}
+
 export function annotateRootWatchStatus<T extends Record<string, any>>(
   state: T,
   spec?: { allThreads?: boolean; backend?: string },
@@ -286,6 +429,17 @@ export function annotateRootWatchStatus<T extends Record<string, any>>(
 export function projectRootSample(record: any, a: Record<string, any>) {
   const { regs, stack, ...event } = record;
   if (Array.isArray(record.mem)) event.mem = record.mem.map((window: any) => projectMemoryWindow(window, regs, stack));
+  if (
+    record?.backend === 'ebpf_uprobe' &&
+    (!Array.isArray(record.chain) || record.chain.length === 0)
+  ) {
+    const unwound = unwindArm64FpChainFromSample(regs, stack, record.ip);
+    event.chain = unwound.chain;
+    event.chainTruncated = unwound.truncated;
+    event.chainSource = unwound.source;
+    event.chainStopReason = unwound.stopReason;
+    if (unwound.note) event.chainNote = unwound.note;
+  }
   if (a.registers === true) {
     event.regs = regs;
     if (Array.isArray(regs)) event.regOrder = [...ARM64_REG_ORDER];
