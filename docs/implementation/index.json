@@ -309,6 +309,18 @@
         {
           "path": "daemon/src/java_hook_blobs.ts",
           "symbol": "ingestJavaHookBlobChunk"
+        },
+        {
+          "path": "daemon/src/dex_multi.ts",
+          "symbol": "runDexIndexSearch"
+        },
+        {
+          "path": "daemon/src/dex_multi.ts",
+          "symbol": "runDexMethodCode"
+        },
+        {
+          "path": "daemon/src/dex_index.ts",
+          "symbol": "findClassDefsInIndex"
         }
       ],
       "tests": [
@@ -316,7 +328,8 @@
         "daemon/test/maps_query.test.ts",
         "daemon/test/maps_view.test.ts",
         "daemon/test/agent_friendly_views.test.ts",
-        "daemon/test/java_hook_blob.test.ts"
+        "daemon/test/java_hook_blob.test.ts",
+        "daemon/test/dex_multi_search.test.ts"
       ],
       "testMeaning": "Inventory, projection and feedback tests; not universal unpack success."
     },

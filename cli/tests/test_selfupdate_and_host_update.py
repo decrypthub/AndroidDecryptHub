@@ -70,6 +70,69 @@ def test_adh_selfupdate_dual_commands_and_cli_update(monkeypatch, tmp_path, caps
     assert called == ["uv"]
 
 
+def test_selfupdate_run_upgrade_delegates_to_vmp_core_pkg_updater_and_falls_back(monkeypatch, tmp_path) -> None:
+    # 1. Delegation to decrypthub_vmp_core.pkg_updater.run_dual_upgrade (including uv_tool_dir)
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakeCoreUpdater:
+        @staticmethod
+        def run_dual_upgrade(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+            captured.append((args, kwargs))
+            return True, "delegated-ok"
+
+    monkeypatch.setattr(selfupdate, "_core_updater", _FakeCoreUpdater)
+    ok, out = selfupdate.run_upgrade("uv", capture=True, uv_tool_dir=tmp_path)
+    assert ok is True
+    assert out == "delegated-ok"
+    assert len(captured) == 1
+    assert captured[0][0] == ("uv", "android-decrypt-hub")
+    assert captured[0][1]["upgrade_core"] is True
+    assert captured[0][1]["capture"] is True
+    assert captured[0][1]["uv_tool_dir"] == tmp_path
+
+    # 2. End-to-end check against real decrypthub_vmp_core.pkg_updater with pinned uv-receipt.toml
+    import subprocess
+    from decrypthub_vmp_core import pkg_updater
+
+    receipt_dir = tmp_path / "android-decrypt-hub"
+    receipt_dir.mkdir(parents=True)
+    (receipt_dir / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "android-decrypt-hub", specifier = "==3.8.2" }]\n',
+        encoding="utf-8",
+    )
+    invoked_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        invoked_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Upgraded android-decrypt-hub", stderr="")
+
+    monkeypatch.setattr(selfupdate, "_core_updater", pkg_updater)
+    monkeypatch.setattr(pkg_updater.subprocess, "run", _fake_run)
+    ok_pin, out_pin = selfupdate.run_upgrade("uv", capture=True, uv_tool_dir=tmp_path)
+    assert ok_pin is True
+    assert "Upgraded android-decrypt-hub" in out_pin
+    assert invoked_cmds == [[
+        "uv", "tool", "install", "--upgrade", "--refresh",
+        "--reinstall-package", "decrypthub-vmp-core", "android-decrypt-hub",
+    ]]
+
+    # 3. Fallback when _core_updater is absent (older install) still uses upgrade_commands()
+    fallback_cmds: list[list[str]] = []
+
+    def _fake_self_run(cmd: list[str], **kwargs: Any) -> Any:
+        fallback_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="legacy-ok", stderr="")
+
+    monkeypatch.setattr(selfupdate, "_core_updater", None)
+    monkeypatch.setattr(selfupdate.subprocess, "run", _fake_self_run)
+    ok_fb, out_fb = selfupdate.run_upgrade("uv", capture=True)
+    assert ok_fb is True
+    assert "legacy-ok" in out_fb
+    assert fallback_cmds == [[
+        "uv", "tool", "upgrade", "android-decrypt-hub", "--reinstall-package", "decrypthub-vmp-core",
+    ]]
+
+
 def test_host_update_verifies_sha256_stages_and_guards_active_sessions(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADH_CONFIG_PATH", str(tmp_path / "config.json"))
     monkeypatch.setenv("ADH_UPDATE_STATE_PATH", str(tmp_path / "update-state.json"))

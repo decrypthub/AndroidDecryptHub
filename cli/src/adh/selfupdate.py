@@ -244,7 +244,23 @@ def run_upgrade(
     capture: bool = True,
     upgrade_core: bool = True,
     force: bool = False,
+    uv_tool_dir: str | Path | None = None,
 ) -> tuple[bool, str]:
+    if _core_updater is not None and hasattr(_core_updater, "run_dual_upgrade"):
+        kwargs: dict[str, Any] = {
+            "upgrade_core": upgrade_core,
+            "core_package": CORE_PACKAGE_NAME,
+            "capture": capture,
+            "python_executable": sys.executable,
+            "force": force,
+        }
+        if uv_tool_dir is not None:
+            kwargs["uv_tool_dir"] = uv_tool_dir
+        try:
+            return _core_updater.run_dual_upgrade(method, PACKAGE_NAME, **kwargs)
+        except TypeError:
+            kwargs.pop("uv_tool_dir", None)
+            return _core_updater.run_dual_upgrade(method, PACKAGE_NAME, **kwargs)
     if _core_updater is not None and hasattr(_core_updater, "should_allow_auto_upgrade"):
         allowed, reason = _core_updater.should_allow_auto_upgrade(method, package_name=PACKAGE_NAME, force=force)
         if not allowed:

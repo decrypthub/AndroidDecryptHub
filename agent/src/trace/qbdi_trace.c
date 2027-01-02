@@ -7,6 +7,9 @@
 //                         created per call and the library unloaded again afterwards;
 //   adh_qbdi_run_from()   in-hook run from an arbitrary pc on the TARGET thread, with a per-thread
 //                         resident VM (see qbdi_trace.h for why, and what it costs).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -17,6 +20,7 @@
 #include "../bootstrap/agent_internal.h"
 #include "../runtime/jni.h"
 
+#include <alloca.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -304,6 +308,78 @@ static unsigned long long monotonic_ms(void) {
     return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)(ts.tv_nsec / 1000000);
 }
 
+// Strip ARM64 Pointer Authentication Code (PAC) bits from return addresses via HINT #7 (XPACLRI):
+// guaranteed architectural NOP on pre-ARMv8.3 CPUs and strips active PAC bits on ARMv8.3+ / Android 15.
+static inline uint64_t strip_pac_addr(uint64_t addr) {
+#if defined(__aarch64__)
+    if (!addr) return 0;
+    uint64_t out;
+    __asm__ volatile(
+        "mov x30, %1\n"
+        "hint #7\n"
+        "mov %0, x30\n"
+        : "=&r"(out)
+        : "r"(addr)
+        : "x30"
+    );
+    return out;
+#else
+    return addr;
+#endif
+}
+
+// Real pthread stack slice parameters: on Android ARM64 ART, running guest code on a heap
+// allocateVirtualStack places guest SP below art::Thread::tlsPtr_.stack_end, causing any
+// JNI->Java callback to throw StackOverflowError (and abort ART in AssertNoPendingException).
+// Carving a bounded slice via alloca() in the outer wrapper + a noinline inner runner keeps
+// stack_end < Host QBDI < real_guest_area < guest_sp < cur_sp < hook stub / ART ManagedStack.
+#define ADH_QTRACE_REAL_HOST_RESERVE (320u * 1024u)
+#define ADH_QTRACE_REAL_GUEST_MIN    (256u * 1024u)
+#define ADH_QTRACE_REAL_GUEST_MAX    (512u * 1024u)
+#define ADH_QTRACE_REAL_COPY_CAP     (64u * 1024u)
+#define ADH_QTRACE_STACK_REDZONE     4096u
+
+static inline uint64_t seed_live_x18(uint64_t fallback_x18) {
+    (void)fallback_x18;
+#if defined(__aarch64__)
+    uint64_t live_x18 = 0;
+    __asm__ volatile("mov %0, x18" : "=r"(live_x18));
+    if (live_x18 >= 0x10000ULL && (live_x18 & 7ULL) == 0ULL) {
+        // Reserve a 256B cushion above live_x18 when >= 2 KiB of mapped SCS headroom remains
+        // so Host QBDI/libc SCS pushes never collide with guest SCS entries, while keeping guest
+        // SCS strictly above our outer hook/dispatch frames.
+        unsigned long long scs_end = 0;
+        if (adh_mem_region_end(live_x18, &scs_end) && scs_end > live_x18 && (scs_end - live_x18) >= 2048ULL) {
+            return live_x18 + 256ULL;
+        }
+    }
+    return live_x18;
+#else
+    return fallback_x18;
+#endif
+}
+
+static size_t compute_real_guest_stack_size(uintptr_t cur_sp) {
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    void *stack_base = NULL;
+    size_t stack_size = 0;
+    int ok = (pthread_attr_getstack(&attr, &stack_base, &stack_size) == 0);
+    pthread_attr_destroy(&attr);
+    if (!ok || !stack_base || stack_size < (ADH_QTRACE_REAL_HOST_RESERVE + ADH_QTRACE_REAL_GUEST_MIN)) {
+        return 0;
+    }
+    uintptr_t stack_lo = (uintptr_t)stack_base;
+    uintptr_t stack_hi = stack_lo + stack_size;
+    if (stack_hi <= stack_lo || cur_sp <= stack_lo || cur_sp >= stack_hi) return 0;
+    size_t free_below = (size_t)(cur_sp - stack_lo);
+    if (free_below < ADH_QTRACE_REAL_HOST_RESERVE + ADH_QTRACE_REAL_GUEST_MIN) return 0;
+    size_t avail = free_below - ADH_QTRACE_REAL_HOST_RESERVE;
+    if (avail > ADH_QTRACE_REAL_GUEST_MAX) avail = ADH_QTRACE_REAL_GUEST_MAX;
+    avail &= ~(size_t)15u;
+    return avail >= ADH_QTRACE_REAL_GUEST_MIN ? avail : 0;
+}
+
 // How many distinct mnemonics the histogram tracks before it starts counting "clipped". 32 slots for
 // at most 16 reported names: the ones that do not make the top 16 still have to be counted, otherwise
 // a clipped histogram would silently attribute the remainder to nobody.
@@ -314,11 +390,14 @@ struct RunCtx {
     struct ExecMap *map;
     int budget;
     unsigned long long deadline_ms;      // 0 = no wall-clock bound
-    unsigned long long stop_pc;          // "the function returned here" (0 = none)
+    unsigned long long stop_pc;          // PAC-stripped "the function returned here" (0 = none)
+    unsigned long long raw_stop_pc;      // raw caller x30 before PAC strip (0 = none)
+    uintptr_t guest_stack_lo;            // lowest valid byte of guest stack slice (0 = unchecked)
     unsigned long long seen;
     unsigned long long last_pc;
     unsigned long long runaway_pc;
-    int budget_hit, time_hit, runaway, returned, capped, cap_hit, text_clipped;
+    unsigned long long left_pc;
+    int budget_hit, time_hit, runaway, returned, left_range, capped, cap_hit, text_clipped;
     // Standalone sink.
     int trace_mode;
     struct QInsn *insns;
@@ -436,7 +515,7 @@ static int heatmap_compact_and_sort(struct QHeatmapEntry *tbl, int capacity) {
 // instead of once per instruction, delivering 5x-15x lower instrumentation overhead on ARM64 loops).
 static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmState,
                                            GPRState *gpr, FPRState *fpr, void *data) {
-    (void)vm; (void)gpr; (void)fpr;
+    (void)vm; (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c || !vmState) return QBDI_STOP;
     if (c->seen >= (unsigned long long)c->budget) {
@@ -450,17 +529,23 @@ static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmSt
     }
     unsigned long long bb_start = (unsigned long long)vmState->basicBlockStart;
     unsigned long long bb_end = (unsigned long long)vmState->basicBlockEnd;
+    if (c->guest_stack_lo && gpr && (uintptr_t)gpr->sp < c->guest_stack_lo + ADH_QTRACE_STACK_REDZONE) {
+        c->runaway = 1;
+        c->runaway_pc = bb_start ? (unsigned long long)strip_pac_addr(bb_start) : c->last_pc;
+        return QBDI_STOP;
+    }
     if (bb_start) {
-        if (c->stop_pc && bb_start == c->stop_pc) {
+        unsigned long long bb_clean = (unsigned long long)strip_pac_addr(bb_start);
+        if (c->stop_pc && (bb_clean == c->stop_pc || (c->raw_stop_pc && bb_start == c->raw_stop_pc))) {
             c->returned = 1;
             return QBDI_STOP;
         }
-        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_start)) {
+        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_clean)) {
             c->runaway = 1;
-            c->runaway_pc = bb_start;
+            c->runaway_pc = bb_clean;
             return QBDI_STOP;
         }
-        c->last_pc = bb_start;
+        c->last_pc = bb_clean;
     }
     unsigned long long cur_seq = c->seen;
     unsigned long long bb_insns = (bb_end > bb_start) ? ((bb_end - bb_start) / 4ULL) : 1ULL;
@@ -499,7 +584,7 @@ static VMAction qbdi_bb_edge_or_heatmap_cb(VMInstanceRef vm, const VMState *vmSt
 // enforces budget/deadline/stop_pc/runaway once per basic block without per-insn callback overhead.
 static VMAction qbdi_bb_guard_cb(VMInstanceRef vm, const VMState *vmState,
                                  GPRState *gpr, FPRState *fpr, void *data) {
-    (void)vm; (void)gpr; (void)fpr;
+    (void)vm; (void)fpr;
     struct RunCtx *c = (struct RunCtx *)data;
     if (!c || !vmState) return QBDI_STOP;
     if (c->seen >= (unsigned long long)c->budget) {
@@ -513,17 +598,23 @@ static VMAction qbdi_bb_guard_cb(VMInstanceRef vm, const VMState *vmState,
     }
     unsigned long long bb_start = (unsigned long long)vmState->basicBlockStart;
     unsigned long long bb_end = (unsigned long long)vmState->basicBlockEnd;
+    if (c->guest_stack_lo && gpr && (uintptr_t)gpr->sp < c->guest_stack_lo + ADH_QTRACE_STACK_REDZONE) {
+        c->runaway = 1;
+        c->runaway_pc = bb_start ? (unsigned long long)strip_pac_addr(bb_start) : c->last_pc;
+        return QBDI_STOP;
+    }
     if (bb_start) {
-        if (c->stop_pc && bb_start == c->stop_pc) {
+        unsigned long long bb_clean = (unsigned long long)strip_pac_addr(bb_start);
+        if (c->stop_pc && (bb_clean == c->stop_pc || (c->raw_stop_pc && bb_start == c->raw_stop_pc))) {
             c->returned = 1;
             return QBDI_STOP;
         }
-        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_start)) {
+        if (c->map && c->map->n > 0 && !exec_contains(c->map, bb_clean)) {
             c->runaway = 1;
-            c->runaway_pc = bb_start;
+            c->runaway_pc = bb_clean;
             return QBDI_STOP;
         }
-        c->last_pc = bb_start;
+        c->last_pc = bb_clean;
     }
     unsigned long long bb_insns = (bb_end > bb_start) ? ((bb_end - bb_start) / 4ULL) : 1ULL;
     if (bb_insns == 0ULL) bb_insns = 1ULL;
@@ -608,21 +699,27 @@ static VMAction run_step(struct RunCtx *c, VMInstanceRef vm, GPRState *gpr) {
         a = c->api->getInstAnalysis(vm, QBDI_ANALYSIS_INSTRUCTION | QBDI_ANALYSIS_DISASSEMBLY);
         if (a) pc = (unsigned long long)a->address;
     }
+    if (c->guest_stack_lo && gpr && (uintptr_t)gpr->sp < c->guest_stack_lo + ADH_QTRACE_STACK_REDZONE) {
+        c->runaway = 1;
+        c->runaway_pc = pc ? (unsigned long long)strip_pac_addr(pc) : c->last_pc;
+        return QBDI_STOP;
+    }
     if (pc) {
+        unsigned long long pc_clean = (unsigned long long)strip_pac_addr(pc);
         // The function returned: stop BEFORE executing the caller's next instruction. QBDI itself may
         // also stop at the return, but relying on that alone made "did it complete" a guess.
-        if (c->stop_pc && pc == c->stop_pc) {
+        if (c->stop_pc && (pc_clean == c->stop_pc || (c->raw_stop_pc && pc == c->raw_stop_pc))) {
             c->returned = 1;
             return QBDI_STOP;
         }
         // The guard is skipped only when the snapshot could not be read at all (the standalone path
         // still runs then, and the reply reports execRanges:0 so the missing guard is visible).
-        if (c->map && c->map->n > 0 && !exec_contains(c->map, pc)) {
+        if (c->map && c->map->n > 0 && !exec_contains(c->map, pc_clean)) {
             c->runaway = 1;
-            c->runaway_pc = pc;
+            c->runaway_pc = pc_clean;
             return QBDI_STOP;
         }
-        c->last_pc = pc;
+        c->last_pc = pc_clean;
     }
     c->seen++;
     const int has_sink = (c->insns != NULL || c->compact_out != NULL || c->edges_out != NULL || c->heatmap_out != NULL);
@@ -782,6 +879,60 @@ static VMAction qbdi_post_mem_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr,
     return QBDI_CONTINUE;
 }
 
+// Guard uninstrumented execution transfers (QBDI_EXEC_TRANSFER_CALL):
+// When an in-hook / armed trace starts on a function called from uninstrumented code (e.g. ART's
+// JNI trampoline in libart.so/boot.oat/JIT via java_call) or with a PAC-signed caller x30, RET
+// lands outside the instrumented range so PREINST callbacks never fire. Passing run_stop to
+// api->run() stops QBDI at stop_pc, and this callback acts as a belt-and-suspenders fence BEFORE
+// ExecBroker::transferExecution can jump out onto the real CPU on guest_sp (which never returns
+// to QBDI and wedges the calling/command thread in inflight=1 permanently).
+static VMAction qbdi_exec_transfer_step(struct RunCtx *c, const VMState *vmState, GPRState *gpr) {
+    if (!c) return QBDI_STOP;
+    uint64_t dst = vmState ? (uint64_t)vmState->basicBlockStart : 0ULL;
+    uint64_t gpc = gpr ? (uint64_t)gpr->pc : 0ULL;
+    uint64_t dst_clean = strip_pac_addr(dst ? dst : gpc);
+    uint64_t gpc_clean = strip_pac_addr(gpc);
+    if (c->stop_pc && (dst_clean == c->stop_pc || gpc_clean == c->stop_pc ||
+                       (c->raw_stop_pc && (dst == c->raw_stop_pc || gpc == c->raw_stop_pc)))) {
+        c->returned = 1;
+        return QBDI_STOP;
+    }
+    // On ARM64, BL/BLR sets LR inside the instrumented range (disjoint from an uninstrumented dst),
+    // whereas RET/RETAA/BR x30 to an uninstrumented caller leaves strip_pac(LR) == dst_clean.
+    // Refuse to let ExecBroker transfer a RET into uninstrumented caller code (e.g. mid-function
+    // hooks whose real return address was popped off the stack).
+    if (gpr && dst_clean && strip_pac_addr((uint64_t)gpr->lr) == dst_clean) {
+        c->left_range = 1;
+        c->left_pc = dst_clean;
+        return QBDI_STOP;
+    }
+    if (dst_clean && dst_clean < 0x10000ULL) {
+        c->runaway = 1;
+        c->runaway_pc = dst_clean;
+        return QBDI_STOP;
+    }
+    if (c->guest_stack_lo && gpr && (uintptr_t)gpr->sp < c->guest_stack_lo + ADH_QTRACE_STACK_REDZONE) {
+        c->runaway = 1;
+        c->runaway_pc = dst_clean ? dst_clean : c->last_pc;
+        return QBDI_STOP;
+    }
+    if (c->seen >= (unsigned long long)c->budget) {
+        c->budget_hit = 1;
+        return QBDI_STOP;
+    }
+    if (c->deadline_ms && monotonic_ms() >= c->deadline_ms) {
+        c->time_hit = 1;
+        return QBDI_STOP;
+    }
+    return QBDI_CONTINUE;
+}
+
+static VMAction qbdi_exec_transfer_cb(VMInstanceRef vm, const VMState *vmState,
+                                      GPRState *gpr, FPRState *fpr, void *data) {
+    (void)vm; (void)fpr;
+    return qbdi_exec_transfer_step((struct RunCtx *)data, vmState, gpr);
+}
+
 // Two wrappers because QBDI hands the registration's data pointer back: the standalone path stores
 // its RunCtx there, the in-hook path stores the thread VM (whose `run` points at the current ctx).
 static VMAction qbdi_insn_cb(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, void *data) {
@@ -801,6 +952,13 @@ static VMAction qbdi_insn_cb_tv(VMInstanceRef vm, GPRState *gpr, FPRState *fpr, 
     (void)fpr;
     struct ThreadVM *tv = (struct ThreadVM *)data;
     return tv ? run_step(tv->run, vm, gpr) : QBDI_STOP;
+}
+
+static VMAction qbdi_exec_transfer_cb_tv(VMInstanceRef vm, const VMState *vmState,
+                                         GPRState *gpr, FPRState *fpr, void *data) {
+    (void)vm; (void)fpr;
+    struct ThreadVM *tv = (struct ThreadVM *)data;
+    return tv ? qbdi_exec_transfer_step(tv->run, vmState, gpr) : QBDI_STOP;
 }
 
 // Re-entrancy: one VM cannot run twice, and a traced function may itself call a hooked function.
@@ -911,6 +1069,11 @@ static struct ThreadVM *thread_vm(char *err, size_t errsz) {
     }
     if (api->addCodeCB(tv->vm, QBDI_PREINST, qbdi_insn_cb_tv, tv, 0) == QBDI_INVALID_EVENTID) {
         snprintf(err, errsz, "qbdi_addCodeCB failed");
+        goto fail;
+    }
+    if (api->addVMEventCB &&
+        api->addVMEventCB(tv->vm, QBDI_EXEC_TRANSFER_CALL, qbdi_exec_transfer_cb_tv, tv) == QBDI_INVALID_EVENTID) {
+        snprintf(err, errsz, "qbdi_addVMEventCB(EXEC_TRANSFER_CALL) failed");
         goto fail;
     }
     if (pthread_setspecific(g_tv_key, tv) != 0) {
@@ -1099,6 +1262,199 @@ static void relocate_stack_gprs(GPRState *st, uint64_t source_sp, size_t copied,
     }
 }
 
+__attribute__((noinline))
+static int run_from_watch_impl(uint64_t pc, const uint64_t *gpr, int budget, int time_ms,
+                               uint64_t instrument_hint, qbdi_summary_t *out, qbdi_watch_t *watch,
+                               uint8_t *real_guest_area, size_t guest_area_sz) {
+    struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for(pc);
+    if (!map || map->n == 0) {
+        snprintf(out->error, sizeof(out->error), "no executable mapping snapshot (%s)", __atomic_load_n(&g_exec_error,__ATOMIC_ACQUIRE) ? "/proc/self/maps unreadable" : "empty");
+        out->stop_reason = "did-not-run";
+        return -1;
+    }
+    if (!exec_contains(map, pc)) {
+        snprintf(out->error, sizeof(out->error), "start address 0x%llx is not in an executable mapping", (unsigned long long)pc);
+        out->stop_reason = "did-not-run";
+        return -1;
+    }
+    struct ThreadVM *tv = thread_vm(out->error, sizeof(out->error));
+    if (!tv) {
+        if (!out->error[0]) snprintf(out->error, sizeof(out->error), "QBDI thread VM initialization failed");
+        out->stop_reason = "did-not-run";
+        return -1;
+    }
+    const struct QbdiApi *api = tv->api;
+    instrument_addr_or_range(api, tv->vm, map, pc);
+    if (instrument_hint && instrument_hint != pc) {
+        instrument_addr_or_range(api, tv->vm, map, instrument_hint);
+    }
+
+    GPRState *st = tv->gpr;
+    const rword saved_sp = st->sp;
+    const rword saved_fp = st->x29;
+    const rword saved_x18 = st->x18;
+    const int used_real_stack = (real_guest_area != NULL && guest_area_sz >= ADH_QTRACE_REAL_GUEST_MIN) ? 1 : 0;
+    uint8_t *active_stack = used_real_stack ? real_guest_area : tv->stack;
+    const size_t active_stack_sz = used_real_stack ? guest_area_sz : ADH_QTRACE_VSTACK;
+
+    st->x0 = (rword)gpr[0]; st->x1 = (rword)gpr[1]; st->x2 = (rword)gpr[2]; st->x3 = (rword)gpr[3];
+    st->x4 = (rword)gpr[4]; st->x5 = (rword)gpr[5]; st->x6 = (rword)gpr[6]; st->x7 = (rword)gpr[7];
+    st->x8 = (rword)gpr[8];
+    st->x18 = (rword)seed_live_x18(gpr[11]);
+    st->x19 = (rword)gpr[12]; st->x20 = (rword)gpr[13]; st->x21 = (rword)gpr[14]; st->x22 = (rword)gpr[15];
+    st->x23 = (rword)gpr[16]; st->x24 = (rword)gpr[17]; st->x25 = (rword)gpr[18]; st->x26 = (rword)gpr[19];
+    st->x27 = (rword)gpr[20]; st->x28 = (rword)gpr[21];
+    st->x9 = (rword)gpr[22];
+    st->x10 = st->x11 = st->x12 = st->x13 = st->x14 = st->x15 = 0;
+    st->x16 = st->x17 = 0;
+    st->x29 = (rword)gpr[9];
+    st->lr = (rword)gpr[10];
+    if (!used_real_stack) memset(tv->stack, 0, ADH_QTRACE_VSTACK);
+    uint64_t stack_source_lo = 0, stack_shadow_lo = 0, stack_span = 0;
+    if (gpr[23] != ADH_QTRACE_GPR_UNKNOWN) {
+        const uint64_t source_sp = gpr[23];
+        unsigned long long source_end = 0;
+        const size_t capacity = used_real_stack ? ADH_QTRACE_REAL_COPY_CAP : (ADH_QTRACE_VSTACK / 2 - 64);
+        out->stack_shadow = 1;
+        if ((source_sp & 15) || !adh_mem_region_end(source_sp, &source_end) || source_end <= source_sp) {
+            snprintf(out->error, sizeof(out->error), "live SP is not an aligned readable stack range");
+            out->stop_reason = "did-not-run";
+            st->sp = saved_sp; st->x29 = saved_fp; st->x18 = saved_x18;
+            return -1;
+        }
+        const size_t available = (size_t)(source_end - source_sp);
+        const size_t copied = available < capacity ? available : capacity;
+        const size_t top_slot = ((copied + 15u) & ~(size_t)15u) < 64u ? 64u : ((copied + 15u) & ~(size_t)15u);
+        const uintptr_t guest_sp = used_real_stack
+            ? (((uintptr_t)real_guest_area + guest_area_sz - top_slot) & ~(uintptr_t)15u)
+            : (((uintptr_t)tv->stack + ADH_QTRACE_VSTACK / 2) & ~(uintptr_t)15u);
+        if (adh_mem_pread((void *)guest_sp, copied, source_sp) != (ssize_t)copied) {
+            snprintf(out->error, sizeof(out->error), "live stack snapshot was not completely readable");
+            out->stop_reason = "did-not-run";
+            st->sp = saved_sp; st->x29 = saved_fp; st->x18 = saved_x18;
+            return -1;
+        }
+        out->stack_bytes = (unsigned int)copied;
+        out->stack_truncated = available > copied;
+        st->sp = (rword)guest_sp;
+        const size_t headroom = (size_t)(guest_sp - (uintptr_t)active_stack);
+        const uint64_t below = source_sp < headroom ? 0 : headroom;
+        stack_source_lo = source_sp - below;
+        stack_shadow_lo = guest_sp - below;
+        stack_span = below + copied;
+        if (!gpr_contains_current_jni_env(st)) {
+            if (gpr[9] >= source_sp && gpr[9] < source_end) {
+                if (gpr[9] - source_sp >= copied) {
+                    snprintf(out->error, sizeof(out->error), "live FP leaves the bounded stack snapshot");
+                    out->stop_reason = "did-not-run";
+                    st->sp = saved_sp; st->x29 = saved_fp; st->x18 = saved_x18;
+                    return -1;
+                }
+                st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
+            }
+            relocate_stack_gprs(st, source_sp, copied, guest_sp);
+        }
+    } else {
+        st->sp = (rword)(((uintptr_t)active_stack + active_stack_sz - 64u) & ~(uintptr_t)15u);
+        st->x29 = st->sp;
+    }
+    st->nzcv = 0;
+    st->pc = (rword)pc;
+
+    struct RunCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.api = api;
+    ctx.map = map;
+    ctx.budget = budget;
+    ctx.raw_stop_pc = (unsigned long long)gpr[10];
+    ctx.stop_pc = (unsigned long long)strip_pac_addr(gpr[10]);
+    ctx.guest_stack_lo = (uintptr_t)active_stack;
+    ctx.deadline_ms = monotonic_ms() + (unsigned long long)(time_ms > 0 ? time_ms : ADH_QTRACE_INHOOK_TIME_MS);
+    ctx.sum = out;
+    ctx.watch = watch;
+    ctx.stack_source_lo = stack_source_lo;
+    ctx.stack_shadow_lo = stack_shadow_lo;
+    ctx.stack_span = stack_span;
+    uint32_t watch_cb = QBDI_INVALID_EVENTID;
+    if (watch && watch->hi > watch->lo) {
+        if (!api->addMemRangeCB || !api->getInstMemoryAccess || !api->deleteInstrumentation) {
+            snprintf(watch->error, sizeof(watch->error), "this libQBDI build has no memory-access API");
+        } else {
+            uint64_t mapped_lo = watch->lo, mapped_hi = watch->hi;
+            if (stack_span && watch->lo >= stack_source_lo &&
+                watch->hi > watch->lo && watch->hi - stack_source_lo <= stack_span) {
+                mapped_lo = stack_shadow_lo + (watch->lo - stack_source_lo);
+                mapped_hi = stack_shadow_lo + (watch->hi - stack_source_lo);
+                watch->stack_shadow = 1;
+            } else if (stack_span && watch->lo < stack_source_lo + stack_span && watch->hi > stack_source_lo) {
+                snprintf(out->error, sizeof(out->error), "watch leaves the bounded stack snapshot");
+                out->stop_reason = "did-not-run";
+                snprintf(watch->error, sizeof(watch->error), "watch crosses stack snapshot boundary");
+                st->sp = saved_sp; st->x29 = saved_fp; st->x18 = saved_x18;
+                return -1;
+            }
+            watch_cb = api->addMemRangeCB(tv->vm, (rword)mapped_lo, (rword)mapped_hi,
+                                          QBDI_MEMORY_WRITE, qbdi_watch_cb, &ctx);
+            if (watch_cb == QBDI_INVALID_EVENTID)
+                snprintf(watch->error, sizeof(watch->error), "qbdi_addMemRangeCB failed (range not instrumentable?)");
+        }
+    }
+    out->first_n = 0;
+    out->mnem_n = 0;
+    out->capped = 0;
+    const rword run_stop = (ctx.stop_pc && ctx.stop_pc != pc) ? (rword)ctx.stop_pc : (rword)0;
+    tv->run = &ctx;
+    t_qbdi_depth++;
+    bool ran = api->run(tv->vm, (rword)pc, run_stop);
+    t_qbdi_depth--;
+    tv->run = NULL;
+    if (watch_cb != QBDI_INVALID_EVENTID && api->deleteInstrumentation) {
+        (void)api->deleteInstrumentation(tv->vm, watch_cb);
+        watch_cb = QBDI_INVALID_EVENTID;
+    }
+
+    unsigned long long endpc = (unsigned long long)strip_pac_addr((uint64_t)tv->gpr->pc);
+    // Restore ThreadVM GPR stack pointers before the caller's alloca slice unwinds.
+    st->sp = saved_sp;
+    st->x29 = saved_fp;
+    st->x18 = saved_x18;
+    // The VM may not write the state back after a stop; a "pc" that is still the start address is
+    // silence, not evidence, so it must not become the reported stopPc.
+    if (endpc == pc) endpc = 0;
+    out->seen = (int)ctx.seen;
+    out->ok = (ctx.seen > 0 || ran) ? 1 : 0;
+    if (ctx.runaway) {
+        out->stop_reason = "ran-away";
+        out->stop_pc = ctx.runaway_pc;
+    } else if (ctx.time_hit) {
+        out->stop_reason = "time-budget";
+        out->stop_pc = ctx.last_pc;
+    } else if (ctx.budget_hit) {
+        out->stop_reason = "instruction-budget";
+        out->stop_pc = ctx.last_pc;
+    } else if (ctx.left_range) {
+        out->stop_reason = "left-range";
+        out->stop_pc = ctx.left_pc;
+    } else if (ctx.returned || (ctx.stop_pc && endpc == ctx.stop_pc)) {
+        out->stop_reason = "completed";
+        out->stop_pc = ctx.stop_pc;
+        out->ok = 1;
+    } else if (!ran && ctx.seen == 0) {
+        out->stop_reason = "did-not-run";
+        snprintf(out->error, sizeof(out->error),
+                 "QBDI executed nothing at 0x%llx (the start address is not instrumentable)",
+                 (unsigned long long)pc);
+    } else if (endpc && !exec_contains(map, endpc)) {
+        out->stop_reason = "left-range";
+        out->stop_pc = endpc;
+    } else {
+        out->stop_reason = "completed";
+        out->stop_pc = endpc ? endpc : ctx.last_pc;
+    }
+    summary_from_ctx(&ctx, out);
+    return (int)ctx.seen;
+}
+
 int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int time_ms,
                             uint64_t instrument_hint, uint64_t watch_lo, uint64_t watch_hi,
                             qbdi_summary_t *out, qbdi_watch_t *watch) {
@@ -1131,195 +1487,16 @@ int adh_qbdi_run_from_watch(uint64_t pc, const uint64_t *gpr, int budget, int ti
         out->stop_reason = "reentrant";
         return -1;
     }
-    struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for(pc);
-    if (!map || map->n == 0) {
-        snprintf(out->error, sizeof(out->error), "no executable mapping snapshot (%s)", __atomic_load_n(&g_exec_error,__ATOMIC_ACQUIRE) ? "/proc/self/maps unreadable" : "empty");
-        out->stop_reason = "did-not-run";
-        return -1;
+    volatile uintptr_t anchor = 0;
+    size_t guest_area_sz = compute_real_guest_stack_size((uintptr_t)&anchor);
+    if (guest_area_sz > 0) {
+        uint8_t *real_guest_area = (uint8_t *)alloca(guest_area_sz);
+        __asm__ volatile("" : "+r"(real_guest_area) :: "memory");
+        int rv = run_from_watch_impl(pc, gpr, budget, time_ms, instrument_hint, out, watch, real_guest_area, guest_area_sz);
+        __asm__ volatile("" : "+r"(rv) :: "memory");
+        return rv;
     }
-    if (!exec_contains(map, pc)) {
-        snprintf(out->error, sizeof(out->error), "start address 0x%llx is not in an executable mapping", (unsigned long long)pc);
-        out->stop_reason = "did-not-run";
-        return -1;
-    }
-    struct ThreadVM *tv = thread_vm(out->error, sizeof(out->error));
-    if (!tv) {
-        if (!out->error[0]) snprintf(out->error, sizeof(out->error), "QBDI thread VM initialization failed");
-        out->stop_reason = "did-not-run";
-        return -1;
-    }
-    const struct QbdiApi *api = tv->api;
-    // Instrument the code the run will execute. The START address decides how: normally it is inside
-    // a module; an inline hook's Dobby trampoline lives in an anonymous executable page, so that page
-    // is added explicitly. The module holding the real function is added as well when the caller named
-    // one, otherwise the run would end the instant the trampoline branches back into the function.
-    // (Getting this order wrong is invisible until the run reports "executed nothing": asking QBDI to
-    // instrument the HINT first answers true, so the trampoline page was never added.)
-    //
-    // An anonymous executable MAPPING is added WHOLE, not just the page holding pc. A VM interpreter
-    // keeps its dispatch table and every handler in one such mapping and reaches them through `br x8`;
-    // instrumenting one page leaves the branch target uninstrumented, and the run then either stops at
-    // the edge of the page or takes the target down with it. The mapping is bounded, so adding all of
-    // it is cheap and is the only way an indirect dispatch survives instrumentation.
-    instrument_addr_or_range(api, tv->vm, map, pc);
-    if (instrument_hint && instrument_hint != pc) {
-        instrument_addr_or_range(api, tv->vm, map, instrument_hint);
-    }
-
-    // Seed the hit's registers from the real values the caller captured.
-    //
-    // x0..x8 are the argument/scratch bank, x29/x30 the frame and return address, x18 the platform
-    // register. x19..x28 are CALLEE-SAVED: in the real execution the traced function already saved them
-    // in its prologue and is entitled to read them as its own, so a run that starts inside the function
-    // must see the same values. Zeroing them (the old behaviour) made any function that keeps its state
-    // pointer in that bank fault on first dereference - measured on a VM interpreter holding its context
-    // in x19/x21. A caller that does not know a slot passes ADH_QTRACE_GPR_UNKNOWN, which zeroes it.
-    GPRState *st = tv->gpr;
-    st->x0 = (rword)gpr[0]; st->x1 = (rword)gpr[1]; st->x2 = (rword)gpr[2]; st->x3 = (rword)gpr[3];
-    st->x4 = (rword)gpr[4]; st->x5 = (rword)gpr[5]; st->x6 = (rword)gpr[6]; st->x7 = (rword)gpr[7];
-    st->x8 = (rword)gpr[8];
-    st->x18 = (rword)gpr[11];
-    st->x19 = (rword)gpr[12]; st->x20 = (rword)gpr[13]; st->x21 = (rword)gpr[14]; st->x22 = (rword)gpr[15];
-    st->x23 = (rword)gpr[16]; st->x24 = (rword)gpr[17]; st->x25 = (rword)gpr[18]; st->x26 = (rword)gpr[19];
-    st->x27 = (rword)gpr[20]; st->x28 = (rword)gpr[21];
-    st->x9 = (rword)gpr[22];
-    st->x10 = st->x11 = st->x12 = st->x13 = st->x14 = st->x15 = 0;
-    st->x16 = st->x17 = 0;
-    st->x29 = (rword)gpr[9];
-    st->lr = (rword)gpr[10];
-    // Never execute a replay on the real SP: the guest's prologue overwrites the
-    // hook stub and callback frames below it, corrupting the real return path.
-    // Keep room below SP for guest calls and copy a bounded live frame above it.
-    memset(tv->stack, 0, ADH_QTRACE_VSTACK);
-    uint64_t stack_source_lo = 0, stack_shadow_lo = 0, stack_span = 0;
-    if (gpr[23] != ADH_QTRACE_GPR_UNKNOWN) {
-        const uint64_t source_sp = gpr[23];
-        unsigned long long source_end = 0;
-        const size_t capacity = ADH_QTRACE_VSTACK / 2 - 64;
-        const uintptr_t guest_sp = ((uintptr_t)tv->stack + ADH_QTRACE_VSTACK / 2) & ~(uintptr_t)15;
-        out->stack_shadow = 1;
-        if ((source_sp & 15) || !adh_mem_region_end(source_sp, &source_end) || source_end <= source_sp) {
-            snprintf(out->error, sizeof(out->error), "live SP is not an aligned readable stack range");
-            out->stop_reason = "did-not-run";
-            return -1;
-        }
-        const size_t available = (size_t)(source_end - source_sp);
-        const size_t copied = available < capacity ? available : capacity;
-        if (adh_mem_pread((void *)guest_sp, copied, source_sp) != (ssize_t)copied) {
-            snprintf(out->error, sizeof(out->error), "live stack snapshot was not completely readable");
-            out->stop_reason = "did-not-run";
-            return -1;
-        }
-        out->stack_bytes = (unsigned int)copied;
-        out->stack_truncated = available > copied;
-        st->sp = (rword)guest_sp;
-        const uint64_t below = source_sp < ADH_QTRACE_VSTACK / 2 ? 0 : ADH_QTRACE_VSTACK / 2;
-        stack_source_lo = source_sp - below;
-        stack_shadow_lo = guest_sp - below;
-        stack_span = below + copied;
-        if (!gpr_contains_current_jni_env(st)) {
-            if (gpr[9] >= source_sp && gpr[9] < source_end) {
-                if (gpr[9] - source_sp >= copied) {
-                    snprintf(out->error, sizeof(out->error), "live FP leaves the bounded stack snapshot");
-                    out->stop_reason = "did-not-run";
-                    return -1;
-                }
-                st->x29 = (rword)(guest_sp + (uintptr_t)(gpr[9] - source_sp));
-            }
-            relocate_stack_gprs(st, source_sp, copied, guest_sp);
-        }
-    } else {
-        st->sp = (rword)(((uintptr_t)tv->stack + ADH_QTRACE_VSTACK - 64) & ~(uintptr_t)15);
-        st->x29 = st->sp;
-    }
-    st->nzcv = 0;
-    st->pc = (rword)pc;
-
-    struct RunCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.api = api;
-    ctx.map = map;
-    ctx.budget = budget;
-    ctx.stop_pc = (unsigned long long)gpr[10];
-    ctx.deadline_ms = monotonic_ms() + (unsigned long long)(time_ms > 0 ? time_ms : ADH_QTRACE_INHOOK_TIME_MS);
-    ctx.sum = out;
-    ctx.watch = watch;
-    ctx.stack_source_lo = stack_source_lo;
-    ctx.stack_shadow_lo = stack_shadow_lo;
-    ctx.stack_span = stack_span;
-    uint32_t watch_cb = QBDI_INVALID_EVENTID;
-    if (watch && watch->hi > watch->lo) {
-        // Arm for THIS run only. The VM is per-thread and outlives the run, so leaving the callback
-        // installed would make the next hit pay for (and report) the previous run's range.
-        if (!api->addMemRangeCB || !api->getInstMemoryAccess || !api->deleteInstrumentation) {
-            snprintf(watch->error, sizeof(watch->error), "this libQBDI build has no memory-access API");
-        } else {
-            uint64_t mapped_lo = watch->lo, mapped_hi = watch->hi;
-            if (stack_span && watch->lo >= stack_source_lo &&
-                watch->hi > watch->lo && watch->hi - stack_source_lo <= stack_span) {
-                mapped_lo = stack_shadow_lo + (watch->lo - stack_source_lo);
-                mapped_hi = stack_shadow_lo + (watch->hi - stack_source_lo);
-                watch->stack_shadow = 1;
-            } else if (stack_span && watch->lo < stack_source_lo + stack_span && watch->hi > stack_source_lo) {
-                snprintf(out->error, sizeof(out->error), "watch leaves the bounded stack snapshot");
-                out->stop_reason = "did-not-run";
-                snprintf(watch->error, sizeof(watch->error), "watch crosses stack snapshot boundary");
-                return -1;
-            }
-            watch_cb = api->addMemRangeCB(tv->vm, (rword)mapped_lo, (rword)mapped_hi,
-                                          QBDI_MEMORY_WRITE, qbdi_watch_cb, &ctx);
-            if (watch_cb == QBDI_INVALID_EVENTID)
-                snprintf(watch->error, sizeof(watch->error), "qbdi_addMemRangeCB failed (range not instrumentable?)");
-        }
-    }
-    out->first_n = 0;
-    out->mnem_n = 0;
-    out->capped = 0;
-    tv->run = &ctx;
-    t_qbdi_depth++;
-    bool ran = api->run(tv->vm, (rword)pc, 0);
-    t_qbdi_depth--;
-    tv->run = NULL;
-    if (watch_cb != QBDI_INVALID_EVENTID && api->deleteInstrumentation) {
-        (void)api->deleteInstrumentation(tv->vm, watch_cb);
-        watch_cb = QBDI_INVALID_EVENTID;
-    }
-
-    unsigned long long endpc = (unsigned long long)tv->gpr->pc;
-    // The VM may not write the state back after a stop; a "pc" that is still the start address is
-    // silence, not evidence, so it must not become the reported stopPc.
-    if (endpc == pc) endpc = 0;
-    out->seen = (int)ctx.seen;
-    out->ok = (ctx.seen > 0 || ran) ? 1 : 0;
-    if (ctx.runaway) {
-        out->stop_reason = "ran-away";
-        out->stop_pc = ctx.runaway_pc;
-    } else if (ctx.time_hit) {
-        out->stop_reason = "time-budget";
-        out->stop_pc = ctx.last_pc;
-    } else if (ctx.budget_hit) {
-        out->stop_reason = "instruction-budget";
-        out->stop_pc = ctx.last_pc;
-    } else if (ctx.returned || (ctx.stop_pc && endpc == ctx.stop_pc)) {
-        out->stop_reason = "completed";
-        out->stop_pc = ctx.stop_pc;
-        out->ok = 1;
-    } else if (!ran && ctx.seen == 0) {
-        out->stop_reason = "did-not-run";
-        snprintf(out->error, sizeof(out->error),
-                 "QBDI executed nothing at 0x%llx (the start address is not instrumentable)",
-                 (unsigned long long)pc);
-    } else if (endpc && !exec_contains(map, endpc)) {
-        // Execution left for a mapping we did not instrument (a call into another module). The trace
-        // is valid up to the transfer, and saying "left-range" keeps it from being read as "done".
-        out->stop_reason = "left-range";
-        out->stop_pc = endpc;
-    } else {
-        out->stop_reason = "completed";
-        out->stop_pc = endpc ? endpc : ctx.last_pc;
-    }
-    summary_from_ctx(&ctx, out);
-    return (int)ctx.seen;
+    return run_from_watch_impl(pc, gpr, budget, time_ms, instrument_hint, out, watch, NULL, 0);
 }
 
 // --- summary JSON --------------------------------------------------------------------------------
@@ -1389,33 +1566,10 @@ compact:
 
 // Trace `func` (invoked with no args) via QBDI. Writes JSON FIELDS (no outer braces)
 // into out — the caller wraps them in the cmdResult object. Returns insn count / -1.
-static int trace_collect(void *func, const unsigned long long *args, int argc, char *out, int outsz,
-                          int paged, int budget, int time_ms, int capacity, const adh_trace_filter_t *filter) {
-    // Refuse a target that still carries one of our own inline patches. A SOFT unhook leaves the
-    // Dobby branch in the prologue by design (that is what makes reactivation free), so the first
-    // bytes QBDI sees are a jump into the hook trampoline in an anonymous executable page. QBDI
-    // follows it, and the run never returns to the emulator: measured on libjdg, the trace ended at
-    // pc=0x2a and the target died with SIGBUS BUS_ADRALN - with a tombstone that says nothing about
-    // the real cause. Failing here names it.
-    int hooked_id = 0, hooked_active = 0;
-    if (adh_native_hook_at((uint64_t)(uintptr_t)func, &hooked_id, &hooked_active)) {
-        snprintf(out, outsz,
-                 "\"ok\":false,\"error\":\"refusing to trace: this address carries an ADH inline hook "
-                 "(id %d, %s). A soft unhook leaves the inline-hook branch in the prologue, so the tracer "
-                 "follows it into the trampoline and the run never returns (measured: SIGBUS at "
-                 "pc=0x2a, target killed). Hard-unhook it, or restart the target, then trace.\","
-                 "\"hookedId\":%d,\"hookedActive\":%s",
-                 hooked_id, hooked_active ? "active" : "soft-unhooked",
-                 hooked_id, hooked_active ? "true" : "false");
-        return -1;
-    }
-    // One trace at a time per thread, and every guard counter starts clean: a leftover
-    // `capped`/`runaway` from a previous call would be reported against this one, which is worse than
-    // not reporting at all.
-    if (t_qbdi_depth) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"a trace is already running on this thread\"");
-        return -1;
-    }
+__attribute__((noinline))
+static int trace_collect_impl(void *func, const unsigned long long *args, int argc, char *out, int outsz,
+                              int paged, int budget, int time_ms, int capacity, const adh_trace_filter_t *filter,
+                              uint8_t *real_guest_area, size_t guest_area_sz) {
     struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for((unsigned long long)(uintptr_t)func);
     if (paged && (!map || map->n == 0 || !exec_contains(map, (unsigned long long)(uintptr_t)func))) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"paged trace needs an executable mapping snapshot covering the entry\"");
@@ -1459,19 +1613,27 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
 
     VMInstanceRef vm = NULL;
     api->initVM(&vm, NULL, NULL, (Options)0);
-    // Every step is checked: running on a half-initialised VM used to be reported as
-    // "ok:true, count:0", which the digest could only describe as "nothing was executed".
     if (!vm) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_initVM failed\""); return -1; }
     GPRState *st = api->getGPRState(vm);
     if (!st) { snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_getGPRState failed\""); api->terminateVM(vm); return -1; }
+    const int used_real_stack = (real_guest_area != NULL && guest_area_sz >= ADH_QTRACE_REAL_GUEST_MIN) ? 1 : 0;
     uint8_t *stack = NULL;
-    if (!api->allocateVirtualStack(st, 0x100000, &stack) || !stack) {
-        snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_allocateVirtualStack failed\"");
-        api->terminateVM(vm); return -1;
+    if (used_real_stack) {
+        st->sp = (rword)(((uintptr_t)real_guest_area + guest_area_sz - 64u) & ~(uintptr_t)15u);
+        st->x29 = st->sp;
+        ctx.guest_stack_lo = (uintptr_t)real_guest_area;
+    } else {
+        if (!api->allocateVirtualStack(st, 0x100000, &stack) || !stack) {
+            snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_allocateVirtualStack failed\"");
+            api->terminateVM(vm); return -1;
+        }
+        ctx.guest_stack_lo = (uintptr_t)stack;
     }
+    st->x18 = (rword)seed_live_x18(0);
     if (!instrument_addr_or_range(api, vm, map, (uint64_t)(uintptr_t)func)) {
         snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi instrument setup failed\"");
-        api->alignedFree(stack); api->terminateVM(vm); return -1;
+        if (stack) api->alignedFree(stack);
+        api->terminateVM(vm); return -1;
     }
     if (filter && filter->instrument_range_count > 0) {
         int rc_n = filter->instrument_range_count > ADH_QTRACE_MAX_PC_RANGES ? ADH_QTRACE_MAX_PC_RANGES : filter->instrument_range_count;
@@ -1481,28 +1643,27 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
             }
         }
     }
-    // Select fastest safe QBDI instrumentation path:
-    //  1) BASIC_BLOCK_ENTRY fast-path for mode=edge/heatmap without per-PC filters
-    //  2) addCodeAddrCB + BASIC_BLOCK_ENTRY guard fast-path for only_pcs without recordMem/pcRanges
-    //  3) Standard per-instruction QBDI_PREINST fallback
     int used_fast_cb = 0;
     if (paged && (ctx.trace_mode == ADH_QTRACE_MODE_EDGE || ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP) &&
         ctx.only_pc_count == 0 && ctx.pc_range_count == 0 && api->addVMEventCB) {
         if (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_edge_or_heatmap_cb, &ctx) == QBDI_INVALID_EVENTID) {
             snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addVMEventCB failed\"");
-            api->alignedFree(stack); api->terminateVM(vm); return -1;
+            if (stack) api->alignedFree(stack);
+            api->terminateVM(vm); return -1;
         }
         used_fast_cb = 1;
     } else if (paged && ctx.only_pc_count > 0 && ctx.pc_range_count == 0 && !ctx.record_mem &&
                api->addCodeAddrCB && api->addVMEventCB) {
         if (api->addVMEventCB(vm, QBDI_BASIC_BLOCK_ENTRY, qbdi_bb_guard_cb, &ctx) == QBDI_INVALID_EVENTID) {
             snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addVMEventCB(guard) failed\"");
-            api->alignedFree(stack); api->terminateVM(vm); return -1;
+            if (stack) api->alignedFree(stack);
+            api->terminateVM(vm); return -1;
         }
         for (int i = 0; i < ctx.only_pc_count; i++) {
             if (api->addCodeAddrCB(vm, (rword)ctx.only_pcs[i], QBDI_PREINST, qbdi_only_pc_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
                 snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeAddrCB failed\"");
-                api->alignedFree(stack); api->terminateVM(vm); return -1;
+                if (stack) api->alignedFree(stack);
+                api->terminateVM(vm); return -1;
             }
         }
         used_fast_cb = 1;
@@ -1510,13 +1671,15 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     if (!used_fast_cb) {
         if (api->addCodeCB(vm, QBDI_PREINST, qbdi_insn_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
             snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_addCodeCB failed\"");
-            api->alignedFree(stack); api->terminateVM(vm); return -1;
+            if (stack) api->alignedFree(stack);
+            api->terminateVM(vm); return -1;
         }
         if (ctx.record_mem) {
             if (!api->recordMemoryAccess(vm, QBDI_MEMORY_READ_WRITE) ||
                 api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) == QBDI_INVALID_EVENTID) {
                 snprintf(out, outsz, "\"ok\":false,\"error\":\"qbdi_recordMemoryAccess/POSTINST setup failed\"");
-                api->alignedFree(stack); api->terminateVM(vm); return -1;
+                if (stack) api->alignedFree(stack);
+                api->terminateVM(vm); return -1;
             }
         }
     }
@@ -1540,22 +1703,16 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     int n = (paged && ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP && ctx.heatmap_out)
           ? heatmap_compact_and_sort(ctx.heatmap_out, capacity)
           : ctx.n_insns;
-    api->alignedFree(stack);
+    if (stack) api->alignedFree(stack);
     api->terminateVM(vm);
 
-    // Decide how many records the reply can carry BEFORE writing the header: the record text is
-    // bounded (56 bytes) so a conservative per-record estimate is enough, and the counters then
-    // describe exactly the list that follows. (The old code wrote count = everything it had seen and
-    // stopped emitting when the buffer filled, so the reply claimed instructions it did not carry.)
-    const int PER_RECORD = 120;                       // bounded text + addr + punctuation + slack
+    const int PER_RECORD = 120;
     int fits = n;
-    const int headroom = 96;                          // header + closing brackets
+    const int headroom = 96;
     if (outsz > headroom && fits > (outsz - headroom) / PER_RECORD) fits = (outsz - headroom) / PER_RECORD;
     if (fits < 0) fits = 0;
     int truncated = ctx.capped || fits < n ? 1 : 0;
     int was_truncated = paged ? ctx.capped : truncated;
-    // A stopped run has no trustworthy return value: say so instead of handing back whatever x0 held
-    // when the VM was halted. `stopReason` is the fact the caller acts on.
     const char *stop_reason = ctx.runaway ? "ran-away"
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
@@ -1570,12 +1727,14 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
                              : ctx.trace_mode == ADH_QTRACE_MODE_EDGE ? "edge"
                              : ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP ? "heatmap" : "full";
         snprintf(out, outsz,
-            "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"active-call\",\"virtualStack\":true,"
+            "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"active-call\",\"virtualStack\":%s,\"realStack\":%s,"
             "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
             "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
             "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
             "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
-            ctx.seen ? "true" : "false", g_paged_id, mode_str, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
+            ctx.seen ? "true" : "false", g_paged_id, mode_str,
+            used_real_stack ? "false" : "true", used_real_stack ? "true" : "false",
+            retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
             (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
             ctx.runaway ? ctx.runaway_pc : ctx.last_pc, budget, time_ms, n, ctx.seen,
             ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
@@ -1583,9 +1742,10 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
         return ctx.seen > 0 ? n : -1;
     }
     int o = snprintf(out, outsz,
-                     "\"ok\":true,\"retval\":%llu,\"retvalValid\":%s,\"stopReason\":\"%s\","
+                     "\"ok\":true,\"virtualStack\":%s,\"realStack\":%s,\"retval\":%llu,\"retvalValid\":%s,\"stopReason\":\"%s\","
                      "\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,\"execRanges\":%d,"
                      "\"count\":%d,\"seen\":%llu,\"cap\":%d,\"truncated\":%s,\"insns\":[",
+                     used_real_stack ? "false" : "true", used_real_stack ? "true" : "false",
                      (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
                      (unsigned long long)(ctx.runaway ? ctx.runaway_pc : ctx.last_pc),
                      ADH_QTRACE_BUDGET, ADH_QTRACE_TIME_MS, map ? map->n : 0,
@@ -1597,7 +1757,7 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     int emitted = 0;
     for (int i = 0; i < fits && o > 0 && o < outsz - 100; i++, emitted++)
         o += snprintf(out + o, outsz - o, "%s{\"addr\":\"%llx\",\"text\":\"%s\"}", i ? "," : "", g_qtrace[i].addr, g_qtrace[i].text);
-    if (emitted < fits) truncated = 1;                // belt and braces: the array is the truth
+    if (emitted < fits) truncated = 1;
     if (emitted < fits) {
         char fix[160];
         const char *at = strstr(out, "\"count\":");
@@ -1615,6 +1775,36 @@ static int trace_collect(void *func, const unsigned long long *args, int argc, c
     }
     snprintf(out + o, outsz - o, "]");
     return emitted;
+}
+
+static int trace_collect(void *func, const unsigned long long *args, int argc, char *out, int outsz,
+                         int paged, int budget, int time_ms, int capacity, const adh_trace_filter_t *filter) {
+    int hooked_id = 0, hooked_active = 0;
+    if (adh_native_hook_at((uint64_t)(uintptr_t)func, &hooked_id, &hooked_active)) {
+        snprintf(out, outsz,
+                 "\"ok\":false,\"error\":\"refusing to trace: this address carries an ADH inline hook "
+                 "(id %d, %s). A soft unhook leaves the inline-hook branch in the prologue, so the tracer "
+                 "follows it into the trampoline and the run never returns (measured: SIGBUS at "
+                 "pc=0x2a, target killed). Hard-unhook it, or restart the target, then trace.\","
+                 "\"hookedId\":%d,\"hookedActive\":%s",
+                 hooked_id, hooked_active ? "active" : "soft-unhooked",
+                 hooked_id, hooked_active ? "true" : "false");
+        return -1;
+    }
+    if (t_qbdi_depth) {
+        snprintf(out, outsz, "\"ok\":false,\"error\":\"a trace is already running on this thread\"");
+        return -1;
+    }
+    volatile uintptr_t anchor = 0;
+    size_t guest_area_sz = compute_real_guest_stack_size((uintptr_t)&anchor);
+    if (guest_area_sz > 0) {
+        uint8_t *real_guest_area = (uint8_t *)alloca(guest_area_sz);
+        __asm__ volatile("" : "+r"(real_guest_area) :: "memory");
+        int rv = trace_collect_impl(func, args, argc, out, outsz, paged, budget, time_ms, capacity, filter, real_guest_area, guest_area_sz);
+        __asm__ volatile("" : "+r"(rv) :: "memory");
+        return rv;
+    }
+    return trace_collect_impl(func, args, argc, out, outsz, paged, budget, time_ms, capacity, filter, NULL, 0);
 }
 
 int adh_qbdi_trace(void *func, const unsigned long long *args, int argc, char *out, int outsz) {
@@ -1699,23 +1889,9 @@ int adh_qbdi_status(char *out, int outsz) {
     return ready;
 }
 
-int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
-                                 const uint64_t gpr[24]) {
-    if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) != 1) return 0;
-    if (g_armed_paged.target_addr != 0 && g_armed_paged.target_addr != hook_target && g_armed_paged.target_addr != pc) {
-        return 0;
-    }
-    int expected = 1;
-    if (!__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        return 0;
-    }
-    if (t_qbdi_depth || !gpr || !pc) {
-        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
-                 "\"ok\":false,\"error\":\"armed paged trace skipped (reentrant or invalid context)\"");
-        g_armed_paged.ok = 0;
-        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
-        return 1;
-    }
+__attribute__((noinline))
+static int run_armed_paged_impl(uint64_t pc, uint64_t instrument_hint, const uint64_t gpr[24],
+                                uint8_t *real_guest_area, size_t guest_area_sz) {
     char apierr[128] = "";
     const struct QbdiApi *api = shared_tv_api(apierr, sizeof(apierr));
     struct ExecMap *map __attribute__((cleanup(exec_map_release))) = exec_map_for((unsigned long long)pc);
@@ -1729,8 +1905,9 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     VMInstanceRef vm = NULL;
     api->initVM(&vm, NULL, NULL, (Options)0);
     GPRState *st = vm ? api->getGPRState(vm) : NULL;
+    const int used_real_stack = (real_guest_area != NULL && guest_area_sz >= ADH_QTRACE_REAL_GUEST_MIN) ? 1 : 0;
     uint8_t *stack = NULL;
-    if (!vm || !st || !api->allocateVirtualStack(st, 0x100000, &stack) || !stack) {
+    if (!vm || !st || (!used_real_stack && (!api->allocateVirtualStack(st, 0x100000, &stack) || !stack))) {
         if (stack) api->alignedFree(stack);
         if (vm) api->terminateVM(vm);
         snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
@@ -1738,6 +1915,9 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
         g_armed_paged.ok = 0;
         __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
         return 1;
+    }
+    if (used_real_stack) {
+        st->sp = (rword)(((uintptr_t)real_guest_area + guest_area_sz - 64u) & ~(uintptr_t)15u);
     }
     instrument_addr_or_range(api, vm, map, pc);
     if (instrument_hint && instrument_hint != pc) instrument_addr_or_range(api, vm, map, instrument_hint);
@@ -1750,7 +1930,7 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     // Seed live GPRs and copy bounded stack frame with full x0..x28 stack-pointer relocation (ADH-04)
     st->x0 = (rword)gpr[0]; st->x1 = (rword)gpr[1]; st->x2 = (rword)gpr[2]; st->x3 = (rword)gpr[3];
     st->x4 = (rword)gpr[4]; st->x5 = (rword)gpr[5]; st->x6 = (rword)gpr[6]; st->x7 = (rword)gpr[7];
-    st->x8 = (rword)gpr[8]; st->x18 = (rword)gpr[11];
+    st->x8 = (rword)gpr[8]; st->x18 = (rword)seed_live_x18(gpr[11]);
     st->x19 = (rword)gpr[12]; st->x20 = (rword)gpr[13]; st->x21 = (rword)gpr[14]; st->x22 = (rword)gpr[15];
     st->x23 = (rword)gpr[16]; st->x24 = (rword)gpr[17]; st->x25 = (rword)gpr[18]; st->x26 = (rword)gpr[19];
     st->x27 = (rword)gpr[20]; st->x28 = (rword)gpr[21]; st->x9 = (rword)gpr[22];
@@ -1758,11 +1938,14 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     if (gpr[23] != ADH_QTRACE_GPR_UNKNOWN) {
         const uint64_t source_sp = gpr[23];
         unsigned long long source_end = 0;
-        const size_t cap_s = 0x40000;
-        const uintptr_t guest_sp = ((uintptr_t)stack + 0x80000) & ~(uintptr_t)15;
+        const size_t cap_s = used_real_stack ? ADH_QTRACE_REAL_COPY_CAP : 0x40000u;
         if (!(source_sp & 15) && adh_mem_region_end(source_sp, &source_end) && source_end > source_sp) {
             size_t avail = (size_t)(source_end - source_sp);
             size_t copied = avail < cap_s ? avail : cap_s;
+            size_t top_slot = ((copied + 15u) & ~(size_t)15u) < 64u ? 64u : ((copied + 15u) & ~(size_t)15u);
+            const uintptr_t guest_sp = used_real_stack
+                ? (((uintptr_t)real_guest_area + guest_area_sz - top_slot) & ~(uintptr_t)15u)
+                : (((uintptr_t)stack + 0x80000u) & ~(uintptr_t)15u);
             if (adh_mem_pread((void *)guest_sp, copied, source_sp) == (ssize_t)copied) {
                 st->sp = (rword)guest_sp;
                 if (!gpr_contains_current_jni_env(st)) {
@@ -1780,7 +1963,9 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
     ctx.api = api;
     ctx.map = map;
     ctx.budget = g_armed_paged.budget;
-    ctx.stop_pc = (unsigned long long)gpr[10];
+    ctx.raw_stop_pc = (unsigned long long)gpr[10];
+    ctx.stop_pc = (unsigned long long)strip_pac_addr(gpr[10]);
+    ctx.guest_stack_lo = used_real_stack ? (uintptr_t)real_guest_area : (uintptr_t)stack;
     ctx.deadline_ms = monotonic_ms() + (unsigned long long)g_armed_paged.time_ms;
     ctx.trace_mode = g_armed_paged.filter.trace_mode;
     ctx.insns = g_paged;
@@ -1815,14 +2000,22 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
                     (api->addCodeCB(vm, QBDI_POSTINST, qbdi_post_mem_cb, &ctx, 0) != QBDI_INVALID_EVENTID);
         }
     }
+    if (cb_ok && api->addVMEventCB) {
+        if (api->addVMEventCB(vm, QBDI_EXEC_TRANSFER_CALL, qbdi_exec_transfer_cb, &ctx) == QBDI_INVALID_EVENTID) {
+            cb_ok = 0;
+        }
+    }
     bool ran = false;
     if (cb_ok) {
+        const rword run_stop = (ctx.stop_pc && ctx.stop_pc != pc) ? (rword)ctx.stop_pc : (rword)0;
         t_qbdi_depth++;
-        ran = api->run(vm, (rword)pc, 0);
+        ran = api->run(vm, (rword)pc, run_stop);
         t_qbdi_depth--;
     }
+    uint64_t endpc = strip_pac_addr((uint64_t)st->pc);
+    if (ctx.stop_pc && endpc == ctx.stop_pc) ctx.returned = 1;
     uint64_t ret = (uint64_t)st->x0;
-    api->alignedFree(stack);
+    if (stack) api->alignedFree(stack);
     api->terminateVM(vm);
 
     int n = (ctx.trace_mode == ADH_QTRACE_MODE_HEATMAP && ctx.heatmap_out)
@@ -1836,25 +2029,58 @@ int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t ins
                              : ctx.time_hit ? "time-budget"
                              : ctx.budget_hit ? "instruction-budget"
                              : ctx.cap_hit ? "record-cap"
+                             : ctx.left_range ? "left-range"
                              : !ran || ctx.seen == 0 ? "did-not-run"
                              : ctx.capped ? "completed-truncated"
                              : "completed";
-    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit;
+    int retval_valid = ran && ctx.seen > 0 && !ctx.runaway && !ctx.budget_hit && !ctx.time_hit && !ctx.cap_hit && !ctx.left_range;
     snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
-        "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"next-hit-hook\",\"virtualStack\":true,"
+        "\"ok\":%s,\"traceId\":%llu,\"mode\":\"%s\",\"binaryRead\":true,\"execution\":\"next-hit-hook\",\"virtualStack\":%s,\"realStack\":%s,"
         "\"coverage\":\"instrumented-module\",\"complete\":%s,\"retval\":%llu,\"retvalHex\":\"0x%llx\",\"retvalValid\":%s,"
         "\"stopReason\":\"%s\",\"stopPc\":\"0x%llx\",\"budget\":%d,\"timeBudgetMs\":%d,"
         "\"count\":%d,\"seen\":%llu,\"skipped\":%llu,\"filtered\":%llu,\"recordMem\":%s,\"recordRegs\":%s,"
         "\"cap\":%d,\"truncated\":%s,\"textTruncatedCount\":%d",
-        ctx.seen ? "true" : "false", g_paged_id, mode_str, retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
+        ctx.seen ? "true" : "false", g_paged_id, mode_str,
+        used_real_stack ? "false" : "true", used_real_stack ? "true" : "false",
+        retval_valid && !ctx.capped && !ctx.text_clipped ? "true" : "false",
         (unsigned long long)ret, (unsigned long long)ret, retval_valid ? "true" : "false", stop_reason,
-        ctx.runaway ? ctx.runaway_pc : ctx.last_pc, g_armed_paged.budget, g_armed_paged.time_ms, n, ctx.seen,
+        ctx.runaway ? ctx.runaway_pc : ctx.left_range ? ctx.left_pc : ctx.returned ? ctx.stop_pc : ctx.last_pc,
+        g_armed_paged.budget, g_armed_paged.time_ms, n, ctx.seen,
         ctx.skipped, ctx.filtered, ctx.record_mem ? "true" : "false", ctx.record_regs ? "true" : "false",
         g_armed_paged.capacity, ctx.capped ? "true" : "false", ctx.text_clipped);
     g_armed_paged.count = n;
     g_armed_paged.ok = ctx.seen > 0 ? 1 : 0;
     __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
     return 1;
+}
+
+int adh_qbdi_try_run_armed_paged(uint64_t hook_target, uint64_t pc, uint64_t instrument_hint,
+                                 const uint64_t gpr[24]) {
+    if (__atomic_load_n(&g_armed_paged.state, __ATOMIC_ACQUIRE) != 1) return 0;
+    if (g_armed_paged.target_addr != 0 && g_armed_paged.target_addr != hook_target && g_armed_paged.target_addr != pc) {
+        return 0;
+    }
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&g_armed_paged.state, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+    if (t_qbdi_depth || !gpr || !pc) {
+        snprintf(g_armed_paged.receipt, sizeof(g_armed_paged.receipt),
+                 "\"ok\":false,\"error\":\"armed paged trace skipped (reentrant or invalid context)\"");
+        g_armed_paged.ok = 0;
+        __atomic_store_n(&g_armed_paged.state, 3, __ATOMIC_RELEASE);
+        return 1;
+    }
+    volatile uintptr_t anchor = 0;
+    size_t guest_area_sz = compute_real_guest_stack_size((uintptr_t)&anchor);
+    if (guest_area_sz > 0) {
+        uint8_t *real_guest_area = (uint8_t *)alloca(guest_area_sz);
+        __asm__ volatile("" : "+r"(real_guest_area) :: "memory");
+        int rv = run_armed_paged_impl(pc, instrument_hint, gpr, real_guest_area, guest_area_sz);
+        __asm__ volatile("" : "+r"(rv) :: "memory");
+        return rv;
+    }
+    return run_armed_paged_impl(pc, instrument_hint, gpr, NULL, 0);
 }
 
 static int validate_and_begin_armed_paged(uint64_t target_addr, int budget, int record_time_ms,

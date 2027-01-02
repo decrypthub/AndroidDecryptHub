@@ -16,6 +16,7 @@ import { closeSync, createReadStream, existsSync, openSync, readdirSync, readFil
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { matchDexClassTier, parseDexClassQuery, type NormalizedDexClassQuery } from './dex.ts';
 
 const EXE = process.platform === 'win32' ? '.exe' : '';
 
@@ -87,11 +88,6 @@ export interface DalvikOptions {
   tool?: string;
 }
 
-/** `com.foo.Bar`, `Lcom/foo/Bar;` and `Bar` all compare on the same normalised form. */
-function normClass(s: string): string {
-  return s.trim().replace(/^L/, '').replace(/[;.]/g, '/').toLowerCase();
-}
-
 const INSN_RE = /^\s*([0-9a-f]{4,}):\s+(?:([0-9a-f]{4}(?: [0-9a-f]{4})*)\s+)?\|([0-9a-f]{4}):\s?(.*)$/;
 
 /**
@@ -102,7 +98,7 @@ export class DexdumpParser {
   private cls = '';
   private section = '';
   private cur: DalvikMethod | null = null;
-  private readonly wantClass: string;
+  private readonly wantClass: NormalizedDexClassQuery;
   private readonly wantMethod: string;
   private readonly maxMethods: number;
   private readonly maxInsns: number;
@@ -112,7 +108,7 @@ export class DexdumpParser {
   methods: DalvikMethod[] = [];
 
   constructor(opts: DalvikOptions = {}) {
-    this.wantClass = normClass(opts.class ?? '');
+    this.wantClass = parseDexClassQuery(opts.class ?? '');
     this.wantMethod = (opts.method ?? '').toLowerCase();
     this.maxMethods = Math.max(1, Math.min(200, Math.floor(opts.maxMethods ?? DALVIK_MAX_METHODS)));
     this.maxInsns = Math.max(1, Math.min(100_000, Math.floor(opts.maxInsns ?? DALVIK_MAX_INSNS)));
@@ -122,7 +118,7 @@ export class DexdumpParser {
     const m = this.cur;
     this.cur = null;
     if (!m) return;
-    if (this.wantClass && !normClass(m.class).includes(this.wantClass)) return;
+    if (this.wantClass.raw && matchDexClassTier(m.class, this.wantClass) === 0) return;
     if (this.wantMethod && !m.name.toLowerCase().includes(this.wantMethod)) return;
     this.matches++;
     if (this.methods.length >= this.maxMethods) { this.truncated = true; return; }

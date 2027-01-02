@@ -19,13 +19,14 @@ static long long jcall_mono_ns() {
 
 // ---- active Java method invocation -----------------------------------------------------
 struct CallArg {
-    int kind;          // 0 null, 1 string, 2 bool, 3 number, 4 array, 5 bytes
+    int kind;          // 0 null, 1 string, 2 bool, 3 number, 4 array, 5 bytes, 6 uri
     std::string text;
     std::vector<CallArg> items;   // kind 4 only
     // kind 5 only: text holds the payload, either UTF-8 ({"$bytes":…}) or hex ({"$bytesHex":…}).
     // A JSON array cannot express "this element is a byte[]" — its elements are typed by the
     // declared component (Object), so a dispatcher like Bridge.entry(int, Object[]) would receive a
     // String where native code does GetArrayLength and aborts the VM. The wrapper is that type.
+    // kind 6 only: text holds the URI string for {"$uri":"…"} -> java.net.URI.create(text).
     bool hex_bytes = false;
 };
 
@@ -137,20 +138,20 @@ static bool parse_json_arg(const char *&p, CallArg &arg, std::string &error) {
     if (strncmp(p, "false", 5) == 0) { arg.kind = 2; arg.text = "false"; p += 5; return true; }
     if (strncmp(p, "null", 4) == 0) { arg.kind = 0; p += 4; return true; }
     if (*p == '{') {
-        // {"$bytes":"…"} / {"$bytesHex":"…"} — the only object form an argument may take.
+        // {"$bytes":"…"} / {"$bytesHex":"…"} / {"$uri":"…"} — the only object forms an argument may take.
         p++;
         skip_ws(p);
-        if (strncmp(p, "\"$bytesHex\"", 11) == 0) { arg.hex_bytes = true; p += 11; }
-        else if (strncmp(p, "\"$bytes\"", 8) == 0) { arg.hex_bytes = false; p += 8; }
-        else { error = "unsupported JSON object argument (only {\"$bytes\":…} / {\"$bytesHex\":…})"; return false; }
+        if (strncmp(p, "\"$bytesHex\"", 11) == 0) { arg.kind = 5; arg.hex_bytes = true; p += 11; }
+        else if (strncmp(p, "\"$bytes\"", 8) == 0) { arg.kind = 5; arg.hex_bytes = false; p += 8; }
+        else if (strncmp(p, "\"$uri\"", 6) == 0) { arg.kind = 6; arg.hex_bytes = false; p += 6; }
+        else { error = "unsupported JSON object argument (only {\"$bytes\":…} / {\"$bytesHex\":…} / {\"$uri\":…})"; return false; }
         skip_ws(p);
-        if (*p != ':') { error = "expected ':' after $bytes"; return false; }
+        if (*p != ':') { error = "expected ':' after typed object key"; return false; }
         p++;
         skip_ws(p);
-        arg.kind = 5;
         if (!parse_json_string(p, arg.text, error)) return false;
         skip_ws(p);
-        if (*p != '}') { error = "expected '}' after $bytes value"; return false; }
+        if (*p != '}') { error = "expected '}' after typed object value"; return false; }
         p++;
         return true;
     }
@@ -391,8 +392,81 @@ static jobject find_call_method(JNIEnv *env, jclass target_class, const std::str
     return found;
 }
 
+static jobject make_java_uri(JNIEnv *env, const std::string &uri_text, std::string &error) {
+    jclass uri_cls = env->FindClass("java/net/URI");
+    if (!uri_cls) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        error = "java.net.URI class not found";
+        return nullptr;
+    }
+    jmethodID create_mid = env->GetStaticMethodID(uri_cls, "create", "(Ljava/lang/String;)Ljava/net/URI;");
+    if (!create_mid) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        env->DeleteLocalRef(uri_cls);
+        error = "java.net.URI.create(String) not found";
+        return nullptr;
+    }
+    jstring jstr = env->NewStringUTF(uri_text.c_str());
+    if (!jstr) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        env->DeleteLocalRef(uri_cls);
+        error = "NewStringUTF failed for java.net.URI";
+        return nullptr;
+    }
+    jobject uri = env->CallStaticObjectMethod(uri_cls, create_mid, jstr);
+    env->DeleteLocalRef(jstr);
+    env->DeleteLocalRef(uri_cls);
+    if (adh_jni_exception_check(env)) {
+        std::string reason = pending_exception_text(env);
+        error = "java.net.URI.create failed: " + (reason.empty() ? uri_text : reason);
+        if (uri) env->DeleteLocalRef(uri);
+        return nullptr;
+    }
+    return uri;
+}
+
+static jobject make_java_url(JNIEnv *env, const std::string &url_text, std::string &error) {
+    jclass url_cls = env->FindClass("java/net/URL");
+    if (!url_cls) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        error = "java.net.URL class not found";
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(url_cls, "<init>", "(Ljava/lang/String;)V");
+    if (!ctor) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        env->DeleteLocalRef(url_cls);
+        error = "java.net.URL(String) constructor not found";
+        return nullptr;
+    }
+    jstring jstr = env->NewStringUTF(url_text.c_str());
+    if (!jstr) {
+        if (adh_jni_exception_check(env)) adh_jni_exception_clear(env);
+        env->DeleteLocalRef(url_cls);
+        error = "NewStringUTF failed for java.net.URL";
+        return nullptr;
+    }
+    jobject url = env->NewObject(url_cls, ctor, jstr);
+    env->DeleteLocalRef(jstr);
+    env->DeleteLocalRef(url_cls);
+    if (adh_jni_exception_check(env)) {
+        std::string reason = pending_exception_text(env);
+        error = "new java.net.URL failed: " + (reason.empty() ? url_text : reason);
+        if (url) env->DeleteLocalRef(url);
+        return nullptr;
+    }
+    return url;
+}
+
 static jobject make_java_arg_typed(JNIEnv *env, const std::string &type, const CallArg &arg,
                                    std::string &error) {
+    if (arg.kind == 6) {
+        if (type == "java.net.URI" || type == "java.lang.Object") {
+            return make_java_uri(env, arg.text, error);
+        }
+        error = "{\"$uri\":...} argument does not match " + type + " (expected java.net.URI or java.lang.Object)";
+        return nullptr;
+    }
     // A typed byte payload wins over the declared type: {"$bytes":…} inside an Object[] is the only
     // way to hand a dispatcher (main(int, Object[])) the bytes it expects instead of a String.
     if (arg.kind == 5) {
@@ -508,6 +582,8 @@ static jobject make_java_arg_typed(JNIEnv *env, const std::string &type, const C
         }
         if (type == "java.lang.String" || type == "java.lang.Object" || type == "java.lang.CharSequence" ||
             type == "java.lang.Comparable") return env->NewStringUTF(arg.text.c_str());
+        if (type == "java.net.URI") return make_java_uri(env, arg.text, error);
+        if (type == "java.net.URL") return make_java_url(env, arg.text, error);
         error = "string argument does not match " + type;
         return nullptr;
     }

@@ -85,11 +85,11 @@ export const TOOL_POLICIES: Readonly<Record<string, ToolPolicy>> = {
   native_syscall_scan: { mode: 'analysis' },
   dex_search:          { mode: 'analysis' },
   dex_index:           { mode: 'analysis' },
-  dex_index_search:    { mode: 'analysis' },
+  dex_index_search:    { mode: 'analysis', deviceScoped: true },
   dex_reflections:     { mode: 'analysis' },
   dex_xref:            { mode: 'analysis' },
   dex_crypto_scan:     { mode: 'analysis' },
-  dex_method_code:     { mode: 'analysis' },
+  dex_method_code:     { mode: 'analysis', deviceScoped: true },
   dex_repair:          { mode: 'analysis' },
   dex_coverage:        { mode: 'analysis' },
   dex_recover:         { mode: 'analysis' },
@@ -174,7 +174,16 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
     let singlePkg: string | undefined;
     let mixedPkg = false;
     let allSecurityOnly = steps.length > 0;
-    const topSession = typeof args.session === 'string' && args.session ? args.session : undefined;
+    const explicitStepSessions = new Set<string>();
+    for (const step of steps) {
+      const s = typeof step?.arguments?.session === 'string' ? step.arguments.session.trim() : '';
+      if (s) explicitStepSessions.add(s);
+    }
+    const rawTopSession = typeof args.session === 'string' && args.session.trim() ? args.session.trim() : undefined;
+    // If top-level session is omitted and every explicit step session agrees on one session,
+    // infer that shared session for both control resolution and step propagation.
+    const topSession = rawTopSession ?? (explicitStepSessions.size === 1 ? [...explicitStepSessions][0] : undefined);
+    const conflictingStepSessions = !rawTopSession && explicitStepSessions.size > 1;
     if (topSession) seenSessions.add(topSession);
     for (const step of steps) {
       if (!step || typeof step !== 'object' || typeof step.tool !== 'string' || step.tool === 'batch_ops' || step.tool === 'operations') {
@@ -196,9 +205,20 @@ export function describeTool(name: string, args: Record<string, any> = {}): Oper
       }
       if (!sub.securityOnly) allSecurityOnly = false;
     }
-    if (seenSessions.size > 1 || seenDevices.size > 1 || (seenSessions.size > 0 && seenDevices.size > 0)) global = true;
-    const session = !global && seenSessions.size === 1 ? [...seenSessions][0] : topSession;
-    const deviceId = !global && seenDevices.size === 1 ? [...seenDevices][0] : undefined;
+    if (mode === 'write' && conflictingStepSessions) {
+      throw new OperationError(
+        'TARGET_REQUIRED',
+        `batch_ops omits top-level session and steps disagree on session (${[...explicitStepSessions].join(', ')}); split into one batch_ops per session or pass a matching top-level session`,
+      );
+    }
+    const onlySession = seenSessions.size === 1 ? [...seenSessions][0] : undefined;
+    const onlyDevice = seenDevices.size === 1 ? [...seenDevices][0] : undefined;
+    const sameDeviceAsSession = Boolean(
+      onlySession && onlyDevice && sessions.get(onlySession)?.route?.target.deviceId === onlyDevice,
+    );
+    if (seenSessions.size > 1 || seenDevices.size > 1 || (seenSessions.size > 0 && seenDevices.size > 0 && !sameDeviceAsSession)) global = true;
+    const session = !global && seenSessions.size === 1 ? onlySession : topSession;
+    const deviceId = !global && !session && seenDevices.size === 1 ? onlyDevice : undefined;
     return {
       name,
       mode,

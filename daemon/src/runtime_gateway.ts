@@ -65,6 +65,16 @@ export function runtimeControlledRead(session:AgentSession,op:string,args:Record
 }
 function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
   const wrapped=result?.result?.target?result.result:result;
+  const formatInflight=(ctrl,detail)=>{
+    const parts=[
+      ctrl?.inflight!==undefined?`inflight=${ctrl.inflight}`:'',
+      ctrl?.asyncJobs!==undefined?`asyncJobs=${ctrl.asyncJobs}`:'',
+      ctrl?.cleanupRunning!==undefined?`cleanupRunning=${ctrl.cleanupRunning}`:'',
+      ctrl?.state?`state=${ctrl.state}`:'',
+      detail,
+    ].filter(Boolean);
+    return `INFLIGHT_UNRESOLVED: an earlier synchronous or async in-flight command (such as a blocking java_call or armed trace) is still executing in the target process${parts.length?` (${parts.join(', ')})`:''}; wait for it to finish, inspect java_call_result, or cold-restart the app via analyze_app(package, forceRestart=true) if the native/JNI call is wedged`;
+  };
   if(result?.state==='unknown'||result?.uncertain===true)throw new DeviceError('UNKNOWN_EXECUTION','runtime may have executed; inspect its durable operation, never replay',true);
   if(result?.state==='failed'){
     const operation=wrapped?.response?.operation,business=operation?.response;
@@ -80,12 +90,15 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
     const generic=(c)=>!c||c==='DEVICE_OPERATION_FAILED'||c==='AGENT_REJECTED';
     const code=String((!generic(topCode)?topCode:originalCode)??topCode??originalCode??(originalMessage!==undefined?'AGENT_REJECTED':'DEVICE_OPERATION_FAILED'));
     const fallbackDetail=[operation?.state?`runtimeState=${operation.state}`:'',result.operationId?`deviceOp=${result.operationId}`:'',operation?.operationId?`runtimeOp=${operation.operationId}`:''].filter(Boolean).join(', ');
+    const ctrl=wrapped?.response?.controller??wrapped?.controller??result?.controller;
     const bareCodeMsg=originalMessage&&originalMessage===code?undefined:originalMessage;
     const synthesized=code==='CONTROLLER_BUSY'
       ?`runtime controller is busy or retains active/residual resources from an earlier controller epoch${fallbackDetail?` (${fallbackDetail})`:''}; recover explicitly via capture_controls(action="recover", disposition="cleanup"|"retain")`
       :code==='RESOURCE_OWNERSHIP'
         ?`RESOURCE_OWNERSHIP: target resource is still owned by an unrevoked/retained previous controller epoch${fallbackDetail?` (${fallbackDetail})`:''}; recover with disposition="cleanup" via capture_controls(action="recover", disposition="cleanup") or cold-restart the target app`
-        :undefined;
+        :code==='INFLIGHT_UNRESOLVED'
+          ?formatInflight(ctrl,fallbackDetail)
+          :undefined;
     const message=String(bareCodeMsg??(topMessage&&topMessage!==code?topMessage:undefined)??synthesized??(originalMessage!==undefined?originalMessage:undefined)??(fallbackDetail?`device runtime operation failed without detail (${fallbackDetail})`:'device runtime operation failed without underlying reason'));
     throw Object.assign(new DeviceError(code,message,false),
       {deviceOperationId:result.operationId,runtimeOperationId:operation?.operationId,mayHaveExecuted:result.mayHaveExecuted===true});
@@ -101,7 +114,9 @@ function checkedResponse(result:any,expected:RuntimeAgentTarget):any{
       ?'RESOURCE_OWNERSHIP: target resource is still owned by an unrevoked/retained previous controller epoch; recover with disposition="cleanup" via capture_controls(action="recover", disposition="cleanup") or cold-restart the target app'
       :code==='CONTROLLER_BUSY'&&rawMsg==='CONTROLLER_BUSY'
         ?'runtime controller is busy or retains active/residual resources from an earlier controller epoch; recover explicitly via capture_controls(action="recover", disposition="cleanup"|"retain")'
-        :rawMsg;
+        :code==='INFLIGHT_UNRESOLVED'&&rawMsg==='INFLIGHT_UNRESOLVED'
+          ?formatInflight(reply?.controller,'')
+          :rawMsg;
     throw new DeviceError(code,message,false);
   }
   return reply;

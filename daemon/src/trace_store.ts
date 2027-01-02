@@ -602,7 +602,7 @@ export async function armTrace(
     session,
     ...(agentTraceId !== undefined ? { agentTraceId } : {}),
     ...(autoHookId ? { autoHookId, autoHookInstalled: true } : { hookAlreadyPresent }),
-    nextStep: `Trigger the target (e.g. java_call or app UI), then call trace_session(action="collect", session="${session}")`,
+    nextStep: `Trigger the target (e.g. java_call(..., detach=true, waitMs=15000) or app UI — prefer detach=true so a slow/blocking Java call never holds the command channel), then call trace_session(action="collect", session="${session}")`,
   };
 }
 

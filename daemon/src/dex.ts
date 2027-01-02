@@ -128,6 +128,119 @@ export function classifyDexArtifact(size: number, classes: number, methods: numb
   };
 }
 
+export interface NormalizedDexClassQuery {
+  raw: string;
+  /** Canonical lowercased JNI descriptor, e.g. "lhs/a;" (empty for "/" or trailing package prefixes). */
+  exactLow: string;
+  /** Alternate exact descriptor when input started with "L" and included "/" without trailing ";". */
+  altExactLow: string;
+  /** Lowercased slash-normalized inner path without leading L or trailing ; (e.g. "hs/a", "other/baz", "bar"). */
+  normPath: string;
+  /** Lowercased raw pattern with dots normalized to slashes. */
+  rawSlashLow: string;
+  /** True when the input was an explicit JNI descriptor ("L...;"). */
+  explicitDescriptor: boolean;
+  /** True when the input includes a package separator ('.' or '/') and is not a trailing-slash prefix. */
+  qualified: boolean;
+}
+
+/**
+ * Parse a caller-supplied class filter ("Lhs/a;", "hs.a", "com/foo/Bar", "Other.Baz", "Bar", "/").
+ * Preserves leading "L" on unqualified bare names like "Loader" so they are never mis-stripped.
+ */
+export function parseDexClassQuery(classPat: string): NormalizedDexClassQuery {
+  const raw = classPat.trim();
+  if (!raw) {
+    return { raw: '', exactLow: '', altExactLow: '', normPath: '', rawSlashLow: '', explicitDescriptor: false, qualified: false };
+  }
+  const explicitDescriptor = raw.startsWith('L') && raw.endsWith(';') && raw.length > 2;
+  const rawSlash = raw.replace(/\./g, '/');
+  const rawSlashLow = rawSlash.toLowerCase();
+  const isTrailingPrefix = rawSlash.endsWith('/');
+  if (explicitDescriptor) {
+    const normPath = rawSlash.slice(1, -1).toLowerCase();
+    return {
+      raw,
+      exactLow: `l${normPath};`,
+      altExactLow: '',
+      normPath,
+      rawSlashLow,
+      explicitDescriptor: true,
+      qualified: true,
+    };
+  }
+  const noSemi = rawSlash.endsWith(';') ? rawSlash.slice(0, -1) : rawSlash;
+  const looksTruncatedDescriptor = noSemi.startsWith('L') && noSemi.includes('/') && !isTrailingPrefix;
+  const normPath = (looksTruncatedDescriptor ? noSemi.slice(1) : noSemi).toLowerCase();
+  const exactLow = (!isTrailingPrefix && normPath.length > 0) ? `l${normPath};` : '';
+  const altExactLow = looksTruncatedDescriptor ? `l${noSemi.toLowerCase()};` : '';
+  const qualified = !isTrailingPrefix && (raw.includes('.') || raw.includes('/') || raw.endsWith(';'));
+  return {
+    raw,
+    exactLow,
+    altExactLow,
+    normPath,
+    rawSlashLow,
+    explicitDescriptor: false,
+    qualified,
+  };
+}
+
+/**
+ * Score how well a DEX JNI class descriptor (e.g. "Lhs/a;", "Lcom/foo/Bar;") matches a parsed query:
+ *   3 = exact descriptor match
+ *   2 = package/class boundary match (suffix "/Bar;", inner class "Lhs/a$1;", or "/hs/a;")
+ *   1 = general substring match (only for unqualified tokens like "Probe" or package prefixes like "/")
+ *   0 = no match (prevents ProGuard short names like "hs.a" from matching "Lcom/jd/auths/api;")
+ */
+export function matchDexClassTier(descriptor: string, q: NormalizedDexClassQuery): 0 | 1 | 2 | 3 {
+  if (!q.raw) return 1;
+  const descLow = descriptor.toLowerCase();
+  if (q.exactLow && (descLow === q.exactLow || (q.altExactLow && descLow === q.altExactLow))) {
+    return 3;
+  }
+  if (q.explicitDescriptor) return 0;
+  if (q.normPath && !q.normPath.endsWith('/')) {
+    if (
+      descLow.endsWith(`/${q.normPath};`) ||
+      descLow.startsWith(`l${q.normPath}$`) ||
+      descLow.includes(`/${q.normPath}$`)
+    ) {
+      return 2;
+    }
+  }
+  if (q.qualified) return 0;
+  if (descLow.includes(q.rawSlashLow) || descLow.includes(q.raw.toLowerCase())) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Lightweight class_defs reader: extracts only defined class descriptors without parsing protos,
+ * fields, or method_ids. Used to scan unindexed dumped DEXes on disk in sub-millisecond time.
+ */
+export function listDexClassDefs(buf: Buffer): string[] {
+  if (buf.length < 112 || !(buf[0] === 0x64 && buf[1] === 0x65 && buf[2] === 0x78 && buf[3] === 0x0a)) return [];
+  const u32 = (o: number) => buf.readUInt32LE(o);
+  const stringIdsSize = u32(56), stringIdsOff = u32(60);
+  const typeIdsSize = u32(64), typeIdsOff = u32(68);
+  const classDefsSize = u32(96), classDefsOff = u32(100);
+  if (classDefsOff + classDefsSize * 32 > buf.length) return [];
+  if (typeIdsOff + typeIdsSize * 4 > buf.length) return [];
+  if (stringIdsOff + stringIdsSize * 4 > buf.length) return [];
+  const out: string[] = [];
+  for (let i = 0; i < classDefsSize; i++) {
+    const classIdx = u32(classDefsOff + i * 32);
+    if (classIdx >= typeIdsSize) continue;
+    const sidx = u32(typeIdsOff + classIdx * 4);
+    if (sidx >= stringIdsSize) continue;
+    const dataOff = u32(stringIdsOff + sidx * 4);
+    if (dataOff && dataOff < buf.length) out.push(readMutf8(buf, dataOff));
+  }
+  return out;
+}
+
 export function parseDex(buf: Buffer): ParsedDex {
   if (buf.length < 112 || !(buf[0] === 0x64 && buf[1] === 0x65 && buf[2] === 0x78 && buf[3] === 0x0a))
     throw new Error('not a dex (bad magic)');
@@ -426,8 +539,10 @@ export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, m
   const u32 = (o: number) => buf.readUInt32LE(o);
   const classDefsSize = u32(96), classDefsOff = u32(100);
   const methods = d.methods;
-  const cp = classPat.toLowerCase();
-  const out: MethodCode[] = [];
+  const query = parseDexClassQuery(classPat);
+  const exactOut: MethodCode[] = [];
+  const boundaryOut: MethodCode[] = [];
+  const subOut: MethodCode[] = [];
   for (let i = 0; i < classDefsSize; i++) {
     const cdOff = u32(classDefsOff + i * 32 + 24);
     if (!cdOff) continue;
@@ -448,9 +563,11 @@ export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, m
         if (p > buf.length) break;
         const m = methods[midx];
         if (!m) continue;
-        if (!m.cls.toLowerCase().includes(cp)) continue;
+        const tier = matchDexClassTier(m.cls, query);
+        if (tier === 0) continue;
         if (methodName && m.name !== methodName) continue;
-        if (!co) { out.push({ method: m.cls + '->' + m.name, midx, access: af, registers: 0, ins: 0, outs: 0, tries: 0, insnsSize: 0, insnsHex: '', codeItemHex: '' }); continue; }
+        const bucket = tier === 3 ? exactOut : tier === 2 ? boundaryOut : subOut;
+        if (!co) { bucket.push({ method: m.cls + '->' + m.name, midx, access: af, registers: 0, ins: 0, outs: 0, tries: 0, insnsSize: 0, insnsHex: '', codeItemHex: '' }); continue; }
         // Full code_item — including the tries[]/encoded_catch_handler_list tail that follows the
         // insns (4-byte aligned) whenever the method has try/catch blocks. An item we cannot walk
         // comes back as '' plus an explicit `unresolvable` reason, never as a silent empty method.
@@ -459,7 +576,7 @@ export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, m
         // per-method reason could be reported.
         const ci = readCodeItem(buf, co);
         if (!ci) {
-          out.push({ method: m.cls + '->' + m.name, midx, access: af, registers: 0, ins: 0, outs: 0, tries: 0,
+          bucket.push({ method: m.cls + '->' + m.name, midx, access: af, registers: 0, ins: 0, outs: 0, tries: 0,
                      insnsSize: 0, insnsHex: '', codeItemHex: '',
                      unresolvable: `code_item at 0x${co.toString(16)} is truncated or has a malformed handler list` });
           continue;
@@ -467,12 +584,14 @@ export function extractMethodCode(buf: Buffer, d: ParsedDex, classPat: string, m
         const registers = buf.readUInt16LE(co), ins = buf.readUInt16LE(co + 2), outs = buf.readUInt16LE(co + 4);
         const insnsSize = ci.insnsSize;
         const insnsHex = buf.subarray(co + 16, co + 16 + insnsSize * 2).toString('hex');
-        out.push({ method: m.cls + '->' + m.name, midx, access: af, registers, ins, outs, tries: ci.tries, insnsSize, insnsHex,
+        bucket.push({ method: m.cls + '->' + m.name, midx, access: af, registers, ins, outs, tries: ci.tries, insnsSize, insnsHex,
                    codeItemHex: ci.hex });
       }
     }
   }
-  return out;
+  if (exactOut.length > 0) return exactOut;
+  if (boundaryOut.length > 0) return boundaryOut;
+  return subOut;
 }
 
 export interface XrefResult { xref: Map<string, string[]>; methodsWithCode: number; skipped: number; }

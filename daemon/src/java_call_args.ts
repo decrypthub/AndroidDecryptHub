@@ -20,6 +20,11 @@ export interface JavaCallPrecheckFail {
 export type JavaCallPrecheckResult = JavaCallPrecheckOk | JavaCallPrecheckFail;
 
 const PRIMITIVE_SCALARS = new Set(['boolean', 'byte', 'char', 'short', 'int', 'long', 'float', 'double']);
+const NUMERIC_TYPES = new Set([
+  'byte', 'short', 'int', 'long', 'float', 'double',
+  'java.lang.Byte', 'java.lang.Short', 'java.lang.Integer', 'java.lang.Long',
+  'java.lang.Float', 'java.lang.Double', 'java.lang.Number',
+]);
 const INTEGER_RANGES: Record<string, { min: number; max: number; label: string }> = {
   byte: { min: -128, max: 127, label: '-128..127' },
   short: { min: -32768, max: 32767, label: '-32768..32767' },
@@ -156,19 +161,22 @@ function fail(error: string, argIndex?: number, hint?: string): JavaCallPrecheck
 const OBJECT_ARRAY_BYTES_HINT =
   'Inside Object[], a plain JSON string becomes java.lang.String, not byte[]. If native code expects a byte[] element (common for signing/dispatch entry points that call JNI GetArrayLength on it — passing String there aborts the VM and kills the target process), wrap each byte[] element as {"$bytesHex":"<hex>"} or {"$bytes":"<utf8>"}.';
 
-function isBytesWrapperShape(value: Record<string, unknown>): { ok: true; hex: boolean; text: string } | { ok: false; error: string } {
+function isObjectArgWrapperShape(value: Record<string, unknown>): { ok: true; kind: 'bytes' | 'uri'; hex: boolean; text: string } | { ok: false; error: string } {
   const keys = Object.keys(value);
-  if (keys.length !== 1 || (keys[0] !== '$bytes' && keys[0] !== '$bytesHex')) {
-    return { ok: false, error: 'object argument must be exactly {"$bytes":"<utf8>"} or {"$bytesHex":"<hex>"} (no other keys)' };
+  if (keys.length !== 1 || (keys[0] !== '$bytes' && keys[0] !== '$bytesHex' && keys[0] !== '$uri')) {
+    return { ok: false, error: 'object argument must be exactly {"$bytes":"<utf8>"}, {"$bytesHex":"<hex>"}, or {"$uri":"<uri>"} (no other keys)' };
   }
   const v = value[keys[0]];
   if (typeof v !== 'string') {
     return { ok: false, error: `${keys[0]} value must be a string` };
   }
+  if (keys[0] === '$uri') {
+    return { ok: true, kind: 'uri', hex: false, text: v };
+  }
   if (keys[0] === '$bytesHex' && (v.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(v))) {
     return { ok: false, error: '$bytesHex must be even-length hexadecimal' };
   }
-  return { ok: true, hex: keys[0] === '$bytesHex', text: v };
+  return { ok: true, kind: 'bytes', hex: keys[0] === '$bytesHex', text: v };
 }
 
 function checkTypedValue(type: string, value: unknown, where: string, topArgIndex?: number): JavaCallPrecheckFail | null {
@@ -176,10 +184,16 @@ function checkTypedValue(type: string, value: unknown, where: string, topArgInde
   const at = topArgIndex !== undefined ? topArgIndex : undefined;
   const wrap = (msg: string): JavaCallPrecheckFail => fail(`${where} (expected ${label}): ${msg}`, at, type === '[Ljava.lang.Object;' || where.includes('[') && label === 'java.lang.Object' ? OBJECT_ARRAY_BYTES_HINT : undefined);
 
-  // 1. $bytes / $bytesHex wrapper (agent returns a jbyteArray for any declared type before other checks).
+  // 1. $bytes / $bytesHex / $uri wrapper.
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const wrapper = isBytesWrapperShape(value as Record<string, unknown>);
+    const wrapper = isObjectArgWrapperShape(value as Record<string, unknown>);
     if ('error' in wrapper) return wrap(wrapper.error);
+    if (wrapper.kind === 'uri') {
+      if (type !== 'java.net.URI' && type !== 'java.lang.Object') {
+        return wrap('a {"$uri"} wrapper can only be passed to java.net.URI or java.lang.Object parameters');
+      }
+      return null;
+    }
     if (PRIMITIVE_SCALARS.has(type) || type === 'java.lang.String' || type === 'java.lang.CharSequence' || type === 'java.lang.Character') {
       return wrap('a {"$bytes"}/{"$bytesHex"} byte[] payload cannot be passed to this parameter type');
     }
@@ -224,8 +238,18 @@ function checkTypedValue(type: string, value: unknown, where: string, topArgInde
     }
     const shape = detectCppArrayShape(type);
     if (shape.array && shape.component === 'byte') return null; // byte[] accepts UTF-8 string.
-    if (type === 'java.lang.String' || type === 'java.lang.Object' || type === 'java.lang.CharSequence' || type === 'java.lang.Comparable') return null;
-    return wrap(`string argument does not match ${label} (numeric primitives require a JSON number, not a numeric string)`);
+    if (
+      type === 'java.lang.String' || type === 'java.lang.Object' ||
+      type === 'java.lang.CharSequence' || type === 'java.lang.Comparable' ||
+      type === 'java.net.URI' || type === 'java.net.URL'
+    ) return null;
+    if (NUMERIC_TYPES.has(type)) {
+      return wrap(`string argument does not match ${label} (numeric primitives require a JSON number, not a numeric string)`);
+    }
+    if (type === 'boolean' || type === 'java.lang.Boolean') {
+      return wrap(`string argument does not match ${label} (boolean requires a JSON true/false literal, not a string)`);
+    }
+    return wrap(`string argument does not match ${label} (JSON strings marshal only to String/CharSequence/Comparable/Object/byte[]/char/java.net.URI/java.net.URL; for other reference types pass null, use {"$bytes"}/{"$bytesHex"}/{"$uri"} where applicable, or call a wrapper taking String/primitives)`);
   }
 
   // 5. boolean.

@@ -6,10 +6,11 @@ import { writeFile } from 'node:fs/promises';
 import { analyzeSo, cryptoConstScan, disasmSo, OBJDUMP, svcScan } from '../analysis.ts';
 import { scanCryptoVariants } from '../crypto_variants.ts';
 import {
-  analyzeCoverage, cryptoScan, extractMethodCode, invokeXref, parseDex,
+  analyzeCoverage, cryptoScan, invokeXref, parseDex,
   rebuildStandardDex, recoverFromSnapshots, searchDex, stripMethodCode,
 } from '../dex.ts';
-import { ensureDexIndex, listDexReflections, searchDexIndex } from '../dex_index.ts';
+import { ensureDexIndex, listDexReflections } from '../dex_index.ts';
+import { runDexIndexSearch, runDexMethodCodeHttp } from '../dex_multi.ts';
 import {dumpBuf, dumpBufPath, persistArtifact} from "../artifact_service.ts";
 import {modulesFromMaps, reconstructSo, repairDexHeader} from "../dump_service.ts";
 import {fetchAllMaps} from "../maps_query.ts";
@@ -128,22 +129,9 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       } catch (e) { return send(502, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/dex/method_code', handler: async () => {
-      const body = await readBody(req);
-      const { b64, sha, class: cls, method, limit } = JSON.parse(body || '{}');
-      let buf: Buffer;
-      try { buf = await dumpBuf({ b64, sha }); } catch (e: any) { return send(e.status ?? 400, { error: e.message }); }
-      if (!cls) return send(400, { error: 'need class' });
-      let parsed; try { parsed = parseDex(buf); } catch (e) { return send(422, { error: (e as Error).message }); }
-      const codes = extractMethodCode(buf, parsed, String(cls), method ? String(method) : undefined);
-      // recovered + empty + unresolvable === count: an item we cannot walk is neither "recovered"
-      // nor "empty" (it used to be counted as recovered because its header had been read anyway).
-      const recovered = codes.filter(c => c.codeItemHex).length;
-      const unresolvable = codes.filter(c => c.unresolvable).length;
-      // How many method records to return (default 200, capped) - callers that need to find a
-      // specific shape (e.g. a method with try/catch) ask for a bigger window explicitly.
-      const lim = Math.min(Math.max(Math.trunc(Number(limit)) || 200, 1), 5000);
-      return send(200, { class: cls, method: method ?? null, count: codes.length, recovered,
-        empty: codes.length - recovered - unresolvable, unresolvable, methods: codes.slice(0, lim) });
+      const body = JSON.parse((await readBody(req)) || '{}');
+      try { return send(200, await runDexMethodCodeHttp(body)); }
+      catch (e: any) { return send(e.status ?? 400, { error: e.message }); }
     } },
     { method: 'POST', path: '/api/dex/index', handler: async () => {
       const body = JSON.parse((await readBody(req)) || '{}');
@@ -153,9 +141,11 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       catch (e) { return send(422, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/dex/index/search', handler: async () => {
-      const { sha, query, limit } = JSON.parse((await readBody(req)) || '{}');
-      if (!sha || query === undefined) return send(400, { error: 'need indexed dex sha and query' });
-      try { return send(200, searchDexIndex(String(sha), String(query), limit)); }
+      const body = JSON.parse((await readBody(req)) || '{}');
+      if (body.query === undefined || body.query === null || String(body.query) === '') {
+        return send(400, { error: 'need query (and optional sha, session, package, or deviceId)' });
+      }
+      try { return send(200, runDexIndexSearch(body)); }
       catch (e: any) { return send(e.status ?? 500, { error: e.message }); }
     } },
     { method: 'POST', path: '/api/dex/index/reflections', handler: async () => {

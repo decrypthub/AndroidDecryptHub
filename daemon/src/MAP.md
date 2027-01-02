@@ -32,6 +32,7 @@ Host 是模块化常驻进程，不按文件拆微服务。面板、CLI、MCP �
 | hook_plans.ts、hook_plan_host.ts | Hook plan 宿主侧编排与下发 |
 | artifact_service.ts | 缓冲区/流式产物持久化与显式维护 |
 | dump_service.ts | DEX/SO 清单、完整读取、重建、导出 |
+| dex.ts / dex_index.ts / dex_multi.ts / dalvik.ts | DEX 解析与分层类名匹配（`parseDexClassQuery`/`matchDexClassTier`/`listDexClassDefs`）、SQLite 倒排索引与多 DEX 检索（`searchDexIndexMulti`/`findClassDefsInIndex`）、`dex_index_search` / `dex_method_code` 多 DEX 扇出（上限 64 DEX）与同包 sibling DEX `definedInOtherDex` 提示、SDK `dexdump -d` 反汇编 |
 | unpack_service.ts | 脱壳编排、bundle、历史运行摘要 |
 | root_watch_model.ts / root_watch_device.ts / root_watch.ts | 纯归一化投影 / Device 适配 / 工作流，无循环依赖（2.0 支持 `mode=profile` 零插桩 CPU 采样、`allThreads:true` 全进程含新建线程自动挂接 [上限 1024 线程 / 2048 槽位并回报 `totalThreads`/`skippedThreads`/`threadsTruncated`/`attachErrors`]、`dynamicWatch` 两阶段动态硬件观察点） |
 | trace_store.ts / tracedb_exporter.ts / vmp_trace_analyzer.ts / trace_slicer.ts | 宿主侧 QBDI 轨迹持久化（支持非阻塞 `arm`/`collect`/`disarm` 生命周期自动挂/硬卸临时 Hook、`prepare` 自动探测 Zygisk memfd QBDI、`full`/`compact`/`edge`/`heatmap`、`format:"bin"` 高速分页、`recordMem`/`recordRegs`/`onlyAtPcs`/`pcRanges`/`skipInsns`/`recordTimeMs`、统计优先 `traceStats` 与洁净 UUID/agentTraceId 区分）、`xdec` 兼容 `TraceDB` 流式导出（含 IDA/Ghidra XREF 脚本）、VMP 流式分发器/LUT/状态区分析与无环叶子层内存感知反向污点切片 `str->ldr` / `diff` |

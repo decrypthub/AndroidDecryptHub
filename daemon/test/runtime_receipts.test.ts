@@ -82,3 +82,67 @@ test('enriches bare CONTROLLER_BUSY, RESOURCE_OWNERSHIP, and Java method already
     return true;
   });
 });
+
+test('enriches bare INFLIGHT_UNRESOLVED in both state=failed and !reply.ok branches with controller counters',()=>{
+  const failedWithCtrl={
+    state:'failed',
+    code:'INFLIGHT_UNRESOLVED',
+    operationId:'dev-inflight-1',
+    result:{
+      target,
+      response:{
+        ok:false,
+        error:'INFLIGHT_UNRESOLVED',
+        controller:{inflight:1,asyncJobs:2,cleanupRunning:false,state:'unknown'},
+      },
+    },
+  };
+  assert.throws(()=>checked(failedWithCtrl,target),(e:any)=>{
+    assert.equal(e.code,'INFLIGHT_UNRESOLVED');
+    assert.ok(!e.message.includes('without detail'),`unexpected fallback detail: ${e.message}`);
+    assert.match(e.message,/inflight=1/);
+    assert.match(e.message,/asyncJobs=2/);
+    assert.match(e.message,/cleanupRunning=false/);
+    assert.match(e.message,/state=unknown/);
+    assert.match(e.message,/java_call_result/);
+    assert.match(e.message,/analyze_app\(package, forceRestart=true\)/);
+    assert.match(e.message,/dev-inflight-1/);
+    return true;
+  });
+
+  const failedNoCtrl={
+    state:'failed',
+    code:'INFLIGHT_UNRESOLVED',
+    operationId:'dev-inflight-2',
+    result:{target,response:{ok:false,error:'INFLIGHT_UNRESOLVED'}},
+  };
+  assert.throws(()=>checked(failedNoCtrl,target),(e:any)=>{
+    assert.equal(e.code,'INFLIGHT_UNRESOLVED');
+    assert.ok(!e.message.includes('without detail'));
+    assert.match(e.message,/java_call_result/);
+    assert.match(e.message,/analyze_app\(package, forceRestart=true\)/);
+    return true;
+  });
+
+  const succeededNotOk={
+    state:'succeeded',
+    operationId:'dev-inflight-3',
+    result:{
+      target,
+      response:{
+        ok:false,
+        error:'INFLIGHT_UNRESOLVED',
+        controller:{inflight:1,state:'active'},
+      },
+    },
+  };
+  assert.throws(()=>checked(succeededNotOk,target),(e:any)=>{
+    assert.equal(e.code,'INFLIGHT_UNRESOLVED');
+    assert.ok(!e.message.includes('without detail'));
+    assert.match(e.message,/inflight=1/);
+    assert.match(e.message,/state=active/);
+    assert.match(e.message,/java_call_result/);
+    assert.match(e.message,/analyze_app\(package, forceRestart=true\)/);
+    return true;
+  });
+});
