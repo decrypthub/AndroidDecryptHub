@@ -283,9 +283,9 @@ function containsLike(s: string): string {
 
 /**
  * Build a SQLite predicate for a JNI class descriptor column (e.g. "Lhs/a;", "Lcom/foo/Bar;").
- * When the query is a dotted Java class name like "hs.a" or "com.adh.sandbox.JavaCrypto", also
+ * When the query is a dotted Java class name like "hs.a" or "com.example.demo.SampleCrypto", also
  * matches exact/boundary descriptors ("Lhs/a;", "Lhs/a$%", "%/hs/a;", "%/hs/a$%") without matching
- * mid-identifier substrings such as "Lcom/jd/auths/api;".
+ * mid-identifier substrings such as "Lcom/example/auths/api;".
  */
 function classDescriptorSqlFilter(column: string, query: string): { sql: string; params: string[]; exactDesc: string | null } {
   const trimmed = query.trim();
