@@ -36,7 +36,7 @@ export async function resolveRootWatchAddresses(
       ...(first.addr !== undefined ? { addr: first.addr } : {}),
       ...(first.module !== undefined ? { module: first.module } : {}),
       ...(first.offset !== undefined ? { offset: first.offset } : {}),
-      ...(out.mode === undefined && first.mode !== undefined ? { mode: first.mode } : {}),
+      ...(out.mode === undefined ? { mode: first.mode ?? 'x' } : {}),
       ...(out.width === undefined && first.width !== undefined ? { width: first.width } : {}),
       breakpoints: rest,
     };
@@ -94,8 +94,11 @@ export async function startDeviceRootWatch(target:RootWatchTarget,args:Record<st
  run.timer=setInterval(()=>{void tick();},50);run.timer.unref();void tick();
  return {...value,via:'device',session:run.sid,output:file,identityScope:'Authenticated Device runtime generation and controller; bounded fixed collector',...spec,...(spec.backend==='ebpf_uprobe'?{scopeNote:EBPF_UPROBE_SCOPE_NOTE}:{})};
 }
-async function sync(run:DeviceRun):Promise<void>{
- if(run.pending)return run.pending;
+async function sync(run:DeviceRun, drainAll = false):Promise<void>{
+ if(run.pending){
+  await run.pending;
+  if(!drainAll || (run.sha256 && !run.status?.running && !run.status?.hasMore)) return;
+ }
  if(run.sha256&&!run.status.running&&!run.status.hasMore)return;
  if(run.archiveError)throw new DeviceError('ARCHIVE_FAILED',run.archiveError);
  const job=(async()=>{
@@ -106,10 +109,11 @@ async function sync(run:DeviceRun):Promise<void>{
    run.ticket=allowed.dataTicket;run.ticketExpires=Date.now()+allowed.expiresInMs-1000;
   };
   await ensureTicket(false);
-  // Drain up to 32 pages per sync tick (while preserving fsync-before-cursor on every committed page).
+  // Drain up to 32 pages per live tick; when stopped (`!lastPage.running` or `drainAll`), keep draining
+  // up to 1024 pages (8192 max events) so `stop` never leaves a partial 256-event archive.
   let pagesDrained=0;
   let lastPage:any=run.status;
-  while(pagesDrained<32){
+  while(pagesDrained<32 || ((drainAll || !lastPage.running) && lastPage.hasMore && pagesDrained<1024)){
    const read=()=>callDeviceDataCapability('rootWatch.read',{id:run.id,ticket:run.ticket,afterSeq:run.afterSeq,limit:8},run.base);
    let page;
    try{page=await read();}catch(error){
@@ -137,8 +141,8 @@ async function sync(run:DeviceRun):Promise<void>{
  })();
  run.pending=job;try{await job;}catch(error){run.archiveError=String((error as Error).message);if(run.timer)clearInterval(run.timer);throw error;}finally{if(run.pending===job)run.pending=undefined;}
 }
-export async function statusDeviceRootWatch(id:string){
- const run=get(id);try{await ordinary(run,()=>sync(run));}catch{ /* preserve committed PC data, explicitly incomplete */ }
+export async function statusDeviceRootWatch(id:string, drainAll = false){
+ const run=get(id);try{await ordinary(run,()=>sync(run, drainAll));}catch{ /* preserve committed PC data, explicitly incomplete */ }
  return annotateRootWatchStatus({...run.status,output:run.file,sha256:run.sha256,committedSeq:run.afterSeq,via:'device',...(run.spec.allThreads?{allThreads:true}:{}),complete:run.status?.complete===true&&!run.archiveError,...(run.archiveError?{archiveError:run.archiveError,complete:false}:{}),deviceId:run.base.peer.deviceId},run.spec);
 }
 export async function readDeviceRootWatch(id:string,args:Record<string,any>){
@@ -152,6 +156,6 @@ export async function stopDeviceRootWatch(id:string){
  const run=get(id);return withDeviceScope(scope(run),async()=>{
   const state=await callDeviceCapability('device.state',{},run.base.serial);
   observed(await callDeviceCapability('rootWatch.stop',{id},run.base.serial,{expectedRevision:state.stateRevision}));
-  return statusDeviceRootWatch(id);
+  return statusDeviceRootWatch(id, true);
  });
 }

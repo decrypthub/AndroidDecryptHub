@@ -8,7 +8,7 @@
 //
 // Pure: no daemon state. Callers filter the capture store and pass the records in.
 import zlib from 'node:zlib';
-import { parseHttp2, type Http2Message } from './http2.ts';
+import { parseHttp2, type Http2FrameSpan, type Http2Message } from './http2.ts';
 
 const TEXT_CAP = 65_536;
 const H2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n');
@@ -45,6 +45,7 @@ export interface HttpPart {
   bodyHex?: string;
   contentEncoding?: string;
   decoded: boolean;
+  interimStatuses?: number[];
   note?: string;
 }
 
@@ -102,6 +103,7 @@ interface RawMsg {
   note?: string;
   method?: string;
   status?: number;
+  interimStatuses?: number[];
 }
 
 /** Where one SSL record's plaintext sits inside the concatenated direction buffer. */
@@ -214,6 +216,7 @@ function takeBody(buf: Buffer, at: number, headers: Map<string, string>, kind: '
 function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string | undefined)[]): { messages: RawMsg[]; note?: string } {
   const messages: RawMsg[] = [];
   let at = 0;
+  let pendingInterim: { at: number; statuses: number[] } | null = null;
   while (at < buf.length && messages.length < 500) {
     const head = parseHeaderBlock(buf, at);
     if (head === 'need') {
@@ -227,18 +230,35 @@ function parseSide(buf: Buffer, kind: 'request' | 'response', methods: (string |
     const body = takeBody(buf, head.next, head.headers, kind, method, status);
     if (body === 'bad') return { messages, note: '正文分块格式不对' };
     if (body === 'need') {
+      const startAt = pendingInterim ? pendingInterim.at : at;
+      const interimNote = pendingInterim ? `收到中间响应 ${pendingInterim.statuses.join('/')}` : '';
+      const combinedNote = [interimNote, '正文还不完整'].filter(Boolean).join('；');
       messages.push({
-        at, end: buf.length,
+        at: startAt, end: buf.length,
         startLine: head.startLine, headerText: head.headerText, headers: head.headers,
-        body: buf.subarray(head.next), complete: false, note: '正文还不完整', method, status,
+        body: buf.subarray(head.next), complete: false, note: combinedNote, method, status,
+        ...(pendingInterim ? { interimStatuses: pendingInterim.statuses } : {}),
       });
       return { messages };
     }
+    // Interim 1xx responses (100 Continue, 102, 103 Early Hints — excluding 101 Switching Protocols)
+    // precede the final response for the SAME request and must not consume a separate pairing slot.
+    if (kind === 'response' && status !== undefined && status >= 100 && status < 200 && status !== 101) {
+      if (!pendingInterim) pendingInterim = { at, statuses: [status] };
+      else pendingInterim.statuses.push(status);
+      at = body.end;
+      continue;
+    }
+    const startAt = pendingInterim ? pendingInterim.at : at;
+    const interimNote = pendingInterim ? `收到中间响应 ${pendingInterim.statuses.join('/')}` : '';
+    const combinedNote = [interimNote, body.note].filter(Boolean).join('；') || undefined;
     messages.push({
-      at, end: body.end,
+      at: startAt, end: body.end,
       startLine: head.startLine, headerText: head.headerText, headers: head.headers,
-      body: body.body, complete: body.complete, note: body.note, method, status,
+      body: body.body, complete: body.complete, note: combinedNote, method, status,
+      ...(pendingInterim ? { interimStatuses: pendingInterim.statuses } : {}),
     });
+    pendingInterim = null;
     at = body.end;
     if (!body.complete) return { messages };
   }
@@ -355,6 +375,7 @@ function toPart(msg: RawMsg): HttpPart {
     ...(bodyHex ? { bodyHex } : {}),
     ...(encoding ? { contentEncoding: encoding } : {}),
     decoded: decoded.decoded,
+    ...(msg.interimStatuses?.length ? { interimStatuses: msg.interimStatuses } : {}),
     ...(notes.length ? { note: notes.join('；') } : {}),
   };
 }
@@ -441,6 +462,91 @@ function idsFor(spans: ChunkSpan[], msg: RawMsg | undefined): number[] {
   return out;
 }
 
+/** Ids of the records whose plaintext overlaps any of the given byte spans `[at, end)`. */
+function idsForSpans(spans: ChunkSpan[], ranges: ReadonlyArray<Http2FrameSpan>): number[] {
+  if (!ranges.length || !spans.length) return [];
+  const seen = new Set<number>();
+  for (const r of ranges) {
+    if (r.end <= r.at) continue;
+    let lo = 0, hi = spans.length - 1, start = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].end > r.at) { start = mid; hi = mid - 1; } else lo = mid + 1;
+    }
+    if (start < 0) continue;
+    for (let i = start; i < spans.length && spans[i].at < r.end; i++) seen.add(spans[i].id);
+  }
+  return [...seen];
+}
+
+function startsH2PrefaceAt(chunks: TlsChunk[], startIdx: number): boolean {
+  const first = chunks[startIdx];
+  if (first.func !== 'SSL_write') return false;
+  const b0 = hexBytes(first.hex);
+  if (!b0 || !b0.length) return false;
+  if (b0.length >= H2_PREFACE.length) {
+    return b0.subarray(0, H2_PREFACE.length).equals(H2_PREFACE);
+  }
+  if (!H2_PREFACE.subarray(0, b0.length).equals(b0)) return false;
+  // Reassemble across immediately following SSL_write chunks in case the 24-byte preface was split.
+  const parts: Buffer[] = [b0];
+  let total = b0.length;
+  for (let j = startIdx + 1; j < chunks.length && total < H2_PREFACE.length; j++) {
+    if (chunks[j].func !== 'SSL_write') continue;
+    const bj = hexBytes(chunks[j].hex);
+    if (!bj) break;
+    parts.push(bj);
+    total += bj.length;
+  }
+  const combined = Buffer.concat(parts);
+  return combined.length >= H2_PREFACE.length && combined.subarray(0, H2_PREFACE.length).equals(H2_PREFACE);
+}
+
+function startsHttp1RequestLine(bytes: Buffer): boolean {
+  const lineEnd = bytes.indexOf('\r\n');
+  if (lineEnd <= 0 || lineEnd > 8192) return false;
+  return REQUEST_LINE.test(bytes.subarray(0, lineEnd).toString('latin1'));
+}
+
+/**
+ * Split a chronologically sorted `SSL*` chunk stream into sequential connection epochs when allocator
+ * pointer reuse attaches a new TLS connection to the same `SSL*` address:
+ *  - A new HTTP/2 client preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) appearing after prior writes or a hole.
+ *  - An HTTP/1.1 request line appearing on `SSL_write` after an HTTP/2 epoch (cannot occur on one H2 conn).
+ */
+function splitConnEpochs(chunks: TlsChunk[]): TlsChunk[][] {
+  const epochs: TlsChunk[][] = [];
+  let current: TlsChunk[] = [];
+  let seenWrite = false;
+  let inH2 = false;
+  let hadHole = false;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    if (c.func === 'SSL_write') {
+      const bytes = hexBytes(c.hex);
+      const isPreface = startsH2PrefaceAt(chunks, i);
+      const isH1AfterH2 = inH2 && bytes !== null && startsHttp1RequestLine(bytes);
+      if (current.length > 0 && ((isPreface && (seenWrite || hadHole)) || isH1AfterH2)) {
+        epochs.push(current);
+        current = [];
+        seenWrite = false;
+        inH2 = false;
+        hadHole = false;
+      }
+      if (!seenWrite) inH2 = isPreface;
+      seenWrite = true;
+      if (!bytes || (c.inl > 0 && bytes.length < c.inl)) hadHole = true;
+    } else if (c.func === 'SSL_read') {
+      const bytes = hexBytes(c.hex);
+      if (!bytes || (c.inl > 0 && bytes.length < c.inl)) hadHole = true;
+    }
+    current.push(c);
+  }
+  if (current.length > 0) epochs.push(current);
+  return epochs;
+}
+
 function hasConn(conn: string | undefined): conn is string {
   return !!conn && conn !== '0' && conn !== '0x0' && conn !== '0x';
 }
@@ -482,111 +588,127 @@ export function assembleHttpExchanges(records: TlsChunk[]): HttpAssembly {
   }
 
   const exchanges: HttpExchange[] = [];
-  for (const [key, chunks] of groups) {
-    chunks.sort((a, b) => (a.tsNs - b.tsNs) || (a.id - b.id));
+  for (const [key, allChunks] of groups) {
+    allChunks.sort((a, b) => (a.tsNs - b.tsNs) || (a.id - b.id));
     const [sessionId, conn] = key.split('\n');
-    const write = buildSide(chunks, 'SSL_write');
-    const read = buildSide(chunks, 'SSL_read');
-    if (isH2(write.buf)) {
-      http2++;
-      const captureIds = [...write.ids, ...read.ids];
-      const reqP = parseHttp2(write.buf, 'client');
-      const resP = parseHttp2(read.buf, 'server');
-      const byStream = new Map<number, { req?: Http2Message; res?: Http2Message; order: number }>();
-      let order = 0;
-      for (const msg of reqP.messages) {
-        const row = byStream.get(msg.streamId) ?? { order: order++ };
-        row.req = msg;
-        byStream.set(msg.streamId, row);
-      }
-      for (const msg of resP.messages) {
-        const row = byStream.get(msg.streamId) ?? { order: order++ };
-        row.res = msg;
-        byStream.set(msg.streamId, row);
-      }
-      const rows = [...byStream.values()].sort((a, b) => a.order - b.order);
-      if (!rows.length) {
-        http2Idle++;
-        consumedIds.push(...captureIds);
+    const epochs = splitConnEpochs(allChunks);
+    for (let epochIdx = 0; epochIdx < epochs.length; epochIdx++) {
+      const chunks = epochs[epochIdx];
+      const epochTag = epochIdx > 0 ? `:e${epochIdx}` : '';
+      const write = buildSide(chunks, 'SSL_write');
+      const read = buildSide(chunks, 'SSL_read');
+      if (isH2(write.buf)) {
+        http2++;
+        const allConnIds = [...write.ids, ...read.ids];
+        const reqP = parseHttp2(write.buf, 'client');
+        const resP = parseHttp2(read.buf, 'server');
+        const byStream = new Map<number, { req?: Http2Message; res?: Http2Message; order: number }>();
+        let order = 0;
+        for (const msg of reqP.messages) {
+          const row = byStream.get(msg.streamId) ?? { order: order++ };
+          row.req = msg;
+          byStream.set(msg.streamId, row);
+        }
+        for (const msg of resP.messages) {
+          const row = byStream.get(msg.streamId) ?? { order: order++ };
+          row.res = msg;
+          byStream.set(msg.streamId, row);
+        }
+        const rows = [...byStream.values()].sort((a, b) => a.order - b.order);
+        if (!rows.length) {
+          http2Idle++;
+          consumedIds.push(...allConnIds);
+          continue;
+        }
+        const hole = [write.hole, read.hole, reqP.note, resP.note].filter(Boolean).join('；');
+        const claimed = new Set<number>();
+        rows.forEach((row, i) => {
+          const req = row.req ? rawFromHttp2(row.req) : undefined;
+          const res = row.res ? rawFromHttp2(row.res) : undefined;
+          const notes = [i === rows.length - 1 ? hole : ''].filter(Boolean);
+          const sid = row.req?.streamId ?? row.res?.streamId ?? i;
+          const anchor = (row.req ? spanAt(write.spans, row.req.at) : null)
+            ?? (row.res ? spanAt(read.spans, row.res.at) : null)
+            ?? write.spans[0] ?? read.spans[0] ?? null;
+          const reqIds = row.req?.frameSpans?.length
+            ? idsForSpans(write.spans, row.req.frameSpans)
+            : (row.req ? (spanAt(write.spans, row.req.at) ? [spanAt(write.spans, row.req.at)!.id] : []) : []);
+          const resIds = row.res?.frameSpans?.length
+            ? idsForSpans(read.spans, row.res.frameSpans)
+            : (row.res ? (spanAt(read.spans, row.res.at) ? [spanAt(read.spans, row.res.at)!.id] : []) : []);
+          const ownIds = [...new Set([...reqIds, ...resIds])];
+          const captureIds = ownIds.length ? ownIds : (anchor ? [anchor.id] : []);
+          for (const id of captureIds) claimed.add(id);
+          exchanges.push({
+            id: `${sessionId}:${conn}${epochTag}:s${String(sid).padStart(8, '0')}`,
+            seq: anchor?.id ?? 0,
+            sessionId,
+            conn,
+            label: req ? requestLabel(req.startLine, req.headerText) : (res?.startLine ?? 'HTTP/2'),
+            status: res?.status != null ? String(res.status) : '',
+            // HTTP/2 frames interleave on one buffer, so the exchange is anchored to the record
+            // that carried its HEADERS rather than to the connection's first write.
+            ts: (anchor && anchor.ts) || write.ts || read.ts,
+            tsNs: (anchor && anchor.tsNs) || write.tsNs || read.tsNs,
+            captureIds,
+            request: req ? toPart(req) : null,
+            response: res ? toPart(res) : null,
+            ...(notes.length ? { note: [...new Set(notes)].join('；') } : {}),
+          });
+        });
+        for (const id of allConnIds) if (!claimed.has(id)) consumedIds.push(id);
         continue;
       }
-      const hole = [write.hole, read.hole, reqP.note, resP.note].filter(Boolean).join('；');
-      rows.forEach((row, i) => {
-        const req = row.req ? rawFromHttp2(row.req) : undefined;
-        const res = row.res ? rawFromHttp2(row.res) : undefined;
-        const notes = [i === rows.length - 1 ? hole : ''].filter(Boolean);
-        const sid = row.req?.streamId ?? row.res?.streamId ?? i;
-        const anchor = (row.req ? spanAt(write.spans, row.req.at) : null)
-          ?? (row.res ? spanAt(read.spans, row.res.at) : null)
+      const requests = parseSide(write.buf, 'request', []);
+      const responses = parseSide(read.buf, 'response', requests.messages.map((m) => m.method));
+      if (!requests.messages.length && !responses.messages.length) {
+        consumedIds.push(...write.ids, ...read.ids);
+        continue;
+      }
+      const hole = [write.hole, read.hole].filter(Boolean).join('；');
+      const n = Math.max(requests.messages.length, responses.messages.length);
+      // Records this connection used but no row owns (a half-written message, a tail chunk that
+      // precedes the first request) still belong to a parsed HTTP connection. They go to
+      // consumedIds so a client can separate "folded into this connection, just not into a row"
+      // from "not HTTP at all". The panel no longer renders that count; the API still exposes it.
+      const claimed = new Set<number>();
+      for (let i = 0; i < n; i++) {
+        const req = requests.messages[i];
+        const res = responses.messages[i];
+        const notes = [
+          !req && res ? '未捕获到配对请求（挂钩晚于请求发送或写侧截断）' : '',
+          req && !res ? '未捕获到配对响应（连接尚未返回或读侧截断）' : '',
+          i === n - 1 ? hole : '',
+          i === n - 1 ? requests.note : '',
+          i === n - 1 ? responses.note : '',
+        ].filter(Boolean);
+        // Anchor each exchange to the record that carried its own request line. Previously every
+        // exchange on one connection inherited the first write's stamp, so the list could neither
+        // order nor number them.
+        const anchor = (req ? spanAt(write.spans, req.at) : null)
+          ?? (res ? spanAt(read.spans, res.at) : null)
           ?? write.spans[0] ?? read.spans[0] ?? null;
+        const ownIds = [...new Set([...idsFor(write.spans, req), ...idsFor(read.spans, res)])];
+        const captureIds = ownIds.length ? ownIds : [...write.ids, ...read.ids];
+        for (const id of captureIds) claimed.add(id);
         exchanges.push({
-          id: `${sessionId}:${conn}:s${String(sid).padStart(8, '0')}`,
+          // Padded: the id is a sort tie-break, and an unpadded index orders :10 before :2.
+          id: `${sessionId}:${conn}${epochTag}:${String(i).padStart(6, '0')}`,
           seq: anchor?.id ?? 0,
           sessionId,
           conn,
-          label: req ? requestLabel(req.startLine, req.headerText) : (res?.startLine ?? 'HTTP/2'),
+          label: req ? requestLabel(req.startLine, req.headerText) : (res ? `(unmatched response) ${res.startLine}` : 'HTTP'),
           status: res?.status != null ? String(res.status) : '',
-          // HTTP/2 frames interleave on one buffer, so the exchange is anchored to the record
-          // that carried its HEADERS rather than to the connection's first write.
           ts: (anchor && anchor.ts) || write.ts || read.ts,
           tsNs: (anchor && anchor.tsNs) || write.tsNs || read.tsNs,
           captureIds,
           request: req ? toPart(req) : null,
           response: res ? toPart(res) : null,
-          ...(notes.length ? { note: [...new Set(notes)].join('；') } : {}),
+          ...(notes.length ? { note: notes.join('；') } : {}),
         });
-      });
-      continue;
+      }
+      for (const id of [...write.ids, ...read.ids]) if (!claimed.has(id)) consumedIds.push(id);
     }
-    const requests = parseSide(write.buf, 'request', []);
-    const responses = parseSide(read.buf, 'response', requests.messages.map((m) => m.method));
-    if (!requests.messages.length && !responses.messages.length) {
-      consumedIds.push(...write.ids, ...read.ids);
-      continue;
-    }
-    const hole = [write.hole, read.hole].filter(Boolean).join('；');
-    const n = Math.max(requests.messages.length, responses.messages.length);
-    // Records this connection used but no row owns (a half-written message, a tail chunk that
-    // precedes the first request) still belong to a parsed HTTP connection. They go to
-    // consumedIds so a client can separate "folded into this connection, just not into a row"
-    // from "not HTTP at all". The panel no longer renders that count; the API still exposes it.
-    const claimed = new Set<number>();
-    for (let i = 0; i < n; i++) {
-      const req = requests.messages[i];
-      const res = responses.messages[i];
-      const notes = [
-        !req && res ? '未捕获到配对请求（挂钩晚于请求发送或写侧截断）' : '',
-        req && !res ? '未捕获到配对响应（连接尚未返回或读侧截断）' : '',
-        i === n - 1 ? hole : '',
-        i === n - 1 ? requests.note : '',
-        i === n - 1 ? responses.note : '',
-      ].filter(Boolean);
-      // Anchor each exchange to the record that carried its own request line. Previously every
-      // exchange on one connection inherited the first write's stamp, so the list could neither
-      // order nor number them.
-      const anchor = (req ? spanAt(write.spans, req.at) : null)
-        ?? (res ? spanAt(read.spans, res.at) : null)
-        ?? write.spans[0] ?? read.spans[0] ?? null;
-      const ownIds = [...new Set([...idsFor(write.spans, req), ...idsFor(read.spans, res)])];
-      const captureIds = ownIds.length ? ownIds : [...write.ids, ...read.ids];
-      for (const id of captureIds) claimed.add(id);
-      exchanges.push({
-        // Padded: the id is a sort tie-break, and an unpadded index orders :10 before :2.
-        id: `${sessionId}:${conn}:${String(i).padStart(6, '0')}`,
-        seq: anchor?.id ?? 0,
-        sessionId,
-        conn,
-        label: req ? requestLabel(req.startLine, req.headerText) : (res ? `(unmatched response) ${res.startLine}` : 'HTTP'),
-        status: res?.status != null ? String(res.status) : '',
-        ts: (anchor && anchor.ts) || write.ts || read.ts,
-        tsNs: (anchor && anchor.tsNs) || write.tsNs || read.tsNs,
-        captureIds,
-        request: req ? toPart(req) : null,
-        response: res ? toPart(res) : null,
-        ...(notes.length ? { note: notes.join('；') } : {}),
-      });
-    }
-    for (const id of [...write.ids, ...read.ids]) if (!claimed.has(id)) consumedIds.push(id);
   }
   // ts is the host wall clock (comparable across sessions, devices and reboots); tsNs is the
   // device's monotonic clock and is only a precision tie-break inside one drain batch.

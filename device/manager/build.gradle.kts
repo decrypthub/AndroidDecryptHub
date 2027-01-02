@@ -12,8 +12,8 @@ android {
         applicationId = "com.adh.manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 57
-        versionName = "3.9.0"
+        versionCode = 58
+        versionName = "3.9.1"
     }
 
     val releaseKeystorePath = providers.gradleProperty("adhKeystoreFile")

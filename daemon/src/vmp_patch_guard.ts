@@ -323,8 +323,8 @@ export function inspectArm64PatchWindow(buf: Buffer, kind: VmpPatchKind = 'inlin
               read.push(rn);
               if (!isSimd) written.push(rd, rt2);
             }
-          } else if (((u >>> 24) & 0x3b) === 0x38) {
-            // Load/Store single register (unsigned imm, unscaled, pre/post, reg-offset)
+          } else if (((u >>> 24) & 0x3a) === 0x38) {
+            // Load/Store single register (unsigned imm bit24=1, unscaled/pre/post/reg-offset bit24=0)
             const isSimd = ((u >>> 26) & 1) === 1;
             const opc = (u >>> 22) & 3;
             const isStore = !isSimd && opc === 0;

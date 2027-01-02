@@ -207,6 +207,13 @@ export function normalizeRootWatch(a: Record<string, any>) {
 // uprobe handler via bpf_probe_read_user). Recover windows from the kernel
 // stack when every dereference and byte is covered; never label an asynchronous
 // heap read as an event-time snapshot.
+function parseSignedBigInt(text: string): bigint {
+  if (!text) return 0n;
+  if (text[0] === '-') return -BigInt(text.slice(1));
+  if (text[0] === '+') return BigInt(text.slice(1));
+  return BigInt(text);
+}
+
 function projectMemoryWindow(window: any, regs: string[], stack: any) {
   const alreadyConsistent =
     (window?.source === 'process-memory-sigstop-paused' || window?.source === 'ebpf-uprobe-in-kernel') &&
@@ -215,8 +222,8 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
   const delayed = alreadyConsistent
     ? { ...window }
     : { ...window, source: 'process-memory-after-sample', snapshotConsistent: false };
-  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
-  if (!match || !Array.isArray(regs) || typeof stack?.hex !== 'string') return delayed;
+  const match = /^(@{0,3})(x(?:[0-9]|[12][0-9]|30)|sp|lr|pc)([+-](?:0x[0-9a-f]+|\d+))?((?:@[+-]?(?:0x[0-9a-f]+|\d+))*)(?::(0x[0-9a-f]+|\d+))?$/i.exec(window.spec ?? '');
+  if (!match || !Array.isArray(regs) || typeof stack?.hex !== 'string' || typeof stack?.addr !== 'string') return delayed;
   const reg = match[2].toLowerCase();
   const index = reg === 'sp' ? 31 : reg === 'pc' ? 32 : reg === 'lr' ? 30 : Number(reg.slice(1));
   if (typeof regs[index] !== 'string' || !/^0x[0-9a-f]+$/i.test(regs[index])) return delayed;
@@ -228,10 +235,9 @@ function projectMemoryWindow(window: any, regs: string[], stack: any) {
     return offset >= 0n && offset + BigInt(size) <= BigInt(available)
       ? bytes.subarray(Number(offset), Number(offset) + size) : null;
   };
-  const offsetText = match[3];
-  const initialOffset = !offsetText ? 0n : (offsetText[0] === '-' ? -1n : 1n) * BigInt(offsetText.slice(1));
+  const initialOffset = parseSignedBigInt(match[3] ?? '');
   let at = BigInt.asUintN(64, BigInt(regs[index]) + initialOffset);
-  const hops = match[4] ? match[4].slice(1).split('@').map(value => BigInt(value)) : [];
+  const hops = match[4] ? match[4].slice(1).split('@').map(parseSignedBigInt) : [];
   if (hops.length > match[1].length) return delayed;
   for (let i = 0; i < match[1].length; i++) {
     const pointer = read(at, 8);
@@ -285,13 +291,18 @@ export function projectRootSample(record: any, a: Record<string, any>) {
     if (Array.isArray(regs)) event.regOrder = [...ARM64_REG_ORDER];
   }
   const size = integer(a.stackSize, 0, 0, 2048, 'stackSize');
-  event.stack = { addr: stack.addr, requested: stack.requested, got: stack.got, short: stack.got < stack.requested };
-  if (size) {
-    const start = a.stackAddress === undefined ? BigInt(stack.addr) : address(a.stackAddress, 'stackAddress');
-    const offset = start - BigInt(stack.addr);
-    if (offset < 0n || offset > BigInt(stack.got)) throw new Error('stackAddress is outside the kernel snapshot');
-    const bytes = Buffer.from(stack.hex, 'hex').subarray(Number(offset), Number(offset) + size);
-    event.stackWindow = { addr: '0x' + start.toString(16), requested: size, got: bytes.length, short: bytes.length < size, hex: bytes.toString('hex') };
+  if (stack && typeof stack === 'object' && typeof stack.addr === 'string') {
+    event.stack = { addr: stack.addr, requested: stack.requested, got: stack.got, short: stack.got < stack.requested };
+    if (size) {
+      const start = a.stackAddress === undefined ? BigInt(stack.addr) : address(a.stackAddress, 'stackAddress');
+      const offset = start - BigInt(stack.addr);
+      if (offset < 0n || offset > BigInt(stack.got)) throw new Error('stackAddress is outside the kernel snapshot');
+      const bytes = Buffer.from(stack.hex ?? '', 'hex').subarray(Number(offset), Number(offset) + size);
+      event.stackWindow = { addr: '0x' + start.toString(16), requested: size, got: bytes.length, short: bytes.length < size, hex: bytes.toString('hex') };
+    }
+  } else {
+    event.stack = null;
+    if (size) throw new Error('stack snapshot is not present in this sample');
   }
   return event;
 }

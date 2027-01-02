@@ -89,16 +89,18 @@ function recordDispatcherHit(
   insn: string,
   seq: number,
   targetPc: string,
+  weight = 1,
 ) {
+  const w = Number.isFinite(weight) && weight > 0 ? Math.floor(weight) : 1;
   let d = map.get(fromPc);
   if (!d) {
     if (map.size >= 32768) return;
     d = { insn, hits: 0, targets: new Map(), seqs: [] };
     map.set(fromPc, d);
   }
-  d.hits++;
+  d.hits += w;
   if (d.targets.size < 4096 || d.targets.has(targetPc)) {
-    d.targets.set(targetPc, (d.targets.get(targetPc) ?? 0) + 1);
+    d.targets.set(targetPc, (d.targets.get(targetPc) ?? 0) + w);
   }
   if (d.seqs.length < 256) d.seqs.push({ seq, target: targetPc });
 }
@@ -387,11 +389,12 @@ export function createVmpTraceAccumulator(expectedRows = 0): VmpTraceAccumulator
       }
 
       if (typeof r.from === 'string' && typeof r.to === 'string') {
+        const weight = Math.max(1, Number(r.hits) || 1);
         state.edgeRows++;
         if (parseHexAddr(r.from) !== 0n) {
-          recordDispatcherHit(state.compactTransitions, r.from, 'edge', r.seq, r.to);
+          recordDispatcherHit(state.compactTransitions, r.from, 'edge', r.seq, r.to, weight);
           if ((state.compactTransitions.get(r.from)?.targets.size ?? 0) >= 2) {
-            win.indirectBranches++;
+            win.indirectBranches += weight;
           }
         }
         state.prevRow = r;

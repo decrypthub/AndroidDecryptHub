@@ -15,6 +15,9 @@ export interface TraceRow {
   edgeIndex?: number;
   from?: string;
   to?: string;
+  hits?: number;
+  firstSeq?: number;
+  lastSeq?: number;
   mem?: TraceMemAccess[];
   sp?: string;
   regs?: string[];

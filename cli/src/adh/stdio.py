@@ -184,6 +184,159 @@ def _jni_sig_to_java_params(sig: str) -> list[str] | None:
     return params
 
 
+def _jni_sig_return_type(sig: str) -> str:
+    """Extract the return-type descriptor after `)` in a JNI signature, e.g. `(...)Z` -> `Z`."""
+    text = (sig or "").strip()
+    close = text.find(")")
+    if not text.startswith("(") or close < 0:
+        return ""
+    return text[close + 1 :].strip()
+
+
+def _signed_int_mask(val: int, bits: int) -> int:
+    mask = (1 << bits) - 1
+    u = val & mask
+    sign = 1 << (bits - 1)
+    return u - (1 << bits) if (u & sign) else u
+
+
+def _coerce_java_call_arg(item: Any, param_type: str | None, *, is_jni: bool = False) -> Any:
+    """Coerce a raw Python/ARM64-register argument to match ADH `validateJavaCallArgs`."""
+    if isinstance(item, dict) and item.get("type") == "bytes" and "hex" in item:
+        return {"$bytesHex": str(item["hex"])}
+    if isinstance(item, (bytes, bytearray)):
+        return {"$bytesHex": bytes(item).hex()}
+    if not param_type:
+        return item
+
+    pt = param_type.strip()
+    if pt in ("boolean", "java.lang.Boolean"):
+        if isinstance(item, bool):
+            return item
+        if isinstance(item, int):
+            return bool(item)
+        if isinstance(item, str):
+            low = item.strip().lower()
+            if low in ("true", "1"):
+                return True
+            if low in ("false", "0"):
+                return False
+        return bool(item)
+    if pt in ("byte", "java.lang.Byte"):
+        if isinstance(item, bool):
+            return 1 if item else 0
+        if isinstance(item, int):
+            return _signed_int_mask(item, 8)
+        return item
+    if pt in ("short", "java.lang.Short"):
+        if isinstance(item, bool):
+            return 1 if item else 0
+        if isinstance(item, int):
+            return _signed_int_mask(item, 16)
+        return item
+    if pt in ("int", "java.lang.Integer"):
+        if isinstance(item, bool):
+            return 1 if item else 0
+        if isinstance(item, int):
+            return _signed_int_mask(item, 32)
+        return item
+    if pt in ("long", "java.lang.Long"):
+        if isinstance(item, bool):
+            return 1 if item else 0
+        if isinstance(item, int):
+            return _signed_int_mask(item, 64)
+        return item
+    if pt in ("char", "java.lang.Character"):
+        if isinstance(item, int) and not isinstance(item, bool):
+            code = item & 0xFFFF
+            # validateJavaCallArgs requires a 1-byte ASCII char for agent java_call.cpp
+            if code > 0x7F and (code & 0xFF) <= 0x7F:
+                code = code & 0xFF
+            return chr(code)
+        if isinstance(item, str) and len(item) > 1:
+            return item[0]
+        return item
+    if is_jni and item == 0 and not isinstance(item, bool):
+        if pt not in ("float", "double", "java.lang.Float", "java.lang.Double"):
+            return None
+    return item
+
+
+def _coerce_java_call_result(ret_val: Any, return_type: str, result_hex: str | None = None) -> Any:
+    """Coerce stringified `java_call` return values back to typed Python / bytes payloads."""
+    rt = (return_type or "").strip()
+    if rt in ("V", "void"):
+        return None
+    if isinstance(ret_val, dict) and "$bytesHex" in ret_val:
+        return {"type": "bytes", "hex": str(ret_val["$bytesHex"])}
+    if ret_val == "null" and rt not in ("", "java.lang.String", "Ljava/lang/String;", "java.lang.CharSequence"):
+        return None
+    if isinstance(result_hex, str) and ret_val is not None:
+        return {"type": "bytes", "hex": result_hex}
+    if isinstance(ret_val, str) and ret_val.startswith("$bytesHex:"):
+        return {"type": "bytes", "hex": ret_val[len("$bytesHex:") :]}
+    if rt in ("Z", "boolean", "java.lang.Boolean"):
+        if isinstance(ret_val, bool):
+            return ret_val
+        if isinstance(ret_val, str):
+            return ret_val.strip().lower() == "true"
+        if isinstance(ret_val, (int, float)):
+            return bool(ret_val)
+        return ret_val
+    if rt in ("B", "S", "I", "J", "byte", "short", "int", "long", "java.lang.Byte", "java.lang.Short", "java.lang.Integer", "java.lang.Long"):
+        if isinstance(ret_val, str):
+            try:
+                return int(ret_val.strip(), 0)
+            except ValueError:
+                return ret_val
+        return ret_val
+    if rt in ("C", "char", "java.lang.Character"):
+        if isinstance(ret_val, str) and len(ret_val) == 1:
+            return ord(ret_val)
+        return ret_val
+    if rt in ("F", "D", "float", "double", "java.lang.Float", "java.lang.Double"):
+        if isinstance(ret_val, str):
+            try:
+                return float(ret_val.strip())
+            except ValueError:
+                return ret_val
+        return ret_val
+    return ret_val
+
+
+def _normalize_native_call_arg(item: Any, *, default_outbuf_size: int = 32) -> tuple[Any, bool]:
+    """Normalize one `adh.call` argument spec; returns `(normalized, is_outbuf)`."""
+    if isinstance(item, dict):
+        atype = str(item.get("type") or "").lower()
+        if atype == "bytes":
+            raw_b = item.get("hex")
+            if not isinstance(raw_b, str):
+                val_b = item.get("value", item.get("data", b""))
+                raw_b = bytes(val_b).hex() if isinstance(val_b, (bytes, bytearray)) else str(val_b or "")
+            return {"type": "bytes", "hex": raw_b}, False
+        if atype == "cstr":
+            return {"type": "cstr", "value": str(item.get("value") or "")}, False
+        if atype == "outbuf":
+            sz = max(1, int(item.get("size", default_outbuf_size)))
+            return {"type": "outbuf", "size": sz}, True
+        if atype == "int":
+            val_i = item.get("value", 0)
+            return (int(val_i, 0) if isinstance(val_i, str) else int(val_i)), False
+        return item, False
+    if isinstance(item, (bytes, bytearray)):
+        return {"type": "bytes", "hex": bytes(item).hex()}, False
+    if isinstance(item, bool):
+        return (1 if item else 0), False
+    if isinstance(item, int):
+        return item, False
+    if isinstance(item, str):
+        try:
+            return int(item, 0), False
+        except ValueError:
+            return {"type": "cstr", "value": item}, False
+    return item, False
+
+
 def _normalize_java_class_name(raw: str) -> str:
     text = (raw or "").strip()
     if text.startswith("L") and text.endswith(";") and len(text) > 2:
@@ -946,16 +1099,14 @@ class TransparentProxy:
                 else:
                     params_str = ""
 
-            converted_args: list[Any] = []
-            for item in spec.get("args") or []:
-                if isinstance(item, dict) and item.get("type") == "bytes" and "hex" in item:
-                    converted_args.append({"$bytesHex": str(item["hex"])})
-                elif isinstance(item, (bytes, bytearray)):
-                    converted_args.append({"$bytesHex": bytes(item).hex()})
-                else:
-                    converted_args.append(item)
+            raw_args = list(spec.get("args") or [])
             if param_list is not None:
-                converted_args = converted_args[: len(param_list)]
+                raw_args = raw_args[: len(param_list)]
+            is_jni_call = str(spec.get("kind") or "").strip().lower() == "jni"
+            converted_args: list[Any] = []
+            for idx, item in enumerate(raw_args):
+                p_type = param_list[idx] if (param_list is not None and idx < len(param_list)) else None
+                converted_args.append(_coerce_java_call_arg(item, p_type, is_jni=is_jni_call))
 
             use_obj_invoke = bool(
                 spec.get("useObjectInvoke") is True
@@ -997,6 +1148,7 @@ class TransparentProxy:
                 return {"ok": False, "error": str(err), "ret": None, "result": None, "outMemWrites": []}
 
             ret_val: Any = None
+            meta_obj: dict[str, Any] = data
             call_obj = data.get("call")
             if isinstance(call_obj, dict):
                 if call_obj.get("state") == "failed":
@@ -1009,18 +1161,35 @@ class TransparentProxy:
                     }
                 inner = call_obj.get("result")
                 if isinstance(inner, dict) and "result" in inner:
+                    meta_obj = inner
                     ret_val = inner.get("result")
                 else:
                     ret_val = inner
             elif "result" in data:
-                ret_val = data.get("result")
+                raw_res = data.get("result")
+                if (
+                    isinstance(raw_res, dict)
+                    and "result" in raw_res
+                    and "$bytesHex" not in raw_res
+                    and raw_res.get("type") != "bytes"
+                ):
+                    meta_obj = raw_res
+                    ret_val = raw_res.get("result")
+                else:
+                    ret_val = raw_res
             elif "value" in data:
                 ret_val = data.get("value")
 
-            if isinstance(ret_val, dict) and "$bytesHex" in ret_val:
-                ret_val = {"type": "bytes", "hex": str(ret_val["$bytesHex"])}
-            elif data.get("returnType") == "[B" and isinstance(data.get("resultHex"), str):
-                ret_val = {"type": "bytes", "hex": data["resultHex"]}
+            return_type = str(
+                meta_obj.get("returnType")
+                or data.get("returnType")
+                or _jni_sig_return_type(sig)
+                or ""
+            ).strip()
+            raw_res_hex = meta_obj.get("resultHex")
+            if not isinstance(raw_res_hex, str):
+                raw_res_hex = data.get("resultHex") if isinstance(data.get("resultHex"), str) else None
+            ret_val = _coerce_java_call_result(ret_val, return_type, raw_res_hex)
 
             out_mem_writes = data.get("outMemWrites") if isinstance(data.get("outMemWrites"), list) else []
             return {
@@ -1042,24 +1211,92 @@ class TransparentProxy:
 
         live_oracle_fn: Callable[[bytes, int, int, str], bytes] | None = None
         if tool_args.get("use_live_oracle") is True:
-            oracle_symbol = str(tool_args.get("symbol") or "").strip()
+            raw_oracle_sym = tool_args.get("symbol")
+            oracle_symbol = ""
+            oracle_sym_addr: int | None = None
+            if isinstance(raw_oracle_sym, int) and not isinstance(raw_oracle_sym, bool):
+                oracle_sym_addr = raw_oracle_sym
+                oracle_symbol = hex(raw_oracle_sym)
+            elif raw_oracle_sym is not None:
+                oracle_symbol = str(raw_oracle_sym).strip()
+                if oracle_symbol and re.match(r"^(?:0x[0-9a-fA-F]+|\d+)$", oracle_symbol):
+                    try:
+                        oracle_sym_addr = int(oracle_symbol, 0)
+                    except ValueError:
+                        oracle_sym_addr = None
             oracle_module = str(tool_args.get("module") or "").strip()
             if not oracle_module and isinstance(tool_args.get("binary"), str):
                 oracle_module = str(tool_args["binary"]).replace("\\", "/").rsplit("/", 1)[-1]
             out_size = int(tool_args.get("out_size", 32))
+            arg_template = tool_args.get("arg_template")
+
+            def _build_oracle_call_args(
+                payload_bytes: bytes, ts: int, nonce: int, dev: str
+            ) -> tuple[list[Any], int]:
+                if not isinstance(arg_template, list) or not arg_template:
+                    return (
+                        [
+                            {"type": "bytes", "hex": payload_bytes.hex()},
+                            len(payload_bytes),
+                            int(ts),
+                            int(nonce),
+                            {"type": "cstr", "value": str(dev)},
+                            {"type": "outbuf", "size": out_size},
+                        ],
+                        0,
+                    )
+                built: list[Any] = []
+                outbuf_count = 0
+                explicit_out_idx = -1
+                for item in arg_template:
+                    tok = item if isinstance(item, str) else (
+                        item.get("placeholder") if isinstance(item, dict) else None
+                    )
+                    if tok == "$payload_ptr":
+                        built.append({"type": "bytes", "hex": payload_bytes.hex()})
+                    elif tok == "$payload_len":
+                        built.append(len(payload_bytes))
+                    elif tok == "$ts":
+                        built.append(int(ts))
+                    elif tok == "$nonce":
+                        built.append(int(nonce))
+                    elif tok == "$device_id":
+                        built.append({"type": "cstr", "value": str(dev)})
+                    elif tok == "$out_ptr":
+                        explicit_out_idx = outbuf_count
+                        outbuf_count += 1
+                        built.append({"type": "outbuf", "size": out_size})
+                    else:
+                        norm_arg, is_out = _normalize_native_call_arg(item, default_outbuf_size=out_size)
+                        if is_out:
+                            outbuf_count += 1
+                        built.append(norm_arg)
+                chosen_idx = explicit_out_idx if explicit_out_idx >= 0 else (outbuf_count - 1)
+                return built, chosen_idx
 
             def _live_oracle(payload_bytes: bytes, ts: int, nonce: int, dev: str) -> bytes:
+                built_args, out_buf_idx = _build_oracle_call_args(payload_bytes, ts, nonce, dev)
                 js = (
                     "(() => {"
-                    "const sym = adh.mod.findExport(adh.args.module, adh.args.symbol);"
-                    "if (!sym) throw new Error('export not found: ' + adh.args.module + '!' + adh.args.symbol);"
-                    "const res = adh.call(sym, ["
-                    "{type:'bytes', hex: adh.args.payloadHex}, adh.args.payloadLen,"
-                    "adh.args.ts, adh.args.nonce,"
-                    "{type:'cstr', value: adh.args.dev},"
-                    "{type:'outbuf', size: adh.args.outSize}"
-                    "]);"
-                    "return { outHex: (res.outBufs && res.outBufs[0]) ? res.outBufs[0].hex : '' };"
+                    "let sym;"
+                    "if (adh.args.symbolIsAddr) {"
+                    "  const off = BigInt(adh.args.symbolAddr);"
+                    "  if (adh.args.module && off < 0x100000000n) {"
+                    "    const mod = adh.mod.base(adh.args.module);"
+                    "    if (!mod || !mod.base) throw new Error('module not found: ' + adh.args.module);"
+                    "    sym = adh.ptr.add(mod.base, adh.args.symbolAddr);"
+                    "  } else {"
+                    "    sym = adh.args.symbolAddr;"
+                    "  }"
+                    "} else {"
+                    "  sym = adh.mod.findExport(adh.args.module, adh.args.symbol);"
+                    "  if (!sym) throw new Error('export not found: ' + adh.args.module + '!' + adh.args.symbol);"
+                    "}"
+                    "const res = adh.call(sym, adh.args.callArgs);"
+                    "const bufs = Array.isArray(res.outBufs) ? res.outBufs : [];"
+                    "const idx = (typeof adh.args.outBufIdx === 'number' && adh.args.outBufIdx >= 0) ? adh.args.outBufIdx : (bufs.length - 1);"
+                    "const entry = (idx >= 0 && idx < bufs.length) ? bufs[idx] : bufs[0];"
+                    "return { outHex: entry ? (typeof entry === 'string' ? entry : (entry.hex || '')) : '' };"
                     "})()"
                 )
                 call_args: dict[str, Any] = {
@@ -1067,6 +1304,10 @@ class TransparentProxy:
                     "args": {
                         "module": oracle_module,
                         "symbol": oracle_symbol,
+                        "symbolIsAddr": oracle_sym_addr is not None,
+                        "symbolAddr": hex(oracle_sym_addr) if oracle_sym_addr is not None else "",
+                        "callArgs": built_args,
+                        "outBufIdx": out_buf_idx,
                         "payloadHex": payload_bytes.hex(),
                         "payloadLen": len(payload_bytes),
                         "ts": int(ts),
@@ -1102,7 +1343,7 @@ class TransparentProxy:
                     raise RuntimeError("live oracle returned empty output buffer")
                 return bytes.fromhex(out_hex)
 
-            if oracle_symbol and oracle_module:
+            if oracle_symbol and (oracle_module or (oracle_sym_addr is not None and oracle_sym_addr >= 0x100000000)):
                 live_oracle_fn = _live_oracle
 
         return LiveBridge(

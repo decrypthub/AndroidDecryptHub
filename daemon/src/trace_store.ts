@@ -486,41 +486,70 @@ export async function recordTrace(root: string, session: string, opts: Record<st
 }
 
 /** Non-blocking next-hit arm: returns immediately so caller can run java_call / app traffic without deadlock. */
-export async function armTrace(session: string, opts: Record<string, any>, cmd: Command) {
+export async function armTrace(
+  session: string,
+  opts: Record<string, any>,
+  cmd: Command,
+  resolveSymbol?: (mod: string, sym: string) => Promise<string | null>,
+) {
   if (opts.confirm !== true) throw new OperationError('CONFIRMATION_REQUIRED', 'trace arm installs/arms target instrumentation; confirm:true required');
   const cfg = parseTraceConfig(opts, true);
-  const targetAddr = opts.addr ? address(opts.addr) : '';
+  let targetAddr = opts.addr ? address(opts.addr) : '';
+  const symLib = typeof opts.symLib === 'string' ? opts.symLib.trim() : '';
+  const symbol = typeof opts.symbol === 'string' ? opts.symbol.trim() : '';
+  if (!targetAddr && symLib && symbol) {
+    try {
+      const resolved = resolveSymbol
+        ? await resolveSymbol(symLib, symbol)
+        : await (await import('./module_symbols.ts')).resolveLiveSymbolAddress(session, symLib, symbol);
+      if (resolved) targetAddr = address(resolved);
+    } catch { /* fallback to agent-side module+symbol autoHook */ }
+  }
   const recordTimeMs = cfg.recordTimeMs ?? cfg.timeMs;
   let autoHookId: number | undefined;
   let hookAlreadyPresent = false;
-  if (opts.autoHook !== false && targetAddr) {
+  if (opts.autoHook !== false && (targetAddr || (symLib && symbol))) {
     try {
       const st = await cmd('native_hook', { action: 'status' }, 8000);
       const hooks = Array.isArray(st?.status?.hooks) ? st.status.hooks : (Array.isArray(st?.hooks) ? st.hooks : []);
-      const want = BigInt(targetAddr);
+      const want = targetAddr ? BigInt(targetAddr) : null;
       for (const h of hooks) {
         if (h?.active === false || h?.state === 'inactive' || h?.state === 'retired') continue;
         const hAddr = h?.addr ?? h?.target ?? h?.address;
-        if (typeof hAddr === 'string' && /^(?:0x)?[0-9a-f]+$/i.test(hAddr)) {
+        if (want !== null && typeof hAddr === 'string' && /^(?:0x)?[0-9a-f]+$/i.test(hAddr)) {
           if (BigInt(/^0x/i.test(hAddr) ? hAddr : `0x${hAddr}`) === want) {
             hookAlreadyPresent = true;
+            break;
+          }
+        }
+        if (want === null && symbol && h?.symbol === symbol) {
+          const hm = typeof h?.module === 'string' ? h.module : '';
+          if (!hm || hm === symLib || hm.endsWith(`/${symLib}`)) {
+            hookAlreadyPresent = true;
+            if (typeof hAddr === 'string' && /^(?:0x)?[0-9a-f]+$/i.test(hAddr)) {
+              targetAddr = address(hAddr);
+            }
             break;
           }
         }
       }
     } catch { /* best-effort check before auto-hook */ }
     if (!hookAlreadyPresent) {
-      const hk = await cmd('native_hook', {
-        action: 'hook',
-        mode: 'inline',
-        addr: targetAddr,
-        throttleMs: 0,
-        maxEvents: 0,
-      }, 15000);
+      const hookArgs: Record<string, unknown> = targetAddr
+        ? { action: 'hook', mode: 'inline', addr: targetAddr, throttleMs: 0, maxEvents: 0 }
+        : { action: 'hook', mode: 'inline', module: symLib, symbol, throttleMs: 0, maxEvents: 0 };
+      const hk = await cmd('native_hook', hookArgs, 15000);
       if (!hk || hk.ok === false || !Number.isSafeInteger(Number(hk.hookId)) || Number(hk.hookId) <= 0) {
-        throw new Error(`trace_session arm could not auto-install inline hook at ${targetAddr}: ${hk?.error ?? 'hook failed'}`);
+        const label = targetAddr || `${symLib}!${symbol}`;
+        throw new Error(`trace_session arm could not auto-install inline hook at ${label}: ${hk?.error ?? 'hook failed'}`);
       }
       autoHookId = Number(hk.hookId);
+      if (!targetAddr) {
+        const hkAddr = hk?.addr ?? hk?.target ?? hk?.address;
+        if (typeof hkAddr === 'string' && /^(?:0x)?[0-9a-f]+$/i.test(hkAddr)) {
+          targetAddr = address(hkAddr);
+        }
+      }
     }
   }
   let raw: any;
@@ -675,6 +704,7 @@ export async function checkQbdiStatus(cmd: Command) {
 
 export async function queryTrace(root: string, id: string, opts: Record<string, unknown> = {}) {
   const meta = traceMetadata(root, id);
+  const isHeatmap = meta.mode === 'heatmap';
   const afterSeq = integer(opts.afterSeq, -1, -1, TRACE_BUDGET_MAX, 'afterSeq');
   const limit = integer(opts.limit, 32, 1, 512, 'limit');
   const pc = opts.pc === undefined ? null : address(opts.pc);
@@ -687,23 +717,29 @@ export async function queryTrace(root: string, id: string, opts: Record<string, 
   const stream = createReadStream(file(root, id, 'jsonl'));
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let more = false;
+  let rowIndex = 0;
+  let lastCursor = afterSeq;
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
       const r: StoredInsn = JSON.parse(line);
+      // Heatmap rows are stored in hash-bucket order so firstSeq is unsorted; paginate by monotonic edgeIndex/rowIndex.
+      const cursor = isHeatmap ? (typeof r.edgeIndex === 'number' ? r.edgeIndex : rowIndex) : r.seq;
+      rowIndex++;
       const matchPc = !pc || r.addr === pc || r.from === pc || r.to === pc;
-      if (r.seq <= afterSeq || !matchPc || (lo !== null && BigInt(r.addr) < lo) || (hi !== null && BigInt(r.addr) >= hi) || (mnemonic && r.text.split(/\s/)[0].toLowerCase() !== mnemonic)) continue;
+      if (cursor <= afterSeq || !matchPc || (lo !== null && BigInt(r.addr) < lo) || (hi !== null && BigInt(r.addr) >= hi) || (mnemonic && r.text.split(/\s/)[0].toLowerCase() !== mnemonic)) continue;
       if (rows.length === limit) { more = true; break; }
       rows.push(r);
+      lastCursor = cursor;
     }
   } finally { lines.close(); stream.destroy(); }
-  return { id, mode: meta.mode ?? 'full', complete: meta.complete, coverage: meta.coverage, afterSeq, nextAfterSeq: rows.at(-1)?.seq ?? afterSeq, more, rows };
+  return { id, mode: meta.mode ?? 'full', complete: meta.complete, coverage: meta.coverage, afterSeq, nextAfterSeq: rows.length ? lastCursor : afterSeq, more, rows };
 }
 
 export async function traceStats(root: string, id: string) {
   const meta = traceMetadata(root, id);
   const mnemonics = new Map<string, number>(), pcs = new Map<string, number>(), blocks = new Map<string, number>(), edgeSources = new Map<string, number>();
-  let previous: StoredInsn | null = null, count = 0, edgeRows = 0;
+  let previous: StoredInsn | null = null, count = 0, edgeRows = 0, totalEdgeHits = 0;
   const stream = createReadStream(file(root, id, 'jsonl')), lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -711,10 +747,12 @@ export async function traceStats(root: string, id: string) {
       const r: StoredInsn = JSON.parse(line);
       count++;
       if (typeof r.from === 'string' && typeof r.to === 'string') {
+        const weight = Math.max(1, Number(r.hits) || 1);
         edgeRows++;
-        pcs.set(r.to, (pcs.get(r.to) ?? 0) + 1);
-        blocks.set(r.to, (blocks.get(r.to) ?? 0) + 1);
-        edgeSources.set(r.from, (edgeSources.get(r.from) ?? 0) + 1);
+        totalEdgeHits += weight;
+        pcs.set(r.to, (pcs.get(r.to) ?? 0) + weight);
+        blocks.set(r.to, (blocks.get(r.to) ?? 0) + weight);
+        edgeSources.set(r.from, (edgeSources.get(r.from) ?? 0) + weight);
         previous = r;
         continue;
       }
@@ -728,6 +766,24 @@ export async function traceStats(root: string, id: string) {
     }
   } finally { lines.close(); stream.destroy(); }
   const top = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, 32).map(([value, cnt]) => ({ value, count: cnt }));
+  const {
+    id: _metaId,
+    tracePath: _metaTracePath,
+    metaPath: _metaMetaPath,
+    mode: _metaMode,
+    execution: _metaExecution,
+    complete: _metaComplete,
+    count: _metaCount,
+    edgeRows: _metaEdgeRows,
+    totalEdgeHits: _metaTotalEdgeHits,
+    uniquePcs: _metaUniquePcs,
+    uniqueEdgeSources: _metaUniqueEdgeSources,
+    hotEdgeSources: _metaHotEdgeSources,
+    mnemonics: _metaMnemonics,
+    hotPcs: _metaHotPcs,
+    observedBlockEntries: _metaObservedBlockEntries,
+    ...metaRest
+  } = meta;
   return {
     id: meta.id ?? id,
     tracePath: resolve(file(root, id, 'jsonl')),
@@ -738,11 +794,11 @@ export async function traceStats(root: string, id: string) {
     count,
     edgeRows,
     uniquePcs: pcs.size,
-    ...(edgeRows > 0 ? { uniqueEdgeSources: edgeSources.size, hotEdgeSources: top(edgeSources) } : {}),
+    ...(edgeRows > 0 ? { totalEdgeHits, uniqueEdgeSources: edgeSources.size, hotEdgeSources: top(edgeSources) } : {}),
     mnemonics: top(mnemonics),
     hotPcs: top(pcs),
     observedBlockEntries: top(blocks),
-    ...meta,
+    ...metaRest,
   };
 }
 

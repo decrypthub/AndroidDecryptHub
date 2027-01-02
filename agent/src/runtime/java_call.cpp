@@ -571,6 +571,34 @@ static jobject make_java_arg(JNIEnv *env, jclass param_type, const CallArg &arg,
     return make_java_arg_typed(env, type, arg, error);
 }
 
+static std::string byte_array_to_hex(JNIEnv *env, jbyteArray arr, jsize max_bytes,
+                                     jsize &total_len, bool &truncated) {
+    static const char kHex[] = "0123456789abcdef";
+    total_len = env->GetArrayLength(arr);
+    if (total_len < 0) total_len = 0;
+    jsize take = total_len;
+    truncated = false;
+    if (max_bytes > 0 && take > max_bytes) {
+        take = max_bytes;
+        truncated = true;
+    }
+    std::string hex;
+    if (take <= 0) return hex;
+    std::vector<unsigned char> raw((size_t)take);
+    env->GetByteArrayRegion(arr, 0, take, reinterpret_cast<jbyte *>(raw.data()));
+    if (adh_jni_exception_check(env)) {
+        adh_jni_exception_clear(env);
+        return hex;
+    }
+    hex.resize((size_t)take * 2);
+    for (jsize i = 0; i < take; i++) {
+        unsigned char b = raw[(size_t)i];
+        hex[(size_t)i * 2] = kHex[b >> 4];
+        hex[(size_t)i * 2 + 1] = kHex[b & 0x0f];
+    }
+    return hex;
+}
+
 extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const char *method_name,
                                    const char *params, const char *field_name, const char *args_json,
                                    char **out_json, char *error, size_t error_size) {
@@ -696,15 +724,26 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
     jclass return_class = (jclass)env->CallObjectMethod(method, get_return);
     std::string return_type = class_name_of(env, return_class, env->GetMethodID(env->FindClass("java/lang/Class"), "getName", "()Ljava/lang/String;"));
     std::string result_text = "null";
+    bool has_result_hex = false;
+    std::string result_hex;
+    jsize result_bytes = 0;
+    bool result_hex_truncated = false;
     if (return_type == "void") result_text = "void";
     else if (result) {
         jclass string_class = env->FindClass("java/lang/String");
         jmethodID value_of = env->GetStaticMethodID(string_class, "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;");
-        // A dispatcher returns Object[]/String[] (JDGuard's main hands back the jdgs JSON as a
-        // String[]). String.valueOf on an array is the identity string "…@1a2b3c", which is not a
-        // result — render the elements instead, the same way the hook bridge renders arguments.
+        // A byte[] return or Object[]/String[] dispatcher return would turn into an identity hash
+        // "[B@1a2b3c" under String.valueOf, breaking both oracle diff and LiveBridge JNI RPC.
+        // Serialize byte[] deterministically as "$bytesHex:<hex>" + resultHex, and render Object[]
+        // elements (including nested byte[] slots) in place.
+        jclass byte_arr_class = env->FindClass("[B");
         jclass obj_arr_class = env->FindClass("[Ljava/lang/Object;");
-        if (obj_arr_class && env->IsInstanceOf(result, obj_arr_class)) {
+        if (byte_arr_class && env->IsInstanceOf(result, byte_arr_class)) {
+            const jsize kMaxBytes = 65536;
+            result_hex = byte_array_to_hex(env, (jbyteArray)result, kMaxBytes, result_bytes, result_hex_truncated);
+            has_result_hex = true;
+            result_text = "$bytesHex:" + result_hex;
+        } else if (obj_arr_class && env->IsInstanceOf(result, obj_arr_class)) {
             jobjectArray arr = (jobjectArray)result;
             jsize n = env->GetArrayLength(arr);
             std::string joined = "[";
@@ -713,25 +752,35 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
                 jobject item = env->GetObjectArrayElement(arr, i);
                 if (i) joined += ", ";
                 if (!item) { joined += "null"; continue; }
-                jstring text = (jstring)env->CallStaticObjectMethod(string_class, value_of, item);
-                if (adh_jni_exception_check(env)) {
-                    adh_jni_exception_clear(env);
-                    joined += "<toString-threw>";
+                if (byte_arr_class && env->IsInstanceOf(item, byte_arr_class)) {
+                    jsize elen = 0;
+                    bool etrunc = false;
+                    std::string ehex = byte_array_to_hex(env, (jbyteArray)item, 4096, elen, etrunc);
+                    joined += "$bytesHex:" + ehex;
+                    if (etrunc) joined += "...(" + std::to_string(elen) + "B)";
                 } else {
-                    joined += text ? jstring_to_utf(env, text) : "";
+                    jstring text = (jstring)env->CallStaticObjectMethod(string_class, value_of, item);
+                    if (adh_jni_exception_check(env)) {
+                        adh_jni_exception_clear(env);
+                        joined += "<toString-threw>";
+                    } else {
+                        joined += text ? jstring_to_utf(env, text) : "";
+                    }
+                    if (text) env->DeleteLocalRef(text);
                 }
-                if (text) env->DeleteLocalRef(text);
                 env->DeleteLocalRef(item);
             }
             if (n > cap) joined += ", …(" + std::to_string(n) + " slots)";
             joined += "]";
             result_text = joined;
-            env->DeleteLocalRef(obj_arr_class);
         } else {
             jstring text = (jstring)env->CallStaticObjectMethod(string_class, value_of, result);
             result_text = jstring_to_utf(env, text);
             if (text) env->DeleteLocalRef(text);
         }
+        if (byte_arr_class) env->DeleteLocalRef(byte_arr_class);
+        if (obj_arr_class) env->DeleteLocalRef(obj_arr_class);
+        if (string_class) env->DeleteLocalRef(string_class);
     }
     std::string out = "{\"className\":\"" + json_escape(class_name) + "\"" +
                       ",\"method\":\"" + json_escape(method_name) + "\"" +
@@ -739,6 +788,10 @@ extern "C" int adh_java_call_json(JNIEnv *env, const char *class_name, const cha
                       ",\"static\":" + (method_is_static ? "true" : "false") +
                       ",\"returnType\":\"" + json_escape(return_type) + "\"" +
                       ",\"result\":\"" + json_escape(result_text) + "\"" +
+                      (has_result_hex
+                           ? ",\"resultHex\":\"" + result_hex + "\",\"resultBytes\":" + std::to_string(result_bytes) +
+                             (result_hex_truncated ? ",\"resultHexTruncated\":true" : "")
+                           : "") +
                       ",\"targetEnterWallMs\":" + std::to_string(enter_wall_ms) +
                       ",\"targetExitWallMs\":" + std::to_string(exit_wall_ms) +
                       ",\"targetEnterMonoNs\":" + std::to_string(enter_mono_ns) +

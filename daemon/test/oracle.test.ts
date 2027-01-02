@@ -53,7 +53,7 @@ test('record keeps the exact arguments and the observed value; replay patches th
   };
   const calls = () => seen.filter((s) => s.op === 'java_call');
   const rec = await oracleRecord('s1', {
-    className: 'com.x.Bridge', method: 'entry', params: 'int,java.lang.Object[]',
+    className: 'com.x.Bridge', method: 'entry', params: 'int,java.lang.Object[],java.lang.String',
     args: [101, [{ $bytesHex: '41' }], 'eid'], extract: 'result[0].b5',
   }, fake);
   assert.equal(rec.ok, true, rec.error);

@@ -11,6 +11,7 @@
 // observed value). `recordCall`/`replayCall` only wire those to the agent's detached java_call, so a
 // blocking target method parks one thread instead of the session.
 import {agentCmd} from "./runtime_commands.ts";
+import {validateJavaCallArgs} from "./java_call_args.ts";
 
 /** A path is dot/bracket notation over JSON: `args[1][0].$bytesHex`, `result[0].b5`, `[0]`. */
 type Json = unknown;
@@ -290,10 +291,16 @@ async function invoke(session: string, t: Pick<OracleTemplate, 'className' | 'me
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const r = await deps.sendCmd(session, 'java_call_result', { callId: Number(start.callId) }, 15_000);
+    if (r?.ok === false) {
+      return { ok: false, ...(r.code ? { code: r.code } : {}), error: String(r.error ?? 'java_call_result failed'), call: r.call };
+    }
     const call = r?.call;
     if (call && call.state !== 'running') {
       if (call.state === 'failed') return { ok: false, error: call.error ?? 'call failed', call };
       return { ok: true, ...call.result, call };
+    }
+    if (!r || !call) {
+      return { ok: false, error: String(r?.error ?? 'java_call_result returned no call status'), call };
     }
     if (Date.now() >= deadline) return { ok: false, error: `oracle call still running after ${timeoutMs} ms`, call };
     await sleep(120);
@@ -308,7 +315,7 @@ export async function oracleRecord(
   session: string,
   opts: { className: string; method: string; params?: string; field?: string; args?: unknown[]; extract?: string; timeoutMs?: number },
   deps: OracleDeps = defaultDeps,
-): Promise<{ ok: boolean; id?: number; baseline?: unknown; result?: unknown; error?: string }> {
+): Promise<{ ok: boolean; id?: number; baseline?: unknown; result?: unknown; code?: string; hint?: string; error?: string }> {
   const t = {
     className: String(opts.className ?? ''),
     method: String(opts.method ?? ''),
@@ -318,8 +325,10 @@ export async function oracleRecord(
     extract: String(opts.extract ?? 'result'),
   };
   if (!t.className || !t.method) return { ok: false, error: 'record needs className and method' };
+  const pre = validateJavaCallArgs({ params: t.params, args: t.args });
+  if ('error' in pre) return { ok: false, code: pre.code, error: pre.error, ...(pre.hint ? { hint: pre.hint } : {}) };
   const reply = await invoke(session, t, t.args, opts.timeoutMs ?? 20_000, deps);
-  if (!reply?.ok) return { ok: false, error: String(reply?.error ?? 'call failed'), result: reply };
+  if (!reply?.ok) return { ok: false, ...(reply?.code ? { code: reply.code } : {}), error: String(reply?.error ?? 'call failed'), result: reply };
   const baseline = getPath(reply, t.extract);
   const id = nextId++;
   templates.set(id, { id, session, ...t, result: reply, baseline, createdAt: Date.now() });
@@ -331,14 +340,16 @@ export async function oracleReplay(
   session: string,
   opts: { id: number; patches?: Patch[]; timeoutMs?: number },
   deps: OracleDeps = defaultDeps,
-): Promise<{ ok: boolean; id?: number; value?: unknown; changed?: boolean; patched?: boolean; argsSummary?: string; patches?: Patch[]; code?: string; error?: string }> {
+): Promise<{ ok: boolean; id?: number; value?: unknown; changed?: boolean; patched?: boolean; argsSummary?: string; patches?: Patch[]; code?: string; hint?: string; error?: string }> {
   const t = templates.get(Number(opts.id));
   if (!t) return { ok: false, error: `unknown oracle id ${opts.id} (record one first)` };
   const patches = Array.isArray(opts.patches) ? opts.patches : [];
   const applied = applyArgsPatches(t.args, patches);
   if (!applied.ok || !applied.args) return { ok: false, code: applied.code, error: applied.error };
+  const pre = validateJavaCallArgs({ params: t.params, args: applied.args });
+  if ('error' in pre) return { ok: false, code: pre.code, error: pre.error, ...(pre.hint ? { hint: pre.hint } : {}) };
   const reply = await invoke(session, t, applied.args, opts.timeoutMs ?? 20_000, deps);
-  if (!reply?.ok) return { ok: false, error: String(reply?.error ?? 'call failed') };
+  if (!reply?.ok) return { ok: false, ...(reply?.code ? { code: reply.code } : {}), error: String(reply?.error ?? 'call failed') };
   const value = getPath(reply, t.extract);
   return {
     ok: true,

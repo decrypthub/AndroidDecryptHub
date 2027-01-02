@@ -78,7 +78,14 @@ export interface FileRead extends ReturnType<typeof summarizeFile> {
   base64Omitted?:string;
   lineCountComplete?:boolean;
   previewTruncated?:boolean;
+  previewBytes?:number;
   artifact?:{sha256:string;path:string;size:number;complete:boolean;released:boolean;releaseError?:string;consistency:string};
+}
+
+function resolvePreviewBytes(raw: number | undefined, maxCap?: number): number {
+  const n = Number(raw ?? 2048);
+  const base = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 2048;
+  return maxCap !== undefined ? Math.min(maxCap, base) : base;
 }
 
 export interface FileReadOptions {mode?:'preview'|'artifact';includeBase64?:boolean;includeText?:boolean;previewBytes?:number}
@@ -89,9 +96,9 @@ export async function readRuntimeFileArtifact(session:string,path:string,opts:Fi
   const prefix=Buffer.alloc(Math.min(meta.size,65536));let read=0;
   try{while(read<prefix.length){const next=await file.read(prefix,read,prefix.length-read,read);if(!next.bytesRead)break;read+=next.bytesRead;}}finally{await file.close();}
   if(read!==prefix.length)throw new Error('Host artifact preview is missing committed bytes');
-  const summary=summarizeFile(prefix,Math.min(4096,Math.max(0,Math.floor(Number(opts.previewBytes) || 2048))));
+  const summary=summarizeFile(prefix,resolvePreviewBytes(opts.previewBytes,4096));
   const complete=meta.complete===true,all=prefix.length===meta.size;
-  const value:FileRead={ok:true,path,size:meta.size,fsize:meta.requestedSize??meta.size,truncated:!complete,...summary,lineCountComplete:all,previewTruncated:!all,artifact:{sha256:meta.sha256,path:meta.path,size:meta.size,complete,released:result.released,...(result.releaseError?{releaseError:result.releaseError}:{}),consistency:'fixed-inode-live-version-checked; not an immutable snapshot'}};
+  const value:FileRead={...summary,ok:true,path,size:meta.size,fsize:meta.requestedSize??meta.size,bytes:meta.size,previewBytes:summary.bytes,truncated:!complete,lineCountComplete:all,previewTruncated:!all,artifact:{sha256:meta.sha256,path:meta.path,size:meta.size,complete,released:result.released,...(result.releaseError?{releaseError:result.releaseError}:{}),consistency:'fixed-inode-live-version-checked; not an immutable snapshot'}};
   if(opts.includeBase64){if(all)value.b64=prefix.toString('base64');else value.base64Omitted='full file is a Host artifact; inline base64 is limited to 65536 bytes';}
   if(opts.includeText){if(!all)value.textOmitted='full file is a Host artifact; inline text is limited to 65536 bytes';else if(summary.binary)value.textOmitted='binary content (NUL byte present): use the Host artifact';else value.text=prefix.toString('utf8');}
   return value;
@@ -118,7 +125,7 @@ export async function readDeviceFile(session: string, path: string, opts: FileRe
   const buf = Buffer.from(r.b64, 'base64');
   if(runtime&&(buf.length>65536||buf.toString('base64')!==r.b64||r.size!==buf.length||!Number.isSafeInteger(r.fsize)||r.fsize<0||typeof r.truncated!=='boolean'))throw new Error('Runtime preview has malformed base64/size/fsize/truncation evidence');
   const truncated=r.truncated===true||runtime&&r.fsize!==buf.length;
-  const summary = summarizeFile(buf, runtime?Math.min(4096,Math.max(0,Math.floor(Number(opts.previewBytes) || 2048))):opts.previewBytes??2048);
+  const summary = summarizeFile(buf, runtime ? resolvePreviewBytes(opts.previewBytes, 4096) : resolvePreviewBytes(opts.previewBytes));
   const base = {
     ok: true as const,
     path: String(r.path ?? p),

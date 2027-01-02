@@ -12,7 +12,8 @@ import {
 import { ensureDexIndex, listDexReflections, searchDexIndex } from '../dex_index.ts';
 import {dumpBuf, dumpBufPath, persistArtifact} from "../artifact_service.ts";
 import {modulesFromMaps, reconstructSo, repairDexHeader} from "../dump_service.ts";
-import {pickSid, sendCmd} from "../runtime_commands.ts";
+import {fetchAllMaps} from "../maps_query.ts";
+import {pickSid} from "../runtime_commands.ts";
 import { resolveModule, ModuleAmbiguousError } from '../memory.ts';
 import {broadcast} from "../live_events.ts";
 import {dumps, rememberDump} from "../artifact_store.ts";
@@ -84,9 +85,8 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       const sid = pickSid(url.searchParams.get('session'));
       if (!sid) return send(400, { error: 'no session' });
       try {
-        const r = await sendCmd(sid, 'maps');
-        if (!r.ok) return send(502, r);
-        return send(200, modulesFromMaps(r.regions ?? []));
+        const regions = await fetchAllMaps(sid);
+        return send(200, modulesFromMaps(regions as any));
       } catch (e) { return send(504, { error: (e as Error).message }); }
     } },
     { method: 'POST', path: '/api/module/dump', handler: async () => {
@@ -95,12 +95,12 @@ export function analysisRoutes({ req, res, url, send }: RouteContext): Route[] {
       const sid = pickSid(session);
       if (!sid || !name) return send(400, { error: 'need session, name' });
       try {
-        const maps = await sendCmd(sid, 'maps');
+        const regions = await fetchAllMaps(sid);
         // Shared strict resolution (exact -> unique suffix -> unique substring): `libc` used to
         // silently pick between libc.so / libc++.so / libcutils.so.
         let mod: any;
         try {
-          mod = resolveModule(modulesFromMaps(maps.regions ?? []), String(name));
+          mod = resolveModule(modulesFromMaps(regions as any), String(name));
         } catch (e) {
           if (e instanceof ModuleAmbiguousError) return send(409, { error: e.message, candidates: e.candidates });
           throw e;

@@ -3,10 +3,17 @@
 // stays inside this parse: header blocks are decoded in the order they sit in `buf`.
 import { createHpackDecoder, type HpackField } from './hpack.ts';
 
+export interface Http2FrameSpan {
+  at: number;
+  end: number;
+}
+
 export interface Http2Message {
   streamId: number;
   /** Offset of this stream's first HEADERS frame in the parsed direction buffer. */
   at: number;
+  /** Byte spans `[at, end)` of frames belonging to this stream inside the direction buffer. */
+  frameSpans?: Http2FrameSpan[];
   startLine: string;
   headerText: string;
   headers: Map<string, string>;
@@ -37,6 +44,7 @@ interface StreamState {
   id: number;
   /** Offset of the frame that opened this stream, used to report the request's time. */
   firstAt: number;
+  frameSpans: Http2FrameSpan[];
   fields: HpackField[];
   body: Buffer[];
   end: boolean;
@@ -49,6 +57,7 @@ interface OpenBlock {
   endStream: boolean;
   /** Offset of the first frame of this header block. */
   at: number;
+  spans: Http2FrameSpan[];
   parts: Buffer[];
 }
 
@@ -110,6 +119,7 @@ function messageFrom(st: StreamState, role: 'client' | 'server'): Http2Message |
     return {
       streamId: st.id,
       at: st.firstAt,
+      frameSpans: st.frameSpans,
       startLine: `${method} ${path} HTTP/2`,
       headerText: lines.join('\n'),
       headers,
@@ -124,6 +134,7 @@ function messageFrom(st: StreamState, role: 'client' | 'server'): Http2Message |
   return {
     streamId: st.id,
     at: st.firstAt,
+    frameSpans: st.frameSpans,
     startLine: statusOk ? `HTTP/2 ${status}` : 'HTTP/2',
     headerText: lines.join('\n'),
     headers,
@@ -157,7 +168,7 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
     const have = streams.get(id);
     if (have) return have;
     if (streams.size >= MAX_STREAMS) { note = '流太多'; return null; }
-    const st: StreamState = { id, firstAt: at, fields: [], body: [], end: false, reset: false };
+    const st: StreamState = { id, firstAt: at, frameSpans: [], fields: [], body: [], end: false, reset: false };
     streams.set(id, st);
     order.push(id);
     return st;
@@ -172,6 +183,7 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
     if (block.kind === 'push') return true;
     const st = touch(block.streamId, block.at);
     if (!st) return false;
+    st.frameSpans.push(...block.spans);
     st.fields.push(...decoded.fields);
     if (block.endStream) st.end = true;
     return true;
@@ -186,7 +198,8 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
     if (len > MAX_FRAME) { note = '帧长度异常'; break; }
     if (off + 9 + len > buf.length) { note = '最后一帧还不完整'; break; }
     const payload = buf.subarray(off + 9, off + 9 + len);
-    off += 9 + len;
+    const frameEnd = off + 9 + len;
+    off = frameEnd;
 
     if (open && (type !== CONTINUATION || sid !== open.streamId)) {
       note = 'CONTINUATION 被别的帧打断';
@@ -194,6 +207,7 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
     }
     if (type === CONTINUATION) {
       if (!open) { note = '孤立的 CONTINUATION'; break; }
+      open.spans.push({ at: frameAt, end: frameEnd });
       open.parts.push(payload);
       if (flags & END_HEADERS) { if (!finish(open)) break; }
       continue;
@@ -206,6 +220,7 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
         kind: type === PUSH ? 'push' : 'headers',
         endStream: type === HEADERS && (flags & END_STREAM) !== 0,
         at: frameAt,
+        spans: [{ at: frameAt, end: frameEnd }],
         parts: [got.frag],
       };
       if (flags & END_HEADERS) { if (!finish(open)) break; }
@@ -218,13 +233,14 @@ export function parseHttp2(buf: Buffer, role: 'client' | 'server'): { messages: 
       // PUSH_PROMISE bodies and a DATA that raced ahead of its headers are not a request.
       // Dropping them keeps the rest of the connection decodable.
       if (!st) continue;
+      st.frameSpans.push({ at: frameAt, end: frameEnd });
       if (bytes.length) st.body.push(bytes);
       if (flags & END_STREAM) st.end = true;
       continue;
     }
     if (type === RST) {
       const st = streams.get(sid);
-      if (st) { st.reset = true; st.end = true; }
+      if (st) { st.frameSpans.push({ at: frameAt, end: frameEnd }); st.reset = true; st.end = true; }
     }
   }
   if (!note && off < buf.length) note = '最后一帧还不完整';

@@ -128,7 +128,12 @@ function bulkBytes(reply:any,want:number):Buffer {
 export async function downloadRuntimeFile(sid:string,path:string):Promise<{meta:DumpMeta;dedup:boolean;recorded:boolean;released:boolean;releaseError?:string}>{
   const session=sessions.get(sid);if(session?.route?.kind!=='device-runtime')throw new Error('authenticated Runtime file source required');
   const prepared=await sendCmd(sid,'bulk_prepare',{source:'file',path},15000);
-  if(prepared.ok!==true||!/^[a-f0-9]{64}$/.test(prepared.transferId??''))throw new Error('invalid prepared file identity; no guessed resource was released');
+  if(prepared?.ok!==true||!/^[a-f0-9]{64}$/.test(prepared.transferId??'')){
+    const detail=typeof prepared?.error==='string'&&prepared.error.trim()?prepared.error.trim():'';
+    const err=new Error(detail?`bulk_prepare ${path} failed: ${detail} (no guessed resource was released)`:'invalid prepared file identity; no guessed resource was released');
+    if(typeof prepared?.code==='string'&&prepared.code)(err as any).code=prepared.code;
+    throw err;
+  }
   const size=Number(prepared.size),transferId=prepared.transferId;
   async function* chunks(){let offset=0;while(offset<size){const want=Math.min(65536,size-offset),reply=await readRuntimeOwnedBulk(sid,'file',transferId,{offset:String(offset),size:want},15000),body=bulkBytes(reply,want);if(reply.transferId!==transferId||reply.offset!==String(offset)||reply.nextOffset!==String(offset+body.length)||reply.totalBytes!==String(size)||!body.length)throw new Error('prepared file source changed or a bulk chunk is missing');offset+=body.length;yield body;if(body.length<want)break;}}
   let result:Awaited<ReturnType<typeof persistArtifactStream>>|undefined,error:unknown,released=false,releaseError:string|undefined;
